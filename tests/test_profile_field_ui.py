@@ -119,6 +119,54 @@ def test_full_editor_preserves_peer_recovery_email_and_permits_clearing(tmp_path
     assert pm.profiles["Fixture"].recovery_email is None
 
 
+def test_full_editor_preserves_peer_webrtc_and_permits_toggling(tmp_path, monkeypatch):
+    from src.core.strings import get_string
+    from src.services.profile import manager
+    from src.ui.actions.profile import edit_profile
+
+    monkeypatch.setattr(manager, "PROFILES_FILE", str(tmp_path / "profiles.json"))
+    monkeypatch.setattr(manager, "DATA_DIR", str(tmp_path / "data"))
+    pm = manager.ProfileManager()
+    assert pm.add_profile("Fixture", "", "macos", engine="chrome")
+    peer = manager.ProfileManager()
+    page = Page()
+    bl = SimpleNamespace(is_running=lambda _: False)
+
+    def open_editor():
+        edit_profile(page, "Fixture", pm, bl, None, lambda _: None, lambda: None)
+
+    def field(hint):
+        return next(c for c in walk(page.dialog) if getattr(c, "hint_text", None) == hint)
+
+    def webrtc_control():
+        return next(
+            c
+            for c in walk(page.dialog)
+            if isinstance(c, ft.Dropdown) and {o.key for o in c.options} == {"proxy", "disable"}
+        )
+
+    def save():
+        name = next(c for c in walk(page.dialog) if getattr(c, "value", None) == "Fixture")
+        name.on_submit(None)
+        assert page.closed
+
+    open_editor()
+    assert peer.patch_profile("Fixture", webrtc_mode="disable")
+    assert pm.list_profiles()[0].webrtc_mode == "disable"
+    field(get_string("notes_hint")).value = "Edited notes"
+    save()
+    assert pm.profiles["Fixture"].notes == "Edited notes"
+    assert pm.profiles["Fixture"].webrtc_mode == "disable"
+
+    page.closed = False
+    open_editor()
+    webrtc = webrtc_control()
+    assert webrtc.value == "disable"
+    webrtc.value = "proxy"
+    save()
+    assert pm.profiles["Fixture"].webrtc_mode == "proxy"
+
+
 def test_full_editor_saves_fingerprint_with_its_os(tmp_path, monkeypatch):
     from src.services.browser.fingerprint import load_saved_fingerprint
     from src.services.profile import manager

@@ -34,6 +34,44 @@ test('full editor preserves a peer recovery email update and permits clearing it
   }
 });
 
+test('full editor preserves a peer WebRTC update and permits toggling it', async ({ app, browser }) => {
+  const token = 'fixture-token-' + 't'.repeat(32);
+  await browser.setViewport({ width: 1450, height: 850 });
+  await app.open('/');
+  await browser.locator('#token').fill(token);
+  await browser.locator('#login-form button').click();
+  const edit = browser.locator('[aria-label="Edit: Studio Gmail"]');
+  const apiReq = (method: string, body: Record<string, string> | null = null) =>
+    browser.evaluate(async ({ token, method, body }) => {
+      const res = await fetch('/api/v1/profiles/Studio%20Gmail', {
+        method, headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+        body: body ? JSON.stringify(body) : null,
+      });
+      if (!res.ok) throw new Error(`Profile ${method} failed (${res.status})`);
+      return method === 'GET' ? await res.json() : null;
+    }, { token, method, body });
+  try {
+    await edit.click();
+    await expect(browser.locator('#f-webrtc')).toHaveValue('proxy');
+    await apiReq('PATCH', { webrtc_mode: 'disable' });
+    await browser.locator('#f-notes').fill('Edited notes');
+    await browser.locator('#modal-root .modal-foot .btn-act').click();
+    await expect(browser.locator('[role=dialog]')).toHaveCount(0);
+    let saved = await apiReq('GET');
+    expect(saved.webrtc_mode).toBe('disable');
+    expect(saved.notes).toBe('Edited notes');
+    await edit.click();
+    await expect(browser.locator('#f-webrtc')).toHaveValue('disable');
+    await browser.locator('#f-webrtc').selectOption({ value: 'proxy' });
+    await browser.locator('#modal-root .modal-foot .btn-act').click();
+    await expect(browser.locator('[role=dialog]')).toHaveCount(0);
+    saved = await apiReq('GET');
+    expect(saved.webrtc_mode).toBe('proxy');
+  } finally {
+    await apiReq('PATCH', { webrtc_mode: 'proxy', notes: 'Review before signing in' });
+  }
+});
+
 test('full editor saves Chrome hardware with its OS after a peer OS change', async ({ app, browser }) => {
   const token = 'fixture-token-' + 't'.repeat(32);
   const name = 'Hardware Fixture';

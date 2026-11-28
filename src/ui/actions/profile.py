@@ -78,6 +78,7 @@ def edit_profile(
         "recovery_email": profile.effective_recovery_email.strip(),
         "notes": profile.effective_notes.strip(),
         "start_url": profile.start_url or "",
+        "webrtc_mode": profile.webrtc_mode or "proxy",
         "canvas_mode": profile.canvas_mode,
         "extension_ids": sorted(set(profile.extension_ids)),
         "initial_fingerprint": None,
