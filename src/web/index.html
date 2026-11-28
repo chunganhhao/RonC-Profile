@@ -884,7 +884,7 @@ Object.assign(I18N.en, {
   warm_payload_urls: "Custom URLs (optional override)",
   warm_payload_script: "Script Steps JSON",
   warm_add_step: "Add Step",
-  warm_duration: "Duration (mins)",
+  warm_duration: "Duration / profile (mins)",
   warm_schedule: "Daily Time (HH:MM)",
   warm_repeat: "Repeat daily",
   warm_headless: "Hide browser (new launches)",
@@ -984,7 +984,7 @@ Object.assign(I18N.vi, {
   warm_payload_urls: "Danh sách URL tùy chỉnh (tùy chọn)",
   warm_payload_script: "Kịch bản JSON các bước",
   warm_add_step: "Thêm bước",
-  warm_duration: "Thời lượng (phút)",
+  warm_duration: "Thời lượng / hồ sơ (phút)",
   warm_schedule: "Giờ chạy (HH:MM)",
   warm_repeat: "Lặp lại hàng ngày",
   warm_headless: "Ẩn trình duyệt (lần mở mới)",
@@ -2506,7 +2506,7 @@ function openWarmingModal() {
     let scenarios = [
       { id: "youtube_trust", recommended_minutes: 4, default_urls: ["https://www.youtube.com", "https://www.google.com/search?q=technology+trends", "https://news.google.com"], sample_steps: [] },
       { id: "social_news", recommended_minutes: 5, default_urls: ["https://www.google.com", "https://www.wikipedia.org", "https://news.ycombinator.com"], sample_steps: [] },
-      { id: "gmail_trust", recommended_minutes: 4, default_urls: ["https://mail.google.com/mail/u/0/#inbox"], sample_steps: [] },
+      { id: "gmail_trust", recommended_minutes: 2, default_urls: ["https://mail.google.com/mail/u/0/#inbox"], sample_steps: [] },
       { id: "ecommerce_cookie", recommended_minutes: 4, default_urls: ["https://www.amazon.com", "https://www.ebay.com", "https://www.etsy.com"], sample_steps: [] },
       { id: "custom", recommended_minutes: 3, default_urls: [], sample_steps: [] },
       { id: "script", recommended_minutes: 3, default_urls: [], sample_steps: [] },
@@ -2957,7 +2957,7 @@ function openWarmingModal() {
               )
             ),
             h("div", { class: "warm-task-acts" },
-              h("span", { class: stCls, style: "min-width:74px" }, isRun ? t("stamp_live") : (tk.last_result || tk.status)),
+              h("span", { class: stCls, style: "min-width:74px" }, isRun ? (tk.live_progress ? `${t("stamp_live")} · ${tk.live_progress}` : t("stamp_live")) : (tk.last_result || tk.status)),
               actBtn,
               delBtn
             )

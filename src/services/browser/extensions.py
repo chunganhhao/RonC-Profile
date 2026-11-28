@@ -26,6 +26,9 @@ if TYPE_CHECKING:
 
 logger = get_logger("browser.extensions")
 
+_WARNED_CHROME_ID_LOCK = threading.Lock()
+_WARNED_CHROME_ID_CHANGES: set[tuple[str, str, str, str]] = set()
+
 PIN_MODES = ("custom", "force_pinned", "force_unpinned")
 _MSG_RE = re.compile(r"^__MSG_([A-Za-z0-9_@]+)__$")
 # Another process's write holds the store for milliseconds; wait for it instead of failing.
@@ -258,13 +261,23 @@ class ExtensionService:
                                         resolved_dir, manifest_data
                                     )
                                     if entry.chrome_id and new_chrome_id != entry.chrome_id:
-                                        logger.warning(
-                                            "Extension %s chrome_id changed (%s -> %s); "
-                                            "existing Chrome profile storage under the old ID will be inaccessible.",
+                                        warn_key = (
+                                            str(Path(path).resolve()),
                                             entry.id,
                                             entry.chrome_id,
                                             new_chrome_id,
                                         )
+                                        with _WARNED_CHROME_ID_LOCK:
+                                            first_warn = warn_key not in _WARNED_CHROME_ID_CHANGES
+                                            _WARNED_CHROME_ID_CHANGES.add(warn_key)
+                                        if first_warn:
+                                            logger.warning(
+                                                "Extension %s chrome_id changed (%s -> %s); "
+                                                "existing Chrome profile storage under the old ID will be inaccessible.",
+                                                entry.id,
+                                                entry.chrome_id,
+                                                new_chrome_id,
+                                            )
                                     entry.chrome_id = new_chrome_id
                             self._entries[entry.id] = entry
             except Exception as e:

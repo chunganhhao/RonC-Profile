@@ -47,7 +47,12 @@ class WarmingCreateRequest(BaseModel):
 def list_warming_tasks(
     ws: WarmingSchedulerService = Depends(get_warming_scheduler),
 ) -> dict:
-    tasks = [t.to_dict() for t in ws.list_tasks()]
+    tasks = []
+    for t in ws.list_tasks():
+        item = t.to_dict()
+        if prog := ws.live_progress(t.id):
+            item["live_progress"] = prog
+        tasks.append(item)
     return {
         "tasks": tasks,
         "presets": list(WARMING_PRESETS.keys()),

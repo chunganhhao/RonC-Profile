@@ -766,7 +766,8 @@ def open_warming_dialog(
         if task.status == "running":
             fg = COLORS["live"]
             ico = ft.Icons.BOLT_ROUNDED
-            label = get_string("stamp_live")
+            prog = warming_service.live_progress(task.id)
+            label = f"{get_string('stamp_live')} · {prog}" if prog else get_string("stamp_live")
         elif task.status == "completed":
             fg = COLORS["success"]
             ico = ft.Icons.CHECK_CIRCLE_OUTLINE_ROUNDED

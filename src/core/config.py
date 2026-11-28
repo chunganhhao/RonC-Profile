@@ -4,6 +4,7 @@ import contextlib
 import ctypes
 import errno
 import functools
+import inspect
 import json
 import os
 import pathlib
@@ -53,6 +54,63 @@ _TX_ID_RE = re.compile(r"^[0-9a-f]{32}$")
 _ORIG_PATH_RENAME = pathlib.Path.rename
 _ORIG_PATH_REPLACE = pathlib.Path.replace
 _ORIG_SHUTIL_RMTREE = shutil.rmtree
+_SHUTIL_RMTREE_SUPPORTS_DIR_FD = "dir_fd" in inspect.signature(_ORIG_SHUTIL_RMTREE).parameters
+
+
+def _rmtree_dir_fd(name: str, *, dir_fd: int, ignore_errors: bool = False) -> None:
+    """Remove child *name* under *dir_fd* without following symlinks (Python 3.10 fallback)."""
+    open_flags = (
+        os.O_RDONLY
+        | getattr(os, "O_DIRECTORY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+
+    def _walk_remove(entry: str, parent_fd: int) -> None:
+        try:
+            st = os.lstat(entry, dir_fd=parent_fd)
+        except FileNotFoundError:
+            return
+        except OSError:
+            if ignore_errors:
+                return
+            raise
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            try:
+                os.unlink(entry, dir_fd=parent_fd)
+            except FileNotFoundError:
+                return
+            except OSError:
+                if not ignore_errors:
+                    raise
+            return
+        try:
+            sub_fd = os.open(entry, open_flags, dir_fd=parent_fd)
+        except FileNotFoundError:
+            return
+        except OSError:
+            if ignore_errors:
+                return
+            raise
+        try:
+            for child in os.listdir(sub_fd):
+                _walk_remove(child, sub_fd)
+        except OSError:
+            if not ignore_errors:
+                raise
+            return
+        finally:
+            with contextlib.suppress(OSError):
+                os.close(sub_fd)
+        try:
+            os.rmdir(entry, dir_fd=parent_fd)
+        except FileNotFoundError:
+            return
+        except OSError:
+            if not ignore_errors:
+                raise
+
+    _walk_remove(name, dir_fd)
 
 
 def is_valid_import_tx(value: object) -> bool:
@@ -984,7 +1042,10 @@ class PinnedStorageRoot:
                 if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
                     os.unlink(name, dir_fd=self.fd)
                 elif rmtree_fn is _ORIG_SHUTIL_RMTREE:
-                    shutil.rmtree(name, ignore_errors=ignore_errors, dir_fd=self.fd)
+                    if _SHUTIL_RMTREE_SUPPORTS_DIR_FD:
+                        shutil.rmtree(name, ignore_errors=ignore_errors, dir_fd=self.fd)
+                    else:
+                        _rmtree_dir_fd(name, dir_fd=self.fd, ignore_errors=ignore_errors)
                 else:
                     rmtree_fn(self.data_dir / name, ignore_errors=ignore_errors)
             else:
@@ -1148,7 +1209,10 @@ class PinnedStorageRoot:
                     if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
                         os.unlink("payload", dir_fd=slot_fd)
                     elif rmtree_fn is _ORIG_SHUTIL_RMTREE:
-                        shutil.rmtree("payload", dir_fd=slot_fd)
+                        if _SHUTIL_RMTREE_SUPPORTS_DIR_FD:
+                            shutil.rmtree("payload", dir_fd=slot_fd)
+                        else:
+                            _rmtree_dir_fd("payload", dir_fd=slot_fd)
                     else:
                         rmtree_fn(entry.path / "payload")
                     with contextlib.suppress(OSError):

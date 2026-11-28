@@ -937,3 +937,35 @@ with profile_lease(sys.argv[1]):
     # Both the process-local and storage leases are released after rejection.
     assert cores.stage("chrome", release.version, confirm_download=True)["staged"]
     assert cores.prune_unused(pm, bl, confirm_prune=True)["pruned"]
+
+
+def test_cores_api_unmounted_external_volume_get_200_and_stage_409(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    from chrome_engine import fetch as chrome_fetch
+    from src.api.app import create_app
+    from src.core import config as app_config
+    from src.core.container import Container
+    from src.services.profile import manager as pm_mod
+
+    monkeypatch.setattr(pm_mod, "PROFILES_FILE", str(tmp_path / "profiles.json"))
+    monkeypatch.setattr(pm_mod, "DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("FOXPROFILE_CHROME_HOME", "/Volumes/NONEXISTENT_CODEX_S8_TEST_VOL/chrome")
+    monkeypatch.setenv("FOXPROFILE_CORE_HOME", "/Volumes/NONEXISTENT_CODEX_S8_TEST_VOL/camoufox")
+    monkeypatch.setattr(app_config.sys, "platform", "darwin")
+    monkeypatch.setattr(app_config.os.path, "ismount", lambda _p: False)
+
+    container = Container()
+    with TestClient(create_app(container), base_url="http://127.0.0.1") as client:
+        res_get = client.get("/api/v1/cores")
+        assert res_get.status_code == 200
+        res_stage = client.post(
+            "/api/v1/cores/stage",
+            json={
+                "engine": "chrome",
+                "version": chrome_fetch.get_release().version,
+                "confirm_download": True,
+            },
+        )
+        assert res_stage.status_code == 409
+        assert "not mounted" in str(res_stage.json().get("detail", "")).lower()

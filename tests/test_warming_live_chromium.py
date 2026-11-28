@@ -22,6 +22,19 @@ _CHROME_CANDIDATES = (
 )
 
 
+def _resolve_live_chrome_exe() -> str | None:
+    explicit = os.getenv("FOXPROFILE_CHROME_EXECUTABLE")
+    if explicit and os.path.exists(explicit):
+        return explicit
+    if os.getenv("FOXPROFILE_CHROME_HOME"):
+        from chrome_engine import fetch
+
+        exe = fetch.installed_executable()
+        if exe and exe.exists():
+            return str(exe)
+    return next((p for p in _CHROME_CANDIDATES if os.path.exists(p)), None)
+
+
 def _start_fixture_site():
     requests_seen: list[str] = []
     keydowns_seen: list[str] = []
@@ -265,6 +278,37 @@ def _start_fixture_site():
                     "}, { once: true });"
                     "</script></body></html>"
                 )
+            elif parsed.path == "/unexpected-view":
+                body = "<!doctype html><html><body><h1>Unexpected View</h1></body></html>"
+            elif parsed.path == "/gmail-wait-drift":
+                body = (
+                    "<!doctype html><html><head><style>"
+                    "html,body{margin:0;height:100vh;overflow:hidden;display:flex;flex-direction:column}"
+                    "div[role='main']{flex:1;overflow-y:auto;height:100%}"
+                    "tr.zA td{height:120px;border-bottom:1px solid #ddd;cursor:pointer}"
+                    "</style></head><body>"
+                    "<div role='main' id='inbox-pane'><table><tbody>"
+                    + "".join(
+                        (
+                            f"<tr class='zA'><td class='a4W' onclick=\"location.href='/mail-wait-drift/{i}'\">"
+                            if i == 3
+                            else f"<tr class='zA'><td class='a4W' onclick=\"location.href='/mail/{i}'\">"
+                        )
+                        + f"<span class='bog'>Wait Drift Subject {i}</span></td></tr>"
+                        for i in range(1, 7)
+                    )
+                    + "</tbody></table></div></body></html>"
+                )
+            elif parsed.path == "/mail-wait-drift/3":
+                body = (
+                    "<!doctype html><html><body style='height:2400px'>"
+                    "<div role='main'>"
+                    "<h2 class='hP'>Wait Drift Subject 3</h2>"
+                    "<div data-message-id='drift-3' class='a3s mail-body'>Opened /mail-wait-drift/3</div>"
+                    "</div>"
+                    "<script>setTimeout(() => { location.href = '/unexpected-view'; }, 1200);</script>"
+                    "</body></html>"
+                )
             elif parsed.path.startswith("/mail/"):
                 msg_id = parsed.path.rsplit("/", 1)[-1]
                 body = (
@@ -292,7 +336,7 @@ def _start_fixture_site():
 def test_warming_script_real_chromium_human_interactions(tmp_path, monkeypatch):
     from playwright.async_api import async_playwright
 
-    chrome_exe = next((p for p in _CHROME_CANDIDATES if os.path.exists(p)), None)
+    chrome_exe = _resolve_live_chrome_exe()
     server, site_thread, requests_seen, keydowns_seen, inbox_scrolls_before_click = (
         _start_fixture_site()
     )
@@ -434,7 +478,7 @@ def test_codex_s7_1_gmail_signed_out_and_empty_inbox_never_back_into_prior_histo
 
     from src.services.warming import scheduler as sched_mod
 
-    chrome_exe = next((p for p in _CHROME_CANDIDATES if os.path.exists(p)), None)
+    chrome_exe = _resolve_live_chrome_exe()
     server, site_thread, requests_seen, _keydowns, _inbox_scrolls = _start_fixture_site()
     base_url = f"http://127.0.0.1:{server.server_address[1]}"
 
@@ -850,6 +894,170 @@ def test_codex_s7_1_gmail_signed_out_and_empty_inbox_never_back_into_prior_histo
         assert "/mail/1" in requests_seen and "/mail/2" in requests_seen
         assert "/previous" not in requests_seen and "/older" not in requests_seen
         assert bl.control("gmail-hist-prof", "tabs")["tabs"][0]["url"].endswith("/gmail")
+    finally:
+        bl._active_sessions.clear()
+        bl._controls.clear()
+        stop_browser.set()
+        owner_thread.join(10)
+        server.shutdown()
+        server.server_close()
+        site_thread.join(5)
+
+
+@pytest.mark.browser
+def test_codex_s8_gmail_multipass_cutoff_and_wait_drift_real_chromium(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    from playwright.async_api import async_playwright
+
+    from src.services.warming import scheduler as sched_mod
+
+    chrome_exe = _resolve_live_chrome_exe()
+    if os.getenv("FOXPROFILE_CHROME_HOME"):
+        assert chrome_exe is not None
+        assert (
+            Path(chrome_exe)
+            .resolve()
+            .is_relative_to(Path(os.environ["FOXPROFILE_CHROME_HOME"]).resolve())
+        )
+    server, site_thread, requests_seen, _keydowns, _inbox_scrolls = _start_fixture_site()
+    base_url = f"http://127.0.0.1:{server.server_address[1]}"
+
+    monkeypatch.setattr(pm_mod, "PROFILES_FILE", str(tmp_path / "profiles.json"))
+    monkeypatch.setattr(pm_mod, "DATA_DIR", str(tmp_path / "data"))
+    pm = pm_mod.ProfileManager()
+    pm.add_profile("gmail-s8-prof", "", "macos", engine="chrome")
+    ws = WarmingSchedulerService(file_path=str(tmp_path / "warming.json"))
+
+    ready = threading.Event()
+    stop_browser = threading.Event()
+    bridge: dict[str, object] = {}
+
+    async def _browser_owner():
+        async with async_playwright() as pw:
+            launch_kwargs: dict[str, object] = {"headless": True}
+            if chrome_exe:
+                launch_kwargs["executable_path"] = chrome_exe
+            try:
+                browser = await pw.chromium.launch(**launch_kwargs)
+            except Exception as exc:  # pragma: no cover
+                bridge["skip"] = str(exc)
+                ready.set()
+                return
+            ctx = await browser.new_context(viewport={"width": 1280, "height": 800})
+            await ctx.new_page()
+            runner, port, token = await control.serve(ctx)
+            bridge["port"] = port
+            bridge["token"] = token
+            try:
+                ready.set()
+                while not stop_browser.is_set():
+                    await asyncio.sleep(0.05)
+            finally:
+                await runner.cleanup()
+                await ctx.close()
+                await browser.close()
+
+    owner_thread = threading.Thread(target=lambda: asyncio.run(_browser_owner()), daemon=True)
+    owner_thread.start()
+    assert ready.wait(15)
+    if "skip" in bridge:
+        stop_browser.set()
+        owner_thread.join(5)
+        server.shutdown()
+        server.server_close()
+        site_thread.join(5)
+        pytest.skip(f"Headless Chromium unavailable: {bridge['skip']}")
+
+    bl = BrowserLauncher()
+    bl._active_sessions["gmail-s8-prof"] = SimpleNamespace(poll=lambda: None)
+    bl._controls["gmail-s8-prof"] = (int(bridge["port"]), str(bridge["token"]))
+
+    def _scaled_gmail_steps(
+        entry_url: str, *, step10_wait_s: float = 0.05, step24_wait_s: float = 0.05
+    ) -> list[dict[str, object]]:
+        out: list[dict[str, object]] = []
+        for idx, st in enumerate(sched_mod.WARMING_SCENARIO_PLAYBOOKS["gmail_trust"], 1):
+            s = dict(st)
+            if s["action"] == "navigate":
+                s["url"] = entry_url
+            elif s["action"] == "wait":
+                s.pop("min_s", None)
+                s.pop("max_s", None)
+                if idx == 10:
+                    s["seconds"] = step10_wait_s
+                elif idx == 24:
+                    s["seconds"] = step24_wait_s
+                else:
+                    s["seconds"] = 0.05
+            elif s["action"] == "scroll":
+                s["steps"] = 1
+                s["humanize"] = False
+            elif "timeout" in s:
+                s["timeout"] = 800
+            out.append(s)
+        return out
+
+    cancel_ev = threading.Event()
+    try:
+        # 1. Codex §8 #1: Pass 1 cuts off at Step 24 inside /mail/2 (before Pass 1 finishes) -> "timed_out".
+        # Budget 30.0s keeps rem >= 15.0s through Step 23, then Step 24 truncates wait 25.0s.
+        requests_seen.clear()
+        out_p1 = ws._run_script_steps(
+            "gmail-s8-prof",
+            _scaled_gmail_steps(f"{base_url}/gmail", step10_wait_s=0.05, step24_wait_s=25.0),
+            cancel_ev,
+            bl,
+            lambda _m: None,
+            30.0,
+            None,
+            repeat_until_budget=True,
+            require_opened_click=True,
+        )
+        assert out_p1 == "timed_out"
+        assert "/mail/1" in requests_seen and "/mail/2" in requests_seen
+        assert bl.control("gmail-s8-prof", "tabs")["tabs"][0]["url"].endswith("/mail/2")
+
+        # 2. Codex §8 #2 (stable): Pass 1 completes all 32 steps, Pass 2 opens /mail/3 and cuts off mid-read -> "ok".
+        # Budget 54.0s + step10=21.0s finishes Pass 1 (~20s left), Pass 2 opens /mail/3 with >=15s left,
+        # and Step 10 (wait 21.0s) truncates mid-read -> live final probe passes -> "ok".
+        requests_seen.clear()
+        out_p2_ok = ws._run_script_steps(
+            "gmail-s8-prof",
+            _scaled_gmail_steps(f"{base_url}/gmail", step10_wait_s=21.0, step24_wait_s=0.05),
+            cancel_ev,
+            bl,
+            lambda _m: None,
+            54.0,
+            None,
+            repeat_until_budget=True,
+            require_opened_click=True,
+        )
+        assert out_p2_ok == "ok"
+        assert (
+            "/mail/1" in requests_seen and "/mail/2" in requests_seen and "/mail/3" in requests_seen
+        )
+        assert bl.control("gmail-s8-prof", "tabs")["tabs"][0]["url"].endswith("/mail/3")
+
+        # 3. Codex §8 #2 (wait drift): Pass 2 opens /mail-wait-drift/3, JS redirects to /unexpected-view during final wait -> "failed".
+        requests_seen.clear()
+        out_p2_drift = ws._run_script_steps(
+            "gmail-s8-prof",
+            _scaled_gmail_steps(
+                f"{base_url}/gmail-wait-drift", step10_wait_s=21.0, step24_wait_s=0.05
+            ),
+            cancel_ev,
+            bl,
+            lambda _m: None,
+            54.0,
+            None,
+            repeat_until_budget=True,
+            require_opened_click=True,
+        )
+        assert out_p2_drift == "failed"
+        assert "/mail-wait-drift/3" in requests_seen
+        assert "/unexpected-view" in requests_seen
+        assert bl.control("gmail-s8-prof", "tabs")["tabs"][0]["url"].endswith("/unexpected-view")
     finally:
         bl._active_sessions.clear()
         bl._controls.clear()

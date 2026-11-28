@@ -21,7 +21,7 @@ from urllib.parse import urlparse
 from ...core import config as app_config
 from ...core.logging import get_logger
 from ..browser.control import ControlError, PartialActionError, _check_url
-from ..browser.launcher import BrowserControlError
+from ..browser.launcher import BrowserControlError, ProfileBusyError
 from ..browser.lease import discard_lease, profile_lease, waiting_lease
 from ..browser.process import host_supports_headed
 
@@ -317,7 +317,7 @@ _RAW_SCENARIO_PLAYBOOKS: dict[str, list[dict[str, Any]]] = {
 WARMING_SCENARIO_META: dict[str, dict[str, Any]] = {
     "youtube_trust": {"recommended_minutes": 4},
     "social_news": {"recommended_minutes": 5},
-    "gmail_trust": {"recommended_minutes": 4},
+    "gmail_trust": {"recommended_minutes": 2},
     "ecommerce_cookie": {"recommended_minutes": 4},
     "custom": {"recommended_minutes": 3},
     "script": {"recommended_minutes": 3},
@@ -827,6 +827,291 @@ class WarmingTask:
         )
 
 
+_MID_READ_FINAL_PROBE_RESERVE_S = 2.0
+
+
+@dataclass
+class _GmailVerifier:
+    """Tracks inbox/message verification across multi-pass gmail_trust and copied script runs."""
+
+    require_opened_click: bool
+    verified_opens: int = 0
+    completed_passes: int = 0
+    inbox_verified: bool = False
+    message_verified: bool = False
+    pending_message_verify: bool = False
+    pending_inbox_reverify: bool = False
+    pending_click_origin_url: str | None = None
+    expected_inbox_origin: tuple[str, str, int] | None = None
+    verified_inbox_origin: tuple[str, str, int] | None = None
+    verified_inbox_url: str | None = None
+    verified_message_url: str | None = None
+
+    def mark_pass_completed(self) -> None:
+        if self.require_opened_click and self.verified_opens > 0 and self.inbox_verified:
+            self.completed_passes += 1
+
+    def can_mid_read_cutoff(self) -> bool:
+        return (
+            self.require_opened_click
+            and self.completed_passes > 0
+            and self.verified_opens > 0
+            and not self.inbox_verified
+            and self.message_verified
+            and bool(self.verified_message_url)
+            and not self.pending_message_verify
+            and not self.pending_inbox_reverify
+        )
+
+    def verify_live_message(self, res_url: str | None) -> bool:
+        if not self.can_mid_read_cutoff():
+            return False
+        if (
+            res_url is None
+            or self.verified_message_url is None
+            or res_url != self.verified_message_url
+            or (
+                self.verified_inbox_origin is not None
+                and _url_origin(res_url) != self.verified_inbox_origin
+            )
+        ):
+            self.message_verified = False
+            self.verified_message_url = None
+            return False
+        return True
+
+    def finish_outcome(self, *, budget_cutoff: bool, live_message_verified: bool = False) -> str:
+        if not self.require_opened_click:
+            return "ok"
+        if self.verified_opens == 0:
+            return "timed_out" if budget_cutoff else "failed"
+        if self.inbox_verified:
+            return "ok"
+        if budget_cutoff and live_message_verified and self.can_mid_read_cutoff():
+            return "ok"
+        return "timed_out" if budget_cutoff else "failed"
+
+    def prepare_step(
+        self, action: str, step_selector: Any, params: dict[str, Any]
+    ) -> tuple[bool, bool]:
+        is_gmail_verify_step = action == "wait_for" and step_selector in (
+            _GMAIL_CLICK1_VERIFY_SELECTOR,
+            _GMAIL_CLICK2_VERIFY_SELECTOR,
+        )
+        is_gmail_inbox_reverify = is_gmail_verify_step and self.pending_inbox_reverify
+        is_gmail_msg_verify = is_gmail_verify_step and not self.pending_inbox_reverify
+        if is_gmail_msg_verify:
+            params["selector"] = _GMAIL_MESSAGE_VIEW_SELECTOR
+        elif is_gmail_inbox_reverify:
+            params["selector"] = (
+                _GMAIL_EMPTY_INBOX_SELECTOR
+                if (
+                    not self.require_opened_click and step_selector == _GMAIL_CLICK1_VERIFY_SELECTOR
+                )
+                else _GMAIL_INBOX_SELECTOR
+            )
+        return is_gmail_msg_verify, is_gmail_inbox_reverify
+
+    def on_step_success(
+        self,
+        *,
+        action: str,
+        step_selector: Any,
+        nav_url: str | None,
+        prev_url: str | None,
+        res_url: str | None,
+        is_gmail_msg_verify: bool,
+        is_gmail_inbox_reverify: bool,
+        prof_name: str,
+        step_idx: int,
+        total_steps: int,
+        log: Callable[[str], None],
+    ) -> str | None:
+        if is_gmail_msg_verify:
+            msg_origin = _url_origin(res_url)
+            anchor_origin = (
+                self.verified_inbox_origin
+                if self.require_opened_click
+                else _url_origin(self.pending_click_origin_url)
+            )
+            if (self.require_opened_click or self.pending_message_verify) and (
+                res_url is None
+                or self.pending_click_origin_url is None
+                or res_url == self.pending_click_origin_url
+                or anchor_origin is None
+                or msg_origin != anchor_origin
+            ):
+                log(
+                    f"[Warming] [{prof_name}] Step {step_idx}/{total_steps} ({action}) did not open a verified message; stopping"
+                )
+                return "failed"
+            if self.require_opened_click:
+                self.verified_opens += 1
+                self.message_verified = True
+                self.verified_message_url = res_url
+            self.pending_message_verify = False
+            self.pending_inbox_reverify = False
+            self.pending_click_origin_url = None
+            return None
+        if is_gmail_inbox_reverify and not self.require_opened_click:
+            if res_url is None or (
+                prev_url is not None and _url_origin(res_url) != _url_origin(prev_url)
+            ):
+                log(
+                    f"[Warming] [{prof_name}] Step {step_idx}/{total_steps} ({action}) failed: unverified inbox origin"
+                )
+                return "failed"
+            self.pending_inbox_reverify = False
+            self.pending_message_verify = False
+            self.pending_click_origin_url = None
+            return None
+        if self.require_opened_click:
+            if action in ("navigate", "tab_new", "tab_select", "tab_close", "back"):
+                self.inbox_verified = False
+                self.message_verified = False
+                self.verified_message_url = None
+                self.pending_message_verify = False
+                self.pending_inbox_reverify = False
+                self.pending_click_origin_url = None
+                if action == "navigate":
+                    nav_origin = _url_origin(nav_url)
+                    if self.expected_inbox_origin is None and nav_origin is not None:
+                        self.expected_inbox_origin = nav_origin
+            elif action == "wait_for" and (
+                step_selector == _GMAIL_INBOX_SELECTOR or is_gmail_inbox_reverify
+            ):
+                origin = _url_origin(res_url)
+                anchor = self.verified_inbox_origin or self.expected_inbox_origin
+                if res_url is None or origin is None or (anchor is not None and origin != anchor):
+                    self.inbox_verified = False
+                    self.message_verified = False
+                    self.verified_message_url = None
+                    log(
+                        f"[Warming] [{prof_name}] Step {step_idx}/{total_steps} ({action}) failed: unverified inbox origin"
+                    )
+                    return "failed"
+                self.verified_inbox_origin = origin
+                self.verified_inbox_url = res_url
+                self.inbox_verified = True
+                self.message_verified = False
+                self.verified_message_url = None
+                self.pending_inbox_reverify = False
+                self.pending_message_verify = False
+                self.pending_click_origin_url = None
+            elif action == "click":
+                self.inbox_verified = False
+                self.message_verified = False
+                self.verified_message_url = None
+                self.pending_inbox_reverify = False
+                self.pending_message_verify = True
+                self.pending_click_origin_url = prev_url
+            else:
+                self.pending_message_verify = False
+                self.pending_inbox_reverify = False
+                self.pending_click_origin_url = None
+                if (
+                    res_url is not None
+                    and self.verified_inbox_origin is not None
+                    and _url_origin(res_url) != self.verified_inbox_origin
+                ):
+                    self.inbox_verified = False
+                    self.message_verified = False
+                    self.verified_message_url = None
+                    log(
+                        f"[Warming] [{prof_name}] Step {step_idx}/{total_steps} ({action}) left verified Gmail origin; stopping"
+                    )
+                    return "failed"
+                if self.inbox_verified and (
+                    res_url is None
+                    or self.verified_inbox_url is None
+                    or res_url != self.verified_inbox_url
+                ):
+                    self.inbox_verified = False
+                    log(
+                        f"[Warming] [{prof_name}] Step {step_idx}/{total_steps} ({action}) left verified inbox URL; stopping"
+                    )
+                    return "failed"
+                if self.message_verified and (
+                    res_url is None
+                    or self.verified_message_url is None
+                    or res_url != self.verified_message_url
+                ):
+                    self.message_verified = False
+                    self.verified_message_url = None
+                    log(
+                        f"[Warming] [{prof_name}] Step {step_idx}/{total_steps} ({action}) left verified message URL; stopping"
+                    )
+                    return "failed"
+            return None
+        if action == "click":
+            self.pending_inbox_reverify = False
+            self.pending_message_verify = True
+            self.pending_click_origin_url = prev_url
+        else:
+            self.pending_message_verify = False
+            self.pending_inbox_reverify = False
+            self.pending_click_origin_url = None
+        return None
+
+    def on_optional_step_error(
+        self,
+        *,
+        action: str,
+        step_err: Exception,
+        last_seen_url: str | None,
+        timeout_ms: int,
+        run_probe: Callable[[str, int], tuple[str, str | None]],
+        prof_name: str,
+        step_idx: int,
+        total_steps: int,
+        log: Callable[[str], None],
+    ) -> str | None:
+        if self.require_opened_click and action == "click":
+            if getattr(step_err, "error_code", None) != "action_timeout":
+                self.inbox_verified = False
+                self.message_verified = False
+                self.verified_message_url = None
+                return "failed"
+            probe_ms = min(1500, max(200, timeout_ms))
+            if self.verified_opens == 0:
+                # Positively verify Gmail's empty-inbox marker instead of inferring empty from a missed click.
+                p_status, empty_url = run_probe(_GMAIL_EMPTY_INBOX_SELECTOR, probe_ms)
+                if p_status == "budget_cutoff":
+                    return self.finish_outcome(budget_cutoff=True)
+                if p_status in ("stopped", "timed_out", "interrupted"):
+                    return p_status
+                if (
+                    p_status == "ok"
+                    and self.verified_inbox_origin is not None
+                    and _url_origin(empty_url) == self.verified_inbox_origin
+                ):
+                    log(f"[Warming] [{prof_name}] Verified empty inbox")
+                    return "no_messages"
+                self.inbox_verified = False
+                log(
+                    f"[Warming] [{prof_name}] Step {step_idx}/{total_steps} ({action}) missed without verified empty inbox; stopping"
+                )
+                return "failed"
+            # Step immediately following Click 2 (or Pass 2+ click) re-verifies _GMAIL_INBOX_SELECTOR.
+            self.inbox_verified = False
+            self.message_verified = False
+            self.verified_message_url = None
+            self.pending_message_verify = False
+            self.pending_click_origin_url = None
+            self.pending_inbox_reverify = True
+            return None
+        if action == "click":
+            # Only allow inbox fallback when the optional click was confirmed not to dispatch.
+            self.pending_inbox_reverify = getattr(step_err, "error_code", None) == "action_timeout"
+            self.pending_message_verify = not self.pending_inbox_reverify
+            self.pending_click_origin_url = last_seen_url if self.pending_message_verify else None
+            return None
+        self.pending_message_verify = False
+        self.pending_click_origin_url = None
+        self.pending_inbox_reverify = False
+        return None
+
+
 class WarmingSchedulerService:
     """Manages account warming presets, scheduled tasks, and automated browsing journeys.
 
@@ -843,6 +1128,7 @@ class WarmingSchedulerService:
         self._tasks: dict[str, WarmingTask] = {}
         self._saved_tasks: dict[str, dict] = {}
         self._cancel_flags: dict[str, threading.Event] = {}
+        self._live_progress: dict[str, str] = {}
         self._profile_active_users: dict[str, int] = {}
         self._profile_launched_by_warming: set[str] = set()
         self._profile_script_owners: dict[str, threading.Event] = {}
@@ -945,6 +1231,10 @@ class WarmingSchedulerService:
     def get_task(self, task_id: str) -> WarmingTask | None:
         with self._lock:
             return self._tasks.get(task_id)
+
+    def live_progress(self, task_id: str) -> str:
+        with self._lock:
+            return self._live_progress.get(task_id, "")
 
     @contextlib.contextmanager
     def retarget_profile(self, old_name: str, new_name: str) -> Iterator[None]:
@@ -1069,6 +1359,7 @@ class WarmingSchedulerService:
                 self._tasks = previous_tasks
                 raise
             cancel = self._cancel_flags.pop(task_id, None)
+            self._live_progress.pop(task_id, None)
             if cancel:
                 cancel.set()
             else:
@@ -1250,19 +1541,12 @@ class WarmingSchedulerService:
         supports_pin = self._supports_require_current(bl)
         supports_page_pin = self._supports_page_pin(bl)
         last_seen_url: str | None = None
-        verified_opens = 0
-        inbox_verified = False
-        pending_message_verify = False
-        pending_inbox_reverify = False
-        pending_click_origin_url: str | None = None
-        expected_inbox_origin: tuple[str, str, int] | None = None
-        verified_inbox_origin: tuple[str, str, int] | None = None
-        verified_inbox_url: str | None = None
+        verifier = _GmailVerifier(require_opened_click)
+        pass_idx = 0
+        exhausted_deeper_rows = False
 
         def _finish_outcome(*, budget_cutoff: bool) -> str:
-            if require_opened_click and (verified_opens == 0 or not inbox_verified):
-                return "timed_out" if budget_cutoff else "failed"
-            return "ok"
+            return verifier.finish_outcome(budget_cutoff=budget_cutoff)
 
         def _dispatch(
             act: str, act_params: dict[str, Any], timeout_s: float, pin_target: bool
@@ -1347,9 +1631,68 @@ class WarmingSchedulerService:
             )
             return "ok", probe_url
 
+        def _finish_mid_read_cutoff() -> str:
+            if cancel_ev.is_set():
+                return "stopped"
+            if not verifier.can_mid_read_cutoff():
+                return _finish_outcome(budget_cutoff=True)
+            if deadline is not None:
+                wall_rem = deadline - time.monotonic()
+                wait_rem = max(0.0, total_budget_seconds - math.fsum(waited_samples))
+                probe_rem = min(wait_rem, wall_rem) if repeat_until_budget else wall_rem
+                if probe_rem <= 0.05:
+                    return "timed_out"
+                probe_ctrl_t = min(_MID_READ_FINAL_PROBE_RESERVE_S, probe_rem)
+                probe_ms = max(50, min(1200, int(probe_ctrl_t * 600)))
+            else:
+                probe_ctrl_t = _MID_READ_FINAL_PROBE_RESERVE_S
+                probe_ms = 1200
+            try:
+                probe_has_pid, probe_payload = _dispatch(
+                    "wait_for",
+                    {"selector": _GMAIL_MESSAGE_VIEW_SELECTOR, "timeout": probe_ms},
+                    probe_ctrl_t,
+                    has_target,
+                )
+            except Exception as probe_err:
+                if cancel_ev.is_set():
+                    return "stopped"
+                if (
+                    getattr(probe_err, "error_code", None) == "deadline_expired"
+                    and getattr(probe_err, "unknown_state", True) is False
+                    and getattr(probe_err, "settled", None) is True
+                ):
+                    return "timed_out"
+                if self._is_unknown_state_error(probe_err):
+                    if deadline is not None and time.monotonic() >= deadline:
+                        return "timed_out"
+                    return "interrupted"
+                verifier.message_verified = False
+                verifier.verified_message_url = None
+                log(
+                    f"[Warming] [{prof_name}] Mid-read cutoff failed live message verification; stopping"
+                )
+                return "failed"
+            if cancel_ev.is_set():
+                return "stopped"
+            if not probe_has_pid:
+                return "interrupted"
+            probe_url = (
+                probe_payload.get("url")
+                if isinstance(probe_payload, dict) and isinstance(probe_payload.get("url"), str)
+                else None
+            )
+            if not verifier.verify_live_message(probe_url):
+                log(
+                    f"[Warming] [{prof_name}] Mid-read cutoff detected message URL/origin drift; stopping"
+                )
+                return "failed"
+            return verifier.finish_outcome(budget_cutoff=True, live_message_verified=True)
+
         while not cancel_ev.is_set():
             pass_waited = 0.0
             pass_acted = False
+            pass_click_idx = 0
             for step_idx, step in enumerate(steps, 1):
                 if cancel_ev.is_set():
                     return "stopped"
@@ -1362,6 +1705,8 @@ class WarmingSchedulerService:
                     )
                     if effective_remaining <= 0:
                         if repeat_until_budget and acted_any:
+                            if verifier.can_mid_read_cutoff():
+                                return _finish_mid_read_cutoff()
                             return _finish_outcome(budget_cutoff=True)
                         log(
                             f"[Warming] [{prof_name}] Script budget reached before step {step_idx}/{total_steps}"
@@ -1380,16 +1725,25 @@ class WarmingSchedulerService:
                         requested_wait = float(step["seconds"])
                     else:
                         requested_wait = random.uniform(float(step["min_s"]), float(step["max_s"]))
+                    reserve_s = (
+                        _MID_READ_FINAL_PROBE_RESERVE_S
+                        if (repeat_until_budget and verifier.can_mid_read_cutoff())
+                        else 0.0
+                    )
                     if effective_remaining is not None:
-                        truncated = requested_wait > effective_remaining
-                        wait_s = min(requested_wait, effective_remaining)
+                        wait_cap = max(0.0, effective_remaining - reserve_s)
+                        truncated = requested_wait > wait_cap
+                        wait_s = min(requested_wait, wait_cap)
                     else:
                         truncated = False
                         wait_s = requested_wait
                     log(
                         f"[Warming] [{prof_name}] Step {step_idx}/{total_steps}: wait ({wait_s:.1f}s)"
                     )
-                    if cancel_ev.wait(wait_s):
+                    if wait_s > 0:
+                        if cancel_ev.wait(wait_s):
+                            return "stopped"
+                    elif cancel_ev.is_set():
                         return "stopped"
                     if not single_pass:
                         waited_samples.append(wait_s)
@@ -1400,6 +1754,8 @@ class WarmingSchedulerService:
                         and math.fsum(waited_samples) >= total_budget_seconds
                     ):
                         if repeat_until_budget and acted_any:
+                            if verifier.can_mid_read_cutoff():
+                                return _finish_mid_read_cutoff()
                             return _finish_outcome(budget_cutoff=True)
                         log(
                             f"[Warming] [{prof_name}] Script budget reached during wait step {step_idx}/{total_steps}"
@@ -1410,23 +1766,25 @@ class WarmingSchedulerService:
 
                 params = {k: v for k, v in step.items() if k not in ("action", "optional")}
                 step_timeout_clamped = False
-                is_gmail_verify_step = action == "wait_for" and step.get("selector") in (
-                    _GMAIL_CLICK1_VERIFY_SELECTOR,
-                    _GMAIL_CLICK2_VERIFY_SELECTOR,
+                is_gmail_msg_verify, is_gmail_inbox_reverify = verifier.prepare_step(
+                    action, step.get("selector"), params
                 )
-                is_gmail_inbox_reverify = is_gmail_verify_step and pending_inbox_reverify
-                is_gmail_msg_verify = is_gmail_verify_step and not pending_inbox_reverify
-                if is_gmail_msg_verify:
-                    params["selector"] = _GMAIL_MESSAGE_VIEW_SELECTOR
-                elif is_gmail_inbox_reverify:
-                    params["selector"] = (
-                        _GMAIL_EMPTY_INBOX_SELECTOR
-                        if (
-                            not require_opened_click
-                            and step.get("selector") == _GMAIL_CLICK1_VERIFY_SELECTOR
-                        )
-                        else _GMAIL_INBOX_SELECTOR
-                    )
+                if require_opened_click and action == "click":
+                    if pass_idx >= 1:
+                        if pass_click_idx == 0:
+                            row_n = 2 * pass_idx + 1
+                            params["selector"] = (
+                                f"tr.zA:nth-of-type({row_n}) td.a4W:visible, "
+                                f"tr.zA:nth-of-type({row_n}) span.bog:visible, "
+                                f"tr.zA:nth-of-type({row_n}) .y6:visible"
+                            )
+                        else:
+                            row_n = 2 * pass_idx + 1 + pass_click_idx
+                            params["selector"] = (
+                                f"tr.zA:nth-of-type({row_n}) td.a4W:visible, "
+                                f"tr.zA:nth-of-type({row_n + 1}) td.a4W:visible"
+                            )
+                    pass_click_idx += 1
                 try:
                     if action == "type" and "texts" in params:
                         choices = params.pop("texts")
@@ -1446,6 +1804,8 @@ class WarmingSchedulerService:
                         rem = min(wait_rem, wall_rem) if repeat_until_budget else wall_rem
                         if rem <= 0:
                             if repeat_until_budget and acted_any:
+                                if verifier.can_mid_read_cutoff():
+                                    return _finish_mid_read_cutoff()
                                 return _finish_outcome(budget_cutoff=True)
                             log(
                                 f"[Warming] [{prof_name}] Script budget reached before step {step_idx}/{total_steps}"
@@ -1453,13 +1813,24 @@ class WarmingSchedulerService:
                             return "timed_out"
                         if repeat_until_budget and acted_any and rem < base_ctrl_timeout:
                             # Stop at a safe pre-action boundary rather than clamping a mid-flight browser call.
-                            if cancel_ev.wait(rem):
+                            reserve_s = (
+                                _MID_READ_FINAL_PROBE_RESERVE_S
+                                if verifier.can_mid_read_cutoff()
+                                else 0.0
+                            )
+                            wait_s = max(0.0, rem - reserve_s)
+                            if wait_s > 0:
+                                if cancel_ev.wait(wait_s):
+                                    return "stopped"
+                                if not single_pass:
+                                    waited_samples.append(wait_s)
+                            elif cancel_ev.is_set():
                                 return "stopped"
-                            if not single_pass:
-                                waited_samples.append(rem)
                             log(
                                 f"[Warming] [{prof_name}] Duration budget reached safely before step {step_idx}/{total_steps} ({action})"
                             )
+                            if verifier.can_mid_read_cutoff():
+                                return _finish_mid_read_cutoff()
                             return _finish_outcome(budget_cutoff=True)
                         ctrl_timeout = min(base_ctrl_timeout, rem)
                         if "timeout" in params:
@@ -1489,108 +1860,28 @@ class WarmingSchedulerService:
                     )
                     if res_url is not None:
                         last_seen_url = res_url
-                    if is_gmail_msg_verify:
-                        msg_origin = _url_origin(res_url)
-                        anchor_origin = (
-                            verified_inbox_origin
-                            if require_opened_click
-                            else _url_origin(pending_click_origin_url)
-                        )
-                        if (require_opened_click or pending_message_verify) and (
-                            res_url is None
-                            or pending_click_origin_url is None
-                            or res_url == pending_click_origin_url
-                            or anchor_origin is None
-                            or msg_origin != anchor_origin
-                        ):
+                    fail_outcome = verifier.on_step_success(
+                        action=action,
+                        step_selector=step.get("selector"),
+                        nav_url=params.get("url"),
+                        prev_url=prev_url,
+                        res_url=res_url,
+                        is_gmail_msg_verify=is_gmail_msg_verify,
+                        is_gmail_inbox_reverify=is_gmail_inbox_reverify,
+                        prof_name=prof_name,
+                        step_idx=step_idx,
+                        total_steps=total_steps,
+                        log=log,
+                    )
+                    if fail_outcome is not None:
+                        return fail_outcome
+                    if require_opened_click and is_gmail_inbox_reverify and pass_idx >= 1:
+                        exhausted_deeper_rows = True
+                        if step.get("selector") == _GMAIL_CLICK1_VERIFY_SELECTOR:
                             log(
-                                f"[Warming] [{prof_name}] Step {step_idx}/{total_steps} ({action}) did not open a verified message; stopping"
+                                f"[Warming] [{prof_name}] Pass {pass_idx + 1}: no more deeper emails in inbox; finishing"
                             )
-                            return "failed"
-                        if require_opened_click:
-                            verified_opens += 1
-                        pending_message_verify = False
-                        pending_inbox_reverify = False
-                        pending_click_origin_url = None
-                    elif is_gmail_inbox_reverify and not require_opened_click:
-                        if res_url is None or (
-                            prev_url is not None and _url_origin(res_url) != _url_origin(prev_url)
-                        ):
-                            log(
-                                f"[Warming] [{prof_name}] Step {step_idx}/{total_steps} ({action}) failed: unverified inbox origin"
-                            )
-                            return "failed"
-                        pending_inbox_reverify = False
-                        pending_message_verify = False
-                        pending_click_origin_url = None
-                    elif require_opened_click:
-                        if action in ("navigate", "tab_new", "tab_select", "tab_close", "back"):
-                            inbox_verified = False
-                            pending_message_verify = False
-                            pending_inbox_reverify = False
-                            pending_click_origin_url = None
-                            if action == "navigate":
-                                nav_origin = _url_origin(params.get("url"))
-                                if expected_inbox_origin is None and nav_origin is not None:
-                                    expected_inbox_origin = nav_origin
-                        elif action == "wait_for" and (
-                            step.get("selector") == _GMAIL_INBOX_SELECTOR or is_gmail_inbox_reverify
-                        ):
-                            origin = _url_origin(res_url)
-                            anchor = verified_inbox_origin or expected_inbox_origin
-                            if (
-                                res_url is None
-                                or origin is None
-                                or (anchor is not None and origin != anchor)
-                            ):
-                                inbox_verified = False
-                                log(
-                                    f"[Warming] [{prof_name}] Step {step_idx}/{total_steps} ({action}) failed: unverified inbox origin"
-                                )
-                                return "failed"
-                            verified_inbox_origin = origin
-                            verified_inbox_url = res_url
-                            inbox_verified = True
-                            pending_inbox_reverify = False
-                            pending_message_verify = False
-                            pending_click_origin_url = None
-                        elif action == "click":
-                            inbox_verified = False
-                            pending_inbox_reverify = False
-                            pending_message_verify = True
-                            pending_click_origin_url = prev_url
-                        else:
-                            pending_message_verify = False
-                            pending_inbox_reverify = False
-                            pending_click_origin_url = None
-                            if (
-                                res_url is not None
-                                and verified_inbox_origin is not None
-                                and _url_origin(res_url) != verified_inbox_origin
-                            ):
-                                inbox_verified = False
-                                log(
-                                    f"[Warming] [{prof_name}] Step {step_idx}/{total_steps} ({action}) left verified Gmail origin; stopping"
-                                )
-                                return "failed"
-                            if inbox_verified and (
-                                res_url is None
-                                or verified_inbox_url is None
-                                or res_url != verified_inbox_url
-                            ):
-                                inbox_verified = False
-                                log(
-                                    f"[Warming] [{prof_name}] Step {step_idx}/{total_steps} ({action}) left verified inbox URL; stopping"
-                                )
-                                return "failed"
-                    elif action == "click":
-                        pending_inbox_reverify = False
-                        pending_message_verify = True
-                        pending_click_origin_url = prev_url
-                    else:
-                        pending_message_verify = False
-                        pending_inbox_reverify = False
-                        pending_click_origin_url = None
+                            return "ok"
 
                     # Never log typed text or raw URLs/credentials in warming logs.
                     log(f"[Warming] [{prof_name}] Step {step_idx}/{total_steps}: {action}")
@@ -1656,61 +1947,32 @@ class WarmingSchedulerService:
                                     return "interrupted"
                             else:
                                 has_target = True
-                        if require_opened_click and action == "click":
-                            if getattr(step_err, "error_code", None) != "action_timeout":
-                                inbox_verified = False
-                                return "failed"
-                            probe_ms = min(1500, max(200, int(step.get("timeout", 1500))))
-                            if verified_opens == 0:
-                                # Positively verify Gmail's empty-inbox marker instead of inferring empty from a missed click.
-                                p_status, empty_url = _run_gmail_probe(
-                                    _GMAIL_EMPTY_INBOX_SELECTOR, probe_ms
-                                )
-                                if p_status == "budget_cutoff":
-                                    return _finish_outcome(budget_cutoff=True)
-                                if p_status in ("stopped", "timed_out", "interrupted"):
-                                    return p_status
-                                if (
-                                    p_status == "ok"
-                                    and verified_inbox_origin is not None
-                                    and _url_origin(empty_url) == verified_inbox_origin
-                                ):
-                                    log(f"[Warming] [{prof_name}] Verified empty inbox")
-                                    return "no_messages"
-                                inbox_verified = False
-                                log(
-                                    f"[Warming] [{prof_name}] Step {step_idx}/{total_steps} ({action}) missed without verified empty inbox; stopping"
-                                )
-                                return "failed"
-                            if verified_opens > 0:
-                                # Step immediately following Click 2 will re-verify _GMAIL_INBOX_SELECTOR (1-email inbox vs session loss).
-                                inbox_verified = False
-                                pending_message_verify = False
-                                pending_click_origin_url = None
-                                pending_inbox_reverify = True
-                        elif action == "click":
-                            # Only allow inbox fallback when the optional click was confirmed not to dispatch.
-                            pending_inbox_reverify = (
-                                getattr(step_err, "error_code", None) == "action_timeout"
-                            )
-                            pending_message_verify = not pending_inbox_reverify
-                            pending_click_origin_url = (
-                                last_seen_url if pending_message_verify else None
-                            )
-                        else:
-                            pending_message_verify = False
-                            pending_click_origin_url = None
-                            pending_inbox_reverify = False
+                        opt_outcome = verifier.on_optional_step_error(
+                            action=action,
+                            step_err=step_err,
+                            last_seen_url=last_seen_url,
+                            timeout_ms=int(step.get("timeout", 1500)),
+                            run_probe=_run_gmail_probe,
+                            prof_name=prof_name,
+                            step_idx=step_idx,
+                            total_steps=total_steps,
+                            log=log,
+                        )
+                        if opt_outcome is not None:
+                            return opt_outcome
                         continue
                     log(
                         f"[Warming] [{prof_name}] Step {step_idx}/{total_steps} ({action}) failed: {err_label}"
                     )
                     return "failed"
 
-            if require_opened_click and verified_opens == 0:
+            verifier.mark_pass_completed()
+            pass_idx += 1
+            if require_opened_click and verifier.verified_opens == 0:
                 break
             if (
-                not repeat_until_budget
+                exhausted_deeper_rows
+                or not repeat_until_budget
                 or single_pass
                 or cancel_ev.is_set()
                 or math.fsum(waited_samples) >= total_budget_seconds
@@ -1776,301 +2038,350 @@ class WarmingSchedulerService:
         busy_count = 0
         timed_out_count = 0
         interrupted_count = 0
+        launch_failed_count = 0
         if invalid_urls:
             log(
                 f"[Warming] Task '{task_name}' has no valid HTTP/HTTPS URLs; update its custom URLs before running"
             )
-        for prof_name in [] if invalid_urls else targets:
-            if cancel_ev.is_set():
-                break
-            prof = pm.profiles.get(prof_name)
-            if not prof:
-                log(f"[Warming] Skipped missing profile '{prof_name}'")
-                continue
-
-            acquired_lease = False
-            acquired_script_lock = False
-            try:
-                with self._lease_lock:
-                    active = self._profile_active_users.get(prof_name, 0)
-                    script_busy = prof_name in self._profile_script_owners
-                    if (is_playbook and (active > 0 or script_busy)) or (
-                        not is_playbook and script_busy
-                    ):
-                        busy_count += 1
-                        log(
-                            f"[Warming] [{prof_name}] Busy: profile is in use by another warming task"
-                        )
-                        continue
-                    if is_playbook:
-                        self._profile_script_owners[prof_name] = cancel_ev
-                        acquired_script_lock = True
-                    self._profile_active_users[prof_name] = active + 1
-                    acquired_lease = True
-                    need_launch = not bl.is_running(prof_name)
-                    if need_launch:
-                        effective_headless = requested_headless
-                        if effective_headless is False and not host_supports_headed():
-                            inherited = os.environ.get("FOXPROFILE_HEADLESS", "").strip().lower()
-                            effective_headless = (
-                                None if inherited in ("1", "true", "yes", "virtual") else True
-                            )
-                            log(
-                                f"[Warming] [{prof_name}] Host has no display; launching hidden browser"
-                            )
-                        if effective_headless is not None and self._supports_headless_launch(bl):
-                            started = bl.start_thread(prof, log, headless=effective_headless)
-                        else:
-                            started = bl.start_thread(prof, log)
-                        if started:
-                            self._profile_launched_by_warming.add(prof_name)
-                    else:
-                        started = False
-                        if requested_headless is not None:
-                            log(
-                                f"[Warming] [{prof_name}] Profile is already running; reusing existing browser window (visibility applies only to new launches)"
-                            )
-
-                if need_launch and started:
-                    ok, err = bl.wait_for_launch(prof_name, timeout=45.0)
-                    if not ok:
-                        log(f"[Warming] '{prof_name}' launch failed: {err}")
-                        continue
-
-                if is_playbook:
-                    is_builtin = task.preset != "script"
-                    outcome = self._run_script_steps(
-                        prof_name,
-                        steps,
-                        cancel_ev,
-                        bl,
-                        log,
-                        total_budget_seconds,
-                        step_dwell_seconds,
-                        repeat_until_budget=is_builtin,
-                        require_opened_click=(
-                            task.preset == "gmail_trust" and not task.custom_urls
-                        ),
-                    )
-                    if outcome == "ok":
-                        succeeded += 1
-                    elif outcome == "no_messages":
-                        no_message_count += 1
-                    elif outcome == "timed_out":
-                        timed_out_count += 1
-                    elif outcome == "interrupted":
-                        interrupted_count += 1
+        try:
+            for prof_idx, prof_name in enumerate([] if invalid_urls else targets, 1):
+                if cancel_ev.is_set():
+                    break
+                short_name = prof_name if len(prof_name) <= 18 else f"{prof_name[:17]}…"
+                with self._lock:
+                    if self._cancel_flags.get(task_id) is cancel_ev:
+                        self._live_progress[task_id] = f"{prof_idx}/{len(targets)}: {short_name}"
+                if on_update:
+                    with contextlib.suppress(Exception):
+                        on_update()
+                prof = pm.profiles.get(prof_name)
+                if not prof:
+                    log(f"[Warming] Skipped missing profile '{prof_name}'")
                     continue
 
-                visited_any = False
-                has_target = False
-                pinned_page_id: str | None = None
-                url_interrupted = False
-                supports_pin = self._supports_require_current(bl)
-                supports_page_pin = self._supports_page_pin(bl)
-                single_pass = step_dwell_seconds is not None
-                remaining_dwell = total_budget_seconds
-                while not cancel_ev.is_set() and not url_interrupted:
-                    visited_in_pass = False
-                    for url in urls:
-                        if cancel_ev.is_set() or (not single_pass and remaining_dwell <= 0):
-                            break
-                        safe_url = _redact_url_for_display(url)
-                        try:
-                            nav_params = {"url": url, "wait_until": "domcontentloaded"}
-                            if supports_page_pin:
-                                if not has_target:
-                                    res = bl.control(
-                                        prof_name,
-                                        "navigate",
-                                        nav_params,
-                                        timeout=25.0,
-                                        return_page_id=True,
+                acquired_lease = False
+                acquired_script_lock = False
+                try:
+                    with self._lease_lock:
+                        active = self._profile_active_users.get(prof_name, 0)
+                        script_busy = prof_name in self._profile_script_owners
+                        if (is_playbook and (active > 0 or script_busy)) or (
+                            not is_playbook and script_busy
+                        ):
+                            busy_count += 1
+                            log(
+                                f"[Warming] [{prof_name}] Busy: profile is in use by another warming task"
+                            )
+                            continue
+                        if is_playbook:
+                            self._profile_script_owners[prof_name] = cancel_ev
+                            acquired_script_lock = True
+                        self._profile_active_users[prof_name] = active + 1
+                        acquired_lease = True
+                        need_launch = not bl.is_running(prof_name)
+                        started = False
+                        launch_exc: Exception | None = None
+                        launch_busy = False
+                        if need_launch:
+                            effective_headless = requested_headless
+                            if effective_headless is False and not host_supports_headed():
+                                inherited = (
+                                    os.environ.get("FOXPROFILE_HEADLESS", "").strip().lower()
+                                )
+                                effective_headless = (
+                                    None if inherited in ("1", "true", "yes", "virtual") else True
+                                )
+                                log(
+                                    f"[Warming] [{prof_name}] Host has no display; launching hidden browser"
+                                )
+                            try:
+                                if (
+                                    effective_headless is not None
+                                    and self._supports_headless_launch(bl)
+                                ):
+                                    started = bl.start_thread(
+                                        prof, log, headless=effective_headless
                                     )
-                                    pid = (
-                                        res[1] if isinstance(res, tuple) and len(res) == 2 else None
-                                    )
-                                    if not isinstance(pid, str) or not pid:
-                                        log(
-                                            f"[Warming] [{prof_name}] Navigate interrupted on {safe_url}: missing page identity"
-                                        )
-                                        url_interrupted = True
-                                        break
-                                    pinned_page_id = pid
                                 else:
+                                    started = bl.start_thread(prof, log)
+                            except ProfileBusyError:
+                                launch_busy = True
+                            except Exception as exc:
+                                launch_exc = exc
+                            if started:
+                                self._profile_launched_by_warming.add(prof_name)
+                        else:
+                            if requested_headless is not None:
+                                log(
+                                    f"[Warming] [{prof_name}] Profile is already running; reusing existing browser window (visibility applies only to new launches)"
+                                )
+
+                    if launch_busy:
+                        busy_count += 1
+                        log(f"[Warming] [{prof_name}] Busy: profile is starting or locked")
+                        continue
+                    if launch_exc is not None:
+                        launch_failed_count += 1
+                        log(
+                            f"[Warming] '{prof_name}' launch failed: {self._safe_step_error(launch_exc)}"
+                        )
+                        continue
+                    if need_launch and not started and not bl.is_running(prof_name):
+                        launch_failed_count += 1
+                        log(f"[Warming] '{prof_name}' launch failed")
+                        continue
+
+                    if need_launch and started:
+                        ok, err = bl.wait_for_launch(prof_name, timeout=45.0)
+                        if not ok:
+                            launch_failed_count += 1
+                            log(f"[Warming] '{prof_name}' launch failed: {err}")
+                            continue
+
+                    if is_playbook:
+                        is_builtin = task.preset != "script"
+                        outcome = self._run_script_steps(
+                            prof_name,
+                            steps,
+                            cancel_ev,
+                            bl,
+                            log,
+                            total_budget_seconds,
+                            step_dwell_seconds,
+                            repeat_until_budget=is_builtin,
+                            require_opened_click=(
+                                task.preset == "gmail_trust" and not task.custom_urls
+                            ),
+                        )
+                        if outcome == "ok":
+                            succeeded += 1
+                        elif outcome == "no_messages":
+                            no_message_count += 1
+                        elif outcome == "timed_out":
+                            timed_out_count += 1
+                        elif outcome == "interrupted":
+                            interrupted_count += 1
+                        continue
+
+                    visited_any = False
+                    has_target = False
+                    pinned_page_id: str | None = None
+                    url_interrupted = False
+                    supports_pin = self._supports_require_current(bl)
+                    supports_page_pin = self._supports_page_pin(bl)
+                    single_pass = step_dwell_seconds is not None
+                    remaining_dwell = total_budget_seconds
+                    while not cancel_ev.is_set() and not url_interrupted:
+                        visited_in_pass = False
+                        for url in urls:
+                            if cancel_ev.is_set() or (not single_pass and remaining_dwell <= 0):
+                                break
+                            safe_url = _redact_url_for_display(url)
+                            try:
+                                nav_params = {"url": url, "wait_until": "domcontentloaded"}
+                                if supports_page_pin:
+                                    if not has_target:
+                                        res = bl.control(
+                                            prof_name,
+                                            "navigate",
+                                            nav_params,
+                                            timeout=25.0,
+                                            return_page_id=True,
+                                        )
+                                        pid = (
+                                            res[1]
+                                            if isinstance(res, tuple) and len(res) == 2
+                                            else None
+                                        )
+                                        if not isinstance(pid, str) or not pid:
+                                            log(
+                                                f"[Warming] [{prof_name}] Navigate interrupted on {safe_url}: missing page identity"
+                                            )
+                                            url_interrupted = True
+                                            break
+                                        pinned_page_id = pid
+                                    else:
+                                        bl.control(
+                                            prof_name,
+                                            "navigate",
+                                            nav_params,
+                                            timeout=25.0,
+                                            require_current=True,
+                                            target_page_id=pinned_page_id,
+                                        )
+                                elif has_target and supports_pin:
                                     bl.control(
                                         prof_name,
                                         "navigate",
                                         nav_params,
                                         timeout=25.0,
                                         require_current=True,
-                                        target_page_id=pinned_page_id,
                                     )
-                            elif has_target and supports_pin:
-                                bl.control(
-                                    prof_name,
-                                    "navigate",
-                                    nav_params,
-                                    timeout=25.0,
-                                    require_current=True,
-                                )
-                            else:
-                                bl.control(prof_name, "navigate", nav_params, timeout=25.0)
-                            visited_any = True
-                            visited_in_pass = True
-                            has_target = True
-                            log(f"[Warming] [{prof_name}] Visited {safe_url}")
-                        except Exception as nav_err:
-                            if cancel_ev.is_set():
-                                break
-                            err_label = self._safe_step_error(nav_err)
-                            if self._is_unknown_state_error(nav_err):
-                                log(
-                                    f"[Warming] [{prof_name}] Navigate interrupted on {safe_url}: {err_label}"
-                                )
-                                url_interrupted = True
-                                break
-                            if supports_page_pin and not has_target:
-                                err_pid = getattr(nav_err, "page_id", None)
-                                if isinstance(err_pid, str) and err_pid:
-                                    pinned_page_id = err_pid
-                                    has_target = True
                                 else:
+                                    bl.control(prof_name, "navigate", nav_params, timeout=25.0)
+                                visited_any = True
+                                visited_in_pass = True
+                                has_target = True
+                                log(f"[Warming] [{prof_name}] Visited {safe_url}")
+                            except Exception as nav_err:
+                                if cancel_ev.is_set():
+                                    break
+                                err_label = self._safe_step_error(nav_err)
+                                if self._is_unknown_state_error(nav_err):
                                     log(
-                                        f"[Warming] [{prof_name}] Navigate interrupted on {safe_url}: missing page identity"
+                                        f"[Warming] [{prof_name}] Navigate interrupted on {safe_url}: {err_label}"
                                     )
                                     url_interrupted = True
                                     break
-                            log(
-                                f"[Warming] [{prof_name}] Navigate warning on {safe_url}: {err_label}"
-                            )
-                            continue
-
-                        if cancel_ev.is_set():
-                            break
-                        dwell = (
-                            per_url_dwell if single_pass else min(per_url_dwell, remaining_dwell)
-                        )
-                        if not single_pass:
-                            remaining_dwell -= dwell
-                        if dwell > 0:
-                            t1 = dwell * 0.25
-                            t2 = dwell * 0.40
-                            scroll_phases: list[tuple[float, dict[str, Any]]] = [
-                                (
-                                    t1,
-                                    {
-                                        "delta_y": random.randint(320, 620),
-                                        "steps": random.randint(5, 9),
-                                        "humanize": True,
-                                    },
-                                ),
-                                (
-                                    t2,
-                                    {
-                                        "delta_y": random.randint(360, 680),
-                                        "steps": random.randint(6, 10),
-                                        "humanize": True,
-                                    },
-                                ),
-                            ]
-                            if dwell >= 6.0:
-                                scroll_phases.append(
-                                    (
-                                        0.0,
-                                        {
-                                            "delta_y": -random.randint(140, 260),
-                                            "steps": random.randint(4, 7),
-                                            "humanize": True,
-                                        },
-                                    )
-                                )
-                            waited = 0.0
-                            for wait_before, scroll_params in scroll_phases:
-                                if cancel_ev.is_set():
-                                    break
-                                if wait_before > 0:
-                                    if cancel_ev.wait(wait_before):
-                                        break
-                                    waited += wait_before
-                                if cancel_ev.is_set():
-                                    break
-                                try:
-                                    if supports_page_pin:
-                                        bl.control(
-                                            prof_name,
-                                            "scroll",
-                                            scroll_params,
-                                            timeout=8.0,
-                                            require_current=True,
-                                            target_page_id=pinned_page_id,
-                                        )
-                                    elif supports_pin:
-                                        bl.control(
-                                            prof_name,
-                                            "scroll",
-                                            scroll_params,
-                                            timeout=8.0,
-                                            require_current=True,
-                                        )
+                                if supports_page_pin and not has_target:
+                                    err_pid = getattr(nav_err, "page_id", None)
+                                    if isinstance(err_pid, str) and err_pid:
+                                        pinned_page_id = err_pid
+                                        has_target = True
                                     else:
-                                        bl.control(prof_name, "scroll", scroll_params, timeout=8.0)
-                                except Exception as scroll_err:
-                                    if cancel_ev.is_set():
-                                        break
-                                    if self._is_unknown_state_error(scroll_err):
                                         log(
-                                            f"[Warming] [{prof_name}] Scroll interrupted on {safe_url}: {self._safe_step_error(scroll_err)}"
+                                            f"[Warming] [{prof_name}] Navigate interrupted on {safe_url}: missing page identity"
                                         )
                                         url_interrupted = True
-                                    break
-                                if cancel_ev.is_set():
-                                    break
-                            if url_interrupted or cancel_ev.is_set():
-                                break
-                            remaining_url_wait = max(0.0, dwell - waited)
-                            if remaining_url_wait > 0:
-                                cancel_ev.wait(remaining_url_wait)
-                    if (
-                        single_pass
-                        or url_interrupted
-                        or not visited_in_pass
-                        or remaining_dwell <= 0
-                    ):
-                        break
+                                        break
+                                log(
+                                    f"[Warming] [{prof_name}] Navigate warning on {safe_url}: {err_label}"
+                                )
+                                continue
 
-                if url_interrupted:
-                    interrupted_count += 1
-                elif visited_any:
-                    succeeded += 1
-            except Exception as e:
-                log(f"[Warming] Error warming '{prof_name}': {self._safe_step_error(e)}")
-            finally:
-                if acquired_lease:
-                    with self._lease_lock:
+                            if cancel_ev.is_set():
+                                break
+                            dwell = (
+                                per_url_dwell
+                                if single_pass
+                                else min(per_url_dwell, remaining_dwell)
+                            )
+                            if not single_pass:
+                                remaining_dwell -= dwell
+                            if dwell > 0:
+                                t1 = dwell * 0.25
+                                t2 = dwell * 0.40
+                                scroll_phases: list[tuple[float, dict[str, Any]]] = [
+                                    (
+                                        t1,
+                                        {
+                                            "delta_y": random.randint(320, 620),
+                                            "steps": random.randint(5, 9),
+                                            "humanize": True,
+                                        },
+                                    ),
+                                    (
+                                        t2,
+                                        {
+                                            "delta_y": random.randint(360, 680),
+                                            "steps": random.randint(6, 10),
+                                            "humanize": True,
+                                        },
+                                    ),
+                                ]
+                                if dwell >= 6.0:
+                                    scroll_phases.append(
+                                        (
+                                            0.0,
+                                            {
+                                                "delta_y": -random.randint(140, 260),
+                                                "steps": random.randint(4, 7),
+                                                "humanize": True,
+                                            },
+                                        )
+                                    )
+                                waited = 0.0
+                                for wait_before, scroll_params in scroll_phases:
+                                    if cancel_ev.is_set():
+                                        break
+                                    if wait_before > 0:
+                                        if cancel_ev.wait(wait_before):
+                                            break
+                                        waited += wait_before
+                                    if cancel_ev.is_set():
+                                        break
+                                    try:
+                                        if supports_page_pin:
+                                            bl.control(
+                                                prof_name,
+                                                "scroll",
+                                                scroll_params,
+                                                timeout=8.0,
+                                                require_current=True,
+                                                target_page_id=pinned_page_id,
+                                            )
+                                        elif supports_pin:
+                                            bl.control(
+                                                prof_name,
+                                                "scroll",
+                                                scroll_params,
+                                                timeout=8.0,
+                                                require_current=True,
+                                            )
+                                        else:
+                                            bl.control(
+                                                prof_name, "scroll", scroll_params, timeout=8.0
+                                            )
+                                    except Exception as scroll_err:
+                                        if cancel_ev.is_set():
+                                            break
+                                        if self._is_unknown_state_error(scroll_err):
+                                            log(
+                                                f"[Warming] [{prof_name}] Scroll interrupted on {safe_url}: {self._safe_step_error(scroll_err)}"
+                                            )
+                                            url_interrupted = True
+                                        break
+                                    if cancel_ev.is_set():
+                                        break
+                                if url_interrupted or cancel_ev.is_set():
+                                    break
+                                remaining_url_wait = max(0.0, dwell - waited)
+                                if remaining_url_wait > 0:
+                                    cancel_ev.wait(remaining_url_wait)
                         if (
-                            acquired_script_lock
-                            and self._profile_script_owners.get(prof_name) is cancel_ev
+                            single_pass
+                            or url_interrupted
+                            or not visited_in_pass
+                            or remaining_dwell <= 0
                         ):
-                            self._profile_script_owners.pop(prof_name, None)
-                        rem = self._profile_active_users.get(prof_name, 1) - 1
-                        if rem > 0:
-                            self._profile_active_users[prof_name] = rem
-                            candidate_stop = False
-                        else:
-                            self._profile_active_users.pop(prof_name, None)
-                            candidate_stop = prof_name in self._profile_launched_by_warming
-                    if candidate_stop:
-                        is_live = False
-                        try:
-                            is_live = bl.is_running(prof_name)
-                        finally:
-                            with self._lease_lock:
-                                if self._profile_active_users.get(prof_name, 0) == 0:
-                                    self._profile_launched_by_warming.discard(prof_name)
-                                    if is_live:
-                                        with contextlib.suppress(Exception):
-                                            bl.stop_profile(prof_name)
+                            break
+
+                    if url_interrupted:
+                        interrupted_count += 1
+                    elif visited_any:
+                        succeeded += 1
+                except Exception as e:
+                    log(f"[Warming] Error warming '{prof_name}': {self._safe_step_error(e)}")
+                finally:
+                    if acquired_lease:
+                        with self._lease_lock:
+                            if (
+                                acquired_script_lock
+                                and self._profile_script_owners.get(prof_name) is cancel_ev
+                            ):
+                                self._profile_script_owners.pop(prof_name, None)
+                            rem = self._profile_active_users.get(prof_name, 1) - 1
+                            if rem > 0:
+                                self._profile_active_users[prof_name] = rem
+                                candidate_stop = False
+                            else:
+                                self._profile_active_users.pop(prof_name, None)
+                                candidate_stop = prof_name in self._profile_launched_by_warming
+                        if candidate_stop:
+                            is_live = False
+                            try:
+                                is_live = bl.is_running(prof_name)
+                            finally:
+                                with self._lease_lock:
+                                    if self._profile_active_users.get(prof_name, 0) == 0:
+                                        self._profile_launched_by_warming.discard(prof_name)
+                                        if is_live:
+                                            with contextlib.suppress(Exception):
+                                                bl.stop_profile(prof_name)
+        finally:
+            with self._lock:
+                if self._cancel_flags.get(task_id) is cancel_ev:
+                    self._live_progress.pop(task_id, None)
 
         with self._lock:
             is_current_owner = self._cancel_flags.get(task_id) is cancel_ev
@@ -2091,6 +2402,8 @@ class WarmingSchedulerService:
                             issues.append(f"{interrupted_count} interrupted")
                         if timed_out_count:
                             issues.append(f"{timed_out_count} timed out")
+                        if launch_failed_count:
+                            issues.append(f"{launch_failed_count} launch failed")
                         if busy_count:
                             issues.append(f"{busy_count} busy")
                         suffix = f"; {', '.join(issues)}" if issues else ""
@@ -2102,6 +2415,8 @@ class WarmingSchedulerService:
                             issues.append(f"{interrupted_count} interrupted")
                         if timed_out_count:
                             issues.append(f"{timed_out_count} timed out")
+                        if launch_failed_count:
+                            issues.append(f"{launch_failed_count} launch failed")
                         if busy_count:
                             issues.append(f"{busy_count} busy")
                         suffix = f"; {', '.join(issues)}" if issues else ""
@@ -2110,16 +2425,35 @@ class WarmingSchedulerService:
                         )
                     else:
                         task.status = "failed"
-                        if interrupted_count > 0:
-                            task.last_result = f"Interrupted (0/{len(targets)} profiles)"
-                        elif timed_out_count > 0:
-                            task.last_result = f"Timed out (0/{len(targets)} profiles)"
-                        elif busy_count > 0:
-                            task.last_result = f"Busy (0/{len(targets)} profiles)"
-                        elif invalid_urls:
+                        n_targets = len(targets)
+                        if invalid_urls:
                             task.last_result = "Invalid URLs (update task URLs)"
                         else:
-                            task.last_result = f"Failed (0/{len(targets)} profiles)"
+                            extra_issues: list[str] = []
+                            if interrupted_count > 0:
+                                primary = f"Interrupted (0/{n_targets} profiles)"
+                                if timed_out_count:
+                                    extra_issues.append(f"{timed_out_count} timed out")
+                                if launch_failed_count:
+                                    extra_issues.append(f"{launch_failed_count} launch failed")
+                                if busy_count:
+                                    extra_issues.append(f"{busy_count} busy")
+                            elif timed_out_count > 0:
+                                primary = f"Timed out (0/{n_targets} profiles)"
+                                if launch_failed_count:
+                                    extra_issues.append(f"{launch_failed_count} launch failed")
+                                if busy_count:
+                                    extra_issues.append(f"{busy_count} busy")
+                            elif launch_failed_count > 0:
+                                primary = f"Launch failed (0/{n_targets} profiles)"
+                                if busy_count:
+                                    extra_issues.append(f"{busy_count} busy")
+                            elif busy_count > 0:
+                                primary = f"Busy (0/{n_targets} profiles)"
+                            else:
+                                primary = f"Failed (0/{n_targets} profiles)"
+                            suffix = f"; {', '.join(extra_issues)}" if extra_issues else ""
+                            task.last_result = f"{primary}{suffix}"
                     if not task.repeat_daily and task.schedule_time:
                         task.enabled = False
                     with self._store_lease():
@@ -2128,6 +2462,7 @@ class WarmingSchedulerService:
         log(
             f"[Warming] Finished '{task_name}': {succeeded}/{len(targets)} profile(s) warmed"
             + (f" ({no_message_count} no messages)" if no_message_count else "")
+            + (f" ({launch_failed_count} launch failed)" if launch_failed_count else "")
         )
         if on_update:
             with contextlib.suppress(Exception):

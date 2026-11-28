@@ -12,19 +12,28 @@ so an interrupted download or extraction never leaves a half-usable browser.
 from __future__ import annotations
 
 import contextlib
+import errno
+import fnmatch
 import hashlib
 import json
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import tarfile
 import tempfile
 import time
 import urllib.request
+import uuid
 import zipfile
 from collections.abc import Callable
 from pathlib import Path
+
+try:
+    import fcntl
+except ImportError:  # Windows
+    fcntl = None  # type: ignore[assignment]
 
 from .release import Asset, Release, get_release, host_platform
 
@@ -58,8 +67,237 @@ def installed_executable(version: str | None = None, home: Path | None = None) -
     return installed_release(get_release(version), home or engine_home())
 
 
+def _require_mounted(home: Path) -> None:
+    from src.core.config import require_data_dir_mounted
+
+    require_data_dir_mounted(home)
+
+
+def _pin_storage_root(home: Path):
+    from src.core.config import PinnedStorageRoot
+
+    return PinnedStorageRoot(home)
+
+
+def _existing_ancestor(home: Path) -> tuple[Path, tuple[str, ...]]:
+    missing: list[str] = []
+    cur = home
+    while not (cur.exists() or cur.is_symlink()) and cur.parent != cur:
+        missing.append(cur.name)
+        cur = cur.parent
+    missing.reverse()
+    return cur, tuple(missing)
+
+
+def _verify_descendant_pin(ancestor_pin, home_pin, missing: tuple[str, ...]) -> None:
+    from src.core.config import StorageVolumeUnmountedError
+
+    ancestor_pin.verify()
+    home_pin.verify()
+    if (
+        ancestor_pin.identity is not None
+        and home_pin.identity is not None
+        and (
+            home_pin.identity.volume_uuid != ancestor_pin.identity.volume_uuid
+            or home_pin.identity.fsid != ancestor_pin.identity.fsid
+        )
+    ):
+        raise StorageVolumeUnmountedError(
+            errno.ENODEV,
+            f"External storage volume or data root '{home_pin.data_dir}' changed during "
+            "initialization; aborting",
+            str(home_pin.data_dir),
+        )
+    if ancestor_pin.fd is not None and home_pin.fd is not None:
+        try:
+            with ancestor_pin._subdir_fd(missing, create=False) as leaf_fd:
+                st_leaf = os.fstat(leaf_fd)
+            st_home = os.fstat(home_pin.fd)
+        except OSError as exc:
+            ancestor_pin.verify()
+            raise StorageVolumeUnmountedError(
+                errno.ENODEV,
+                f"External storage volume or data root '{home_pin.data_dir}' changed during "
+                f"initialization: {exc.strerror or exc}",
+                str(home_pin.data_dir),
+            ) from exc
+        if (st_home.st_dev, st_home.st_ino) != (st_leaf.st_dev, st_leaf.st_ino):
+            raise StorageVolumeUnmountedError(
+                errno.ENODEV,
+                f"External storage volume or data root '{home_pin.data_dir}' changed during "
+                "initialization; aborting",
+                str(home_pin.data_dir),
+            )
+
+
+def _is_unmounted_volumes_ancestor(home: Path, ancestor: Path, missing: tuple[str, ...]) -> bool:
+    return (
+        bool(missing)
+        and len(home.parts) >= 2
+        and home.parts[0] == "/"
+        and home.parts[1].lower() == "volumes"
+        and len(ancestor.parts) < 3
+    )
+
+
+@contextlib.contextmanager
+def _open_pinned_home(home: Path):
+    ancestor, missing = _existing_ancestor(home)
+    if _is_unmounted_volumes_ancestor(home, ancestor, missing):
+        _require_mounted(home)
+    with _pin_storage_root(ancestor) as ancestor_pin:
+        _require_mounted(home)
+        ancestor_pin.verify()
+        if not missing:
+            yield ancestor_pin
+            return
+        ancestor_pin.ensure_subdir(missing)
+        ancestor_pin.verify()
+        with _pin_storage_root(home) as home_pin:
+            _verify_descendant_pin(ancestor_pin, home_pin, missing)
+            yield home_pin
+
+
+def _stat_child_id(pinned, name: str) -> tuple[int, int] | None:
+    pinned.verify()
+    try:
+        st = (
+            os.lstat(name, dir_fd=pinned.fd)
+            if pinned.fd is not None
+            else os.lstat(pinned.data_dir / name)
+        )
+    except FileNotFoundError:
+        return None
+    return (st.st_dev, st.st_ino)
+
+
+def _unlink_verified_child(
+    pinned,
+    name: str,
+    expected_id: tuple[int, int] | None,
+    *,
+    suppress_unmounted: bool = True,
+) -> None:
+    def _do_unlink() -> None:
+        pinned.verify()
+        if pinned.fd is not None:
+            st = os.lstat(name, dir_fd=pinned.fd)
+        else:
+            st = os.lstat(pinned.data_dir / name)
+        if expected_id is not None and (st.st_dev, st.st_ino) != expected_id:
+            return
+        pinned.verify()
+        if pinned.fd is not None:
+            os.unlink(name, dir_fd=pinned.fd)
+        else:
+            os.unlink(pinned.data_dir / name)
+
+    if suppress_unmounted:
+        with contextlib.suppress(OSError):
+            _do_unlink()
+    else:
+        with contextlib.suppress(FileNotFoundError, IsADirectoryError):
+            _do_unlink()
+
+
+def _remove_verified_dir_cleanup(pinned, name: str) -> None:
+    with contextlib.suppress(OSError):
+        pinned.verify()
+        pinned.remove_child_tree(name, ignore_errors=True)
+
+
+def _open_archive_pinned(pinned, name: str):
+    pinned.verify()
+    flags = (
+        os.O_CREAT
+        | os.O_TRUNC
+        | os.O_RDWR
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    fd = (
+        os.open(name, flags, 0o600, dir_fd=pinned.fd)
+        if pinned.fd is not None
+        else os.open(pinned.data_dir / name, flags, 0o600)
+    )
+    try:
+        st = os.fstat(fd)
+        return os.fdopen(fd, "w+b"), (st.st_dev, st.st_ino)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.close(fd)
+        raise
+
+
+def _parse_marker_bytes(raw: bytes | None, release: Release) -> tuple[str, ...] | None:
+    if raw is None:
+        return None
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return None
+    if not isinstance(data, dict) or data.get("version") != release.version:
+        return None
+    if data.get("sha256") not in {asset.sha256 for asset in release.assets.values()}:
+        return None
+    relative = data.get("executable")
+    if not isinstance(relative, str):
+        return None
+    try:
+        return _safe_member_parts(relative)
+    except FetchError:
+        return None
+
+
+def _installed_release_pinned(release: Release, pinned) -> Path | None:
+    pinned.verify()
+    try:
+        if pinned.fd is not None:
+            st = os.lstat(release.version, dir_fd=pinned.fd)
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+                return None
+            raw = pinned.read_file_bytes((release.version,), MARKER)
+        else:
+            version_dir = pinned.data_dir / release.version
+            if version_dir.is_symlink() or not version_dir.is_dir():
+                return None
+            marker = version_dir / MARKER
+            if marker.is_symlink() or not marker.is_file():
+                return None
+            raw = marker.read_bytes()
+    except FileNotFoundError:
+        return None
+    except OSError:
+        pinned.verify()
+        return None
+    parts = _parse_marker_bytes(raw, release)
+    if not parts:
+        return None
+    try:
+        if pinned.fd is not None:
+            with pinned._subdir_fd((release.version, *parts[:-1]), create=False) as parent_fd:
+                st_exe = os.stat(parts[-1], dir_fd=parent_fd)
+            if not stat.S_ISREG(st_exe.st_mode):
+                return None
+            return (pinned.data_dir / release.version).joinpath(*parts)
+        version_root = (pinned.data_dir / release.version).resolve()
+        exe = version_root.joinpath(*parts).resolve()
+        return exe if exe.is_relative_to(version_root) and exe.is_file() else None
+    except FileNotFoundError:
+        return None
+    except OSError:
+        pinned.verify()
+        return None
+
+
 def installed_release(release: Release, home: Path) -> Path | None:
     """Inspect an approved release without resolving or downloading another core."""
+    from src.core.config import StorageVolumeUnmountedError
+
+    try:
+        _require_mounted(home)
+    except StorageVolumeUnmountedError:
+        return None
     marker = home / release.version / MARKER
     if marker.parent.is_symlink() or marker.is_symlink():
         return None
@@ -107,33 +345,90 @@ def install_release(
     prepare: Callable[[Path, Path], None] | None = None,
 ) -> Path:
     """Stage a caller-approved, checksum-pinned release beside existing builds."""
-    home.mkdir(parents=True, exist_ok=True)
-    lock = home / f"{release.version}.lock"
-    while not _try_lock(lock):
-        _wait_for_lock(lock, release, asset, home, progress)
-        existing = installed_release(release, home)
-        if existing:
-            return existing
-    try:
-        existing = installed_release(release, home)
-        if existing:
-            return existing
-        _remove_leftovers(home, release.version)
-        archive = home / f"{release.version}.{asset.kind}.{os.getpid()}.part"
+    with _open_pinned_home(home) as pinned:
+        lock_name = f"{release.version}.lock"
+        retry_attempts = 0
+        while True:
+            state, owner, lock_id, lock_fd = _try_acquire_lock_pinned(pinned, lock_name)
+            if state == "acquired":
+                assert lock_id is not None and lock_fd is not None
+                break
+            pinned.verify()
+            existing = _installed_release_pinned(release, pinned)
+            if existing:
+                return existing
+            if state in ("live", "busy"):
+                retry_attempts = 0
+                if progress and state == "live" and owner is not None:
+                    part_name = f"{release.version}.{asset.kind}.{owner}.part"
+                    with contextlib.suppress(OSError):
+                        st = (
+                            os.lstat(part_name, dir_fd=pinned.fd)
+                            if pinned.fd is not None
+                            else os.lstat(pinned.data_dir / part_name)
+                        )
+                        progress(min(st.st_size, asset.size), asset.size)
+                time.sleep(min(0.05, _POLL_SECONDS) if state == "busy" else _POLL_SECONDS)
+            else:
+                retry_attempts += 1
+                if retry_attempts >= _MAX_LOCK_TAKEOVER_ATTEMPTS:
+                    raise FetchError(f"Unable to acquire install lock '{lock_name}'")
+                if retry_attempts > 1:
+                    time.sleep(0.05)
+            pinned.verify()
+            existing = _installed_release_pinned(release, pinned)
+            if existing:
+                return existing
         try:
-            download(asset, archive, progress)
-            return unpack(release, asset, archive, home, prepare=prepare)
+            pinned.verify()
+            existing = _installed_release_pinned(release, pinned)
+            if existing:
+                return existing
+            _remove_leftovers_pinned(pinned, release.version)
+            archive_name = f"{release.version}.{asset.kind}.{os.getpid()}.part"
+            archive = home / archive_name
+            out_file, archive_id = _open_archive_pinned(pinned, archive_name)
+            try:
+                pinned.verify()
+                if download is _ORIG_DOWNLOAD:
+                    download(asset, archive, progress, _out_file=out_file, _pinned=pinned)
+                    pinned.verify()
+                    out_file.seek(0)
+                    return unpack(
+                        release,
+                        asset,
+                        archive,
+                        home,
+                        prepare=prepare,
+                        _pinned=pinned,
+                        _archive_file=out_file,
+                    )
+                out_file.close()
+                download(asset, archive, progress)
+                pinned.verify()
+                archive_id = _stat_child_id(pinned, archive_name) or archive_id
+                return unpack(release, asset, archive, home, prepare=prepare, _pinned=pinned)
+            finally:
+                with contextlib.suppress(OSError):
+                    out_file.close()
+                _unlink_verified_child(pinned, archive_name, archive_id, suppress_unmounted=True)
         finally:
-            with contextlib.suppress(OSError):
-                archive.unlink()
-    finally:
-        with contextlib.suppress(OSError):
-            lock.unlink()
+            if os.name == "nt":
+                _unlock_and_close_fd(lock_fd)
+                _unlink_verified_child(pinned, lock_name, lock_id, suppress_unmounted=True)
+            else:
+                try:
+                    _unlink_verified_child(pinned, lock_name, lock_id, suppress_unmounted=True)
+                finally:
+                    _unlock_and_close_fd(lock_fd)
 
 
 _POLL_SECONDS = 1.0
 _RENAME_ATTEMPTS = 10
 _RENAME_DELAY = 0.5
+_MAX_LOCK_TAKEOVER_ATTEMPTS = 8
+_SYMLINK_REAP_GUARD = ".install-lock-reap.guard"
+_SYMLINK_REAP_TIMEOUT = 10.0
 # A lock older than this is abandoned even if its PID was reused by another process.
 _LOCK_MAX_AGE = 3600
 
@@ -163,77 +458,371 @@ def _pid_alive(pid: int) -> bool:
     return True
 
 
-def _lock_owner(lock: Path) -> int | None:
-    """The PID holding `lock`, or None when the lock is free or abandoned."""
+def _read_pid_fd(fd: int) -> int:
+    os.lseek(fd, 0, os.SEEK_SET)
+    raw = os.read(fd, 64).decode("utf-8", errors="ignore").strip()
     try:
-        pid = int(lock.read_text(encoding="utf-8").strip() or 0)
-        age = time.time() - lock.stat().st_mtime
-    except (OSError, ValueError):
-        return None
-    return pid if _pid_alive(pid) and age < _LOCK_MAX_AGE else None
+        pid = int(raw)
+    except ValueError:
+        return 0
+    return pid if pid > 0 else 0
 
 
-def _try_lock(lock: Path) -> bool:
+def _write_all_fd(fd: int, payload: bytes) -> None:
+    view = memoryview(payload)
+    written = 0
+    while written < len(payload):
+        n = os.write(fd, view[written:])
+        if n <= 0:
+            raise OSError(errno.EIO, "Short write on install lock")
+        written += n
+
+
+def _lock_fd_nonblocking(fd: int, home_display: Path, lock_name: str) -> bool:
+    if os.name == "nt":
+        import msvcrt
+
+        os.lseek(fd, 0, os.SEEK_SET)
+        try:
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            return True
+        except PermissionError:
+            return False
+        except OSError as exc:
+            if exc.errno in (errno.EACCES, errno.EDEADLK):
+                return False
+            raise FetchError(
+                f"Filesystem at '{home_display}' does not support exclusive locking "
+                f"for '{lock_name}': {exc}"
+            ) from exc
+    if fcntl is None:
+        raise FetchError(f"Exclusive file locking unavailable for '{home_display}'")
     try:
-        fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-    except FileExistsError:
-        if _lock_owner(lock) is None:
-            # Abandoned by a killed process: take it over on the next attempt.
-            with contextlib.suppress(OSError):
-                lock.unlink()
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return True
+    except BlockingIOError:
         return False
-    with os.fdopen(fd, "w", encoding="utf-8") as f:
-        f.write(str(os.getpid()))
-    return True
+    except OSError as exc:
+        if exc.errno in (
+            errno.ENOTSUP,
+            errno.EOPNOTSUPP,
+            getattr(errno, "ENOSYS", -1),
+        ):
+            raise FetchError(
+                f"Filesystem at '{home_display}' does not support exclusive locking "
+                f"for '{lock_name}': {exc}"
+            ) from exc
+        raise
 
 
-def _wait_for_lock(
-    lock: Path, release: Release, asset: Asset, home: Path, progress: Progress | None
-) -> None:
-    """Wait while another live process installs, reporting its download progress."""
-    while (owner := _lock_owner(lock)) is not None:
-        if installed_release(release, home):
+def _unlock_and_close_fd(fd: int) -> None:
+    if fd < 0:
+        return
+    if os.name == "nt":
+        import msvcrt
+
+        with contextlib.suppress(OSError):
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+    with contextlib.suppress(OSError):
+        os.close(fd)
+
+
+@contextlib.contextmanager
+def _symlink_reap_lease(pinned, lock_name: str):
+    """Serialize symlink lock cleanup across processes sharing the pinned cache."""
+    guard_name = _SYMLINK_REAP_GUARD
+    flags = (
+        os.O_CREAT
+        | os.O_RDWR
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    deadline = time.monotonic() + _SYMLINK_REAP_TIMEOUT
+    while True:
+        pinned.verify()
+        if os.name == "nt" or not hasattr(os, "O_NOFOLLOW"):
+            with contextlib.suppress(FileNotFoundError):
+                st_pre = (
+                    os.lstat(guard_name, dir_fd=pinned.fd)
+                    if pinned.fd is not None
+                    else os.lstat(pinned.data_dir / guard_name)
+                )
+                if not stat.S_ISREG(st_pre.st_mode):
+                    raise FetchError(
+                        f"Invalid install lock guard '{guard_name}': expected regular file"
+                    )
+        try:
+            fd = (
+                os.open(guard_name, flags, 0o600, dir_fd=pinned.fd)
+                if pinned.fd is not None
+                else os.open(pinned.data_dir / guard_name, flags, 0o600)
+            )
+        except FileNotFoundError as exc:
+            pinned.verify()
+            if time.monotonic() >= deadline:
+                raise FetchError(
+                    f"Timed out waiting to open install lock guard '{guard_name}'"
+                ) from exc
+            time.sleep(0.01)
+            continue
+        except IsADirectoryError as exc:
+            raise FetchError(
+                f"Invalid install lock guard '{guard_name}': expected regular file"
+            ) from exc
+        except OSError as exc:
+            if exc.errno == getattr(errno, "ELOOP", None):
+                raise FetchError(
+                    f"Invalid install lock guard '{guard_name}': expected regular file"
+                ) from exc
+            pinned.verify()
+            raise FetchError(f"Cannot open install lock guard '{guard_name}': {exc}") from exc
+
+        locked = False
+        keep_fd = False
+        try:
+            st_fd = os.fstat(fd)
+            if not stat.S_ISREG(st_fd.st_mode):
+                raise FetchError(
+                    f"Invalid install lock guard '{guard_name}': expected regular file"
+                )
+            guard_id = (st_fd.st_dev, st_fd.st_ino)
+            while True:
+                pinned.verify()
+                try:
+                    if _lock_fd_nonblocking(fd, pinned.data_dir, guard_name):
+                        locked = True
+                        break
+                except OSError as exc:
+                    pinned.verify()
+                    raise FetchError(
+                        f"Cannot lock install lock guard '{guard_name}': {exc}"
+                    ) from exc
+                if time.monotonic() >= deadline:
+                    raise FetchError(f"Timed out waiting to clear lock symlink '{lock_name}'")
+                time.sleep(0.01)
+
+            pinned.verify()
+            try:
+                st_path = (
+                    os.lstat(guard_name, dir_fd=pinned.fd)
+                    if pinned.fd is not None
+                    else os.lstat(pinned.data_dir / guard_name)
+                )
+            except FileNotFoundError:
+                st_path = None
+            if st_path is None or (st_path.st_dev, st_path.st_ino) != guard_id:
+                if time.monotonic() >= deadline:
+                    raise FetchError(f"Timed out waiting to clear lock symlink '{lock_name}'")
+                time.sleep(0.01)
+                continue
+            keep_fd = True
+            break
+        finally:
+            if not keep_fd:
+                if locked:
+                    _unlock_and_close_fd(fd)
+                else:
+                    with contextlib.suppress(OSError):
+                        os.close(fd)
+    try:
+        yield
+    finally:
+        _unlock_and_close_fd(fd)
+
+
+def _reap_symlink_lock_pinned(pinned, lock_name: str) -> None:
+    with _symlink_reap_lease(pinned, lock_name):
+        pinned.verify()
+        try:
+            st = (
+                os.lstat(lock_name, dir_fd=pinned.fd)
+                if pinned.fd is not None
+                else os.lstat(pinned.data_dir / lock_name)
+            )
+        except FileNotFoundError:
             return
-        if progress:
-            part = home / f"{release.version}.{asset.kind}.{owner}.part"
-            with contextlib.suppress(OSError):
-                progress(min(part.stat().st_size, asset.size), asset.size)
-        time.sleep(_POLL_SECONDS)
+        if stat.S_ISLNK(st.st_mode):
+            pinned.verify()
+            with contextlib.suppress(FileNotFoundError):
+                if pinned.fd is not None:
+                    os.unlink(lock_name, dir_fd=pinned.fd)
+                else:
+                    os.unlink(pinned.data_dir / lock_name)
 
 
-def _remove_leftovers(home: Path, version: str) -> None:
-    """Delete partial downloads and staging dirs left by killed installs.
+def _try_acquire_lock_pinned(
+    pinned, lock_name: str
+) -> tuple[str, int | None, tuple[int, int] | None, int | None]:
+    """Attempt non-blocking exclusive ownership of `lock_name` without unlinking regular files."""
+    pinned.verify()
+    if os.name == "nt" or not hasattr(os, "O_NOFOLLOW"):
+        with contextlib.suppress(FileNotFoundError):
+            st_pre = (
+                os.lstat(lock_name, dir_fd=pinned.fd)
+                if pinned.fd is not None
+                else os.lstat(pinned.data_dir / lock_name)
+            )
+            if stat.S_ISLNK(st_pre.st_mode):
+                _reap_symlink_lock_pinned(pinned, lock_name)
+                return "retry", None, None, None
+            if not stat.S_ISREG(st_pre.st_mode):
+                raise FetchError(f"Invalid install lock entry '{lock_name}': expected regular file")
+    flags = (
+        os.O_CREAT
+        | os.O_RDWR
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    try:
+        fd = (
+            os.open(lock_name, flags, 0o600, dir_fd=pinned.fd)
+            if pinned.fd is not None
+            else os.open(pinned.data_dir / lock_name, flags, 0o600)
+        )
+    except FileNotFoundError:
+        pinned.verify()
+        return "retry", None, None, None
+    except IsADirectoryError as exc:
+        raise FetchError(
+            f"Invalid install lock entry '{lock_name}': expected regular file"
+        ) from exc
+    except OSError as exc:
+        if exc.errno == getattr(errno, "ELOOP", None):
+            _reap_symlink_lock_pinned(pinned, lock_name)
+            return "retry", None, None, None
+        pinned.verify()
+        raise FetchError(f"Cannot open install lock '{lock_name}': {exc}") from exc
+
+    keep_fd = False
+    try:
+        st_fd = os.fstat(fd)
+        if not stat.S_ISREG(st_fd.st_mode):
+            raise FetchError(f"Invalid install lock entry '{lock_name}': expected regular file")
+        lock_id = (st_fd.st_dev, st_fd.st_ino)
+        if not _lock_fd_nonblocking(fd, pinned.data_dir, lock_name):
+            owner = 0 if os.name == "nt" else _read_pid_fd(fd)
+            return ("live" if owner > 0 else "busy"), (owner if owner > 0 else None), lock_id, None
+
+        # Post-lock path/inode verification: abort if another process unlinked/recreated lock_name
+        # between our open() and our kernel lock acquisition.
+        pinned.verify()
+        try:
+            st_path = (
+                os.lstat(lock_name, dir_fd=pinned.fd)
+                if pinned.fd is not None
+                else os.lstat(pinned.data_dir / lock_name)
+            )
+        except FileNotFoundError:
+            return "retry", None, None, None
+        if (st_path.st_dev, st_path.st_ino) != lock_id:
+            return "retry", None, None, None
+
+        existing_pid = _read_pid_fd(fd)
+        age = time.time() - st_fd.st_mtime
+        if (
+            existing_pid > 0
+            and existing_pid != os.getpid()
+            and _pid_alive(existing_pid)
+            and age < _LOCK_MAX_AGE
+        ):
+            return "live", existing_pid, lock_id, None
+
+        payload = f"{os.getpid()}\n".encode("ascii")
+        os.lseek(fd, 0, os.SEEK_SET)
+        _write_all_fd(fd, payload)
+        os.ftruncate(fd, len(payload))
+        pinned.verify()
+        keep_fd = True
+        return "acquired", os.getpid(), lock_id, fd
+    finally:
+        if not keep_fd:
+            _unlock_and_close_fd(fd)
+
+
+def _remove_leftovers_pinned(pinned, version: str) -> None:
+    """Delete partial downloads and staging dirs left by killed installs on `pinned`.
 
     Only called while holding the install lock, so nothing here is in use.
     """
-    for part in home.glob(f"{version}.*.part"):
-        with contextlib.suppress(OSError):
-            part.unlink()
-    for staging in home.glob(f".{version}-*"):
-        if staging.is_dir():
-            shutil.rmtree(staging, ignore_errors=True)
+    pinned.verify()
+    names = os.listdir(pinned.fd) if pinned.fd is not None else os.listdir(pinned.data_dir)
+    for name in names:
+        if fnmatch.fnmatchcase(name, f"{version}.*.part"):
+            pinned.verify()
+            try:
+                st = (
+                    os.lstat(name, dir_fd=pinned.fd)
+                    if pinned.fd is not None
+                    else os.lstat(pinned.data_dir / name)
+                )
+            except FileNotFoundError:
+                continue
+            if not stat.S_ISDIR(st.st_mode):
+                _unlink_verified_child(
+                    pinned, name, (st.st_dev, st.st_ino), suppress_unmounted=False
+                )
+        elif fnmatch.fnmatchcase(name, f".{version}-*"):
+            pinned.verify()
+            try:
+                st = (
+                    os.lstat(name, dir_fd=pinned.fd)
+                    if pinned.fd is not None
+                    else os.lstat(pinned.data_dir / name)
+                )
+            except FileNotFoundError:
+                continue
+            if stat.S_ISDIR(st.st_mode):
+                pinned.remove_child_tree(name, ignore_errors=True)
 
 
-def download(asset: Asset, dest: Path, progress: Progress | None = None) -> None:
+def download(
+    asset: Asset,
+    dest: Path,
+    progress: Progress | None = None,
+    *,
+    _out_file=None,
+    _pinned=None,
+) -> None:
     """Stream `asset` to `dest`, failing unless its SHA-256 matches the pin."""
+    from src.core.config import StorageVolumeUnmountedError
+
     digest = hashlib.sha256()
     done = 0
     request = urllib.request.Request(asset.url, headers={"User-Agent": "foxprofile-chrome-engine"})
     try:
-        with urllib.request.urlopen(request, timeout=60) as resp, open(dest, "wb") as out:
+        with urllib.request.urlopen(request, timeout=60) as resp:
+            if _pinned is not None:
+                _pinned.verify()
             total = int(resp.headers.get("Content-Length") or asset.size)
-            while chunk := resp.read(_CHUNK):
-                out.write(chunk)
-                digest.update(chunk)
-                done += len(chunk)
-                if progress:
-                    progress(done, total)
+            with contextlib.ExitStack() as stack:
+                out = _out_file if _out_file is not None else stack.enter_context(open(dest, "wb"))
+                while chunk := resp.read(_CHUNK):
+                    if _pinned is not None:
+                        _pinned.verify()
+                    out.write(chunk)
+                    digest.update(chunk)
+                    done += len(chunk)
+                    if progress:
+                        progress(done, total)
+                if _pinned is not None:
+                    _pinned.verify()
+                out.flush()
+    except StorageVolumeUnmountedError:
+        raise
     except OSError as e:
+        if _pinned is not None:
+            _pinned.verify()
         raise FetchError(f"Download failed: {asset.url}: {e}") from e
     if digest.hexdigest() != asset.sha256:
         raise FetchError(
             f"Checksum mismatch for {asset.url}: expected {asset.sha256}, got {digest.hexdigest()}"
         )
+
+
+_ORIG_DOWNLOAD = download
 
 
 def unpack(
@@ -243,118 +832,363 @@ def unpack(
     home: Path,
     *,
     prepare: Callable[[Path, Path], None] | None = None,
+    _pinned=None,
+    _archive_file=None,
 ) -> Path:
     """Extract a verified archive into <home>/<version> and return the executable."""
-    target = home / release.version
-    staging = Path(tempfile.mkdtemp(prefix=f".{release.version}-", dir=home))
-    try:
-        if asset.kind == "zip":
-            with zipfile.ZipFile(archive) as zf:
-                _check_members(zf.namelist())
-                zf.extractall(staging)
-        elif asset.kind == "tar.xz":
-            with tarfile.open(archive, "r:xz") as tf:
-                _check_members(tf.getnames())
-                _extract_tar(tf, staging)
-        elif asset.kind == "dmg":
-            _extract_dmg(archive, staging)
-        else:
-            raise FetchError(f"Unknown archive kind {asset.kind}")
+    from src.core.config import StorageVolumeUnmountedError
 
-        exe = _locate_executable(staging, asset.executable)
-        _make_executable(exe)
-        if prepare:
-            prepare(staging, exe)
-        relative = exe.relative_to(staging).as_posix()
-        # Another process finished first: keep its copy, which may already be running.
-        finished = installed_release(release, home)
-        if finished:
-            shutil.rmtree(staging, ignore_errors=True)
-            return finished
-        (staging / MARKER).write_text(
-            json.dumps(
-                {"version": release.version, "sha256": asset.sha256, "executable": relative}
-            ),
-            encoding="utf-8",
-        )
-        # A target without a marker is an unfinished copy; one with a marker is
-        # in use and is never removed.
-        if target.exists() and not installed_release(release, home):
-            shutil.rmtree(target, ignore_errors=True)
-        for attempt in range(_RENAME_ATTEMPTS):
-            try:
-                staging.rename(target)
-                break
-            except OSError:
-                finished = installed_release(release, home)
-                if finished:
-                    shutil.rmtree(staging, ignore_errors=True)
-                    return finished
-                if attempt == _RENAME_ATTEMPTS - 1:
+    pin_ctx = _open_pinned_home(home) if _pinned is None else contextlib.nullcontext(_pinned)
+
+    with pin_ctx as pinned:
+        pinned.verify()
+        target = home / release.version
+        staging_name = f".{release.version}-{uuid.uuid4().hex[:12]}"
+        staging = pinned.mkdir_child(staging_name, mode=0o700)
+        try:
+            archive_src = _archive_file if _archive_file is not None else archive
+            if asset.kind == "zip":
+                with zipfile.ZipFile(archive_src) as zf:
+                    _check_members(zf.namelist())
+                    _extract_zip_pinned(zf, pinned, staging_name)
+            elif asset.kind == "tar.xz":
+                with (
+                    tarfile.open(fileobj=_archive_file, mode="r:xz")
+                    if _archive_file is not None
+                    else tarfile.open(archive, "r:xz")
+                ) as tf:
+                    _check_members(tf.getnames())
+                    _extract_tar_pinned(tf, pinned, staging_name, staging)
+            elif asset.kind == "dmg":
+                _extract_dmg_pinned(archive, pinned, staging_name)
+            else:
+                raise FetchError(f"Unknown archive kind {asset.kind}")
+
+            pinned.verify()
+            rel_parts = _locate_executable_pinned(pinned, staging_name, asset.executable)
+            _make_executable_pinned(pinned, (staging_name, *rel_parts[:-1]), rel_parts[-1])
+            exe = staging.joinpath(*rel_parts)
+            if prepare:
+                pinned.verify()
+                prepare(staging, exe)
+            pinned.verify()
+            relative = "/".join(rel_parts)
+            # Another process finished first: keep its copy, which may already be running.
+            finished = _installed_release_pinned(release, pinned)
+            if finished:
+                pinned.remove_child_tree(staging_name, ignore_errors=True)
+                return finished
+            pinned.verify()
+            pinned.write_file_atomic(
+                (staging_name,),
+                MARKER,
+                json.dumps(
+                    {"version": release.version, "sha256": asset.sha256, "executable": relative}
+                ).encode("utf-8"),
+            )
+            pinned.verify()
+            # A target without a marker is an unfinished copy; one with a marker is
+            # in use and is never removed.
+            if pinned.exists_or_symlink(release.version) and not _installed_release_pinned(
+                release, pinned
+            ):
+                pinned.remove_child_tree(release.version, ignore_errors=True)
+            for attempt in range(_RENAME_ATTEMPTS):
+                try:
+                    pinned.rename_child(staging_name, release.version)
+                    break
+                except StorageVolumeUnmountedError:
                     raise
-                # Antivirus and indexers hold freshly extracted files for a moment.
-                time.sleep(_RENAME_DELAY)
-        return target / relative
-    except BaseException:
-        shutil.rmtree(staging, ignore_errors=True)
-        raise
+                except OSError:
+                    pinned.verify()
+                    finished = _installed_release_pinned(release, pinned)
+                    if finished:
+                        pinned.remove_child_tree(staging_name, ignore_errors=True)
+                        return finished
+                    if attempt == _RENAME_ATTEMPTS - 1:
+                        raise
+                    # Antivirus and indexers hold freshly extracted files for a moment.
+                    time.sleep(_RENAME_DELAY)
+            pinned.verify()
+            return target.joinpath(*rel_parts)
+        except BaseException:
+            _remove_verified_dir_cleanup(pinned, staging_name)
+            raise
+
+
+def _safe_member_parts(name: str) -> tuple[str, ...]:
+    path = Path(name)
+    if path.is_absolute() or ".." in path.parts:
+        raise FetchError(f"Unsafe path in archive: {name}")
+    return tuple(part for part in path.parts if part not in ("", "."))
 
 
 def _check_members(names: list[str]) -> None:
     # The archive is pinned by hash, but refuse path traversal anyway.
     for name in names:
-        path = Path(name)
-        if path.is_absolute() or ".." in path.parts:
-            raise FetchError(f"Unsafe path in archive: {name}")
+        _safe_member_parts(name)
 
 
-def _extract_tar(tf: tarfile.TarFile, dest: Path) -> None:
-    if hasattr(tarfile, "data_filter"):
-        tf.extractall(dest, filter="data")
-    else:  # Python < 3.10.12 / 3.11.4: no filters, so keep only plain files and dirs
-        tf.extractall(dest, members=[m for m in tf.getmembers() if m.isfile() or m.isdir()])
+def _chmod_pinned(pinned, rel_dir: tuple[str, ...], filename: str, mode: int) -> None:
+    if sys.platform.startswith("win"):
+        return
+    pinned.verify()
+    if pinned.fd is not None:
+        with pinned._subdir_fd(rel_dir, create=False) as parent_fd:
+            flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+            fd = os.open(filename, flags, dir_fd=parent_fd)
+            try:
+                os.fchmod(fd, mode)
+            finally:
+                os.close(fd)
+        return
+    pinned.data_dir.joinpath(*rel_dir, filename).chmod(mode)
 
 
-def _extract_dmg(archive: Path, dest: Path) -> None:
+def _create_symlink_pinned(pinned, parent_parts: tuple[str, ...], name: str, target: str) -> None:
+    pinned.verify()
+    if pinned.fd is not None and os.symlink in os.supports_dir_fd:
+        with pinned._subdir_fd(parent_parts, create=True) as parent_fd:
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(name, dir_fd=parent_fd)
+            os.symlink(target, name, dir_fd=parent_fd)
+        return
+    parent = pinned.ensure_subdir(parent_parts)
+    dst = parent / name
+    if dst.is_symlink() or dst.exists():
+        dst.unlink()
+    dst.symlink_to(target)
+
+
+def _create_hardlink_pinned(
+    pinned,
+    src_dir_parts: tuple[str, ...],
+    src_name: str,
+    dst_dir_parts: tuple[str, ...],
+    dst_name: str,
+) -> None:
+    pinned.verify()
+    if pinned.fd is not None and os.link in os.supports_dir_fd:
+        with (
+            pinned._subdir_fd(src_dir_parts, create=False) as src_fd,
+            pinned._subdir_fd(dst_dir_parts, create=True) as dst_fd,
+        ):
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(dst_name, dir_fd=dst_fd)
+            os.link(src_name, dst_name, src_dir_fd=src_fd, dst_dir_fd=dst_fd)
+        return
+    src = pinned.data_dir.joinpath(*src_dir_parts, src_name)
+    dst = pinned.ensure_subdir(dst_dir_parts) / dst_name
+    if dst.is_symlink() or dst.exists():
+        dst.unlink()
+    os.link(src, dst)
+
+
+def _extract_zip_pinned(zf: zipfile.ZipFile, pinned, staging_name: str) -> None:
+    for info in zf.infolist():
+        pinned.verify()
+        parts = _safe_member_parts(info.filename)
+        if info.is_dir():
+            if parts:
+                pinned.ensure_subdir((staging_name, *parts), mode=0o755)
+            continue
+        if not parts:
+            raise FetchError(f"Unsafe path in archive: {info.filename}")
+        parent_parts = (staging_name, *parts[:-1])
+        with zf.open(info, "r") as src, pinned.open_file_write(parent_parts, parts[-1]) as dst:
+            shutil.copyfileobj(src, dst, length=_CHUNK)
+
+
+def _extract_tar_pinned(tf: tarfile.TarFile, pinned, staging_name: str, staging: Path) -> None:
+    has_filter = hasattr(tarfile, "data_filter")
+    for member in tf.getmembers():
+        pinned.verify()
+        if has_filter:
+            try:
+                member = tarfile.data_filter(member, str(staging))
+            except tarfile.FilterError as exc:
+                raise FetchError(f"Unsafe archive member '{member.name}': {exc}") from exc
+        elif not (member.isfile() or member.isdir()):
+            # Python < 3.10.12 / 3.11.4: no filters, so keep only plain files and dirs.
+            continue
+        parts = _safe_member_parts(member.name)
+        if member.isdir():
+            if parts:
+                pinned.ensure_subdir((staging_name, *parts), mode=(member.mode & 0o777) or 0o755)
+            continue
+        if not parts:
+            raise FetchError(f"Unsafe path in archive: {member.name}")
+        parent_parts = (staging_name, *parts[:-1])
+        if member.issym():
+            _create_symlink_pinned(pinned, parent_parts, parts[-1], member.linkname)
+        elif member.islnk():
+            link_parts = _safe_member_parts(member.linkname)
+            if not link_parts:
+                raise FetchError(f"Unsafe hardlink target in archive: {member.linkname}")
+            _create_hardlink_pinned(
+                pinned, (staging_name, *link_parts[:-1]), link_parts[-1], parent_parts, parts[-1]
+            )
+        elif member.isfile():
+            src = tf.extractfile(member)
+            if src is None:
+                continue
+            mode = (member.mode & 0o777) or 0o644
+            with src, pinned.open_file_write(parent_parts, parts[-1], mode=mode) as dst:
+                shutil.copyfileobj(src, dst, length=_CHUNK)
+            if not sys.platform.startswith("win") and (mode & 0o111):
+                _chmod_pinned(pinned, parent_parts, parts[-1], mode)
+
+
+def _extract_dmg_pinned(archive: Path, pinned, staging_name: str) -> None:
     if sys.platform != "darwin":
         raise FetchError("A .dmg build can only be unpacked on macOS")
+    pinned.verify()
     mount = Path(tempfile.mkdtemp(prefix="fpchrome-mnt-"))
-    subprocess.run(
-        ["hdiutil", "attach", "-nobrowse", "-readonly", "-mountpoint", str(mount), str(archive)],
-        check=True,
-        capture_output=True,
-    )
+    attached = False
     try:
+        subprocess.run(
+            [
+                "hdiutil",
+                "attach",
+                "-nobrowse",
+                "-readonly",
+                "-mountpoint",
+                str(mount),
+                str(archive),
+            ],
+            check=True,
+            capture_output=True,
+        )
+        attached = True
         apps = list(mount.glob("*.app"))
         if not apps:
             raise FetchError("No .app bundle in the disk image")
-        shutil.copytree(apps[0], dest / apps[0].name, symlinks=True)
+        app_root = apps[0]
+        root_name = app_root.name
+        pinned.ensure_subdir((staging_name, root_name), mode=0o755)
+        for dirpath, dirnames, filenames in os.walk(app_root, topdown=True, followlinks=False):
+            pinned.verify()
+            cur = Path(dirpath)
+            rel_dir = cur.relative_to(app_root).parts
+            parent_parts = (staging_name, root_name, *rel_dir)
+            kept_dirs: list[str] = []
+            for dname in dirnames:
+                src_dir = cur / dname
+                if src_dir.is_symlink():
+                    _create_symlink_pinned(pinned, parent_parts, dname, os.readlink(src_dir))
+                else:
+                    pinned.ensure_subdir((*parent_parts, dname), mode=0o755)
+                    kept_dirs.append(dname)
+            dirnames[:] = kept_dirs
+            for fname in filenames:
+                src_file = cur / fname
+                if src_file.is_symlink():
+                    _create_symlink_pinned(pinned, parent_parts, fname, os.readlink(src_file))
+                else:
+                    st_src = src_file.lstat()
+                    mode = (st_src.st_mode & 0o777) or 0o644
+                    with (
+                        open(src_file, "rb") as src,
+                        pinned.open_file_write(parent_parts, fname, mode=mode) as dst,
+                    ):
+                        shutil.copyfileobj(src, dst, length=_CHUNK)
+                    if mode & 0o111:
+                        _chmod_pinned(pinned, parent_parts, fname, mode)
     finally:
-        subprocess.run(["hdiutil", "detach", str(mount), "-force"], capture_output=True)
+        if attached:
+            subprocess.run(["hdiutil", "detach", str(mount), "-force"], capture_output=True)
         shutil.rmtree(mount, ignore_errors=True)
 
 
-def _locate_executable(root: Path, expected: str) -> Path:
-    exe = root / expected
-    if exe.is_file():
-        return exe
+def _iter_tree_files_pinned(pinned, root_parts: tuple[str, ...]):
+    if pinned.fd is not None:
+        open_flags = (
+            os.O_RDONLY
+            | getattr(os, "O_DIRECTORY", 0)
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_CLOEXEC", 0)
+        )
+
+        def _walk_fd(cur_fd: int, prefix: tuple[str, ...]):
+            for entry in sorted(os.listdir(cur_fd)):
+                st = os.lstat(entry, dir_fd=cur_fd)
+                rel = (*prefix, entry)
+                if stat.S_ISDIR(st.st_mode):
+                    sub_fd = os.open(entry, open_flags, dir_fd=cur_fd)
+                    try:
+                        yield from _walk_fd(sub_fd, rel)
+                    finally:
+                        with contextlib.suppress(OSError):
+                            os.close(sub_fd)
+                elif stat.S_ISREG(st.st_mode):
+                    yield rel
+
+        with pinned._subdir_fd(root_parts, create=False) as root_fd:
+            yield from _walk_fd(root_fd, ())
+        return
+    base = pinned.data_dir.joinpath(*root_parts)
+    for candidate in sorted(base.rglob("*")):
+        if not candidate.is_symlink() and candidate.is_file():
+            yield candidate.relative_to(base).parts
+
+
+def _locate_executable_pinned(pinned, staging_name: str, expected: str) -> tuple[str, ...]:
+    expected_parts = _safe_member_parts(expected)
+    if expected_parts:
+        try:
+            if pinned.fd is not None:
+                with pinned._subdir_fd((staging_name, *expected_parts[:-1]), create=False) as fd:
+                    st = os.lstat(expected_parts[-1], dir_fd=fd)
+                if stat.S_ISREG(st.st_mode):
+                    return expected_parts
+            else:
+                exe = pinned.data_dir.joinpath(staging_name, *expected_parts)
+                if not exe.is_symlink() and exe.is_file():
+                    return expected_parts
+        except OSError:
+            pinned.verify()
     # Release layouts have changed between versions; fall back to a search.
+    all_files = list(_iter_tree_files_pinned(pinned, (staging_name,)))
     for name in _EXECUTABLE_NAMES:
-        for candidate in sorted(root.rglob(name)):
-            if candidate.is_file() and (name != "Chromium" or candidate.parent.name == "MacOS"):
-                return candidate
+        for rel in all_files:
+            if rel[-1] == name and (name != "Chromium" or (len(rel) >= 2 and rel[-2] == "MacOS")):
+                return rel
     raise FetchError(f"Browser executable not found in the archive (expected {expected})")
 
 
-def _make_executable(path: Path) -> None:
-    if not sys.platform.startswith("win"):
-        path.chmod(path.stat().st_mode | 0o755)
+def _make_executable_pinned(pinned, rel_dir: tuple[str, ...], filename: str) -> None:
+    if sys.platform.startswith("win"):
+        return
+    pinned.verify()
+    if pinned.fd is not None:
+        with pinned._subdir_fd(rel_dir, create=False) as parent_fd:
+            flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+            fd = os.open(filename, flags, dir_fd=parent_fd)
+            try:
+                st = os.fstat(fd)
+                os.fchmod(fd, st.st_mode | 0o755)
+            finally:
+                os.close(fd)
+        return
+    path = pinned.data_dir.joinpath(*rel_dir, filename)
+    path.chmod(path.stat().st_mode | 0o755)
 
 
 def uninstall(version: str | None = None, home: Path | None = None) -> bool:
     release = get_release(version)
-    target = (home or engine_home()) / release.version
-    if not target.exists():
-        return False
-    shutil.rmtree(target)
-    return True
+    target_home = home or engine_home()
+    ancestor, missing = _existing_ancestor(target_home)
+    if missing:
+        if _is_unmounted_volumes_ancestor(target_home, ancestor, missing):
+            _require_mounted(target_home)
+        with _pin_storage_root(ancestor) as ancestor_pin:
+            _require_mounted(target_home)
+            ancestor_pin.verify()
+            return False
+    with _pin_storage_root(target_home) as pinned:
+        _require_mounted(target_home)
+        pinned.verify()
+        if not pinned.exists_or_symlink(release.version):
+            return False
+        pinned.remove_child_tree(release.version)
+        return True

@@ -6349,3 +6349,554 @@ def test_warming_interactive_social_gmail_texts_headless_and_pre_action_timeout(
     nodisp_texts = [c.value for c in nodisp_ctrls if isinstance(c, ft.Text)]
     assert get_string("warming_headless_no_display_badge") in nodisp_texts
     assert get_string("warming_visible_badge") not in nodisp_texts
+
+
+def test_gmail_trust_multipass_rotation_cutoff_and_drift(tmp_path, monkeypatch):
+    from src.core import config as app_config
+    from src.services.browser.launcher import BrowserControlError
+    from src.services.warming import scheduler as sched_mod
+
+    monkeypatch.setattr(pm_mod, "PROFILES_FILE", str(tmp_path / "profiles.json"))
+    monkeypatch.setattr(pm_mod, "DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setattr(app_config, "WARMING_FILE", str(tmp_path / "warming.json"))
+
+    container = Container()
+    container.profile_manager.add_profile("warm-p", "", "macos", engine="chrome")
+    ws = container.warming_scheduler
+
+    orig_mono = sched_mod.time.monotonic
+    orig_uniform = sched_mod.random.uniform
+    orig_threading = sched_mod.threading
+    clock = [1000.0]
+
+    class _ClockEvent:
+        def __init__(self):
+            self._set = False
+
+        def set(self):
+            self._set = True
+
+        def is_set(self):
+            return self._set
+
+        def wait(self, timeout=None):
+            if timeout:
+                clock[0] += float(timeout)
+            return self._set
+
+    class _MultiPassGmailLauncher:
+        def __init__(self, *, max_rows: int = 10, drift_on_click: int | None = None):
+            self.max_rows = max_rows
+            self.drift_on_click = drift_on_click
+            self.url = "https://prior.test"
+            self.click_count = 0
+            self.click_selectors: list[str] = []
+            self.actions: list[str] = []
+
+        def is_running(self, _name):
+            return True
+
+        def control(self, _name, action, params=None, timeout=60):
+            self.actions.append(action)
+            p = dict(params or {})
+            if action == "navigate":
+                self.url = str(p.get("url") or "https://mail.google.com/mail/u/0/#inbox")
+                return {"url": self.url, "title": "Inbox"}
+            if action == "wait_for":
+                sel = str(p.get("selector", ""))
+                is_msg = "h2.hP" in sel or "data-message-id" in sel
+                if is_msg and "/#inbox/msg" not in self.url:
+                    raise BrowserControlError(
+                        "TimeoutError: message view absent",
+                        status=422,
+                        error_code="action_timeout",
+                        unknown_state=False,
+                    )
+                return {"url": self.url, "title": "Gmail"}
+            if action == "click":
+                sel = str(p.get("selector", ""))
+                self.click_selectors.append(sel)
+                next_idx = self.click_count + 1
+                if next_idx > self.max_rows:
+                    raise BrowserControlError(
+                        "TimeoutError: no deeper email row",
+                        status=422,
+                        error_code="action_timeout",
+                        unknown_state=False,
+                    )
+                self.click_count = next_idx
+                self.url = f"https://mail.google.com/mail/u/0/#inbox/msg{self.click_count}"
+                return {"url": self.url, "title": f"Mail {self.click_count}"}
+            if action == "scroll" and self.drift_on_click == self.click_count:
+                self.url = "https://mail.google.com/signed-out"
+                return {"url": self.url, "title": "Signed out"}
+            return {"url": self.url, "title": "Gmail"}
+
+    # 1. Pass 0 completes, Pass 1 rotates selectors to row 3+ and cuts off safely mid-read in msg3 -> OK (not Timed out)
+    t_cutoff = ws.add_task(
+        "Gmail MultiPass Cutoff", ["warm-p"], preset="gmail_trust", duration_minutes=3
+    )
+    bl_cut = _MultiPassGmailLauncher(max_rows=10)
+    monkeypatch.setattr(sched_mod.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(
+        sched_mod, "threading", SimpleNamespace(Event=_ClockEvent, Thread=orig_threading.Thread)
+    )
+    monkeypatch.setattr(sched_mod.random, "uniform", lambda lo, _hi: float(lo))
+    try:
+        assert ws.execute_task_sync(t_cutoff.id, container.profile_manager, bl_cut) is True
+    finally:
+        monkeypatch.setattr(sched_mod.time, "monotonic", orig_mono)
+        monkeypatch.setattr(sched_mod.random, "uniform", orig_uniform)
+        monkeypatch.setattr(sched_mod, "threading", orig_threading)
+
+    assert t_cutoff.status == "completed"
+    assert t_cutoff.last_result == "OK (1/1 profiles)"
+    assert bl_cut.click_count >= 3
+    assert "nth-of-type(3)" in bl_cut.click_selectors[2]
+    if len(bl_cut.click_selectors) >= 4:
+        assert "nth-of-type(4)" in bl_cut.click_selectors[3]
+
+    # 2. Same-origin drift while reading Pass 1 msg3 fails immediately (never OK)
+    t_drift = ws.add_task(
+        "Gmail MultiPass Msg Drift", ["warm-p"], preset="gmail_trust", duration_minutes=4
+    )
+    bl_drift = _MultiPassGmailLauncher(max_rows=10, drift_on_click=3)
+    clock[0] = 1500.0
+    monkeypatch.setattr(sched_mod.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(
+        sched_mod, "threading", SimpleNamespace(Event=_ClockEvent, Thread=orig_threading.Thread)
+    )
+    monkeypatch.setattr(sched_mod.random, "uniform", lambda lo, _hi: float(lo))
+    try:
+        assert ws.execute_task_sync(t_drift.id, container.profile_manager, bl_drift) is False
+    finally:
+        monkeypatch.setattr(sched_mod.time, "monotonic", orig_mono)
+        monkeypatch.setattr(sched_mod.random, "uniform", orig_uniform)
+        monkeypatch.setattr(sched_mod, "threading", orig_threading)
+    assert t_drift.status == "failed"
+    assert "OK" not in t_drift.last_result
+    assert bl_drift.click_count == 3
+
+    # 3. 2-email inbox finishes Pass 0, misses nth-of-type(3) on Pass 1, verifies inbox intact, and exits cleanly as OK
+    t_two = ws.add_task("Gmail Two Emails", ["warm-p"], preset="gmail_trust", duration_minutes=4)
+    bl_two = _MultiPassGmailLauncher(max_rows=2)
+    clock[0] = 2000.0
+    monkeypatch.setattr(sched_mod.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(
+        sched_mod, "threading", SimpleNamespace(Event=_ClockEvent, Thread=orig_threading.Thread)
+    )
+    monkeypatch.setattr(sched_mod.random, "uniform", lambda lo, _hi: float(lo))
+    try:
+        assert ws.execute_task_sync(t_two.id, container.profile_manager, bl_two) is True
+    finally:
+        monkeypatch.setattr(sched_mod.time, "monotonic", orig_mono)
+        monkeypatch.setattr(sched_mod.random, "uniform", orig_uniform)
+        monkeypatch.setattr(sched_mod, "threading", orig_threading)
+
+    assert t_two.status == "completed"
+    assert t_two.last_result == "OK (1/1 profiles)"
+    assert bl_two.click_count == 2
+    assert len(bl_two.click_selectors) == 3
+    assert "nth-of-type(3)" in bl_two.click_selectors[2]
+
+
+def test_warming_launch_failures_and_live_progress(tmp_path, monkeypatch):
+    from src.core import config as app_config
+
+    monkeypatch.setattr(pm_mod, "PROFILES_FILE", str(tmp_path / "profiles.json"))
+    monkeypatch.setattr(pm_mod, "DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setattr(app_config, "WARMING_FILE", str(tmp_path / "warming.json"))
+
+    container = Container()
+    for name in ("p1", "p2", "p3", "p4"):
+        container.profile_manager.add_profile(name, "", "macos", engine="chrome")
+    ws = container.warming_scheduler
+
+    seen_progress_while_running: list[dict] = []
+
+    class _MixedLaunchLauncher:
+        def __init__(self, *, fail_all: bool = False, p2_outcome: str = "ok"):
+            self.fail_all = fail_all
+            self.p2_outcome = p2_outcome
+            self.running: set[str] = set()
+            self.url = "https://mail.google.com/mail/u/0/#inbox"
+            self.clicks = 0
+
+        def is_running(self, name):
+            return name in self.running
+
+        def start_thread(self, profile, _log, *, headless=None):
+            if not self.fail_all and profile.name == "p2":
+                self.running.add(profile.name)
+            return True
+
+        def wait_for_launch(self, name, timeout=45.0):
+            if not self.fail_all and name == "p2":
+                return True, None
+            return False, "active binary lacks 026 capability"
+
+        def stop_profile(self, name, timeout=2):
+            self.running.discard(name)
+            return True
+
+        def control(self, name, action, params=None, timeout=60):
+            if action == "navigate" and name == "p2" and not seen_progress_while_running:
+                with TestClient(create_app(container), base_url="http://127.0.0.1") as client:
+                    tasks = client.get("/api/v1/warming/tasks").json()["tasks"]
+                    seen_progress_while_running.extend(tasks)
+            if self.p2_outcome == "timeout" and action == "wait_for":
+                from src.services.browser.launcher import BrowserControlError
+
+                raise BrowserControlError(
+                    "TimeoutError: inbox wait failed",
+                    status=422,
+                    error_code="action_timeout",
+                    unknown_state=False,
+                )
+            if action == "navigate":
+                self.url = str((params or {}).get("url") or self.url)
+            elif action == "click":
+                self.clicks += 1
+                self.url = f"https://mail.google.com/mail/u/0/#inbox/m{self.clicks}"
+            return {"url": self.url, "title": "Mail"}
+
+    # 1. Mixed 3 launch_failed + 1 ok -> reports both counts + exposes live_progress only while running
+    t_mix = ws.add_task("Mixed 4", ["p1", "p2", "p3", "p4"], preset="gmail_trust")
+    assert (
+        ws.execute_task_sync(
+            t_mix.id,
+            container.profile_manager,
+            _MixedLaunchLauncher(p2_outcome="ok"),
+            step_dwell_seconds=0.0,
+        )
+        is True
+    )
+    assert t_mix.status == "completed"
+    assert t_mix.last_result == "OK (1/4 profiles); 3 launch failed"
+    assert ws.live_progress(t_mix.id) == ""
+    running_snap = next(t for t in seen_progress_while_running if t["id"] == t_mix.id)
+    assert running_snap["live_progress"] == "2/4: p2"
+    with TestClient(create_app(container), base_url="http://127.0.0.1") as client:
+        idle_snap = next(
+            t for t in client.get("/api/v1/warming/tasks").json()["tasks"] if t["id"] == t_mix.id
+        )
+        assert "live_progress" not in idle_snap
+
+    # 2. Mixed 3 launch_failed + 1 timed_out -> "Timed out (0/4 profiles); 3 launch failed"
+    from src.services.browser.launcher import BrowserControlError
+
+    t_mix_to = ws.add_task("Mixed 4 Timeout", ["p1", "p2", "p3", "p4"], preset="gmail_trust")
+
+    class _MixedTimeoutLauncher(_MixedLaunchLauncher):
+        def control(self, name, action, params=None, timeout=60):
+            if name == "p2" and action == "wait_for":
+                raise BrowserControlError(
+                    "TimeoutError: Deadline expired",
+                    status=504,
+                    error_code="deadline_expired",
+                    unknown_state=False,
+                    settled=True,
+                )
+            return super().control(name, action, params=params, timeout=timeout)
+
+    assert (
+        ws.execute_task_sync(
+            t_mix_to.id,
+            container.profile_manager,
+            _MixedTimeoutLauncher(),
+            step_dwell_seconds=0.0,
+        )
+        is False
+    )
+    assert t_mix_to.status == "failed"
+    assert t_mix_to.last_result == "Timed out (0/4 profiles); 3 launch failed"
+
+    # 3. All launch failed -> "Launch failed (0/2 profiles)"
+    t_all_fail = ws.add_task("All Fail Launch", ["p1", "p3"], preset="gmail_trust")
+    assert (
+        ws.execute_task_sync(
+            t_all_fail.id,
+            container.profile_manager,
+            _MixedLaunchLauncher(fail_all=True),
+            step_dwell_seconds=0.0,
+        )
+        is False
+    )
+    assert t_all_fail.status == "failed"
+    assert t_all_fail.last_result == "Launch failed (0/2 profiles)"
+
+
+def test_codex_s8_gmail_pass1_cutoff_and_midread_wait_drift(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from src.core import config as app_config
+    from src.services.browser.launcher import BrowserControlError
+    from src.services.warming import scheduler as sched_mod
+
+    monkeypatch.setattr(pm_mod, "PROFILES_FILE", str(tmp_path / "profiles.json"))
+    monkeypatch.setattr(pm_mod, "DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setattr(app_config, "WARMING_FILE", str(tmp_path / "warming.json"))
+
+    container = Container()
+    container.profile_manager.add_profile("warm-s8", "", "macos", engine="chrome")
+    ws = container.warming_scheduler
+
+    orig_mono = sched_mod.time.monotonic
+    orig_uniform = sched_mod.random.uniform
+    orig_threading = sched_mod.threading
+    clock = [1000.0]
+
+    class _ClockEvent:
+        def __init__(self, on_wait=None):
+            self._set = False
+            self._on_wait = on_wait
+
+        def set(self):
+            self._set = True
+
+        def is_set(self):
+            return self._set
+
+        def wait(self, timeout=None):
+            if timeout:
+                clock[0] += float(timeout)
+                if self._on_wait is not None:
+                    self._on_wait(float(timeout))
+            return self._set
+
+    class _WaitDriftGmailLauncher:
+        def __init__(self, *, spoof_msg_selector_on_drift: bool = False):
+            self.spoof_msg_selector_on_drift = spoof_msg_selector_on_drift
+            self.url = "https://prior.test"
+            self.click_count = 0
+            self.probe_urls_seen: list[str] = []
+
+        def is_running(self, _name):
+            return True
+
+        def control(self, _name, action, params=None, timeout=60):
+            p = dict(params or {})
+            if action == "navigate":
+                self.url = str(p.get("url") or "https://mail.google.com/mail/u/0/#inbox")
+                return {"url": self.url, "title": "Inbox"}
+            if action == "click":
+                self.click_count += 1
+                self.url = f"https://mail.google.com/mail/u/0/#inbox/msg{self.click_count}"
+                return {"url": self.url, "title": f"Mail {self.click_count}"}
+            if action == "wait_for":
+                sel = str(p.get("selector", ""))
+                is_msg = "h2.hP" in sel or "data-message-id" in sel
+                if is_msg:
+                    self.probe_urls_seen.append(self.url)
+                    if "/#inbox/msg" not in self.url and not (
+                        self.spoof_msg_selector_on_drift and self.url.endswith("/unexpected-view")
+                    ):
+                        raise BrowserControlError(
+                            "TimeoutError: message view absent",
+                            status=422,
+                            error_code="action_timeout",
+                            unknown_state=False,
+                        )
+                return {"url": self.url, "title": "Gmail"}
+            return {"url": self.url, "title": "Gmail"}
+
+    # 1. Codex §8 #1: Pass 1 cutoff inside msg2 (after msg1 + return 1, completed_passes == 0) MUST NOT return OK.
+    # 1a. Natural 32-step gmail_trust at f=0.25 reaches Click 2 (msg2) and stops before Return 2 -> Timed out.
+    t_pass1 = ws.add_task(
+        "Pass1 Msg2 Cutoff", ["warm-s8"], preset="gmail_trust", duration_minutes=1
+    )
+    bl_p1 = _WaitDriftGmailLauncher()
+    clock[0] = 1000.0
+    monkeypatch.setattr(sched_mod.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(
+        sched_mod, "threading", SimpleNamespace(Event=_ClockEvent, Thread=orig_threading.Thread)
+    )
+    monkeypatch.setattr(
+        sched_mod.random, "uniform", lambda lo, hi: float(lo) + 0.25 * (float(hi) - float(lo))
+    )
+    try:
+        assert ws.execute_task_sync(t_pass1.id, container.profile_manager, bl_p1) is False
+    finally:
+        monkeypatch.setattr(sched_mod.time, "monotonic", orig_mono)
+        monkeypatch.setattr(sched_mod.random, "uniform", orig_uniform)
+        monkeypatch.setattr(sched_mod, "threading", orig_threading)
+    assert t_pass1.status == "failed"
+    assert "Timed out" in t_pass1.last_result
+    assert bl_p1.click_count == 2
+
+    # 1b. Literal Step 24 wait cutoff inside msg2 during Pass 1 also returns "timed_out" (never "ok").
+    step24_heavy_steps = [dict(st) for st in sched_mod.WARMING_SCENARIO_PLAYBOOKS["gmail_trust"]]
+    step24_heavy_steps[23] = {"action": "wait", "seconds": 35.0}
+    bl_p1_wait = _WaitDriftGmailLauncher()
+    clock[0] = 1500.0
+    monkeypatch.setattr(sched_mod.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(sched_mod.random, "uniform", lambda lo, _hi: float(lo))
+    try:
+        out_p1_wait = ws._run_script_steps(
+            "warm-s8",
+            step24_heavy_steps,
+            _ClockEvent(),
+            bl_p1_wait,
+            lambda _m: None,
+            60.0,
+            None,
+            repeat_until_budget=True,
+            require_opened_click=True,
+        )
+    finally:
+        monkeypatch.setattr(sched_mod.time, "monotonic", orig_mono)
+        monkeypatch.setattr(sched_mod.random, "uniform", orig_uniform)
+    assert out_p1_wait == "timed_out"
+    assert bl_p1_wait.click_count == 2
+
+    # 2. Codex §8 #2: Pass 2 stable mid-read cutoff inside msg3 dispatches final live wait_for probe -> OK.
+    # At f=0.5 of (lo, hi) with duration_minutes=2 (120s), Pass 1 completes (64.5s) and Pass 2 cuts off inside msg3.
+    t_stable = ws.add_task(
+        "Pass2 Stable Cutoff", ["warm-s8"], preset="gmail_trust", duration_minutes=2
+    )
+    bl_stable = _WaitDriftGmailLauncher()
+    clock[0] = 2000.0
+    monkeypatch.setattr(sched_mod.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(
+        sched_mod, "threading", SimpleNamespace(Event=_ClockEvent, Thread=orig_threading.Thread)
+    )
+    monkeypatch.setattr(
+        sched_mod.random, "uniform", lambda lo, hi: float(lo) + 0.5 * (float(hi) - float(lo))
+    )
+    try:
+        assert ws.execute_task_sync(t_stable.id, container.profile_manager, bl_stable) is True
+    finally:
+        monkeypatch.setattr(sched_mod.time, "monotonic", orig_mono)
+        monkeypatch.setattr(sched_mod.random, "uniform", orig_uniform)
+        monkeypatch.setattr(sched_mod, "threading", orig_threading)
+    assert t_stable.status == "completed"
+    assert t_stable.last_result == "OK (1/1 profiles)"
+    assert bl_stable.click_count == 3
+    assert bl_stable.probe_urls_seen[-1].endswith("/#inbox/msg3")
+    assert bl_stable.probe_urls_seen.count("https://mail.google.com/mail/u/0/#inbox/msg3") >= 2
+
+    # 3a. Codex §8 #2: Drift to /unexpected-view during final wait in Pass 2 msg3 fails closed (action_timeout).
+    t_drift = ws.add_task("Pass2 Wait Drift", ["warm-s8"], preset="gmail_trust", duration_minutes=2)
+    bl_drift = _WaitDriftGmailLauncher()
+
+    def _drift_on_final_wait(wait_s: float) -> None:
+        if bl_drift.click_count == 3 and wait_s >= 10.0:
+            bl_drift.url = "https://mail.google.com/unexpected-view"
+
+    clock[0] = 3000.0
+    monkeypatch.setattr(sched_mod.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(
+        sched_mod,
+        "threading",
+        SimpleNamespace(
+            Event=lambda: _ClockEvent(on_wait=_drift_on_final_wait),
+            Thread=orig_threading.Thread,
+        ),
+    )
+    monkeypatch.setattr(
+        sched_mod.random, "uniform", lambda lo, hi: float(lo) + 0.5 * (float(hi) - float(lo))
+    )
+    try:
+        assert ws.execute_task_sync(t_drift.id, container.profile_manager, bl_drift) is False
+    finally:
+        monkeypatch.setattr(sched_mod.time, "monotonic", orig_mono)
+        monkeypatch.setattr(sched_mod.random, "uniform", orig_uniform)
+        monkeypatch.setattr(sched_mod, "threading", orig_threading)
+    assert t_drift.status == "failed"
+    assert "OK" not in t_drift.last_result
+    assert bl_drift.probe_urls_seen[-1].endswith("/unexpected-view")
+
+    # 3b. Even if drifted page matches message selector, verify_live_message rejects wrong URL.
+    t_spoof = ws.add_task(
+        "Pass2 Wait Drift Spoof Selector", ["warm-s8"], preset="gmail_trust", duration_minutes=2
+    )
+    bl_spoof = _WaitDriftGmailLauncher(spoof_msg_selector_on_drift=True)
+
+    def _spoof_on_final_wait(wait_s: float) -> None:
+        if bl_spoof.click_count == 3 and wait_s >= 10.0:
+            bl_spoof.url = "https://mail.google.com/unexpected-view"
+
+    clock[0] = 4000.0
+    monkeypatch.setattr(sched_mod.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(
+        sched_mod,
+        "threading",
+        SimpleNamespace(
+            Event=lambda: _ClockEvent(on_wait=_spoof_on_final_wait),
+            Thread=orig_threading.Thread,
+        ),
+    )
+    monkeypatch.setattr(
+        sched_mod.random, "uniform", lambda lo, hi: float(lo) + 0.5 * (float(hi) - float(lo))
+    )
+    try:
+        assert ws.execute_task_sync(t_spoof.id, container.profile_manager, bl_spoof) is False
+    finally:
+        monkeypatch.setattr(sched_mod.time, "monotonic", orig_mono)
+        monkeypatch.setattr(sched_mod.random, "uniform", orig_uniform)
+        monkeypatch.setattr(sched_mod, "threading", orig_threading)
+    assert t_spoof.status == "failed"
+    assert "OK" not in t_spoof.last_result
+
+    # 4. Stop fired during final Pass 2 wait returns "stopped".
+    cancel_ev = _ClockEvent()
+    bl_stop = _WaitDriftGmailLauncher()
+
+    def _stop_on_final_wait(wait_s: float) -> None:
+        if bl_stop.click_count == 3 and wait_s >= 10.0:
+            cancel_ev.set()
+
+    cancel_ev._on_wait = _stop_on_final_wait
+    clock[0] = 5000.0
+    monkeypatch.setattr(sched_mod.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(
+        sched_mod.random, "uniform", lambda lo, hi: float(lo) + 0.5 * (float(hi) - float(lo))
+    )
+    try:
+        out_stop = ws._run_script_steps(
+            "warm-s8",
+            sched_mod.WARMING_SCENARIO_PLAYBOOKS["gmail_trust"],
+            cancel_ev,
+            bl_stop,
+            lambda _m: None,
+            120.0,
+            None,
+            repeat_until_budget=True,
+            require_opened_click=True,
+        )
+    finally:
+        monkeypatch.setattr(sched_mod.time, "monotonic", orig_mono)
+        monkeypatch.setattr(sched_mod.random, "uniform", orig_uniform)
+    assert out_stop == "stopped"
+
+    # 5. Zero-headroom mid-read cutoff (wall clock advances past deadline) fails closed -> timed_out.
+    class _WallAdvanceLauncher(_WaitDriftGmailLauncher):
+        def control(self, _name, action, params=None, timeout=60):
+            res = super().control(_name, action, params=params, timeout=timeout)
+            if self.click_count == 3 and action == "scroll":
+                clock[0] += 60.0
+            return res
+
+    cancel_zero = _ClockEvent()
+    bl_zero = _WallAdvanceLauncher()
+    clock[0] = 6000.0
+    monkeypatch.setattr(sched_mod.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(
+        sched_mod.random, "uniform", lambda lo, hi: float(lo) + 0.5 * (float(hi) - float(lo))
+    )
+    try:
+        out_zero = ws._run_script_steps(
+            "warm-s8",
+            sched_mod.WARMING_SCENARIO_PLAYBOOKS["gmail_trust"],
+            cancel_zero,
+            bl_zero,
+            lambda _m: None,
+            120.0,
+            None,
+            repeat_until_budget=True,
+            require_opened_click=True,
+        )
+    finally:
+        monkeypatch.setattr(sched_mod.time, "monotonic", orig_mono)
+        monkeypatch.setattr(sched_mod.random, "uniform", orig_uniform)
+    assert out_zero == "timed_out"

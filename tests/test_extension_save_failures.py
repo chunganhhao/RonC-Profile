@@ -348,3 +348,24 @@ def test_install_uses_target_path_for_chrome_id(state):
     ext, _, entry = state
     assert entry.chrome_id == compute_chrome_extension_id(entry.path)
     assert ext.assign_profiles(entry.id, [], None) == 0
+
+
+def test_reload_deduplicates_chrome_id_changed_warning(state, caplog, monkeypatch):
+    import logging
+
+    from src.services.browser import extensions as ext_mod
+
+    ext, _, entry = state
+    monkeypatch.setattr(ext_mod, "_WARNED_CHROME_ID_CHANGES", set())
+    raw = json.loads(Path(ext.file_path).read_text(encoding="utf-8"))
+    raw["extensions"][0]["chrome_id"] = "a" * 32
+    Path(ext.file_path).write_text(json.dumps(raw), encoding="utf-8")
+
+    with caplog.at_level(logging.WARNING, logger="foxprofile.browser.extensions"):
+        ext.reload()
+        ext.reload()
+        ext.reload()
+
+    warnings = [r for r in caplog.records if "chrome_id changed" in r.getMessage()]
+    assert len(warnings) == 1
+    assert ext.get(entry.id).chrome_id == compute_chrome_extension_id(entry.path)
