@@ -811,3 +811,182 @@ def test_worker_variants_base_url_module_tla_and_shared_worker_semantics():
         server.shutdown()
         server.server_close()
         thread.join(2)
+
+
+def test_stealth_inertial_scroll_box_point_and_control_click_navigate():
+    """Verify off-center Bezier clicking, inertial scrolling, and in-page SPA navigate preference."""
+    from src.services.browser.control import ControlError, PageController, PreActionTimeoutError
+
+    # 1. Inertial scroll deltas sum to exact target, preserve sign, and vary step magnitudes.
+    deltas = stealth.inertial_scroll_deltas(460.0, 8, seed=7)
+    assert len(deltas) == 8
+    assert sum(deltas) == pytest.approx(460.0)
+    assert all(d > 0 for d in deltas)
+    assert len(set(deltas)) > 2
+    neg_deltas = stealth.inertial_scroll_deltas(-320.0, 6, seed=11)
+    assert sum(neg_deltas) == pytest.approx(-320.0)
+    assert all(d < 0 for d in neg_deltas)
+
+    delays = stealth.scroll_step_delays_s(8, seed=7)
+    assert len(delays) == 8
+    assert sum(delays) <= 0.451
+    assert len(set(delays)) > 2
+
+    # 2. Picked box coordinates stay strictly interior and off dead-center for wide elements.
+    box = {"x": 100.0, "y": 200.0, "width": 600.0, "height": 80.0}
+    pts = [stealth.pick_human_box_point(box, seed=s) for s in range(25)]
+    for ax, ay, rx, _ry in pts:
+        assert 100.0 + 600.0 * 0.17 <= ax <= 100.0 + 600.0 * 0.83
+        assert 200.0 + 80.0 * 0.23 <= ay <= 200.0 + 80.0 * 0.77
+        assert abs(rx - 300.0) >= 1.0
+
+    # 3. human_scroll positions cursor with curve into safe zone and uses non-uniform wheel/timing.
+    moves: list[tuple[float, float]] = []
+    wheels: list[tuple[float, float]] = []
+
+    class ScrollMouse:
+        async def move(self, x: float, y: float):
+            moves.append((x, y))
+
+        async def wheel(self, dx: float, dy: float):
+            wheels.append((dx, dy))
+
+        async def click(self, x: float, y: float):
+            pass
+
+    class ScrollPage:
+        url = "https://mail.test/"
+        viewport_size = {"width": 1200, "height": 800}
+        mouse = ScrollMouse()
+
+        def is_closed(self):
+            return False
+
+        async def title(self):
+            return "Mail"
+
+    sp = ScrollPage()
+    asyncio.run(stealth.human_scroll(sp, delta_y=400.0, steps=7))
+    assert len(moves) >= 5
+    assert 1200 * 0.35 <= moves[-1][0] <= 1200 * 0.80
+    assert 800 * 0.25 <= moves[-1][1] <= 800 * 0.75
+    assert len(wheels) == 7
+    assert sum(dy for _, dy in wheels) == pytest.approx(400.0)
+    assert len({dy for _, dy in wheels}) > 1
+
+    # 4. PageController.click randomizes within top-N, excludes prior indices, and validates params.
+    clicked: list[tuple[int, dict]] = []
+
+    class RowLocator:
+        def __init__(self, idx: int | None = None, *, count_val: int = 4):
+            self._idx = idx
+            self._count = count_val
+            self.first = self if idx is None else self
+
+        async def count(self):
+            return self._count
+
+        def nth(self, idx: int):
+            return RowLocator(idx, count_val=self._count)
+
+        async def wait_for(self, *, state="visible", timeout=10_000):
+            if self._count == 0:
+                raise TimeoutError("absent")
+
+        async def bounding_box(self, timeout=2000):
+            y = 100.0 + float(self._idx or 0) * 90.0
+            return {"x": 80.0, "y": y, "width": 520.0, "height": 70.0}
+
+        async def click(self, **kwargs):
+            clicked.append((int(self._idx or 0), kwargs))
+
+    class NavPage(ScrollPage):
+        def __init__(self):
+            self.gotos: list[str] = []
+
+        async def goto(self, url: str, wait_until="load"):
+            self.gotos.append(url)
+            self.url = url
+
+    nav_page = NavPage()
+    nav_page.url = "https://mail.test/#inbox/msg-0"
+    ctrl = PageController(SimpleNamespace(pages=[nav_page]))
+
+    with pytest.raises(ControlError):
+        asyncio.run(ctrl.dispatch("click", {"selector": "tr.zA", "random_within": 0}))
+    with pytest.raises(ControlError):
+        asyncio.run(ctrl.dispatch("click", {"selector": "tr.zA", "exclude_indices": [-1]}))
+
+    # Attach RowLocator for click tests
+    nav_page.locator = lambda _sel: RowLocator(None, count_val=4)  # type: ignore[method-assign]
+    seen_indices: set[int] = set()
+    for _ in range(4):
+        res = asyncio.run(
+            ctrl.dispatch(
+                "click",
+                {
+                    "selector": "tr.zA",
+                    "humanize": True,
+                    "random_within": 4,
+                    "exclude_indices": sorted(seen_indices),
+                },
+            )
+        )
+        assert res["matched_index"] not in seen_indices
+        seen_indices.add(res["matched_index"])
+        assert "position" in clicked[-1][1]
+    assert seen_indices == {0, 1, 2, 3}
+    with pytest.raises(PreActionTimeoutError, match="No remaining unopened"):
+        asyncio.run(
+            ctrl.dispatch(
+                "click",
+                {"selector": "tr.zA", "random_within": 4, "exclude_indices": [0, 1, 2, 3]},
+            )
+        )
+
+    # 5. Codex §11 #1: navigate uses single explicit goto (no compound prefer_click_selector)
+    # and enforces expected_source_url fail-closed before mutating the tab.
+    nav_page.url = "https://mail.test/#inbox/msg-1"
+    res_nav = asyncio.run(
+        ctrl.dispatch(
+            "navigate",
+            {
+                "url": "https://mail.test/#inbox",
+                "expected_source_url": "https://mail.test/#inbox/msg-1",
+            },
+        )
+    )
+    assert res_nav["url"] == "https://mail.test/#inbox"
+    assert nav_page.gotos == ["https://mail.test/#inbox"]
+
+    nav_page.gotos.clear()
+    nav_page.url = "https://mail.test/other-view"
+    with pytest.raises(RuntimeError, match="Source page URL changed before navigation"):
+        asyncio.run(
+            ctrl.dispatch(
+                "navigate",
+                {
+                    "url": "https://mail.test/#inbox",
+                    "expected_source_url": "https://mail.test/#inbox/msg-1",
+                },
+            )
+        )
+    assert nav_page.gotos == []
+
+    with pytest.raises(ControlError, match="expected_source_url"):
+        asyncio.run(
+            ctrl.dispatch(
+                "navigate",
+                {"url": "https://mail.test/#inbox", "expected_source_url": "   "},
+            )
+        )
+    with pytest.raises(ControlError, match="Invalid parameters for 'navigate'"):
+        asyncio.run(
+            ctrl.dispatch(
+                "navigate",
+                {
+                    "url": "https://mail.test/#inbox",
+                    "prefer_click_selector": "div[aria-label*='Back']",
+                },
+            )
+        )

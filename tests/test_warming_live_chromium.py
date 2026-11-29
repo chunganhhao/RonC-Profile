@@ -12,7 +12,7 @@ from urllib.parse import parse_qs, urlparse
 import pytest
 
 from src.services.browser import control
-from src.services.browser.launcher import BrowserLauncher
+from src.services.browser.launcher import BrowserControlError, BrowserLauncher
 from src.services.profile import manager as pm_mod
 from src.services.warming.scheduler import WarmingSchedulerService
 
@@ -993,6 +993,8 @@ def test_codex_s8_gmail_multipass_cutoff_and_wait_drift_real_chromium(tmp_path, 
             elif s["action"] == "scroll":
                 s["steps"] = 1
                 s["humanize"] = False
+            elif s["action"] == "click":
+                s["humanize"] = False
             elif "timeout" in s:
                 s["timeout"] = 800
             out.append(s)
@@ -1058,6 +1060,367 @@ def test_codex_s8_gmail_multipass_cutoff_and_wait_drift_real_chromium(tmp_path, 
         assert "/mail-wait-drift/3" in requests_seen
         assert "/unexpected-view" in requests_seen
         assert bl.control("gmail-s8-prof", "tabs")["tabs"][0]["url"].endswith("/unexpected-view")
+    finally:
+        bl._active_sessions.clear()
+        bl._controls.clear()
+        stop_browser.set()
+        owner_thread.join(10)
+        server.shutdown()
+        server.server_close()
+        site_thread.join(5)
+
+
+@pytest.mark.browser
+def test_gmail_trust_humanized_bezier_scroll_random_rows_and_spa_back_real_chromium(
+    tmp_path, monkeypatch
+):
+    from urllib.parse import unquote
+
+    from playwright.async_api import async_playwright
+
+    from src.services.warming import scheduler as sched_mod
+
+    requests_seen: list[str] = []
+    move_points: list[tuple[float, float]] = []
+    click_events: list[dict[str, float]] = []
+    wheel_deltas: list[float] = []
+    opened_rows: list[int] = []
+    return_mode = ["spa"]
+
+    class SpaGmailHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, format, *args):  # noqa: A002
+            return
+
+        def do_GET(self):  # noqa: N802
+            parsed = urlparse(self.path)
+            if parsed.path == "/tel":
+                qs = parse_qs(parsed.query)
+                kind = qs.get("k", [""])[0]
+                if kind == "move":
+                    move_points.append((float(qs["x"][0]), float(qs["y"][0])))
+                elif kind == "click":
+                    row_idx = int(qs["row"][0])
+                    opened_rows.append(row_idx)
+                    click_events.append(
+                        {
+                            "row": float(row_idx),
+                            "ox": float(qs["ox"][0]),
+                            "oy": float(qs["oy"][0]),
+                            "w": float(qs["w"][0]),
+                            "h": float(qs["h"][0]),
+                        }
+                    )
+                elif kind == "wheel":
+                    wheel_deltas.append(float(qs["dy"][0]))
+                elif kind == "note":
+                    requests_seen.append("note:" + unquote(qs["v"][0]))
+                self.send_response(204)
+                self.end_headers()
+                return
+            if parsed.path == "/favicon.ico":
+                self.send_response(204)
+                self.end_headers()
+                return
+            if parsed.path == "/entry-redirect-diff":
+                requests_seen.append(parsed.path)
+                self.send_response(302)
+                self.send_header("Location", "/different")
+                self.end_headers()
+                return
+            requests_seen.append(parsed.path)
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.end_headers()
+            if parsed.path in ("/older", "/previous", "/signed-out"):
+                self.wfile.write(f"<html><body><h1>{parsed.path}</h1></body></html>".encode())
+                return
+            if parsed.path == "/other-view":
+                self.wfile.write(
+                    b"<!doctype html><html><body>"
+                    b"<button id='back-btn' onclick=\"fetch('/tel?k=note&v=other_view_clicked')\">Other</button>"
+                    b"</body></html>"
+                )
+                return
+            if parsed.path == "/different":
+                self.wfile.write(
+                    b"<!doctype html><html><body><div role='main'><table><tbody>"
+                    b"<tr class='zA'><td class='a4W'><span class='bog'>Different Folder Mail</span></td></tr>"
+                    b"</tbody></table></div></body></html>"
+                )
+                return
+            if parsed.path == "/covered-save-form":
+                body = (
+                    "<!doctype html><html><body>"
+                    "<div style='position:relative;width:240px;height:44px'>"
+                    "<button id='save-btn' style='width:240px;height:44px' "
+                    "onclick=\"fetch('/tel?k=note&v=save_hit').then(()=>{document.getElementById('saved').textContent='Saved!';});\">"
+                    "Save</button>"
+                    "<div style='position:absolute;top:0;left:0;width:104px;height:44px;z-index:2'></div>"
+                    "<div style='position:absolute;top:0;right:0;width:104px;height:44px;z-index:2'></div>"
+                    "</div>"
+                    "<div id='saved'></div>"
+                    "</body></html>"
+                )
+                self.wfile.write(body.encode("utf-8"))
+                return
+            mode_val = return_mode[0]
+            rows_html = "".join(
+                f"<tr class='zA'><td class='a4W' data-row='{i}' "
+                f"onclick='openMsg(event, {i})'><span class='bog'>SPA Mail {i}</span></td></tr>"
+                for i in range(1, 9)
+            )
+            body = (
+                "<!doctype html><html><head><style>"
+                "html,body{margin:0;height:100vh;overflow:hidden;display:flex;flex-direction:column}"
+                "div[role='main']{flex:1;overflow-y:auto;height:100%}"
+                "tr.zA td{height:110px;border-bottom:1px solid #ddd;cursor:pointer;padding:12px}"
+                ".mail-body{height:1600px;padding:16px}"
+                "</style></head><body>"
+                "<div role='main' id='pane'></div>"
+                "<script>"
+                f"const BASE_PATH = {parsed.path!r};"
+                f"const RETURN_MODE = {mode_val!r};"
+                f"const ROWS_HTML = {rows_html!r};"
+                "let moveTick = 0;"
+                "window.addEventListener('mousemove', (e) => {"
+                "  moveTick += 1;"
+                "  if (moveTick <= 80) {"
+                "    fetch('/tel?k=move&x=' + e.clientX.toFixed(1) + '&y=' + e.clientY.toFixed(1)).catch(()=>{});"
+                "  }"
+                "});"
+                "window.addEventListener('wheel', (e) => {"
+                "  fetch('/tel?k=wheel&dy=' + e.deltaY.toFixed(2)).catch(()=>{});"
+                "});"
+                "function renderInboxRows() {"
+                "  document.getElementById('pane').innerHTML = '<table><tbody>' + ROWS_HTML + '</tbody></table>';"
+                "}"
+                "function openMsg(ev, idx) {"
+                "  const td = ev.currentTarget;"
+                "  const r = td.getBoundingClientRect();"
+                "  const ox = ev.clientX - r.left;"
+                "  const oy = ev.clientY - r.top;"
+                "  fetch('/tel?k=click&row=' + idx + '&ox=' + ox.toFixed(2) + '&oy=' + oy.toFixed(2) + '&w=' + r.width.toFixed(2) + '&h=' + r.height.toFixed(2)).catch(()=>{});"
+                "  location.hash = '#inbox/msg/' + idx;"
+                "  document.getElementById('pane').innerHTML = "
+                "    \"<div role='button' aria-label='Back to Inbox' id='back-btn' style='padding:12px;width:140px;background:#eee;cursor:pointer' onclick=\\\"fetch('/tel?k=note&v=decoy_back_clicked')\\\">Back to Inbox</div>\" +"
+                '    "<h2 class=\'hP\'>SPA Subject " + idx + "</h2>" +'
+                '    "<div data-message-id=\'m-" + idx + "\' class=\'a3s mail-body\'>Body " + idx + "</div>";'
+                "}"
+                "window.addEventListener('hashchange', () => {"
+                "  if (location.hash === '#inbox') {"
+                "    if (RETURN_MODE === 'signout') { location.href = '/signed-out'; return; }"
+                "    if (RETURN_MODE === 'different') { location.href = '/different'; return; }"
+                "    fetch('/tel?k=note&v=hash_spa_return').catch(()=>{});"
+                "    renderInboxRows();"
+                "  }"
+                "});"
+                "if (!location.hash) { history.replaceState(null, '', BASE_PATH + '#inbox'); }"
+                "renderInboxRows();"
+                "</script></body></html>"
+            )
+            self.wfile.write(body.encode("utf-8"))
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), SpaGmailHandler)
+    site_thread = threading.Thread(target=server.serve_forever, daemon=True)
+    site_thread.start()
+    base_url = f"http://127.0.0.1:{server.server_address[1]}"
+    chrome_exe = _resolve_live_chrome_exe()
+    if os.getenv("FOXPROFILE_CHROME_HOME"):
+        assert chrome_exe is not None
+
+    monkeypatch.setattr(pm_mod, "PROFILES_FILE", str(tmp_path / "profiles.json"))
+    monkeypatch.setattr(pm_mod, "DATA_DIR", str(tmp_path / "data"))
+    pm = pm_mod.ProfileManager()
+    pm.add_profile("gmail-stealth-prof", "", "macos", engine="chrome")
+    ws = WarmingSchedulerService(file_path=str(tmp_path / "warming.json"))
+
+    ready = threading.Event()
+    stop_browser = threading.Event()
+    bridge: dict[str, object] = {}
+
+    async def _browser_owner():
+        async with async_playwright() as pw:
+            launch_kwargs: dict[str, object] = {"headless": True}
+            if chrome_exe:
+                launch_kwargs["executable_path"] = chrome_exe
+            try:
+                browser = await pw.chromium.launch(**launch_kwargs)
+            except Exception as exc:  # pragma: no cover
+                bridge["skip"] = str(exc)
+                ready.set()
+                return
+            ctx = await browser.new_context(viewport={"width": 1280, "height": 800})
+            await ctx.new_page()
+            runner, port, token = await control.serve(ctx)
+            bridge["port"] = port
+            bridge["token"] = token
+            try:
+                ready.set()
+                while not stop_browser.is_set():
+                    await asyncio.sleep(0.05)
+            finally:
+                await runner.cleanup()
+                await ctx.close()
+                await browser.close()
+
+    owner_thread = threading.Thread(target=lambda: asyncio.run(_browser_owner()), daemon=True)
+    owner_thread.start()
+    assert ready.wait(15)
+    if "skip" in bridge:
+        stop_browser.set()
+        owner_thread.join(5)
+        server.shutdown()
+        server.server_close()
+        site_thread.join(5)
+        pytest.skip(f"Headless Chromium unavailable: {bridge['skip']}")
+
+    bl = BrowserLauncher()
+    bl._active_sessions["gmail-stealth-prof"] = SimpleNamespace(poll=lambda: None)
+    bl._controls["gmail-stealth-prof"] = (int(bridge["port"]), str(bridge["token"]))
+
+    def _fast_humanized_gmail(entry_url: str) -> list[dict[str, object]]:
+        out: list[dict[str, object]] = []
+        for st in sched_mod.WARMING_SCENARIO_PLAYBOOKS["gmail_trust"]:
+            s = dict(st)
+            if s["action"] == "navigate":
+                s["url"] = entry_url
+            elif s["action"] == "wait":
+                s.pop("min_s", None)
+                s.pop("max_s", None)
+                s["seconds"] = 0.12
+            elif s["action"] == "wait_for" and "timeout" in s:
+                s["timeout"] = min(int(s["timeout"]), 2500)
+            out.append(s)
+        return out
+
+    cancel_ev = threading.Event()
+    try:
+        # 1. Reused tab with prior history: verify Bezier click off dead-center, inertial wheel, unique rows, and single-GET hash SPA return (0 decoy Back clicks, 0 history.back())
+        bl.control("gmail-stealth-prof", "navigate", {"url": f"{base_url}/older"})
+        bl.control("gmail-stealth-prof", "navigate", {"url": f"{base_url}/previous"})
+        requests_seen.clear()
+        move_points.clear()
+        click_events.clear()
+        wheel_deltas.clear()
+        opened_rows.clear()
+
+        out_ok = ws._run_script_steps(
+            "gmail-stealth-prof",
+            _fast_humanized_gmail(f"{base_url}/gmail-spa#inbox"),
+            cancel_ev,
+            bl,
+            lambda _m: None,
+            34.0,
+            None,
+            repeat_until_budget=True,
+            require_opened_click=True,
+        )
+        assert out_ok == "ok"
+        assert requests_seen.count("/gmail-spa") == 1
+        assert "note:hash_spa_return" in requests_seen
+        assert "note:decoy_back_clicked" not in requests_seen
+        assert "/older" not in requests_seen and "/previous" not in requests_seen
+        assert len(opened_rows) >= 2
+        assert len(opened_rows) == len(set(opened_rows))
+        assert len(move_points) >= 8
+        assert any(
+            abs(ev["ox"] - ev["w"] / 2.0) > 2.0 or abs(ev["oy"] - ev["h"] / 2.0) > 2.0
+            for ev in click_events
+        )
+        assert all(0.0 < ev["ox"] < ev["w"] and 0.0 < ev["oy"] < ev["h"] for ev in click_events)
+        assert len(wheel_deltas) >= 6
+        assert len({round(abs(d), 1) for d in wheel_deltas if abs(d) > 0.1}) > 1
+
+        # 2. Return hashchange triggers redirect to /signed-out -> fail closed without clicking decoy Back or reloading /gmail-spa-return-signout
+        requests_seen.clear()
+        return_mode[0] = "signout"
+        out_fail = ws._run_script_steps(
+            "gmail-stealth-prof",
+            _fast_humanized_gmail(f"{base_url}/gmail-spa-return-signout#inbox"),
+            cancel_ev,
+            bl,
+            lambda _m: None,
+            34.0,
+            None,
+            repeat_until_budget=True,
+            require_opened_click=True,
+        )
+        assert out_fail == "failed"
+        assert requests_seen == ["/gmail-spa-return-signout", "/signed-out"]
+        assert "note:decoy_back_clicked" not in requests_seen
+
+        # 3. Return triggers redirect to wrong same-origin folder (/different) with matching tr.zA rows -> fail closed
+        requests_seen.clear()
+        return_mode[0] = "different"
+        out_diff = ws._run_script_steps(
+            "gmail-stealth-prof",
+            _fast_humanized_gmail(f"{base_url}/gmail-spa-return-diff#inbox"),
+            cancel_ev,
+            bl,
+            lambda _m: None,
+            34.0,
+            None,
+            repeat_until_budget=True,
+            require_opened_click=True,
+        )
+        assert out_diff == "failed"
+        assert requests_seen == ["/gmail-spa-return-diff", "/different"]
+        assert bl.control("gmail-stealth-prof", "tabs")["tabs"][0]["url"].endswith("/different")
+
+        # 4. Codex §11 #1: Single explicit navigate removes compound click, rejects removed param, and enforces expected_source_url
+        bl.control("gmail-stealth-prof", "navigate", {"url": f"{base_url}/other-view"})
+        requests_seen.clear()
+        with pytest.raises(BrowserControlError) as exc_entry_drift:
+            bl.control(
+                "gmail-stealth-prof",
+                "navigate",
+                {
+                    "url": f"{base_url}/gmail-spa#inbox",
+                    "expected_source_url": f"{base_url}/gmail-spa#inbox/msg/1",
+                },
+            )
+        assert exc_entry_drift.value.status == 422
+        assert "note:other_view_clicked" not in requests_seen
+        assert "/gmail-spa" not in requests_seen
+        assert bl.control("gmail-stealth-prof", "tabs")["tabs"][0]["url"].endswith("/other-view")
+
+        # 5. Codex §11 #2: Initial entry HTTP 302 same-origin redirect to wrong folder (/different) with tr.zA rows ->
+        # fail closed BEFORE Click 1 (0 clicks, 0 extra navigations).
+        requests_seen.clear()
+        opened_rows.clear()
+        out_entry_diff = ws._run_script_steps(
+            "gmail-stealth-prof",
+            _fast_humanized_gmail(f"{base_url}/entry-redirect-diff"),
+            cancel_ev,
+            bl,
+            lambda _m: None,
+            34.0,
+            None,
+            repeat_until_budget=True,
+            require_opened_click=True,
+        )
+        assert out_entry_diff == "failed"
+        assert opened_rows == []
+        assert requests_seen == ["/entry-redirect-diff", "/different"]
+        assert bl.control("gmail-stealth-prof", "tabs")["tabs"][0]["url"].endswith("/different")
+
+        # 6. Codex §7 #2: Saved custom script click without explicit `humanize` keeps standard center locator click (3/3 Save OK)
+        requests_seen.clear()
+        t_saved = ws.add_task(
+            "Saved Custom Script Save Center",
+            ["gmail-stealth-prof"],
+            preset="script",
+            script_steps=[
+                {"action": "navigate", "url": f"{base_url}/covered-save-form"},
+                {"action": "click", "selector": "#save-btn", "timeout": 1500},
+                {"action": "wait_for", "selector": "#saved:text-is('Saved!')", "timeout": 1500},
+            ],
+        )
+        for _ in range(3):
+            assert ws.execute_task_sync(t_saved.id, pm, bl) is True
+            assert t_saved.status == "completed"
+            assert t_saved.last_result == "OK (1/1 profiles)"
+        assert requests_seen.count("note:save_hit") == 3
     finally:
         bl._active_sessions.clear()
         bl._controls.clear()

@@ -117,6 +117,13 @@ _WIKI_SEARCH_TOPICS: list[str] = [
 
 _GMAIL_EMPTY_INBOX_SELECTOR = "div[role='main'] td.TC:visible"
 _GMAIL_INBOX_SELECTOR = f"tr.zA:visible, {_GMAIL_EMPTY_INBOX_SELECTOR}"
+_GMAIL_ROW_CLICK_SELECTOR = (
+    "tr.zA td.a4W:visible, "
+    "tr.zA:not(:has(td.a4W)) span.bog:visible, "
+    "tr.zA:not(:has(td.a4W)):not(:has(span.bog)) .y6:visible"
+)
+_INTER_PROFILE_PAUSE_MIN_S = 5.0
+_INTER_PROFILE_PAUSE_MAX_S = 16.0
 _GMAIL_MESSAGE_VIEW_SELECTOR = (
     "div[role='main'] h2.hP:visible, "
     "div[role='main'] div[data-message-id]:visible, "
@@ -136,6 +143,24 @@ def _url_origin(url: str | None) -> tuple[str, str, int] | None:
         return None
     port = parsed.port or (443 if scheme == "https" else 80)
     return (scheme, host, port)
+
+
+def _matches_expected_inbox_url(actual: str, expected: str) -> bool:
+    if actual == expected:
+        return True
+    if _url_origin(actual) != _url_origin(expected):
+        return False
+    ap = urlparse(actual)
+    ep = urlparse(expected)
+    if (
+        (ap.hostname or "").lower() == "mail.google.com"
+        and ep.path.startswith("/mail/u/")
+        and ep.fragment == "inbox"
+    ):
+        return ap.path == ep.path and ap.fragment == "inbox"
+    return (
+        (ap.path or "/") == (ep.path or "/") and ap.query == ep.query and ap.fragment == ep.fragment
+    )
 
 
 _RAW_SCENARIO_PLAYBOOKS: dict[str, list[dict[str, Any]]] = {
@@ -348,7 +373,7 @@ _SCRIPT_ALLOWED_KEYS: dict[str, frozenset[str]] = {
     "navigate": frozenset({"action", "url", "wait_until", "optional"}),
     "wait": frozenset({"action", "seconds", "min_s", "max_s"}),
     "scroll": frozenset({"action", "delta_y", "delta_x", "steps", "humanize", "optional"}),
-    "click": frozenset({"action", "selector", "timeout", "optional"}),
+    "click": frozenset({"action", "selector", "timeout", "humanize", "optional"}),
     "click_at": frozenset({"action", "x", "y", "humanize", "optional"}),
     "type": frozenset(
         {"action", "selector", "text", "texts", "submit", "clear", "timeout", "optional"}
@@ -481,6 +506,8 @@ def _normalize_step(idx: int, step: Any) -> dict[str, Any]:
         out["timeout"] = _require_int(
             step.get("timeout", 10_000), "timeout", lo=100, hi=MAX_STEP_TIMEOUT_MS
         )
+        if "humanize" in step:
+            out["humanize"] = _require_bool(step["humanize"], "humanize")
     elif action == "click_at":
         out["x"] = _require_number(step.get("x"), "x", lo=0.0, hi=10_000.0)
         out["y"] = _require_number(step.get("y"), "y", lo=0.0, hi=10_000.0)
@@ -843,6 +870,7 @@ class _GmailVerifier:
     pending_inbox_reverify: bool = False
     pending_click_origin_url: str | None = None
     expected_inbox_origin: tuple[str, str, int] | None = None
+    expected_inbox_url: str | None = None
     verified_inbox_origin: tuple[str, str, int] | None = None
     verified_inbox_url: str | None = None
     verified_message_url: str | None = None
@@ -977,21 +1005,34 @@ class _GmailVerifier:
                     nav_origin = _url_origin(nav_url)
                     if self.expected_inbox_origin is None and nav_origin is not None:
                         self.expected_inbox_origin = nav_origin
+                    if self.expected_inbox_url is None and isinstance(nav_url, str) and nav_url:
+                        self.expected_inbox_url = nav_url
             elif action == "wait_for" and (
                 step_selector == _GMAIL_INBOX_SELECTOR or is_gmail_inbox_reverify
             ):
                 origin = _url_origin(res_url)
                 anchor = self.verified_inbox_origin or self.expected_inbox_origin
-                if res_url is None or origin is None or (anchor is not None and origin != anchor):
+                if (
+                    res_url is None
+                    or origin is None
+                    or (anchor is not None and origin != anchor)
+                    or (self.verified_inbox_url is not None and res_url != self.verified_inbox_url)
+                    or (
+                        self.verified_inbox_url is None
+                        and self.expected_inbox_url is not None
+                        and not _matches_expected_inbox_url(res_url, self.expected_inbox_url)
+                    )
+                ):
                     self.inbox_verified = False
                     self.message_verified = False
                     self.verified_message_url = None
                     log(
-                        f"[Warming] [{prof_name}] Step {step_idx}/{total_steps} ({action}) failed: unverified inbox origin"
+                        f"[Warming] [{prof_name}] Step {step_idx}/{total_steps} ({action}) failed: unverified inbox URL/origin"
                     )
                     return "failed"
                 self.verified_inbox_origin = origin
-                self.verified_inbox_url = res_url
+                if self.verified_inbox_url is None:
+                    self.verified_inbox_url = res_url
                 self.inbox_verified = True
                 self.message_verified = False
                 self.verified_message_url = None
@@ -1084,6 +1125,7 @@ class _GmailVerifier:
                     p_status == "ok"
                     and self.verified_inbox_origin is not None
                     and _url_origin(empty_url) == self.verified_inbox_origin
+                    and (self.verified_inbox_url is None or empty_url == self.verified_inbox_url)
                 ):
                     log(f"[Warming] [{prof_name}] Verified empty inbox")
                     return "no_messages"
@@ -1544,6 +1586,7 @@ class WarmingSchedulerService:
         verifier = _GmailVerifier(require_opened_click)
         pass_idx = 0
         exhausted_deeper_rows = False
+        opened_gmail_indices: list[int] = []
 
         def _finish_outcome(*, budget_cutoff: bool) -> str:
             return verifier.finish_outcome(budget_cutoff=budget_cutoff)
@@ -1769,28 +1812,87 @@ class WarmingSchedulerService:
                 is_gmail_msg_verify, is_gmail_inbox_reverify = verifier.prepare_step(
                     action, step.get("selector"), params
                 )
-                if require_opened_click and action == "click":
-                    if pass_idx >= 1:
-                        if pass_click_idx == 0:
-                            row_n = 2 * pass_idx + 1
-                            params["selector"] = (
-                                f"tr.zA:nth-of-type({row_n}) td.a4W:visible, "
-                                f"tr.zA:nth-of-type({row_n}) span.bog:visible, "
-                                f"tr.zA:nth-of-type({row_n}) .y6:visible"
-                            )
-                        else:
-                            row_n = 2 * pass_idx + 1 + pass_click_idx
-                            params["selector"] = (
-                                f"tr.zA:nth-of-type({row_n}) td.a4W:visible, "
-                                f"tr.zA:nth-of-type({row_n + 1}) td.a4W:visible"
-                            )
-                    pass_click_idx += 1
+                if action == "click":
+                    want_humanize = (
+                        bool(step["humanize"]) if "humanize" in step else repeat_until_budget
+                    )
+                    if supports_page_pin and ("humanize" in step or repeat_until_budget):
+                        params["humanize"] = want_humanize
+                    if require_opened_click:
+                        if want_humanize and not single_pass and supports_page_pin:
+                            params["selector"] = _GMAIL_ROW_CLICK_SELECTOR
+                            params["random_within"] = min(20, 6 + 4 * pass_idx)
+                            params["exclude_indices"] = list(opened_gmail_indices)
+                        elif pass_idx >= 1:
+                            if pass_click_idx == 0:
+                                row_n = 2 * pass_idx + 1
+                                params["selector"] = (
+                                    f"tr.zA:nth-of-type({row_n}) td.a4W:visible, "
+                                    f"tr.zA:nth-of-type({row_n}) span.bog:visible, "
+                                    f"tr.zA:nth-of-type({row_n}) .y6:visible"
+                                )
+                            else:
+                                row_n = 2 * pass_idx + 1 + pass_click_idx
+                                params["selector"] = (
+                                    f"tr.zA:nth-of-type({row_n}) td.a4W:visible, "
+                                    f"tr.zA:nth-of-type({row_n + 1}) td.a4W:visible"
+                                )
+                        pass_click_idx += 1
                 try:
                     if action == "type" and "texts" in params:
                         choices = params.pop("texts")
                         params["text"] = random.choice(choices)
                     if action in ("navigate", "tab_new") and params.get("url") is not None:
                         params["url"] = _validate_script_url(params["url"])
+                    if (
+                        action == "navigate"
+                        and require_opened_click
+                        and pass_idx >= 1
+                        and verifier.inbox_verified
+                        and verifier.verified_inbox_origin is not None
+                        and last_seen_url is not None
+                        and last_seen_url == verifier.verified_inbox_url
+                        and _url_origin(params.get("url")) == verifier.verified_inbox_origin
+                        and (
+                            params.get("url") == verifier.verified_inbox_url
+                            or "#inbox" in str(params.get("url") or "")
+                        )
+                        and bool(step.get("humanize", True))
+                        and supports_page_pin
+                    ):
+                        log(
+                            f"[Warming] [{prof_name}] Step {step_idx}/{total_steps}: navigate (already in inbox)"
+                        )
+                        continue
+                    if (
+                        action == "navigate"
+                        and require_opened_click
+                        and verifier.message_verified
+                        and verifier.verified_inbox_origin is not None
+                        and verifier.verified_inbox_url is not None
+                        and verifier.verified_message_url is not None
+                        and _url_origin(params.get("url")) == verifier.verified_inbox_origin
+                        and (
+                            params.get("url") == verifier.verified_inbox_url
+                            or "#inbox" in str(params.get("url") or "")
+                        )
+                        and supports_page_pin
+                    ):
+                        params["url"] = verifier.verified_inbox_url
+                        params["expected_source_url"] = verifier.verified_message_url
+                    if (
+                        action == "scroll"
+                        and params.get("humanize", True)
+                        and repeat_until_budget
+                        and not single_pass
+                    ):
+                        base_dy = float(params.get("delta_y", 380.0))
+                        params["delta_y"] = round(
+                            max(-10_000.0, min(10_000.0, base_dy * random.uniform(0.76, 1.24))),
+                            1,
+                        )
+                        base_steps = int(params.get("steps", 6))
+                        params["steps"] = max(3, min(14, base_steps + random.randint(-2, 2)))
                     if "timeout" in params:
                         base_ctrl_timeout = min(30.0, max(5.0, params["timeout"] / 1000.0 + 5.0))
                     elif action in ("navigate", "tab_new"):
@@ -1852,6 +1954,13 @@ class WarmingSchedulerService:
                     acted_any = True
                     pass_acted = True
                     has_target = True
+                    if (
+                        action == "click"
+                        and isinstance(payload, dict)
+                        and isinstance(payload.get("matched_index"), int)
+                        and payload["matched_index"] not in opened_gmail_indices
+                    ):
+                        opened_gmail_indices.append(payload["matched_index"])
 
                     res_url = (
                         payload.get("url")
@@ -2061,6 +2170,7 @@ class WarmingSchedulerService:
 
                 acquired_lease = False
                 acquired_script_lock = False
+                ran_profile = False
                 try:
                     with self._lease_lock:
                         active = self._profile_active_users.get(prof_name, 0)
@@ -2138,6 +2248,7 @@ class WarmingSchedulerService:
                             log(f"[Warming] '{prof_name}' launch failed: {err}")
                             continue
 
+                    ran_profile = True
                     if is_playbook:
                         is_builtin = task.preset != "script"
                         outcome = self._run_script_steps(
@@ -2378,6 +2489,18 @@ class WarmingSchedulerService:
                                         if is_live:
                                             with contextlib.suppress(Exception):
                                                 bl.stop_profile(prof_name)
+                    if (
+                        step_dwell_seconds is None
+                        and ran_profile
+                        and prof_idx < len(targets)
+                        and not cancel_ev.is_set()
+                    ):
+                        gap_s = round(
+                            random.uniform(_INTER_PROFILE_PAUSE_MIN_S, _INTER_PROFILE_PAUSE_MAX_S),
+                            1,
+                        )
+                        log(f"[Warming] Waiting {gap_s:.1f}s before next profile...")
+                        cancel_ev.wait(gap_s)
         finally:
             with self._lock:
                 if self._cancel_flags.get(task_id) is cancel_ev:

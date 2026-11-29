@@ -6900,3 +6900,309 @@ def test_codex_s8_gmail_pass1_cutoff_and_midread_wait_drift(tmp_path, monkeypatc
         monkeypatch.setattr(sched_mod.time, "monotonic", orig_mono)
         monkeypatch.setattr(sched_mod.random, "uniform", orig_uniform)
     assert out_zero == "timed_out"
+
+
+def test_warming_humanized_click_schema_scroll_jitter_and_inter_profile_pause(
+    tmp_path, monkeypatch
+):
+    from src.core import config as app_config
+    from src.services.warming import scheduler as sched_mod
+
+    monkeypatch.setattr(pm_mod, "PROFILES_FILE", str(tmp_path / "profiles.json"))
+    monkeypatch.setattr(pm_mod, "DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setattr(app_config, "WARMING_FILE", str(tmp_path / "warming.json"))
+
+    # 1. click supports optional boolean `humanize` without polluting defaults
+    norm_click = sched_mod.normalize_warming_steps(
+        [{"action": "click", "selector": "a", "humanize": False}]
+    )
+    assert norm_click[0]["humanize"] is False
+    with pytest.raises(ValueError, match="humanize must be a boolean"):
+        sched_mod.normalize_warming_steps([{"action": "click", "selector": "a", "humanize": "yes"}])
+
+    # 2. Multi-profile budgeted run inserts inter-profile pause in [5, 16]s, skips missing profiles, and respects Stop
+    container = Container()
+    for name in ("p1", "p2"):
+        container.profile_manager.add_profile(name, "", "macos", engine="chrome")
+    ws = container.warming_scheduler
+
+    orig_mono = sched_mod.time.monotonic
+    orig_threading = sched_mod.threading
+    clock = [1000.0]
+    gap_waits: list[float] = []
+    stop_after_profile1 = [False]
+    logs: list[str] = []
+    seen_profiles: list[str] = []
+    stopped_profiles: list[str] = []
+    click_params_seen: list[dict] = []
+
+    class _ClockEvent:
+        def __init__(self):
+            self._set = False
+
+        def set(self):
+            self._set = True
+
+        def is_set(self):
+            return self._set
+
+        def wait(self, timeout=None):
+            if timeout:
+                t = float(timeout)
+                clock[0] += t
+                if len(seen_profiles) == 1 and "p1" in stopped_profiles:
+                    gap_waits.append(t)
+                    if stop_after_profile1[0]:
+                        self._set = True
+            return self._set
+
+    scroll_dys: list[float] = []
+    scroll_steps: list[int] = []
+
+    class _RecordingPagePinLauncher:
+        def __init__(self):
+            self.running: set[str] = set()
+            self.url = "https://www.youtube.com"
+
+        def is_running(self, name: str) -> bool:
+            return name in self.running
+
+        def start_thread(self, profile, _log, *, headless=None) -> bool:
+            seen_profiles.append(profile.name)
+            self.running.add(profile.name)
+            return True
+
+        def wait_for_launch(self, _name: str, timeout: float = 45.0):
+            return True, None
+
+        def stop_profile(self, name: str, timeout: int = 2) -> bool:
+            self.running.discard(name)
+            stopped_profiles.append(name)
+            return True
+
+        def control(
+            self,
+            _name,
+            action,
+            params=None,
+            timeout=60,
+            *,
+            require_current=False,
+            target_page_id=None,
+            return_page_id=False,
+        ):
+            p = dict(params or {})
+            if action == "navigate":
+                self.url = str(p.get("url") or self.url)
+            elif action == "scroll":
+                scroll_dys.append(float(p["delta_y"]))
+                scroll_steps.append(int(p["steps"]))
+            elif action == "click":
+                click_params_seen.append(p)
+            payload = {"url": self.url, "title": "YT"}
+            return (payload, "pid-1") if return_page_id else payload
+
+    monkeypatch.setattr(sched_mod.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(
+        sched_mod, "threading", SimpleNamespace(Event=_ClockEvent, Thread=orig_threading.Thread)
+    )
+    try:
+        # 1b. Saved preset="script" without explicit `humanize` preserves default Playwright click
+        t_saved = ws.add_task(
+            "Saved Custom Script Click",
+            ["p1"],
+            preset="script",
+            script_steps=[
+                {"action": "navigate", "url": "https://example.test/form"},
+                {"action": "click", "selector": "#save-btn"},
+                {"action": "click", "selector": "#opt-human", "humanize": True},
+            ],
+        )
+        assert (
+            ws.execute_task_sync(t_saved.id, container.profile_manager, _RecordingPagePinLauncher())
+            is True
+        )
+        assert len(click_params_seen) == 2
+        assert "humanize" not in click_params_seen[0]
+        assert click_params_seen[1].get("humanize") is True
+
+        seen_profiles.clear()
+        stopped_profiles.clear()
+        t_two = ws.add_task(
+            "Two Profiles Jitter", ["p1", "p2"], preset="youtube_trust", duration_minutes=1
+        )
+        assert (
+            ws.execute_task_sync(
+                t_two.id, container.profile_manager, _RecordingPagePinLauncher(), log_fn=logs.append
+            )
+            is True
+        )
+        assert seen_profiles == ["p1", "p2"]
+        assert len(gap_waits) == 1
+        assert 5.0 <= gap_waits[0] <= 16.0
+        assert any("Waiting" in line and "next profile" in line for line in logs)
+        assert len({round(d, 1) for d in scroll_dys}) > 2
+        assert len(set(scroll_steps)) > 1
+
+        # Stop during inter-profile pause cancels cleanly before launching p2
+        seen_profiles.clear()
+        stopped_profiles.clear()
+        gap_waits.clear()
+        stop_after_profile1[0] = True
+        t_stop = ws.add_task(
+            "Stop During Gap", ["p1", "p2"], preset="youtube_trust", duration_minutes=1
+        )
+        ws.execute_task_sync(t_stop.id, container.profile_manager, _RecordingPagePinLauncher())
+        assert seen_profiles == ["p1"]
+        assert t_stop.status == "idle"
+        assert "Stopped (1/2)" in t_stop.last_result
+
+        # Codex §9 #2: Return Back landing on a different same-origin folder with matching `tr.zA`
+        # rows (e.g. #sent or /different) must fail instead of overwriting verified_inbox_url.
+        nav_params_seen: list[dict] = []
+
+        class _WrongFolderGmailLauncher:
+            def __init__(self):
+                self.url = "https://mail.google.com/mail/u/0/#inbox"
+                self.nav_count = 0
+                self.click_count = 0
+
+            def is_running(self, _name):
+                return True
+
+            def start_thread(self, _profile, _log, *, headless=None):
+                return True
+
+            def wait_for_launch(self, _name, timeout=45.0):
+                return True, None
+
+            def stop_profile(self, _name, timeout=2):
+                return True
+
+            def control(
+                self,
+                _name,
+                action,
+                params=None,
+                timeout=60,
+                *,
+                require_current=False,
+                target_page_id=None,
+                return_page_id=False,
+            ):
+                p = dict(params or {})
+                if action == "navigate":
+                    self.nav_count += 1
+                    nav_params_seen.append(p)
+                    if self.nav_count == 1:
+                        self.url = "https://mail.google.com/mail/u/0/#inbox"
+                    else:
+                        self.url = "https://mail.google.com/mail/u/0/#sent"
+                elif action == "click":
+                    self.click_count += 1
+                    self.url = f"https://mail.google.com/mail/u/0/#inbox/msg{self.click_count}"
+                payload = {"url": self.url, "title": "Gmail"}
+                return (payload, "pid-1") if return_page_id else payload
+
+        bl_wrong_folder = _WrongFolderGmailLauncher()
+        t_wrong_folder = ws.add_task(
+            "Gmail Wrong Folder Return", ["p1"], preset="gmail_trust", duration_minutes=2
+        )
+        assert (
+            ws.execute_task_sync(
+                t_wrong_folder.id,
+                container.profile_manager,
+                bl_wrong_folder,
+                step_dwell_seconds=0.0,
+            )
+            is False
+        )
+        assert t_wrong_folder.status == "failed"
+        assert "OK" not in t_wrong_folder.last_result
+        assert bl_wrong_folder.click_count == 1
+        assert bl_wrong_folder.nav_count == 2
+        assert nav_params_seen[-1]["url"] == "https://mail.google.com/mail/u/0/#inbox"
+        assert (
+            nav_params_seen[-1]["expected_source_url"]
+            == "https://mail.google.com/mail/u/0/#inbox/msg1"
+        )
+        assert "prefer_click_selector" not in nav_params_seen[-1]
+
+        # Codex §11 #2: Initial entry redirect to a same-origin wrong folder with `tr.zA` rows
+        # (e.g. #sent or /different) must fail BEFORE Click 1 and never poison verified_inbox_url.
+        class _WrongEntryFolderLauncher(_WrongFolderGmailLauncher):
+            def control(
+                self,
+                _name,
+                action,
+                params=None,
+                timeout=60,
+                *,
+                require_current=False,
+                target_page_id=None,
+                return_page_id=False,
+            ):
+                if action == "navigate":
+                    self.nav_count += 1
+                    self.url = "https://mail.google.com/mail/u/0/#sent"
+                    payload = {"url": self.url, "title": "Sent"}
+                    return (payload, "pid-1") if return_page_id else payload
+                return super().control(
+                    _name,
+                    action,
+                    params=params,
+                    timeout=timeout,
+                    require_current=require_current,
+                    target_page_id=target_page_id,
+                    return_page_id=return_page_id,
+                )
+
+        bl_wrong_entry = _WrongEntryFolderLauncher()
+        t_wrong_entry = ws.add_task(
+            "Gmail Wrong Entry Folder", ["p1"], preset="gmail_trust", duration_minutes=2
+        )
+        assert (
+            ws.execute_task_sync(
+                t_wrong_entry.id,
+                container.profile_manager,
+                bl_wrong_entry,
+                step_dwell_seconds=0.0,
+            )
+            is False
+        )
+        assert t_wrong_entry.status == "failed"
+        assert "OK" not in t_wrong_entry.last_result
+        assert bl_wrong_entry.click_count == 0
+        assert bl_wrong_entry.nav_count == 1
+
+        # Verify _matches_expected_inbox_url tolerance and strict folder boundaries
+        assert sched_mod._matches_expected_inbox_url(
+            "https://mail.google.com/mail/u/0/?tab=rm&ogbl#inbox",
+            "https://mail.google.com/mail/u/0/#inbox",
+        )
+        assert sched_mod._matches_expected_inbox_url(
+            "http://127.0.0.1:8000/", "http://127.0.0.1:8000"
+        )
+        assert not sched_mod._matches_expected_inbox_url(
+            "https://mail.google.com/mail/u/0/#sent",
+            "https://mail.google.com/mail/u/0/#inbox",
+        )
+        assert not sched_mod._matches_expected_inbox_url(
+            "https://mail.google.com/mail/u/1/#inbox",
+            "https://mail.google.com/mail/u/0/#inbox",
+        )
+        assert not sched_mod._matches_expected_inbox_url(
+            "https://mail.google.com/mail/u/0/#inbox/msg1",
+            "https://mail.google.com/mail/u/0/#inbox",
+        )
+        assert not sched_mod._matches_expected_inbox_url(
+            "http://127.0.0.1:8000/different",
+            "http://127.0.0.1:8000/gmail-spa#inbox",
+        )
+        assert not sched_mod._matches_expected_inbox_url(
+            "http://127.0.0.1:8000/gmail-spa?folder=spam#inbox",
+            "http://127.0.0.1:8000/gmail-spa#inbox",
+        )
+    finally:
+        monkeypatch.setattr(sched_mod.time, "monotonic", orig_mono)
+        monkeypatch.setattr(sched_mod, "threading", orig_threading)

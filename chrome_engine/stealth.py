@@ -1114,6 +1114,121 @@ def keystroke_delays_ms(
     return delays
 
 
+async def human_move_to(
+    page: Any,
+    x: float,
+    y: float,
+    *,
+    steps: int | None = None,
+    start: tuple[float, float] | None = None,
+    budget_s: float = 0.22,
+    seed: int | None = None,
+) -> None:
+    """Move cursor along a curved Bezier path with natural ease-in/out cadence."""
+    mouse = getattr(page, "mouse", None)
+    move_fn = getattr(mouse, "move", None) if mouse is not None else None
+    if not callable(move_fn):
+        return
+    rng = Random(seed) if seed is not None else Random()
+    if start is not None:
+        origin = (float(start[0]), float(start[1]))
+    else:
+        last = getattr(page, "_last_mouse_pos", None)
+        if (
+            isinstance(last, (tuple, list))
+            and len(last) == 2
+            and isinstance(last[0], (int, float))
+            and isinstance(last[1], (int, float))
+        ):
+            origin = (float(last[0]), float(last[1]))
+        else:
+            origin = (
+                max(0.0, float(x) * rng.uniform(0.22, 0.48) + rng.uniform(-28.0, 28.0)),
+                max(0.0, float(y) * rng.uniform(0.22, 0.48) + rng.uniform(-24.0, 24.0)),
+            )
+    dist = math.hypot(float(x) - origin[0], float(y) - origin[1])
+    curve_steps = (
+        max(2, int(steps))
+        if steps is not None
+        else max(6, min(22, int(dist / 28.0) + rng.randint(4, 9)))
+    )
+    pts = bezier_curve(origin, (x, y), steps=curve_steps, seed=seed)
+    raw_sleeps: list[float] = []
+    for idx in range(len(pts)):
+        t = idx / max(1, len(pts) - 1)
+        bell = 1.0 - 0.45 * math.sin(math.pi * t)
+        raw_sleeps.append(0.008 * bell * rng.uniform(0.7, 1.3))
+    total_raw = sum(raw_sleeps)
+    scale = min(1.0, max(0.0, float(budget_s)) / total_raw) if total_raw > 0 else 0.0
+    for (px, py), sec in zip(pts, raw_sleeps, strict=False):
+        await move_fn(px, py)
+        if scale > 0 and sec > 0:
+            await asyncio.sleep(round(sec * scale, 6))
+    with contextlib.suppress(Exception):
+        page._last_mouse_pos = (float(x), float(y))
+
+
+def pick_human_box_point(
+    box: dict[str, float],
+    seed: int | None = None,
+) -> tuple[float, float, float, float]:
+    """Return an interior off-center target `(abs_x, abs_y, rel_x, rel_y)` inside `box`."""
+    rng = Random(seed) if seed is not None else Random()
+    bx = float(box.get("x", 0.0))
+    by = float(box.get("y", 0.0))
+    bw = max(1.0, float(box.get("width", 1.0)))
+    bh = max(1.0, float(box.get("height", 1.0)))
+    rx = rng.uniform(0.18, 0.82)
+    if bw >= 12.0 and abs(rx - 0.5) < 0.03:
+        shift = rng.uniform(0.05, 0.14)
+        rx = min(0.82, max(0.18, rx + (shift if rng.random() >= 0.5 else -shift)))
+    ry = rng.uniform(0.24, 0.76)
+    ox = round(bw * rx, 2)
+    oy = round(bh * ry, 2)
+    return round(bx + ox, 2), round(by + oy, 2), ox, oy
+
+
+def inertial_scroll_deltas(
+    total: float,
+    steps: int,
+    seed: int | None = None,
+) -> list[float]:
+    """Split scroll distance `total` into smooth bell-shaped inertial ticks summing to `total`."""
+    steps = max(1, int(steps))
+    total_f = float(total)
+    if steps == 1:
+        return [total_f]
+    if total_f == 0.0:
+        return [0.0] * steps
+    rng = Random(seed) if seed is not None else Random()
+    weights = [
+        max(0.08, math.sin(math.pi * (i + 0.5) / steps) * rng.uniform(0.76, 1.24))
+        for i in range(steps)
+    ]
+    w_sum = sum(weights)
+    chunks = [round(total_f * (w / w_sum), 2) for w in weights[:-1]]
+    chunks.append(round(total_f - sum(chunks), 2))
+    return chunks
+
+
+def scroll_step_delays_s(
+    steps: int,
+    seed: int | None = None,
+    *,
+    max_total_s: float = 0.45,
+) -> list[float]:
+    """Return decelerating per-wheel delays bounded cleanly within `max_total_s`."""
+    steps = max(1, int(steps))
+    rng = Random(seed) if seed is not None else Random()
+    raw = [
+        (0.014 + 0.024 * ((i / max(1, steps - 1)) ** 1.6)) * rng.uniform(0.75, 1.3)
+        for i in range(steps)
+    ]
+    total = sum(raw)
+    scale = min(1.0, max(0.0, float(max_total_s)) / total) if total > 0 else 0.0
+    return [round(sec * scale, 5) for sec in raw]
+
+
 async def human_click_at(
     page: Any,
     x: float,
@@ -1125,15 +1240,82 @@ async def human_click_at(
     mouse = getattr(page, "mouse", None)
     if mouse is None:
         return
-    move_fn = getattr(mouse, "move", None)
-    if callable(move_fn):
-        origin = start or getattr(page, "_last_mouse_pos", (max(0.0, x * 0.35), max(0.0, y * 0.35)))
-        for px, py in bezier_curve(origin, (x, y), steps=steps):
-            await move_fn(px, py)
-            await asyncio.sleep(0.004)
-        with contextlib.suppress(Exception):
-            page._last_mouse_pos = (float(x), float(y))
+    await human_move_to(page, x, y, steps=steps, start=start, budget_s=0.18)
+    await asyncio.sleep(round(Random().uniform(0.015, 0.045), 4))
     await mouse.click(x, y)
+
+
+async def human_click_locator(
+    page: Any,
+    target: Any,
+    *,
+    timeout_ms: int = 10_000,
+) -> None:
+    """Hover a Playwright locator along a Bezier trajectory and click off dead-center."""
+    mouse = getattr(page, "mouse", None)
+    move_fn = getattr(mouse, "move", None) if mouse is not None else None
+    bbox_fn = getattr(target, "bounding_box", None)
+    if not (callable(move_fn) and callable(bbox_fn)):
+        await target.click(timeout=timeout_ms)
+        return
+
+    rng = Random()
+    try:
+        box = await bbox_fn(timeout=min(timeout_ms, 2000))
+    except TypeError:
+        box = await bbox_fn()
+
+    vp = getattr(page, "viewport_size", None)
+    vw = float(vp["width"]) if isinstance(vp, dict) and vp.get("width") else None
+    vh = float(vp["height"]) if isinstance(vp, dict) and vp.get("height") else None
+    if (
+        isinstance(box, dict)
+        and vw is not None
+        and vh is not None
+        and (
+            box.get("y", 0.0) < 0
+            or box.get("x", 0.0) < 0
+            or box.get("y", 0.0) + box.get("height", 0.0) > vh
+            or box.get("x", 0.0) + box.get("width", 0.0) > vw
+        )
+    ):
+        scroll_fn = getattr(target, "scroll_into_view_if_needed", None)
+        if callable(scroll_fn):
+            await scroll_fn(timeout=max(100, min(timeout_ms, 2000)))
+            try:
+                box = await bbox_fn(timeout=min(timeout_ms, 2000))
+            except TypeError:
+                box = await bbox_fn()
+
+    if not isinstance(box, dict) or box.get("width", 0.0) < 4 or box.get("height", 0.0) < 4:
+        await target.click(timeout=timeout_ms)
+        return
+
+    tx, ty, ox, oy = pick_human_box_point(box)
+    reserve_click_ms = max(250, min(int(timeout_ms * 0.5), 1500))
+    anim_cap_s = max(0.0, (timeout_ms - reserve_click_ms) / 1000.0)
+    if anim_cap_s >= 0.04:
+        move_budget_s = min(0.24, anim_cap_s * 0.72)
+        hover_s = min(rng.uniform(0.02, 0.065), max(0.0, anim_cap_s - move_budget_s))
+        await human_move_to(page, tx, ty, budget_s=move_budget_s)
+        if hover_s > 0:
+            await asyncio.sleep(round(hover_s, 4))
+    else:
+        await human_move_to(page, tx, ty, steps=4, budget_s=0.0)
+
+    spent_est = max(0, min(timeout_ms - reserve_click_ms, 300))
+    click_rem_ms = max(100, timeout_ms - spent_est)
+    press_delay_ms = rng.randint(45, 110) if click_rem_ms >= 800 else rng.randint(15, 35)
+    try:
+        await target.click(
+            position={"x": ox, "y": oy},
+            delay=press_delay_ms,
+            timeout=click_rem_ms,
+        )
+    except TypeError:
+        await target.click(timeout=click_rem_ms)
+    with contextlib.suppress(Exception):
+        page._last_mouse_pos = (tx, ty)
 
 
 async def human_type(
@@ -1167,12 +1349,12 @@ async def human_scroll(
     delta_x: float = 0.0,
     steps: int = 6,
 ) -> None:
-    """Scroll the active page in smooth wheel increments (falling back to window.scrollBy)."""
+    """Scroll the active page with inertial wheel increments and curved cursor positioning."""
     steps = max(1, int(steps))
     mouse = getattr(page, "mouse", None)
     wheel_fn = getattr(mouse, "wheel", None) if mouse is not None else None
     if callable(wheel_fn):
-        # Position cursor over the main content pane before wheeling so SPAs with inner scrollers (e.g. Gmail) scroll reliably even after top/side clicks or navigations.
+        rng = Random()
         move_fn = getattr(mouse, "move", None)
         if callable(move_fn):
             vp = getattr(page, "viewport_size", None)
@@ -1180,15 +1362,36 @@ async def human_scroll(
             raw_h = vp.get("height") if isinstance(vp, dict) else None
             vw = float(raw_w) if isinstance(raw_w, (int, float)) and raw_w > 0 else 1100.0
             vh = float(raw_h) if isinstance(raw_h, (int, float)) and raw_h > 0 else 760.0
-            cx, cy = round(vw * 0.55, 1), round(vh * 0.50, 1)
-            with contextlib.suppress(Exception):
-                await move_fn(cx, cy)
-                page._last_mouse_pos = (cx, cy)
-        step_x = float(delta_x) / steps
-        step_y = float(delta_y) / steps
-        for _ in range(steps):
+            x_lo, x_hi = vw * 0.36, vw * 0.78
+            y_lo, y_hi = vh * 0.28, vh * 0.72
+            last = getattr(page, "_last_mouse_pos", None)
+            in_bounds = (
+                isinstance(last, (tuple, list))
+                and len(last) == 2
+                and isinstance(last[0], (int, float))
+                and isinstance(last[1], (int, float))
+                and x_lo <= float(last[0]) <= x_hi
+                and y_lo <= float(last[1]) <= y_hi
+            )
+            if in_bounds:
+                assert last is not None
+                cx = round(min(x_hi, max(x_lo, float(last[0]) + rng.uniform(-8.0, 8.0))), 1)
+                cy = round(min(y_hi, max(y_lo, float(last[1]) + rng.uniform(-8.0, 8.0))), 1)
+                with contextlib.suppress(Exception):
+                    await move_fn(cx, cy)
+                    page._last_mouse_pos = (cx, cy)
+            else:
+                cx = round(rng.uniform(vw * 0.38, vw * 0.74), 1)
+                cy = round(rng.uniform(vh * 0.30, vh * 0.68), 1)
+                with contextlib.suppress(Exception):
+                    await human_move_to(page, cx, cy, steps=rng.randint(5, 9), budget_s=0.14)
+        dx_chunks = inertial_scroll_deltas(delta_x, steps)
+        dy_chunks = inertial_scroll_deltas(delta_y, steps)
+        delays = scroll_step_delays_s(steps)
+        for step_x, step_y, delay_s in zip(dx_chunks, dy_chunks, delays, strict=False):
             await wheel_fn(step_x, step_y)
-            await asyncio.sleep(0.008)
+            if delay_s > 0:
+                await asyncio.sleep(delay_s)
         return
     eval_fn = getattr(page, "evaluate", None)
     if callable(eval_fn):

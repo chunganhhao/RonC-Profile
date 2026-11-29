@@ -12,6 +12,7 @@ import base64
 import contextlib
 import contextvars
 import math
+import random
 import re
 import secrets
 import time
@@ -184,9 +185,21 @@ class PageController:
 
     # --- actions ----------------------------------------------------------
 
-    async def navigate(self, url: str, wait_until: str = "load") -> dict[str, Any]:
+    async def navigate(
+        self,
+        url: str,
+        wait_until: str = "load",
+        expected_source_url: str | None = None,
+    ) -> dict[str, Any]:
+        target_url = _check_url(url)
+        if expected_source_url is not None and (
+            not isinstance(expected_source_url, str) or not expected_source_url.strip()
+        ):
+            raise ControlError("expected_source_url must be a non-empty string")
         page = await self._page()
-        await page.goto(_check_url(url), wait_until=wait_until)
+        if expected_source_url is not None and page.url != expected_source_url:
+            raise RuntimeError("Source page URL changed before navigation")
+        await page.goto(target_url, wait_until=wait_until)
         return await self._describe_after_mutation(page)
 
     async def back(self) -> dict[str, Any]:
@@ -223,12 +236,59 @@ class PageController:
         elapsed_ms = int((_monotonic() - t0) * 1000)
         return max(min(100, max(1, timeout)), timeout - elapsed_ms)
 
-    async def click(self, selector: str, timeout: int = 10_000) -> dict[str, Any]:
+    async def click(
+        self,
+        selector: str,
+        timeout: int = 10_000,
+        humanize: bool = False,
+        random_within: int = 1,
+        exclude_indices: list[int] | None = None,
+    ) -> dict[str, Any]:
+        if not isinstance(humanize, bool):
+            raise ControlError("humanize must be a boolean")
+        if (
+            isinstance(random_within, bool)
+            or not isinstance(random_within, int)
+            or not 1 <= random_within <= 50
+        ):
+            raise ControlError("random_within must be an integer between 1 and 50")
+        excluded: set[int] = set()
+        if exclude_indices is not None:
+            if not isinstance(exclude_indices, list) or len(exclude_indices) > 100:
+                raise ControlError("exclude_indices must be a list of up to 100 integers")
+            for item in exclude_indices:
+                if isinstance(item, bool) or not isinstance(item, int) or item < 0:
+                    raise ControlError("exclude_indices items must be non-negative integers")
+                excluded.add(item)
+
         page = await self._page()
-        target = page.locator(selector).first
+        all_matches = page.locator(selector)
+        target = all_matches.first
         remaining_ms = await self._wait_locator_visible(target, timeout)
-        await target.click(timeout=remaining_ms)
-        return await self._describe_after_mutation(page)
+        matched_index = 0
+        if (
+            (random_within > 1 or excluded)
+            and callable(getattr(all_matches, "count", None))
+            and callable(getattr(all_matches, "nth", None))
+        ):
+            total = int(await all_matches.count())
+            pool = [i for i in range(min(total, random_within)) if i not in excluded]
+            if not pool:
+                raise PreActionTimeoutError("No remaining unopened matching element")
+            matched_index = random.choice(pool)
+            target = all_matches.nth(matched_index)
+            if matched_index > 0:
+                remaining_ms = await self._wait_locator_visible(target, remaining_ms)
+        if humanize:
+            from chrome_engine.stealth import human_click_locator
+
+            await human_click_locator(page, target, timeout_ms=remaining_ms)
+        else:
+            await target.click(timeout=remaining_ms)
+        res = await self._describe_after_mutation(page)
+        if random_within > 1 or exclude_indices is not None:
+            res["matched_index"] = matched_index
+        return res
 
     async def type(
         self,
