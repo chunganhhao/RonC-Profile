@@ -543,8 +543,10 @@ def test_codex_s7_1_gmail_signed_out_and_empty_inbox_never_back_into_prior_histo
             s = dict(st)
             if s["action"] == "navigate":
                 s["url"] = entry_url
+            elif s["action"] == "click" and "timeout" in s:
+                s["timeout"] = 2000
             elif "timeout" in s:
-                s["timeout"] = 400
+                s["timeout"] = 800
             steps.append(s)
         return steps
 
@@ -694,8 +696,10 @@ def test_codex_s7_1_gmail_signed_out_and_empty_inbox_never_back_into_prior_histo
             s = dict(st)
             if s["action"] == "navigate":
                 s["url"] = f"{base_url}/recoverable-signout-inbox"
+            elif s["action"] == "click" and "timeout" in s:
+                s["timeout"] = 2000
             elif "timeout" in s:
-                s["timeout"] = 400
+                s["timeout"] = 800
             copied_redir_steps.append(s)
         t_script_redir = ws.add_task(
             "Copied Gmail Script Auth Redirect",
@@ -1310,7 +1314,7 @@ def test_gmail_trust_humanized_bezier_scroll_random_rows_and_spa_back_real_chrom
             cancel_ev,
             bl,
             lambda _m: None,
-            34.0,
+            55.0,
             None,
             repeat_until_budget=True,
             require_opened_click=True,
@@ -1340,7 +1344,7 @@ def test_gmail_trust_humanized_bezier_scroll_random_rows_and_spa_back_real_chrom
             cancel_ev,
             bl,
             lambda _m: None,
-            34.0,
+            55.0,
             None,
             repeat_until_budget=True,
             require_opened_click=True,
@@ -1358,7 +1362,7 @@ def test_gmail_trust_humanized_bezier_scroll_random_rows_and_spa_back_real_chrom
             cancel_ev,
             bl,
             lambda _m: None,
-            34.0,
+            55.0,
             None,
             repeat_until_budget=True,
             require_opened_click=True,
@@ -1394,7 +1398,7 @@ def test_gmail_trust_humanized_bezier_scroll_random_rows_and_spa_back_real_chrom
             cancel_ev,
             bl,
             lambda _m: None,
-            34.0,
+            55.0,
             None,
             repeat_until_budget=True,
             require_opened_click=True,

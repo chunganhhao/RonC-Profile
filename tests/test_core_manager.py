@@ -943,6 +943,7 @@ def test_cores_api_unmounted_external_volume_get_200_and_stage_409(tmp_path, mon
     from fastapi.testclient import TestClient
 
     from chrome_engine import fetch as chrome_fetch
+    from chrome_engine import release as chrome_release
     from src.api.app import create_app
     from src.core import config as app_config
     from src.core.container import Container
@@ -953,6 +954,7 @@ def test_cores_api_unmounted_external_volume_get_200_and_stage_409(tmp_path, mon
     monkeypatch.setenv("FOXPROFILE_CHROME_HOME", "/Volumes/NONEXISTENT_CODEX_S8_TEST_VOL/chrome")
     monkeypatch.setenv("FOXPROFILE_CORE_HOME", "/Volumes/NONEXISTENT_CODEX_S8_TEST_VOL/camoufox")
     monkeypatch.setattr(app_config.sys, "platform", "darwin")
+    monkeypatch.setattr(chrome_release.platform, "machine", lambda: "arm64")
     monkeypatch.setattr(app_config.os.path, "ismount", lambda _p: False)
 
     container = Container()
