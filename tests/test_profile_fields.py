@@ -74,6 +74,15 @@ def test_startup_url_rejects_invalid_ports(pm, monkeypatch, language, message):
         set_language(previous)
 
 
+def test_load_start_url_keeps_backslash_after_valid_port(pm):
+    url = r"https://example.test:8443\path"
+    Path(pm.profiles_file).write_text(
+        json.dumps({"Scout": {"name": "Scout", "start_url": url}}), encoding="utf-8"
+    )
+
+    assert pm_mod.ProfileManager().profiles["Scout"].start_url == url
+
+
 def test_panel_profile_list_sees_fingerprint_updates_and_reset(pm, tmp_path, monkeypatch):
     monkeypatch.setattr(profiles_route, "DATA_DIR", str(tmp_path / "data"))
     assert pm.add_profile(
