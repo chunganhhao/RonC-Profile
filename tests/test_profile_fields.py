@@ -62,12 +62,12 @@ def test_startup_url_rejects_invalid_ports(pm, monkeypatch, language, message):
         body = {"name": "Scout", "engine": "chrome", "os_type": "macos"}
         url = "https://example.test:65536/"
         bad = client.post("/profiles", json={**body, "start_url": url})
-        assert (bad.status_code, bad.json().get("detail")) == (422, message)
+        assert (bad.status_code, bad.json().get("detail")) == (400, message)
         assert pm.get_profile("Scout") is None
         good = client.post("/profiles", json={**body, "start_url": "https://example.test:8443/"})
         assert good.status_code == 201
         bad = client.patch("/profiles/Scout", json={"start_url": "https://example.test:nope/"})
-        assert (bad.status_code, bad.json().get("detail")) == (422, message)
+        assert (bad.status_code, bad.json().get("detail")) == (400, message)
         assert pm.get_profile("Scout").start_url == "https://example.test:8443/"
         assert client.patch("/profiles/Scout", json={"start_url": ""}).json()["start_url"] is None
     finally:

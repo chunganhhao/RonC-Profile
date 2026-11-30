@@ -117,8 +117,7 @@ def _require_geo(timezone: str | None, locale: str | None) -> None:
 def _require_start_url(value: str | None) -> None:
     error = start_url_error(value)
     if error:
-        status = 422 if error == "validation_invalid_start_url_port" else 400
-        raise HTTPException(status_code=status, detail=get_string(error))
+        raise HTTPException(status_code=400, detail=get_string(error))
 
 
 @router.get("", response_model=PanelProfileListResponse | ProfileListResponse)
