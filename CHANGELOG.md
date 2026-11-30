@@ -14,6 +14,11 @@
 
 ### Sửa
 
+- App desktop lấy dữ liệu profile mới nhất khi xuất ZIP và báo ngay trong hộp thoại nếu profile đã bị xóa.
+- API và app desktop từ chối URL mở mặc định có cổng không hợp lệ và hiển thị lỗi theo ngôn ngữ đang dùng.
+- Web panel bỏ qua ảnh đến muộn sau khi đóng màn hình xem và không để ảnh cũ ảnh hưởng lần mở sau.
+- Nhật ký hoạt động trên thanh bên desktop hiển thị cả dòng cuối khi nhiều dòng đến liên tiếp.
+
 - Trình sửa profile trên desktop và web panel không ghi đè các trường vừa được cập nhật ở nơi khác; web panel giữ tiêu điểm ô Chọn tất cả và vị trí cuộn ngang khi bảng tải lại.
 
 - Desktop và web panel tự trở về bộ lọc Tất cả khi tag đang chọn không còn trên profile nào; web panel giữ tiêu điểm khi chọn bộ lọc bằng bàn phím.

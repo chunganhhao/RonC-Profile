@@ -53,7 +53,8 @@ def test_panel_401_only_drops_the_rejected_login(scenario, expected):
         }};
         const $ = id => nodes[id];
         const t = key => key;
-        let viewTimer = null, viewing = null, rejectOld;
+        let viewing = null, rejectOld;
+        const resetViewer = () => {{ viewing = null; }};
         const setInterval = () => 1;
         const clearInterval = () => {{}};
         const refresh = async () => {{}};

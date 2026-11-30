@@ -1,5 +1,7 @@
 import asyncio
+import json
 import threading
+import zipfile
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 from weakref import ref
@@ -7,7 +9,9 @@ from weakref import ref
 import flet as ft
 import pytest
 
+from src.core.strings import current_language, set_language
 from src.models.profile import Profile
+from src.services.profile import manager
 from src.ui.actions import transfer
 from src.ui.handlers import AppHandlers
 
@@ -109,6 +113,55 @@ def test_export_handler(outcome):
         assert page.pop_dialog.call_count == (outcome in ("success", "failure"))
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("delete", [False, True])
+def test_export_dialog_uses_peer_changes(tmp_path, monkeypatch, delete):
+    monkeypatch.setattr(manager, "PROFILES_FILE", str(tmp_path / "profiles.json"))
+    monkeypatch.setattr(manager, "DATA_DIR", str(tmp_path / "data"))
+    desktop = manager.ProfileManager()
+    assert desktop.add_profile("Scout", "", "macos", engine="chrome", notes="Old note")
+    peer = manager.ProfileManager()
+    stack = ft.Column()
+
+    def show(dialog):
+        dialog.open = True
+        dialog._parent = ref(stack)
+        stack.controls.append(dialog)
+
+    async def pick_directory(**kwargs):
+        if delete:
+            assert peer.delete_profile("Scout")
+        else:
+            assert peer.patch_profile("Scout", notes="New note")
+        return str(tmp_path)
+
+    page = SimpleNamespace(
+        width=1000, height=800, on_resize=None, update=Mock(), pop_dialog=Mock(), show_dialog=show
+    )
+    picker = SimpleNamespace(get_directory_path=pick_directory)
+    language = current_language()
+    set_language("vi")
+    try:
+        transfer.export_profile(page, picker, desktop, Mock())
+        dialog = stack.controls[0]
+        dialog.content.content.controls[4].value = True
+        asyncio.run(dialog.actions[-1].on_click())
+
+        archives = list(tmp_path.glob("*.zip"))
+        if delete:
+            assert not archives
+            assert not page.pop_dialog.called
+            assert any(
+                c.visible and "Profile Scout không còn trong danh sách" in c.value
+                for c in dialog.content.content.controls
+                if isinstance(c, ft.Text)
+            )
+        else:
+            with zipfile.ZipFile(archives[0]) as archive:
+                assert json.loads(archive.read("profile.json"))["notes"] == "New note"
+    finally:
+        set_language(language)
 
 
 def test_import_reentrancy_and_detached_control_update():

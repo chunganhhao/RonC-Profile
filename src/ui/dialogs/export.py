@@ -15,7 +15,7 @@ def open_export_dialog(
     page: ft.Page,
     file_picker: ft.FilePicker,
     profiles: list[Profile],
-    on_complete: Callable[[list[str], str, bool], Awaitable[None] | None],
+    on_complete: Callable[[list[str], str, bool], Awaitable[str | None] | str | None],
 ) -> None:
     if not profiles:
         return
@@ -23,6 +23,7 @@ def open_export_dialog(
     names = [p.name for p in profiles]
     checkboxes = [ft.Checkbox(label=n, value=False, shape=ft.CircleBorder()) for n in names]
     include_data_cb = ft.Checkbox(label=get_string("include_browser_data"), value=True)
+    error = ft.Text("", color=COLORS["error"], visible=False)
     dismissed = False
 
     def _on_dismiss(_: ft.ControlEvent | None = None) -> None:
@@ -42,6 +43,7 @@ def open_export_dialog(
         include_data = include_data_cb.value
         btn.disabled = True
         cancel_btn.disabled = True
+        error.visible = False
         page.update()
         dir_path: str | None = None
         try:
@@ -51,12 +53,15 @@ def open_export_dialog(
             if dir_path:
                 res = on_complete(selected, dir_path, include_data)
                 if inspect.isawaitable(res):
-                    await res
+                    res = await res
+                if res:
+                    error.value = res
+                    error.visible = True
         finally:
             btn.disabled = False
             cancel_btn.disabled = False
             page.update()
-        if dir_path and not dismissed:
+        if dir_path and not dismissed and not error.visible:
             close()
 
     def sync_select_all() -> None:
@@ -109,6 +114,7 @@ def open_export_dialog(
                 *checkboxes,
                 ft.Container(height=8),
                 include_data_cb,
+                error,
                 ft.Container(
                     key="export_credentials_warning",
                     padding=ft.Padding.symmetric(horizontal=10, vertical=8),

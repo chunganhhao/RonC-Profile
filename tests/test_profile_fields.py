@@ -36,6 +36,44 @@ def update(pm, name, **extra):
     return pm.update_profile(name, name, p.proxy or "", p.os_type, p.timezone, p.locale, **extra)
 
 
+@pytest.mark.parametrize(
+    "language,message",
+    [
+        ("en", "The startup URL port must be a number from 1 to 65535."),
+        ("vi", "Cổng trong URL mở mặc định phải là số từ 1 đến 65535."),
+    ],
+)
+def test_startup_url_rejects_invalid_ports(pm, monkeypatch, language, message):
+    from src.core.strings import current_language, set_language
+
+    app = FastAPI()
+    app.include_router(router)
+    app.state.container = SimpleNamespace(
+        profile_manager=pm,
+        browser_launcher=SimpleNamespace(is_running=lambda _: False),
+        event_bus=SimpleNamespace(emit=lambda: None),
+    )
+    monkeypatch.setattr(profiles_route.chrome_prefetch, "start", lambda: None)
+    monkeypatch.setattr(profiles_route.chrome_prefetch, "unsupported_reason", lambda: None)
+    previous = current_language()
+    set_language(language)
+    try:
+        client = TestClient(app)
+        body = {"name": "Scout", "engine": "chrome", "os_type": "macos"}
+        url = "https://example.test:65536/"
+        bad = client.post("/profiles", json={**body, "start_url": url})
+        assert (bad.status_code, bad.json().get("detail")) == (422, message)
+        assert pm.get_profile("Scout") is None
+        good = client.post("/profiles", json={**body, "start_url": "https://example.test:8443/"})
+        assert good.status_code == 201
+        bad = client.patch("/profiles/Scout", json={"start_url": "https://example.test:nope/"})
+        assert (bad.status_code, bad.json().get("detail")) == (422, message)
+        assert pm.get_profile("Scout").start_url == "https://example.test:8443/"
+        assert client.patch("/profiles/Scout", json={"start_url": ""}).json()["start_url"] is None
+    finally:
+        set_language(previous)
+
+
 def test_panel_profile_list_sees_fingerprint_updates_and_reset(pm, tmp_path, monkeypatch):
     monkeypatch.setattr(profiles_route, "DATA_DIR", str(tmp_path / "data"))
     assert pm.add_profile(
