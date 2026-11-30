@@ -2088,47 +2088,61 @@ async function openMcpGuide() {
 }
 
 // --- Remote viewer -----------------------------------------------------------
-let viewing = null, viewTimer = null, shotUrl = null, shotInFlight = false;
+let viewing = null, viewTimer = null, shotUrl = null, shotInFlight = null, viewGeneration = 0;
 function page(path) { return `/browser/${enc(viewing)}/page/${path}`; }
 async function openViewer(name) {
+  resetViewer();
   viewing = name;
+  const generation = viewGeneration;
   $("v-name").textContent = name;
   $("viewer").classList.remove("hidden");
-  await updateScreen(true);
-  viewTimer = setInterval(() => updateScreen(false), 2000);
+  await updateScreen(true, generation);
+  if (generation === viewGeneration) {
+    viewTimer = setInterval(() => updateScreen(false, generation), 2000);
+  }
 }
-function closeViewer() {
+function resetViewer() {
+  viewGeneration += 1;
   clearInterval(viewTimer); viewTimer = null; viewing = null;
   if (shotUrl) { URL.revokeObjectURL(shotUrl); shotUrl = null; }
   const img = $("v-screen"); if (img) img.src = "";
+  $("v-tabs").textContent = "";
+  $("v-url").value = "";
+}
+function closeViewer() {
+  resetViewer();
   $("viewer").classList.add("hidden");
   refresh();
 }
-async function updateScreen(withTabs) {
-  if (!viewing || shotInFlight || document.hidden) return;
-  shotInFlight = true;
+async function updateScreen(withTabs, generation) {
+  if (generation !== viewGeneration || !viewing || shotInFlight === generation || document.hidden) return;
+  shotInFlight = generation;
   try {
     const res = await api("GET", page("screenshot"), undefined, { raw: true });
-    const url = URL.createObjectURL(await res.blob());
+    const blob = await res.blob();
+    if (generation !== viewGeneration) return;
+    const url = URL.createObjectURL(blob);
     $("v-screen").src = url;
     if (shotUrl) URL.revokeObjectURL(shotUrl);
     shotUrl = url;
-    if (withTabs) await updateTabs();
+    if (withTabs) await updateTabs(generation);
   } catch (e) {
     // 503: still starting, the next tick retries. 409: the browser is gone.
-    if (e.status === 409) { toast(t("stopped", { name: viewing }), true); closeViewer(); }
-  } finally { shotInFlight = false; }
+    if (generation === viewGeneration && e.status === 409) { toast(t("stopped", { name: viewing }), true); closeViewer(); }
+  } finally { if (shotInFlight === generation) shotInFlight = null; }
 }
-async function updateTabs() {
+async function updateTabs(generation) {
   const { tabs } = await api("GET", page("tabs"));
+  if (generation !== viewGeneration) return;
   const active = tabs.find((x) => x.active);
   if (active && document.activeElement !== $("v-url")) $("v-url").value = active.url;
   $("v-tabs").replaceChildren(...tabs.map((x) => h("button", { class: x.active ? "active" : "", title: x.url,
     onclick: () => act("POST", page(`tabs/${x.index}/select`)) }, x.title || x.url)));
 }
 async function act(method, path, body) {
-  try { await api(method, path, body); } catch (e) { toast(e.message, true); }
-  await updateScreen(true);
+  const generation = viewGeneration;
+  try { await api(method, path, body); } catch (e) { if (generation === viewGeneration) toast(e.message, true); }
+  await updateScreen(true, generation);
 }
 
 $("v-close").onclick = closeViewer;
@@ -2167,7 +2181,7 @@ function closeAllModals() {
 function showLogin() {
   authEpoch += 1;
   clearInterval(listTimer); listTimer = null;
-  clearInterval(viewTimer); viewTimer = null; viewing = null;
+  resetViewer();
   closeAllModals();
   $("app").classList.add("hidden"); $("viewer").classList.add("hidden"); $("login").classList.remove("hidden");
   $("token").focus();

@@ -117,11 +117,13 @@ _URL_SCHEME = re.compile(r"^([a-zA-Z][a-zA-Z0-9+.-]*):(.*)$", re.S)
 
 def normalize_start_url(value: object) -> str:
     """Normalize an optional http(s) startup URL, or return '' if empty/unsafe."""
-    if not isinstance(value, str):
-        return ""
+    return _parse_start_url(value)[0] if isinstance(value, str) else ""
+
+
+def _parse_start_url(value: str) -> tuple[str, str | None]:
     raw = value.strip()
     if not raw:
-        return ""
+        return "", None
     colon = raw.find(":")
     slash = raw.find("/")
     if (
@@ -130,28 +132,33 @@ def normalize_start_url(value: object) -> str:
         and (slash == -1 or colon < slash)
         and unquote(raw[:colon]).lower() not in ("http", "https")
     ):
-        return ""
+        return "", "validation_invalid_start_url"
     match = _URL_SCHEME.match(raw)
     if not match or re.match(r"\d+(/|$)", match.group(2)):
         raw = "https://" + raw
     try:
         parsed = urlparse(raw)
-        host = parsed.hostname
     except ValueError:
-        return ""
-    if parsed.scheme.lower() not in ("http", "https") or not host:
-        return ""
-    return raw
+        return "", "validation_invalid_start_url"
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname:
+        return "", "validation_invalid_start_url"
+    try:
+        port = urlparse(raw.replace("\\", "/")).port
+    except ValueError:
+        port = 0
+    if port == 0:
+        return "", "validation_invalid_start_url_port"
+    return raw, None
+
+
+def start_url_error(value: str | None) -> str | None:
+    return _parse_start_url(value or "")[1]
 
 
 def validate_start_url(value: str | None) -> tuple[bool, str]:
     """Validate an optional http(s) startup URL; empty means none."""
-    raw = (value or "").strip()
-    if not raw:
-        return True, ""
-    if not normalize_start_url(raw):
-        return False, "Invalid start_url (must be an http:// or https:// URL)"
-    return True, ""
+    error = start_url_error(value)
+    return (False, get_string(error)) if error else (True, "")
 
 
 @functools.cache

@@ -5,7 +5,11 @@ import flet as ft
 
 from ...core.strings import get_string
 from ...interfaces.protocols import IProfileManager
-from ...services.profile.manager import ProfileImportConflict, ProfileStoreChangedError
+from ...services.profile.manager import (
+    ProfileExportUnavailable,
+    ProfileImportConflict,
+    ProfileStoreChangedError,
+)
 from ..dialogs import open_export_dialog
 
 
@@ -50,7 +54,8 @@ def export_profile(
     if not profiles:
         return
 
-    async def on_complete(names: list[str], dir_path: str, include_data: bool) -> None:
+    async def on_complete(names: list[str], dir_path: str, include_data: bool) -> str | None:
+        errors = []
         for name in names:
             success, result = await asyncio.to_thread(
                 pm.export_profile, name, dir_path, include_data
@@ -59,5 +64,8 @@ def export_profile(
                 log(get_string("export_success") + f": {result}")
             else:
                 log(get_string("export_error", error=result))
+                if isinstance(result, ProfileExportUnavailable):
+                    errors.append(str(result))
+        return "\n".join(errors) or None
 
     open_export_dialog(page, file_picker, profiles, on_complete)

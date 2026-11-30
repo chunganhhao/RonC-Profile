@@ -1047,7 +1047,7 @@ class App:
         if self.state.add_log(message):
             self.state.schedule_refresh()
 
-    def _flush_log(self) -> None:
+    def _flush_log(self) -> bool:
         text = self.state.flush_log()
         if text is not None and self.refs:
             lines = text.split("\n")
@@ -1055,6 +1055,8 @@ class App:
             self.refs.log_text.value = "\n".join(sidebar_lines)
             self.refs.log_column.height = max(72, len(sidebar_lines) * 18 + 20)
             self.refs.log_column.visible = bool(sidebar_lines) and not self.state.log_collapsed
+            return True
+        return False
 
     def _safe_update(self) -> None:
         if not self.page:
@@ -1106,6 +1108,8 @@ class App:
                     self._refresh_profiles_and_extensions()
                 elif changed or expired_keys:
                     self._refresh_profiles()
+                elif self._flush_log():
+                    self._safe_update()
                 elif toast_expired:
                     self._update_toast_only()
             except Exception as e:

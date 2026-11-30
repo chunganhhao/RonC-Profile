@@ -1,7 +1,18 @@
 import pytest
 
 from src.utils.proxy_parser import parse_proxy
-from src.utils.validation import validate_profile_name, validate_proxy_format
+from src.utils.validation import normalize_start_url, validate_profile_name, validate_proxy_format
+
+
+@pytest.mark.parametrize(
+    "url", [r"https://\example.test:8443/path", r"https://example.test:8443\path"]
+)
+def test_normalize_start_url_keeps_backslashes(url):
+    assert normalize_start_url(url) == url
+
+
+def test_normalize_start_url_rejects_invalid_port_before_backslash():
+    assert normalize_start_url(r"https://example.test:65536\path") == ""
 
 
 @pytest.mark.parametrize("name", ["shop-01", "TikTok US 2", "ads_agency.3", "tài-khoản-1"])

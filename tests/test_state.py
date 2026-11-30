@@ -1,6 +1,21 @@
 from src.ui.state import AppState
 
 
+def test_activity_log_flushes_the_last_throttled_line(monkeypatch):
+    now = 1.0
+    monkeypatch.setattr("src.ui.state.time.monotonic", lambda: now)
+    state = AppState()
+    assert state.flush_log() is None
+    assert state.add_log("First export")
+    assert state.flush_log() == "> First export"
+    now += 0.05
+    assert not state.add_log("Second export")
+    assert state.flush_log() is None
+    now += 0.15
+    assert state.flush_log() == "> First export\n> Second export"
+    assert state.flush_log() is None
+
+
 def test_activity_log_localizes_launch_failure_and_flushes_immediately():
     from src.core.strings import get_string, set_language
 

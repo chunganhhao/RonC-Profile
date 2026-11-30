@@ -10,6 +10,7 @@ import shutil
 import threading
 import time
 import uuid
+from copy import deepcopy
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
@@ -52,7 +53,7 @@ from ...utils.validation import (
     validate_timezone,
 )
 from ..browser import fingerprint as fp_service
-from ..browser.lease import native_profile_guard, profile_lease, store_lease
+from ..browser.lease import StoreLeaseTimeout, native_profile_guard, profile_lease, store_lease
 from .transfer import export_to_zip, import_from_zip, read_profile_meta
 
 _ORIG_IMPORT_FROM_ZIP = import_from_zip
@@ -70,6 +71,10 @@ class ProfileImportConflict(str):
         result = super().__new__(cls, f"Profile '{name}' already exists")
         result.name = name
         return result
+
+
+class ProfileExportUnavailable(str):
+    pass
 
 
 class ProfileStoreChangedError(RuntimeError):
@@ -991,19 +996,25 @@ class ProfileManager:
         export_path: str,
         include_data: bool = True,
     ) -> tuple[bool, str]:
-        with self._lock:
-            if name not in self.profiles:
-                return False, "Profile not found"
-            known_names = tuple(self.profiles.keys())
-            try:
+        try:
+            with self._lock, store_lease(PROFILES_FILE, timeout=0.25):
+                with contextlib.suppress(ProfileStoreChangedError):
+                    self._check_store_current()
+                if name not in self.profiles:
+                    return False, ProfileExportUnavailable(
+                        get_string("export_profile_missing", name=name)
+                    )
+                known_names = tuple(self.profiles.keys())
                 root_identity = self._pin_storage_root()
                 data_path = self._data_path(name)
                 require_no_pending_delete(
                     data_path, known_profiles=known_names, profiles_file=PROFILES_FILE
                 )
-            except (StorageVolumeUnmountedError, PendingProfileDeleteError) as exc:
-                return False, str(exc)
-            profile = self.profiles[name]
+                profile = deepcopy(self.profiles[name])
+        except StoreLeaseTimeout:
+            return False, ProfileExportUnavailable(get_string("launch_store_busy"))
+        except (StorageVolumeUnmountedError, PendingProfileDeleteError) as exc:
+            return False, str(exc)
         return export_to_zip(
             profile,
             data_path,

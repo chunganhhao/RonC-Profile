@@ -5,6 +5,7 @@ from ..core.strings import get_string, localize_launch_error
 
 PAGE_SIZE_OPTIONS: tuple[int, ...] = (5, 10, 20, 50, 100, 200)
 ITEMS_PER_PAGE = 20
+_LOG_FLUSH_INTERVAL = 0.15
 
 
 def _display_log_line(message: str) -> str:
@@ -28,7 +29,7 @@ class AppState:
         self._loading_lock = threading.Lock()
         self._log_lock = threading.Lock()
         self._last_log_ui_update: float = 0.0
-        self._pending_log_flush: bool = False
+        self._log_flush_at: float | None = None
         self._refresh_requested = threading.Event()
         self._last_running_snapshot: set[str] = set()
         self._ui_update_lock = threading.Lock()
@@ -76,17 +77,20 @@ class AppState:
         now = time.monotonic()
         with self._log_lock:
             self._log_lines.append(message)
-            if force or now - self._last_log_ui_update >= 0.15:
-                self._last_log_ui_update = now
-                self._pending_log_flush = True
+            if force or now - self._last_log_ui_update >= _LOG_FLUSH_INTERVAL:
+                self._log_flush_at = now
                 return True
+            if self._log_flush_at is None:
+                self._log_flush_at = self._last_log_ui_update + _LOG_FLUSH_INTERVAL
         return False
 
     def flush_log(self) -> str | None:
         with self._log_lock:
-            if not self._pending_log_flush:
+            now = time.monotonic()
+            if self._log_flush_at is None or now < self._log_flush_at:
                 return None
-            self._pending_log_flush = False
+            self._log_flush_at = None
+            self._last_log_ui_update = now
             return "\n".join(_display_log_line(message) for message in self._log_lines[-50:])
 
     def get_all_log_lines(self) -> list[str]:
