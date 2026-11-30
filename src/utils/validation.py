@@ -137,13 +137,13 @@ def _parse_start_url(value: str) -> tuple[str, str | None]:
     if not match or re.match(r"\d+(/|$)", match.group(2)):
         raw = "https://" + raw
     try:
-        parsed = urlparse(raw.replace("\\", "/"))
+        parsed = urlparse(raw)
     except ValueError:
         return "", "validation_invalid_start_url"
     if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname:
         return "", "validation_invalid_start_url"
     try:
-        port = parsed.port
+        port = urlparse(raw.replace("\\", "/")).port
     except ValueError:
         port = 0
     if port == 0:
