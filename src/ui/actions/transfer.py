@@ -18,16 +18,15 @@ async def import_profile(
     pm: IProfileManager,
     log: Callable[[str], None],
     refresh: Callable[[], None],
-) -> None:
+) -> list[str]:
     files = await file_picker.pick_files(
         allow_multiple=True,
         allowed_extensions=["zip"],
         dialog_title=get_string("import_profile"),
     )
-    if not files:
-        return
     ok_count = 0
-    for f in files:
+    conflicts = []
+    for f in files or ():
         if f.path:
             try:
                 success, result = await asyncio.to_thread(pm.import_profile, f.path)
@@ -39,9 +38,11 @@ async def import_profile(
             else:
                 if isinstance(result, ProfileImportConflict):
                     result = get_string("import_profile_exists", name=result.name)
+                    conflicts.append(result)
                 log(get_string("import_error", error=result))
     if ok_count:
         refresh()
+    return conflicts
 
 
 def export_profile(

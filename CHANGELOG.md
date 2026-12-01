@@ -14,6 +14,10 @@
 
 ### Sửa
 
+- Khi tạo, đổi tên hoặc nhập profile, chặn tên Unicode tương đương trỏ vào cùng thư mục; app desktop báo trùng tên ngay trong hộp thoại.
+- Màn hình xem trên web panel cập nhật tab đang mở và URL ngay cả khi thao tác trùng lúc đang lấy ảnh màn hình.
+- Web panel giữ tiêu điểm bàn phím trên nút phân trang và ô chọn số dòng khi bảng tải lại.
+
 - App desktop lấy dữ liệu profile mới nhất khi xuất ZIP và báo ngay trong hộp thoại nếu profile đã bị xóa.
 - API và app desktop từ chối URL mở mặc định có cổng không hợp lệ và hiển thị lỗi theo ngôn ngữ đang dùng.
 - Web panel bỏ qua ảnh đến muộn sau khi đóng màn hình xem và không để ảnh cũ ảnh hưởng lần mở sau.

@@ -1404,7 +1404,7 @@ def test_persistence_rollback_unbound_026_and_malformed_field_validation(workdir
     assert reloaded.profiles["before"].notes == "orig-notes"
     assert chrome_persona.load(before_dir).hardware_concurrency == 16
 
-    # 1c. [P1] POST with manager._replace raising OSError -> 500, GET 404, no disk registry/persona left.
+    # 1c. [P1] Registry write failure rolls back a new directory; pre-existing directory returns 409.
     pre_existing_dir = workdir / "camoufox_data/fail-post-preexist"
     pre_existing_dir.mkdir(parents=True)
     keep_marker = pre_existing_dir / "keep.txt"
@@ -1434,7 +1434,7 @@ def test_persistence_rollback_unbound_026_and_malformed_field_validation(workdir
     assert "fail-post-replace" not in pm.profiles
     assert "fail-post-replace" not in ProfileManager().profiles
     assert not (workdir / "camoufox_data/fail-post-replace").exists()
-    assert r_rep_preexist.status_code == 500
+    assert r_rep_preexist.status_code == 409
     assert keep_marker.read_text() == "do-not-delete"
     assert not chrome_persona.persona_path(pre_existing_dir).exists()
     assert reg_path.read_bytes() == reg_snap
@@ -1490,9 +1490,9 @@ def test_persistence_rollback_unbound_026_and_malformed_field_validation(workdir
                 "initial_fingerprint": {"platform": "macos", "hardware_concurrency": 12},
             },
         )
-    assert len(saw_pub_bytes) == 3 and all(n > 0 for n in saw_pub_bytes)
+    assert len(saw_pub_bytes) == 2 and all(n > 0 for n in saw_pub_bytes)
     assert r_pub_post.status_code == 500
-    assert r_pub_pre.status_code == 500
+    assert r_pub_pre.status_code == 409
     assert r_pub_patch.status_code == 500
     assert reg_path.read_bytes() == reg_snap
     assert "fail-post-publish" not in pm.profiles

@@ -13,6 +13,7 @@ from .actions.cookies import manage_cookies
 from .actions.profile import add_profile, delete_profile, edit_profile
 from .actions.transfer import export_profile, import_profile
 from .dialogs import open_log_dialog
+from .dialogs.modal import show_modal_dialog
 from .refs import UIRefs
 from .state import AppState
 
@@ -88,7 +89,16 @@ class AppHandlers:
             with contextlib.suppress(RuntimeError):
                 control.update()
         try:
-            await import_profile(refs.file_picker, self._pm, self._log, self._refresh)
+            conflicts = await import_profile(refs.file_picker, self._pm, self._log, self._refresh)
+            if conflicts and (page := self._get_page()) is not None:
+                dialog = ft.AlertDialog(
+                    modal=True,
+                    scrollable=True,
+                    title=ft.Text(get_string("import_profile")),
+                    content=ft.Text("\n".join(conflicts)),
+                    actions=[ft.TextButton(get_string("close_btn"), on_click=lambda e: close(e))],
+                )
+                close = show_modal_dialog(page, dialog)
         finally:
             self._importing = False
             if control is not None:
