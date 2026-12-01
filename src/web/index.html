@@ -1207,6 +1207,7 @@ function render() {
   const focused = document.activeElement;
   const focusedProfile = focused?.dataset.selectProfile;
   const focusedSelectAll = focused?.id === "select-page";
+  const focusedPager = focused?.closest(".sheet-foot") ? focused.id : null;
   const scrollLeft = $("sheet-scroll")?.scrollLeft ?? 0;
   sheet.replaceChildren();
   if (!profiles.length) return sheet.append(emptyState(false));
@@ -1223,6 +1224,9 @@ function render() {
     $("select-page").focus({ preventScroll: true });
   } else if (focusedProfile !== undefined) {
     inner.querySelector(`[data-select-profile="${CSS.escape(focusedProfile)}"]`)?.focus({ preventScroll: true });
+  } else if (focusedPager) {
+    const control = $(focusedPager);
+    (control?.disabled ? $("page-size-select") : control)?.focus({ preventScroll: true });
   }
   justLanded.clear();
 }
@@ -2089,6 +2093,7 @@ async function openMcpGuide() {
 
 // --- Remote viewer -----------------------------------------------------------
 let viewing = null, viewTimer = null, shotUrl = null, shotInFlight = null, viewGeneration = 0;
+let tabsRefreshPending = false;
 function page(path) { return `/browser/${enc(viewing)}/page/${path}`; }
 async function openViewer(name) {
   resetViewer();
@@ -2103,6 +2108,7 @@ async function openViewer(name) {
 }
 function resetViewer() {
   viewGeneration += 1;
+  tabsRefreshPending = false;
   clearInterval(viewTimer); viewTimer = null; viewing = null;
   if (shotUrl) { URL.revokeObjectURL(shotUrl); shotUrl = null; }
   const img = $("v-screen"); if (img) img.src = "";
@@ -2115,7 +2121,9 @@ function closeViewer() {
   refresh();
 }
 async function updateScreen(withTabs, generation) {
-  if (generation !== viewGeneration || !viewing || shotInFlight === generation || document.hidden) return;
+  if (generation !== viewGeneration || !viewing) return;
+  if (withTabs) tabsRefreshPending = true;
+  if (shotInFlight === generation || document.hidden) return;
   shotInFlight = generation;
   try {
     const res = await api("GET", page("screenshot"), undefined, { raw: true });
@@ -2125,7 +2133,14 @@ async function updateScreen(withTabs, generation) {
     $("v-screen").src = url;
     if (shotUrl) URL.revokeObjectURL(shotUrl);
     shotUrl = url;
-    if (withTabs) await updateTabs(generation);
+    while (generation === viewGeneration && tabsRefreshPending) {
+      tabsRefreshPending = false;
+      try { await updateTabs(generation); }
+      catch (e) {
+        if (generation === viewGeneration) tabsRefreshPending = true;
+        throw e;
+      }
+    }
   } catch (e) {
     // 503: still starting, the next tick retries. 409: the browser is gone.
     if (generation === viewGeneration && e.status === 409) { toast(t("stopped", { name: viewing }), true); closeViewer(); }

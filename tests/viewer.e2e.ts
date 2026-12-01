@@ -1,6 +1,61 @@
 import { test } from '@e2e-dev/web';
 import { expect } from 'e2e';
 
+test('viewer refreshes active tab after an action during an in-flight poll', async ({ app, browser }) => {
+  await app.open('/');
+  await browser.locator('#token').fill('fixture-token-' + 't'.repeat(32));
+  await browser.locator('#login-form button').click();
+  await expect(browser.locator('[data-select-profile]')).toHaveCount(2);
+  await browser.evaluate(() => {
+    const fetchReal = window.fetch;
+    const set = window.setInterval;
+    let tick: () => void;
+    let release: (() => void) | undefined;
+    let hold = false;
+    let active = 0;
+    const screenshot = () => new Response('screenshot', { headers: { 'Content-Type': 'image/png' } });
+    Object.assign(window, {
+      setInterval(cb, ms) {
+        if (ms === 2000) { tick = cb; return 90001; }
+        return set(cb, ms);
+      },
+      fetch(url, options) {
+        if (url === '/api/v1/browser') return Promise.resolve(Response.json({ running: ['Studio Gmail'] }));
+        if (String(url).endsWith('/page/tabs')) return Promise.resolve(Response.json({
+          tabs: ['first', 'second'].map((title, index) => ({
+            index, title, active: index === active, url: 'https://example.test/' + title,
+          })),
+        }));
+        if (String(url).endsWith('/page/tabs/1/select')) {
+          active = 1;
+          return Promise.resolve(Response.json({ success: true }));
+        }
+        if (String(url).endsWith('/page/screenshot')) {
+          if (!hold) return Promise.resolve(screenshot());
+          hold = false;
+          return new Promise(resolve => { release = () => resolve(screenshot()); });
+        }
+        return fetchReal(url, options);
+      },
+      viewerPoll: {
+        start() { hold = true; tick(); },
+        async finish() {
+          if (!release || active !== 1) throw new Error('tab selection did not overlap a poll');
+          release();
+        },
+      },
+    });
+  });
+  await browser.locator('#sync-btn').click();
+  await browser.locator('button[aria-label="View screen: Studio Gmail"]').click();
+  await expect(browser.locator('#v-tabs .active')).toHaveText('first');
+  await browser.evaluate(() => (window as Window & { viewerPoll: { start(): void } }).viewerPoll.start());
+  await browser.locator('#v-tabs button').nth(1).click();
+  await browser.evaluate(() => (window as Window & { viewerPoll: { finish(): Promise<void> } }).viewerPoll.finish());
+  await expect(browser.locator('#v-tabs .active')).toHaveText('second');
+  await expect(browser.locator('#v-url')).toHaveValue('https://example.test/second');
+});
+
 for (const reopen of [false, true]) {
   test(`viewer ignores a screenshot from a closed session (reopen=${reopen})`, async ({ app, browser }) => {
     await app.open('/');

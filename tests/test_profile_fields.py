@@ -1,6 +1,7 @@
 """Ordering and multi-tag metadata use fixtures only, never browser identity files."""
 
 import json
+import unicodedata
 import zipfile
 from datetime import datetime
 from pathlib import Path
@@ -34,6 +35,76 @@ def pm(tmp_path, monkeypatch):
 def update(pm, name, **extra):
     p = pm.profiles[name]
     return pm.update_profile(name, name, p.proxy or "", p.os_type, p.timezone, p.locale, **extra)
+
+
+@pytest.mark.parametrize("operation", ["create", "rename", "import", "rename_without_data"])
+def test_unicode_profile_name_conflict(pm, tmp_path, monkeypatch, operation):
+    original = "Mẫu"
+    equivalent = unicodedata.normalize("NFD", original.upper())
+    app = FastAPI()
+    app.include_router(router)
+    app.state.container = SimpleNamespace(
+        profile_manager=pm,
+        browser_launcher=SimpleNamespace(is_running=lambda _: False),
+        event_bus=SimpleNamespace(emit=lambda: None),
+    )
+    monkeypatch.setattr(profiles_route.chrome_prefetch, "start", lambda: None)
+    client = TestClient(app)
+    assert client.post("/profiles", json={"name": original, "engine": "chrome"}).status_code == 201
+    data = Path(pm_mod.DATA_DIR)
+    marker = data / original / "marker.txt"
+    marker.write_text("keep")
+    if operation == "create":
+        result = client.post("/profiles", json={"name": equivalent, "engine": "chrome"})
+        assert result.status_code == 409
+    elif operation in ("rename", "rename_without_data"):
+        assert pm.add_profile("Other", "", "macos", engine="chrome")
+        if operation == "rename_without_data":
+            marker.unlink()
+            (data / original).rmdir()
+        result = client.patch("/profiles/Other", json={"name": equivalent})
+        assert result.status_code == 409
+        assert pm.profiles["Other"].name == "Other"
+    else:
+        path = tmp_path / "incoming.zip"
+        with zipfile.ZipFile(path, "w") as archive:
+            archive.writestr("profile.json", json.dumps({"name": equivalent, "engine": "chrome"}))
+        success, error = pm.import_profile(str(path))
+        assert not success
+        assert isinstance(error, pm_mod.ProfileImportConflict)
+    assert {p.name for p in pm.list_profiles()} == (
+        {original, "Other"} if operation.startswith("rename") else {original}
+    )
+    if operation != "rename_without_data":
+        assert marker.read_text() == "keep"
+
+
+def test_legacy_canonically_equivalent_profile_rows_load_unchanged(pm):
+    names = ("Mẫu", unicodedata.normalize("NFD", "Mẫu"))
+    path = Path(pm.profiles_file)
+    store = json.dumps({name: {"name": name} for name in names})
+    path.write_text(store)
+    assert tuple(pm_mod.ProfileManager().profiles) == names
+    assert path.read_text() == store
+
+
+def test_creation_refuses_an_existing_data_directory_without_a_profile(pm):
+    existing = Path(pm_mod.DATA_DIR) / "Unregistered"
+    existing.mkdir()
+    marker = existing / "marker.txt"
+    marker.write_text("keep")
+    assert not pm.add_profile("Unregistered", "", "macos", engine="chrome")
+    assert not pm.profiles
+    assert marker.read_text() == "keep"
+
+
+def test_rename_without_source_refuses_an_existing_data_directory(pm):
+    assert pm.add_profile("Source", "", "macos", engine="chrome")
+    data = Path(pm_mod.DATA_DIR)
+    (data / "Source").rmdir()
+    (data / "Unregistered").mkdir()
+    assert not pm.patch_profile("Source", name="Unregistered")
+    assert list(pm.profiles) == ["Source"]
 
 
 @pytest.mark.parametrize(

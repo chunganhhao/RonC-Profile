@@ -1,6 +1,7 @@
 import asyncio
 import json
 import threading
+import unicodedata
 import zipfile
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -9,11 +10,44 @@ from weakref import ref
 import flet as ft
 import pytest
 
-from src.core.strings import current_language, set_language
+from src.core.strings import current_language, get_string, set_language
 from src.models.profile import Profile
 from src.services.profile import manager
 from src.ui.actions import transfer
 from src.ui.handlers import AppHandlers
+
+
+def test_import_shows_unicode_name_conflict_in_a_dialog(tmp_path, monkeypatch):
+    monkeypatch.setattr(manager, "PROFILES_FILE", str(tmp_path / "profiles.json"))
+    monkeypatch.setattr(manager, "DATA_DIR", str(tmp_path / "data"))
+    pm = manager.ProfileManager()
+    assert pm.add_profile("Mẫu", "", "macos", engine="chrome")
+    alias = unicodedata.normalize("NFD", "Mẫu")
+    incoming = tmp_path / "incoming.zip"
+    with zipfile.ZipFile(incoming, "w") as archive:
+        archive.writestr("profile.json", json.dumps({"name": alias, "engine": "chrome"}))
+    picker = SimpleNamespace(
+        pick_files=AsyncMock(return_value=[SimpleNamespace(path=str(incoming))])
+    )
+    page = SimpleNamespace(show_dialog=Mock(), update=Mock())
+    refresh = Mock()
+    handler = AppHandlers(
+        pm,
+        None,
+        None,
+        None,
+        lambda: page,
+        lambda: SimpleNamespace(file_picker=picker),
+        Mock(),
+        refresh,
+        lambda: (),
+    )
+    asyncio.run(handler.on_import())
+    dialog = page.show_dialog.call_args.args[0]
+    assert isinstance(dialog, ft.AlertDialog)
+    assert dialog.content.value == get_string("import_profile_exists", name=alias)
+    assert list(pm.profiles) == ["Mẫu"]
+    refresh.assert_not_called()
 
 
 @pytest.mark.parametrize("outcome", ["success", "failure", "error", "cancel"])
