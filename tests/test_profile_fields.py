@@ -38,9 +38,14 @@ def update(pm, name, **extra):
 
 
 @pytest.mark.parametrize("operation", ["create", "rename", "import", "rename_without_data"])
-def test_unicode_profile_name_conflict(pm, tmp_path, monkeypatch, operation):
-    original = "Mẫu"
-    equivalent = unicodedata.normalize("NFD", original.upper())
+@pytest.mark.parametrize(
+    "original,equivalent",
+    [
+        pytest.param("Mẫu", unicodedata.normalize("NFD", "MẪU"), id="vietnamese"),
+        pytest.param("Μαΐου", "ΜΑΪ́ΟΥ", id="greek"),
+    ],
+)
+def test_unicode_profile_name_conflict(pm, tmp_path, monkeypatch, operation, original, equivalent):
     app = FastAPI()
     app.include_router(router)
     app.state.container = SimpleNamespace(

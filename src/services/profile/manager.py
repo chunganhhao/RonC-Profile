@@ -78,6 +78,10 @@ class ProfileExportUnavailable(str):
     pass
 
 
+def _profile_name_key(name: str) -> str:
+    return unicodedata.normalize("NFC", unicodedata.normalize("NFC", name).casefold())
+
+
 class ProfileStoreChangedError(RuntimeError):
     pass
 
@@ -155,12 +159,12 @@ class ProfileManager:
         return PROFILES_FILE
 
     def _find_name_conflict(self, name: str, *, exclude: str | None = None) -> str | None:
-        key = unicodedata.normalize("NFC", name).casefold()
+        key = _profile_name_key(name)
         return next(
             (
                 existing
                 for existing in self.profiles
-                if existing != exclude and unicodedata.normalize("NFC", existing).casefold() == key
+                if existing != exclude and _profile_name_key(existing) == key
             ),
             None,
         )
