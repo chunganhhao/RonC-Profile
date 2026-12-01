@@ -1056,6 +1056,7 @@ class ProfileManager:
             if existing_key is not None:
                 if (
                     not overwrite
+                    or existing_key.casefold() != name.casefold()
                     or self._find_name_conflict(name, exclude=existing_key) is not None
                 ):
                     return False, ProfileImportConflict(name)

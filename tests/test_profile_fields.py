@@ -84,6 +84,28 @@ def test_unicode_profile_name_conflict(pm, tmp_path, monkeypatch, operation, ori
         assert marker.read_text() == "keep"
 
 
+def test_import_overwrite_rejects_normalized_only_name_match(pm, tmp_path):
+    original = "Mẫu"
+    equivalent = unicodedata.normalize("NFD", original)
+    assert pm.add_profile(original, "", "macos", engine="chrome", notes="keep")
+    marker = Path(pm_mod.DATA_DIR) / original / "marker.txt"
+    marker.write_text("keep")
+    path = tmp_path / "incoming.zip"
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr(
+            "profile.json",
+            json.dumps({"name": equivalent, "engine": "chrome", "notes": "replace"}),
+        )
+
+    success, error = pm.import_profile(str(path), overwrite=True)
+
+    assert not success
+    assert isinstance(error, pm_mod.ProfileImportConflict)
+    assert list(pm.profiles) == [original]
+    assert pm.profiles[original].notes == "keep"
+    assert marker.read_text() == "keep"
+
+
 def test_legacy_canonically_equivalent_profile_rows_load_unchanged(pm):
     names = ("Mẫu", unicodedata.normalize("NFD", "Mẫu"))
     path = Path(pm.profiles_file)
