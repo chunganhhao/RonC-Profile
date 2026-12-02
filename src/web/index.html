@@ -1777,6 +1777,16 @@ function openEditor(p) {
       : field(t("backup_codes"), backupInput, t("backup_codes_hint"));
     let initialExts = new Set(p?.extension_ids || []);
     let selectedExts = new Set(initialExts);
+    const extensionEdits = () => ({
+      added: [...selectedExts].filter((id) => !initialExts.has(id)),
+      removed: [...initialExts].filter((id) => !selectedExts.has(id)),
+    });
+    const applyExtensionEdits = (ids, { added, removed }) => {
+      const merged = new Set(ids);
+      for (const id of added) merged.add(id);
+      for (const id of removed) merged.delete(id);
+      return merged;
+    };
     const extChecks = h("div", { class: "ext-prof-list" });
     const renderExtChecks = () => extChecks.replaceChildren(
       ...(extensions.length
@@ -1792,12 +1802,9 @@ function openEditor(p) {
       if (!extChecks.isConnected) return;
       const latest = p && profiles.find((item) => item.name === p.name);
       if (latest) {
-        const added = [...selectedExts].filter((id) => !initialExts.has(id));
-        const removed = [...initialExts].filter((id) => !selectedExts.has(id));
+        const edits = extensionEdits();
         initialExts = new Set(latest.extension_ids || []);
-        selectedExts = new Set(initialExts);
-        for (const id of added) selectedExts.add(id);
-        for (const id of removed) selectedExts.delete(id);
+        selectedExts = applyExtensionEdits(initialExts, edits);
       }
       renderExtChecks();
     };
@@ -1846,7 +1853,6 @@ function openEditor(p) {
       }
       const rawBackup = normalizeBackupText(backupInput.value);
       const notes = notesInput.value.trim();
-      const extensionsChanged = selectedExts.size !== initialExts.size || [...selectedExts].some((id) => !initialExts.has(id));
       const body = {
         name: name.value.trim(),
         os_type: os.value,
@@ -1858,7 +1864,6 @@ function openEditor(p) {
         backup_codes: p ? (backupLoaded && rawBackup !== initialBackupCodes ? rawBackup : undefined) : (rawBackup || undefined),
         notes: p && notes === initialNotes ? undefined : notes,
         webrtc_mode: webrtcSelect.value,
-        extension_ids: !p || extensionsChanged ? [...selectedExts] : undefined,
         initial_fingerprint: (isChrome && (!p || hwChanged)) ? fpPayload : undefined,
       };
       if (p) {
@@ -1877,9 +1882,20 @@ function openEditor(p) {
         }
       } else {
         body.engine = engine.value;
+        body.extension_ids = [...selectedExts];
       }
       try {
-        if (p) { await api("PATCH", `/profiles/${enc(p.name)}`, body); flashFeedback(body.name ?? p.name, "edit_profile"); toast(t("saved")); }
+        if (p) {
+          const path = `/profiles/${enc(p.name)}`;
+          const edits = extensionEdits();
+          if (edits.added.length || edits.removed.length) {
+            const latest = await api("GET", path);
+            body.extension_ids = [...applyExtensionEdits(latest.extension_ids || [], edits)];
+          }
+          await api("PATCH", path, body);
+          flashFeedback(body.name ?? p.name, "edit_profile");
+          toast(t("saved"));
+        }
         else { await api("POST", "/profiles", body); toast(t("created", { name: body.name })); }
         close(); refresh();
       } catch (ex) { say("err", ex.message); }
