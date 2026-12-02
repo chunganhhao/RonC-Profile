@@ -26,6 +26,7 @@ import os
 import re
 import sys
 import tempfile
+from collections.abc import Callable
 from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -35,10 +36,19 @@ from src.services.browser.timing import launch_stage
 
 from . import fetch
 from . import persona as personas
+from .fury import (
+    FuryLaunchWrapper,
+    build_fury_args,
+    build_fury_config,
+    common_chromium_args,
+    is_verified_fury_bundle,
+    prepare_fury_launch,
+    verify_release_executable,
+)
 from .geo import ExitGeo, lookup, remembered_locale
 from .native_bundle import bundle_sha256
 from .proxy_bridge import ProxyBridge, Upstream
-from .release import host_os
+from .release import get_release, host_os
 from .stealth import build_anti_cdp_init_script
 
 # Playwright defaults a page can observe, or that make the browser behave
@@ -295,6 +305,252 @@ def default_sandbox() -> bool:
     return True
 
 
+def _drain_future_exception(fut: Any) -> None:
+    if isinstance(fut, asyncio.Future) and fut.done() and not fut.cancelled():
+        with contextlib.suppress(BaseException):
+            fut.exception()
+
+
+def _signal_proc(proc: Any, signaled: set[int], *, force: bool) -> bool:
+    if proc is None or getattr(proc, "returncode", None) is not None:
+        return False
+    stdin = getattr(proc, "stdin", None)
+    if stdin is not None:
+        with contextlib.suppress(BaseException):
+            stdin.close()
+    if id(proc) not in signaled:
+        signaled.add(id(proc))
+        with contextlib.suppress(BaseException):
+            proc.terminate()
+    if force:
+        with contextlib.suppress(BaseException):
+            proc.kill()
+    return True
+
+
+def _task_belongs_to_connection(task: asyncio.Task[Any], conn: Any, transport: Any) -> bool:
+    if task.done():
+        return False
+    if task is getattr(conn, "_init_task", None):
+        return True
+    coro = task.get_coro()
+    code = getattr(coro, "cr_code", None)
+    if code is not None and code.co_name in {"run", "init", "_connect_pipes"}:
+        frame = getattr(coro, "cr_frame", None)
+        if frame is not None:
+            for val in frame.f_locals.values():
+                if val is conn or val is transport:
+                    return True
+    return False
+
+
+def _collect_connection_tasks(
+    pw_mgr: Any,
+    before_tasks: set[asyncio.Task[Any]],
+    current: asyncio.Task[Any] | None,
+) -> set[asyncio.Task[Any]]:
+    conn = getattr(pw_mgr, "_connection", None)
+    transport = getattr(conn, "_transport", None) if conn is not None else None
+    found = {
+        t
+        for t in (asyncio.all_tasks() - before_tasks)
+        if t is not current and _task_belongs_to_connection(t, conn, transport)
+    }
+    init_task = getattr(conn, "_init_task", None) if conn is not None else None
+    if isinstance(init_task, asyncio.Task) and init_task is not current:
+        found.add(init_task)
+    return found
+
+
+async def _cleanup_stalled_playwright(
+    pw_mgr: Any,
+    pw_task: asyncio.Task[Any],
+    before_tasks: set[asyncio.Task[Any]],
+    *,
+    tracked_tasks: set[asyncio.Task[Any]] | None = None,
+    step_timeout: float = 0.5,
+) -> None:
+    current = asyncio.current_task()
+    tracked = set(tracked_tasks) if tracked_tasks else set()
+    tracked.update(_collect_connection_tasks(pw_mgr, before_tasks, current))
+    if not pw_task.done():
+        pw_task.cancel()
+        with contextlib.suppress(BaseException):
+            await asyncio.wait_for(pw_task, timeout=step_timeout)
+    _drain_future_exception(pw_task)
+    tracked.update(_collect_connection_tasks(pw_mgr, before_tasks, current))
+    conn = getattr(pw_mgr, "_connection", None)
+    if conn is not None:
+        transport = getattr(conn, "_transport", None)
+        signaled_procs: set[int] = set()
+        if transport is not None:
+            for method_name in ("request_stop", "dispose"):
+                method = getattr(transport, method_name, None)
+                if callable(method):
+                    with contextlib.suppress(BaseException):
+                        method()
+            _signal_proc(getattr(transport, "_proc", None), signaled_procs, force=False)
+        init_task = getattr(conn, "_init_task", None)
+        if init_task is not None and not init_task.done():
+            init_task.cancel()
+        cleanup = getattr(conn, "cleanup", None)
+        if callable(cleanup):
+            with contextlib.suppress(BaseException):
+                cleanup("Playwright startup cancelled")
+        if transport is not None and isinstance(
+            getattr(transport, "_stopped_future", None), asyncio.Future
+        ):
+            wait_stop = getattr(transport, "wait_until_stopped", None)
+            if callable(wait_stop):
+                with contextlib.suppress(BaseException):
+                    await asyncio.wait_for(wait_stop(), timeout=step_timeout)
+        for _ in range(2):
+            tracked.update(_collect_connection_tasks(pw_mgr, before_tasks, current))
+            pending_owned = [t for t in tracked if not t.done()]
+            for t in pending_owned:
+                t.cancel()
+            if tracked:
+                with contextlib.suppress(BaseException):
+                    await asyncio.wait_for(
+                        asyncio.gather(*tracked, return_exceptions=True), timeout=step_timeout
+                    )
+                for t in tracked:
+                    _drain_future_exception(t)
+            for fut in (
+                getattr(conn, "_init_task", None),
+                getattr(conn, "playwright_future", None),
+                getattr(transport, "on_error_future", None) if transport is not None else None,
+            ):
+                _drain_future_exception(fut)
+            proc = getattr(transport, "_proc", None) if transport is not None else None
+            if transport is not None and proc is not None and id(proc) not in signaled_procs:
+                for method_name in ("request_stop", "dispose"):
+                    method = getattr(transport, method_name, None)
+                    if callable(method):
+                        with contextlib.suppress(BaseException):
+                            method()
+            if _signal_proc(proc, signaled_procs, force=True):
+                wait_proc = getattr(proc, "wait", None)
+                if callable(wait_proc):
+                    with contextlib.suppress(BaseException):
+                        await asyncio.wait_for(wait_proc(), timeout=step_timeout)
+            still_running = [
+                t for t in _collect_connection_tasks(pw_mgr, before_tasks, current) if not t.done()
+            ]
+            latest_proc = getattr(transport, "_proc", None) if transport is not None else None
+            if not still_running and (
+                latest_proc is None or getattr(latest_proc, "returncode", None) is not None
+            ):
+                break
+        return
+    for t in tracked:
+        _drain_future_exception(t)
+    exit_fn = getattr(pw_mgr, "__aexit__", None)
+    if callable(exit_fn):
+        with contextlib.suppress(BaseException):
+            await asyncio.wait_for(exit_fn(None, None, None), timeout=step_timeout)
+
+
+def _is_stock_playwright_manager(pw_mgr: Any) -> bool:
+    try:
+        from playwright.async_api import _context_manager as pw_cm
+    except Exception:
+        return False
+    required = (
+        "PlaywrightContextManager",
+        "Connection",
+        "create_remote_object",
+        "PipeTransport",
+        "AsyncPlaywright",
+    )
+    if not all(hasattr(pw_cm, name) for name in required):
+        return False
+    cls = type(pw_mgr)
+    inst_dict = getattr(pw_mgr, "__dict__", {})
+    return (
+        isinstance(pw_mgr, pw_cm.PlaywrightContextManager)
+        and cls.start is pw_cm.PlaywrightContextManager.start
+        and cls.__aenter__ is pw_cm.PlaywrightContextManager.__aenter__
+        and "start" not in inst_dict
+        and "__aenter__" not in inst_dict
+    )
+
+
+async def _start_pw_context_manager(pw_mgr: Any, tracked_tasks: set[asyncio.Task[Any]]) -> Any:
+    from playwright.async_api import _context_manager as pw_cm
+
+    loop = asyncio.get_running_loop()
+    pw_mgr._connection = pw_cm.Connection(
+        None,
+        pw_cm.create_remote_object,
+        pw_cm.PipeTransport(loop),
+        loop,
+    )
+    # shortcut: Playwright 1.62 discards loop.create_task(Connection.run()); drop once upstream stores it.
+    tracked_tasks.add(loop.create_task(pw_mgr._connection.run()))
+    playwright_future = pw_mgr._connection.playwright_future
+
+    done, _ = await asyncio.wait(
+        {pw_mgr._connection._transport.on_error_future, playwright_future},
+        return_when=asyncio.FIRST_COMPLETED,
+    )
+    if not playwright_future.done():
+        playwright_future.cancel()
+    playwright = pw_cm.AsyncPlaywright(next(iter(done)).result())
+    playwright.stop = pw_mgr.__aexit__  # type: ignore[method-assign]
+    return playwright
+
+
+async def _start_playwright(
+    factory: Callable[[], Any],
+    *,
+    start_timeout: float = 30.0,
+    shutdown_timeout: float = 2.0,
+) -> Any:
+    """Start Playwright while ensuring cancelled/stalled driver handshakes clean up completely."""
+    pw_mgr = factory()
+    before_tasks = set(asyncio.all_tasks())
+    tracked_tasks: set[asyncio.Task[Any]] = set()
+    start_coro = (
+        _start_pw_context_manager(pw_mgr, tracked_tasks)
+        if _is_stock_playwright_manager(pw_mgr)
+        else pw_mgr.start()
+    )
+    pw_task = asyncio.create_task(start_coro)
+    try:
+        return await asyncio.wait_for(asyncio.shield(pw_task), timeout=start_timeout)
+    except BaseException as exc:
+        tracked_tasks.update(
+            _collect_connection_tasks(pw_mgr, before_tasks, asyncio.current_task())
+        )
+        pw = None
+        if pw_task.done() and not pw_task.cancelled() and pw_task.exception() is None:
+            pw = pw_task.result()
+        elif not isinstance(exc, TimeoutError):
+            with contextlib.suppress(BaseException):
+                pw = await asyncio.wait_for(asyncio.shield(pw_task), timeout=shutdown_timeout)
+        stopped = False
+        if pw is not None:
+            try:
+                await asyncio.wait_for(pw.stop(), timeout=shutdown_timeout)
+                stopped = True
+            except BaseException:
+                stopped = False
+        if not stopped:
+            step_timeout = min(0.5, max(0.05, shutdown_timeout))
+            await _cleanup_stalled_playwright(
+                pw_mgr,
+                pw_task,
+                before_tasks,
+                tracked_tasks=tracked_tasks,
+                step_timeout=step_timeout,
+            )
+        else:
+            for t in tracked_tasks:
+                _drain_future_exception(t)
+        raise
+
+
 def _read_verified_bundle_manifest(
     executable: Path,
     target_platform: str | None,
@@ -354,11 +610,13 @@ def _has_verified_native_realms(
     persona: personas.Persona,
     *,
     cache: dict[tuple[Path, str | None], tuple[dict[str, Any], str] | None] | None = None,
+    fury_cache: dict[Path, str | None] | None = None,
 ) -> bool:
-    """True when `executable` sits inside a verified native-realms Chromium.app bundle."""
-    verified = _read_verified_bundle_manifest(
-        executable, getattr(persona, "platform", None), cache=cache
-    )
+    """True when `executable` sits inside a verified native-realms Chromium.app or Fury.app bundle."""
+    platform_name = getattr(persona, "platform", None)
+    if platform_name == "macos" and is_verified_fury_bundle(executable, cache=fury_cache):
+        return True
+    verified = _read_verified_bundle_manifest(executable, platform_name, cache=cache)
     return verified is not None and verified[1] in NATIVE_REALM_BUNDLES
 
 
@@ -367,9 +625,12 @@ def _has_verified_apple_silicon_026(
     target: personas.Persona | str,
     *,
     cache: dict[tuple[Path, str | None], tuple[dict[str, Any], str] | None] | None = None,
+    fury_cache: dict[Path, str | None] | None = None,
 ) -> bool:
-    """True when `executable` sits inside a pinned Chromium.app bundle verified for 026."""
+    """True when `executable` sits inside a pinned bundle verified for Apple Silicon coherence."""
     platform_name = target if isinstance(target, str) else getattr(target, "platform", None)
+    if platform_name == "macos" and is_verified_fury_bundle(executable, cache=fury_cache):
+        return True
     verified = _read_verified_bundle_manifest(
         executable, platform_name, require_bundle_field=True, cache=cache
     )
@@ -413,9 +674,12 @@ def _has_verified_locale_speech_font_027(
     target: personas.Persona | str,
     *,
     cache: dict[tuple[Path, str | None], tuple[dict[str, Any], str] | None] | None = None,
+    fury_cache: dict[Path, str | None] | None = None,
 ) -> bool:
     """True when `executable` sits inside a pinned bundle with verified 027+028 acceptance."""
     platform_name = target if isinstance(target, str) else getattr(target, "platform", None)
+    if platform_name == "macos" and is_verified_fury_bundle(executable, cache=fury_cache):
+        return True
     verified = _read_verified_bundle_manifest(
         executable, platform_name, require_bundle_field=True, cache=cache
     )
@@ -497,39 +761,14 @@ def build_args(
     shrinks `window.innerHeight` and exposes the flag in `chrome://version`.
     """
     args = persona.to_args(include_display_profile=include_display_profile)
-    if proxy_url:
-        args.append(f"--proxy-server={proxy_url}")
-    args += [
-        "--no-first-run",
-        "--no-default-browser-check",
-        "--hide-crash-restore-bubble",
-    ]
-    use_preset_screen = bool(
-        include_display_profile and persona.screen_width and persona.screen_height
+    args += common_chromium_args(
+        persona,
+        proxy_url=proxy_url,
+        headless=headless,
+        extra_args=extra_args,
+        extensions=extensions,
+        include_display_profile=include_display_profile,
     )
-    screen_w = (persona.screen_width if use_preset_screen else None) or HEADLESS_SCREEN[0]
-    screen_h = (persona.screen_height if use_preset_screen else None) or HEADLESS_SCREEN[1]
-    avail_h = (persona.avail_height if use_preset_screen else None) or screen_h
-    win_w = max(800, min(screen_w, screen_w - 4)) if use_preset_screen else screen_w
-    win_h = max(600, min(avail_h - 90, screen_h - 90)) if use_preset_screen else screen_h
-    if headless is True:
-        # Headless otherwise reports an 800x600 screen.
-        args += [f"--window-size={win_w},{win_h}", f"--screen-info={{0,0 {screen_w}x{screen_h}}}"]
-    elif headless == "offscreen":
-        ow, oh = (win_w, win_h) if use_preset_screen else (1600, 900)
-        args += ["--window-position=-32000,-32000", f"--window-size={ow},{oh}"]
-    elif use_preset_screen:
-        args.append(f"--window-size={win_w},{win_h}")
-    else:
-        args.append("--start-maximized")
-    ext_paths = [str(Path(p).resolve()) for p in extensions if p]
-    if ext_paths:
-        joined = ",".join(ext_paths)
-        args += [
-            f"--disable-extensions-except={joined}",
-            f"--load-extension={joined}",
-        ]
-    args += list(extra_args)
     return args
 
 
@@ -591,6 +830,9 @@ class ChromeEngine:
         self._verified_bundle_cache: dict[
             tuple[Path, str | None], tuple[dict[str, Any], str] | None
         ] = {}
+        self._fury_bundle_cache: dict[Path, str | None] = {}
+        self._fury_launch: FuryLaunchWrapper | None = None
+        self._before_profile_access: Callable[[], None] | None = None
         self._cdp_locale_override: str | None = None
         self._locale_sessions: dict[Any, Any] = {}
         self._locale_pending: set[Any] = set()
@@ -598,6 +840,11 @@ class ChromeEngine:
         self._locale_tasks: set[asyncio.Task[Any]] = set()
 
     # --- lifecycle --------------------------------------------------------
+
+    def _cleanup_fury_launch(self) -> None:
+        if self._fury_launch is not None:
+            self._fury_launch.cleanup()
+            self._fury_launch = None
 
     async def __aenter__(self) -> Any:
         return await self.start()
@@ -616,30 +863,42 @@ class ChromeEngine:
 
     async def _start(self) -> Any:
         self._verified_bundle_cache.clear()
+        self._fury_bundle_cache.clear()
+        with launch_stage("chrome_core_resolve"):
+            executable, digest = self.resolve_verified_executable()
+            is_fury = digest is not None
+        if self._before_profile_access is not None:
+            self._before_profile_access()
         search_pending = self.profile_dir / ".search-bootstrap-pending"
         initialize_profile_search = (
             search_pending.exists() or not (self.profile_dir / "Default" / "Web Data").exists()
         )
-        with launch_stage("chrome_core_resolve"):
-            executable = self._resolve_executable()
-            self._selected_executable = executable
         _load_preferences(self.profile_dir / "Default" / "Preferences")
         with launch_stage("chrome_persona"):
             persona = self._resolve_persona()
         with launch_stage("chrome_native_integrity"):
             native_realms = _has_verified_native_realms(
-                executable, persona, cache=self._verified_bundle_cache
+                executable,
+                persona,
+                cache=self._verified_bundle_cache,
+                fury_cache=self._fury_bundle_cache,
             )
             native_026 = (
                 _has_verified_apple_silicon_026(
-                    executable, persona, cache=self._verified_bundle_cache
+                    executable,
+                    persona,
+                    cache=self._verified_bundle_cache,
+                    fury_cache=self._fury_bundle_cache,
                 )
                 if getattr(persona, "platform", None) == "macos"
                 else True
             )
             native_027 = (
                 _has_verified_locale_speech_font_027(
-                    executable, persona, cache=self._verified_bundle_cache
+                    executable,
+                    persona,
+                    cache=self._verified_bundle_cache,
+                    fury_cache=self._fury_bundle_cache,
                 )
                 if getattr(persona, "platform", None) == "macos"
                 else False
@@ -676,24 +935,39 @@ class ChromeEngine:
             else None
         )
 
-        self.args = build_args(
-            persona,
-            proxy_url=self.bridge.url if self.bridge else None,
-            headless=self.headless,
-            extra_args=self._extra_args,
-            extensions=self._extensions,
-            include_display_profile=native_026,
+        webrtc_policy = (
+            WEBRTC_POLICY_PROXY if (self.bridge or self.block_webrtc) else WEBRTC_POLICY_DIRECT
         )
+        fury_cfg: dict[str, Any] | None = None
+        if is_fury:
+            self.args = build_fury_args(
+                persona,
+                proxy_url=self.bridge.url if self.bridge else None,
+                headless=self.headless,
+                extra_args=self._extra_args,
+                extensions=self._extensions,
+            )
+            try:
+                fury_cfg = build_fury_config(persona, webrtc_policy=webrtc_policy, geo=self.geo)
+            except ValueError as exc:
+                raise EngineError(str(exc)) from exc
+        else:
+            self.args = build_args(
+                persona,
+                proxy_url=self.bridge.url if self.bridge else None,
+                headless=self.headless,
+                extra_args=self._extra_args,
+                extensions=self._extensions,
+                include_display_profile=native_026,
+            )
 
         from playwright.async_api import async_playwright
 
         with launch_stage("chrome_driver"):
-            self._playwright = await async_playwright().start()
+            self._playwright = await _start_playwright(async_playwright)
         with launch_stage("chrome_preferences"):
-            set_webrtc_policy(
-                self.profile_dir,
-                WEBRTC_POLICY_PROXY if (self.bridge or self.block_webrtc) else WEBRTC_POLICY_DIRECT,
-            )
+            # Always keep Default/Preferences restrictive as defense-in-depth behind proxies.
+            set_webrtc_policy(self.profile_dir, webrtc_policy)
             set_extension_pins(
                 self.profile_dir,
                 pinned_ids=self._pinned_extension_ids,
@@ -705,17 +979,25 @@ class ChromeEngine:
                 # Browser startup creates Web Data even if the native editor later fails.
                 search_pending.touch(exist_ok=True)
         with launch_stage("chrome_context_start"):
-            self.context = await self._playwright.chromium.launch_persistent_context(
-                str(self.profile_dir),
-                executable_path=str(executable),
-                headless=self.headless is True,
-                args=self.args,
-                ignore_default_args=self._ignored_default_args(),
-                no_viewport=True,
-                color_scheme="null",
-                chromium_sandbox=self.sandbox,
-                accept_downloads=True,
-            )
+            launch_exe = executable
+            if is_fury:
+                assert fury_cfg is not None
+                self._fury_launch = prepare_fury_launch(executable, fury_cfg)
+                launch_exe = self._fury_launch.script_path
+            try:
+                self.context = await self._playwright.chromium.launch_persistent_context(
+                    str(self.profile_dir),
+                    executable_path=str(launch_exe),
+                    headless=self.headless is True,
+                    args=self.args,
+                    ignore_default_args=self._ignored_default_args(),
+                    no_viewport=True,
+                    color_scheme="null",
+                    chromium_sandbox=self.sandbox,
+                    accept_downloads=True,
+                )
+            finally:
+                self._cleanup_fury_launch()
             await self._restore_default_downloads()
         # Neither a version/asset flag nor a sibling manifest can grant native capability.
         if self.stealth_js and not native_realms and hasattr(self.context, "add_init_script"):
@@ -739,6 +1021,7 @@ class ChromeEngine:
         return self.context
 
     async def stop(self) -> None:
+        self._cleanup_fury_launch()
         self._cdp_locale_override = None
         self._locale_pending.clear()
         self._locale_reschedule.clear()
@@ -765,6 +1048,21 @@ class ChromeEngine:
             self.bridge = None
 
     # --- helpers ----------------------------------------------------------
+
+    def resolve_verified_executable(self) -> tuple[Path, str | None]:
+        """Resolve the Chrome executable and verify it against the selected release."""
+        executable = self._resolve_executable()
+        self._selected_executable = executable
+        try:
+            selected_release = get_release(self._version)
+            digest = verify_release_executable(
+                selected_release,
+                executable,
+                cache=self._fury_bundle_cache,
+            )
+        except (OSError, ValueError, RuntimeError) as exc:
+            raise EngineError(str(exc)) from exc
+        return executable, digest
 
     def _resolve_executable(self) -> Path:
         if self._executable:
@@ -803,6 +1101,7 @@ class ChromeEngine:
                     self._selected_executable,
                     target_platform,
                     cache=self._verified_bundle_cache,
+                    fury_cache=self._fury_bundle_cache,
                 )
                 if (target_platform == "macos" and self._selected_executable is not None)
                 else True

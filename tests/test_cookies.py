@@ -16,6 +16,7 @@ from src.services.browser import cookies
 @pytest.mark.parametrize("version", ["148.0.7778.215", ""])
 def test_cookie_tool_chrome_binding(monkeypatch, tmp_path, version):
     import chrome_engine
+    from chrome_engine.release import DEFAULT_VERSION
     from src.core import config
     from src.services.browser import cookie_tool, cores
 
@@ -30,7 +31,7 @@ def test_cookie_tool_chrome_binding(monkeypatch, tmp_path, version):
 
     cookie_tool._open(str(tmp_path / "profile"), "linux", "chrome")
 
-    kwargs = {"platform": "linux", "headless": True}
+    kwargs = {"platform": "linux", "headless": True, "version": version or DEFAULT_VERSION}
     if version:
         kwargs["executable"] = executable
         resolve.assert_called_once_with("chrome", version)

@@ -201,6 +201,7 @@ def inventory() -> dict:
                     )
             except ValueError as exc:
                 reason = str(exc)
+            act_blocked = release.activation_blocked_reason
             candidates.append(
                 {
                     "engine": engine,
@@ -208,6 +209,8 @@ def inventory() -> dict:
                     "staged": fetch.installed_release(release, staging_home() / engine) is not None,
                     "can_stage": reason is None,
                     "blocked_reason": reason,
+                    "can_activate": reason is None and os.name != "nt" and act_blocked is None,
+                    "activation_blocked_reason": act_blocked,
                 }
             )
     return {
@@ -280,19 +283,37 @@ def stage(engine: str, version: str, *, confirm_download: bool = False) -> dict:
         _STAGE_LOCK.release()
 
 
-def bound_executable(engine: str, version: str) -> Path:
+def bound_executable(engine: str, version: str, *, allow_unreleased: bool = False) -> Path:
     release = approved(engine, version)
     _host_asset(engine, release)
+    if release.activation_blocked_reason and not allow_unreleased:
+        raise CoreError(release.activation_blocked_reason)
     if _stack() != PAIRED_STACK:
         raise CoreError("Bound core requires its reviewed runtime stack; refusing fallback")
-    exe = fetch.installed_release(release, staging_home() / engine)
+    stage_root = staging_home() / engine
+    exe = fetch.installed_release(release, stage_root)
     if exe is None:
         raise CoreError("Approved core is not staged; download and verify it first")
+    if engine == "chrome":
+        from chrome_engine.fury import verify_release_executable
+
+        try:
+            verify_release_executable(release, exe, expected_root=stage_root / release.version)
+        except (OSError, ValueError, RuntimeError) as exc:
+            raise CoreError(str(exc)) from exc
     return exe
 
 
 def backup_and_apply(
-    pm, bl, name: str, engine: str, version: str, *, confirm_backup=False, confirm_apply=False
+    pm,
+    bl,
+    name: str,
+    engine: str,
+    version: str,
+    *,
+    confirm_backup=False,
+    confirm_apply=False,
+    allow_unreleased_activation: bool = False,
 ) -> dict:
     """Back up one stopped profile, then change only its future core binding.
 
@@ -315,12 +336,29 @@ def backup_and_apply(
         raise CoreError(
             "Core apply on Windows is blocked until private backup ACL verification is supported; staging is available"
         )
-    bound_executable(engine, version)
+    blocked = (
+        RELEASES[version].activation_blocked_reason
+        if engine == "chrome" and version in RELEASES
+        else (
+            CAMOUFOX_RELEASE.activation_blocked_reason
+            if engine == "camoufox" and version == CAMOUFOX_VERSION
+            else None
+        )
+    )
+    if blocked and not allow_unreleased_activation:
+        raise CoreError(blocked)
+
+    def _resolve_bound(ver: str) -> Path:
+        if allow_unreleased_activation:
+            return bound_executable(engine, ver, allow_unreleased=True)
+        return bound_executable(engine, ver)
+
+    _resolve_bound(version)
     from ...core.config import PROFILES_FILE
 
     with bl.exclusive(name), pm._lock, store_lease(PROFILES_FILE):
         pm._check_store_current()
-        bound_executable(engine, version)
+        _resolve_bound(version)
         profile = pm.profiles.get(name)
         if profile is None:
             raise CoreError("Profile not found")
@@ -329,12 +367,24 @@ def backup_and_apply(
         if profile.core_version == version:
             return {"applied": False, "reason": "already bound to this core"}
         current = profile.core_version
-        previous_exe = bound_executable(engine, current) if current else None
+        previous_exe = _resolve_bound(current) if current else None
         if current is None:
             selected = next(c for c in inventory()["cores"] if c["engine"] == engine)
             current = selected["selected_version"]
             if engine == "chrome":
                 previous_exe = fetch.installed_executable()
+                if previous_exe is not None:
+                    from chrome_engine.fury import verify_release_executable
+                    from chrome_engine.release import get_release
+
+                    try:
+                        verify_release_executable(
+                            RELEASES.get(current) or get_release(None), previous_exe
+                        )
+                    except (OSError, ValueError, RuntimeError) as exc:
+                        raise CoreError(
+                            f"Previous default core binary failed verification: {exc}"
+                        ) from exc
             elif selected.get("executable"):
                 previous_exe = Path(selected["executable"])
 

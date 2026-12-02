@@ -19,6 +19,7 @@ import json
 import os
 import shutil
 import stat
+import struct
 import subprocess
 import sys
 import tarfile
@@ -858,7 +859,13 @@ def unpack(
                     else tarfile.open(archive, "r:xz")
                 ) as tf:
                     _check_members(tf.getnames())
-                    _extract_tar_pinned(tf, pinned, staging_name, staging)
+                    _extract_tar_pinned(
+                        tf,
+                        pinned,
+                        staging_name,
+                        staging,
+                        strip_appledouble=_is_macos_app_tar_asset(release, asset),
+                    )
             elif asset.kind == "dmg":
                 _extract_dmg_pinned(archive, pinned, staging_name)
             else:
@@ -999,9 +1006,86 @@ def _extract_zip_pinned(zf: zipfile.ZipFile, pinned, staging_name: str) -> None:
             shutil.copyfileobj(src, dst, length=_CHUNK)
 
 
-def _extract_tar_pinned(tf: tarfile.TarFile, pinned, staging_name: str, staging: Path) -> None:
+_APPLEDOUBLE_MAGIC = 0x00051607
+_APPLEDOUBLE_VERSION = 0x00020000
+_APPLEDOUBLE_FILLERS = (b"Mac OS X        ", b"\x00" * 16)
+_APPLEDOUBLE_HEADER_SIZE = 26
+_APPLEDOUBLE_ENTRY_SIZE = 12
+_APPLEDOUBLE_MAX_ENTRIES = 64
+
+
+def _is_macos_app_tar_asset(release: Release, asset: Asset) -> bool:
+    if asset.kind != "tar.xz":
+        return False
+    parts = _safe_member_parts(asset.executable)
+    if not (
+        len(parts) >= 4
+        and parts[-4].endswith(".app")
+        and parts[-3] == "Contents"
+        and parts[-2] == "MacOS"
+    ):
+        return False
+    host_keys = [k for k, v in release.assets.items() if v == asset]
+    return not (host_keys and all(k.startswith(("linux", "windows")) for k in host_keys))
+
+
+def _peek_appledouble(src, size: int) -> tuple[bool, bytes]:
+    """Return (is_valid_rfc1740_v2, buffered_prefix) without losing stream bytes."""
+    if size < _APPLEDOUBLE_HEADER_SIZE:
+        return False, b""
+    prefix = src.read(_APPLEDOUBLE_HEADER_SIZE)
+    if len(prefix) != _APPLEDOUBLE_HEADER_SIZE:
+        return False, prefix
+    magic, version, filler, count = struct.unpack(">II16sH", prefix)
+    if (
+        magic != _APPLEDOUBLE_MAGIC
+        or version != _APPLEDOUBLE_VERSION
+        or filler not in _APPLEDOUBLE_FILLERS
+        or not (1 <= count <= _APPLEDOUBLE_MAX_ENTRIES)
+    ):
+        return False, prefix
+    header_end = _APPLEDOUBLE_HEADER_SIZE + _APPLEDOUBLE_ENTRY_SIZE * count
+    if header_end > size:
+        return False, prefix
+    table = src.read(_APPLEDOUBLE_ENTRY_SIZE * count)
+    buffered = prefix + table
+    if len(table) != _APPLEDOUBLE_ENTRY_SIZE * count:
+        return False, buffered
+    seen_ids: set[int] = set()
+    spans: list[tuple[int, int]] = []
+    for idx in range(count):
+        entry_id, offset, length = struct.unpack_from(">III", table, idx * _APPLEDOUBLE_ENTRY_SIZE)
+        # RFC 1740 Appendix B forbids Entry ID 0 (invalid) and 1 (Data Fork) in AppleDouble headers.
+        if entry_id <= 1 or entry_id in seen_ids or offset < header_end or offset + length > size:
+            return False, buffered
+        seen_ids.add(entry_id)
+        spans.append((offset, offset + length))
+    spans.sort()
+    for (_, prev_end), (next_start, _) in zip(spans, spans[1:], strict=False):
+        if prev_end > next_start:
+            return False, buffered
+    if max(end for _, end in spans) != size:
+        return False, buffered
+    return True, b""
+
+
+def _extract_tar_pinned(
+    tf: tarfile.TarFile,
+    pinned,
+    staging_name: str,
+    staging: Path,
+    *,
+    strip_appledouble: bool = False,
+) -> None:
     has_filter = hasattr(tarfile, "data_filter")
-    for member in tf.getmembers():
+    members = tf.getmembers()
+    if strip_appledouble and not has_filter and any(m.issym() or m.islnk() for m in members):
+        raise FetchError(
+            "Unpacking a macOS .app tar.xz archive requires Python 3.10.12+ "
+            "(tarfile.data_filter) to preserve bundle links"
+        )
+    member_paths = {_safe_member_parts(m.name) for m in members} if strip_appledouble else set()
+    for member in members:
         pinned.verify()
         if has_filter:
             try:
@@ -1014,7 +1098,8 @@ def _extract_tar_pinned(tf: tarfile.TarFile, pinned, staging_name: str, staging:
         parts = _safe_member_parts(member.name)
         if member.isdir():
             if parts:
-                pinned.ensure_subdir((staging_name, *parts), mode=(member.mode & 0o777) or 0o755)
+                dir_mode = (member.mode & 0o777) if member.mode is not None else 0o755
+                pinned.ensure_subdir((staging_name, *parts), mode=dir_mode or 0o755)
             continue
         if not parts:
             raise FetchError(f"Unsafe path in archive: {member.name}")
@@ -1032,9 +1117,22 @@ def _extract_tar_pinned(tf: tarfile.TarFile, pinned, staging_name: str, staging:
             src = tf.extractfile(member)
             if src is None:
                 continue
-            mode = (member.mode & 0o777) or 0o644
-            with src, pinned.open_file_write(parent_parts, parts[-1], mode=mode) as dst:
-                shutil.copyfileobj(src, dst, length=_CHUNK)
+            mode = ((member.mode & 0o777) if member.mode is not None else 0o644) or 0o644
+            with src:
+                head = b""
+                if (
+                    strip_appledouble
+                    and parts[-1].startswith("._")
+                    and len(parts[-1]) > 2
+                    and (*parts[:-1], parts[-1][2:]) in member_paths
+                ):
+                    is_sidecar, head = _peek_appledouble(src, member.size)
+                    if is_sidecar:
+                        continue
+                with pinned.open_file_write(parent_parts, parts[-1], mode=mode) as dst:
+                    if head:
+                        dst.write(head)
+                    shutil.copyfileobj(src, dst, length=_CHUNK)
             if not sys.platform.startswith("win") and (mode & 0o111):
                 _chmod_pinned(pinned, parent_parts, parts[-1], mode)
 

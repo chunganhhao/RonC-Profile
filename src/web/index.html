@@ -2214,7 +2214,10 @@ async function openCores() {
     modal((close) => {
       const result = h("p", {role: "status", id: "core-result"});
       const candidates = new Map(data.candidates.map(c => [c.engine + ":" + c.version, c]));
-      const optionLabel = (c) => `${c.engine} ${c.version} · ${t(c.staged ? "core_staged" : "core_not_staged")}${c.blocked_reason ? " · " + c.blocked_reason : ""}`;
+      const optionLabel = (c) => {
+        const note = c.blocked_reason || c.activation_blocked_reason;
+        return `${c.engine} ${c.version} · ${t(c.staged ? "core_staged" : "core_not_staged")}${note ? " · " + note : ""}`;
+      };
       const select = h("select", {id: "core-choice", "aria-label": t("core_candidate")},
         h("option", {value: ""}, t("core_candidate")),
         ...[...candidates].map(([key,c]) => h("option", {value: key, disabled: !c.can_stage}, optionLabel(c))));
@@ -2237,10 +2240,10 @@ async function openCores() {
       const changed = () => {
         download.disabled = working || !select.value || !confirm.checked;
         const c = candidates.get(select.value), p = list.profiles.find(p => p.name === profileSelect.value);
-        apply.disabled = working || !data.activation_allowed || !c?.staged || !c?.can_stage || !p || p.is_running || p.engine !== c.engine || !backup.checked || !applyAck.checked;
+        apply.disabled = working || !data.activation_allowed || !c?.staged || !c?.can_stage || c?.can_activate === false || !p || p.is_running || p.engine !== c.engine || !backup.checked || !applyAck.checked;
         pruneBtn.disabled = working || !data.activation_allowed || !pruneAck.checked;
       };
-      select.onchange = profileSelect.onchange = () => { confirm.checked = backup.checked = applyAck.checked = pruneAck.checked = false; changed(); };
+      select.onchange = profileSelect.onchange = () => { confirm.checked = backup.checked = applyAck.checked = pruneAck.checked = false; result.textContent = candidates.get(select.value)?.activation_blocked_reason || ""; changed(); };
       confirm.onchange = backup.onchange = applyAck.onchange = pruneAck.onchange = changed;
       const perform = async (mode) => {
         if (mode === "apply" ? apply.disabled : (mode === "prune" ? pruneBtn.disabled : download.disabled)) return;

@@ -42,10 +42,11 @@ from src.utils.validation import validate_profile_name
 def _open(profile_dir: str, os_type: str, engine: str) -> Any:
     if engine == "chrome":
         from chrome_engine import ChromeEngine
+        from chrome_engine.release import DEFAULT_VERSION
         from src.services.browser.cores import bound_executable, launch_binding
 
-        kwargs: dict[str, Any] = {}
         version = launch_binding(os.path.basename(profile_dir), "chrome")
+        kwargs: dict[str, Any] = {"version": version or DEFAULT_VERSION}
         if version:
             kwargs["executable"] = bound_executable("chrome", version)
         # No proxy: cookies need no network, and no exit-IP lookup is made.
@@ -65,15 +66,28 @@ async def _run(
     require_data_dir_mounted(DATA_DIR)
     profile_dir = os.path.join(os.getcwd(), DATA_DIR, profile_name)
     require_no_pending_delete(profile_dir)
-    data_root = ensure_data_dir(DATA_DIR)
-    with PinnedStorageRoot(
-        data_root,
-        mount_check=require_data_dir_mounted,
-        identity_fn=storage_root_identity,
-    ) as pinned:
-        pinned.clear_resolved_import_journals((profile_name,), strict=True)
+
+    def _prepare_storage() -> None:
+        require_no_pending_delete(profile_dir)
+        data_root = ensure_data_dir(DATA_DIR)
+        with PinnedStorageRoot(
+            data_root,
+            mount_check=require_data_dir_mounted,
+            identity_fn=storage_root_identity,
+        ) as pinned:
+            pinned.clear_resolved_import_journals((profile_name,), strict=True)
+
     with profile_lease(profile_dir) if engine == "chrome" else nullcontext():
-        async with _open(profile_dir, os_type, engine) as context:
+        if engine == "chrome":
+            ctx_mgr = _open(profile_dir, os_type, engine)
+            if hasattr(ctx_mgr, "_before_profile_access"):
+                ctx_mgr._before_profile_access = _prepare_storage
+            else:
+                _prepare_storage()
+        else:
+            _prepare_storage()
+            ctx_mgr = _open(profile_dir, os_type, engine)
+        async with ctx_mgr as context:
             if action == "export":
                 return {"cookies": await context.cookies()}
             await context.add_cookies(payload)

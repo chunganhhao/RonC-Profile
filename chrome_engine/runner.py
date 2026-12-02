@@ -23,6 +23,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from chrome_engine import fetch
 from chrome_engine.engine import ChromeEngine, EngineError
+from chrome_engine.release import DEFAULT_VERSION
 from src.core.config import (
     DATA_DIR,
     HEADLESS,
@@ -104,7 +105,7 @@ async def run_browser(
         extra = _read_profile_extra(profile_name)
     if extra.get("core_version"):
         core_version = extra["core_version"]
-    engine_kwargs: dict[str, object] = {}
+    engine_kwargs: dict[str, object] = {"version": core_version or DEFAULT_VERSION}
     if core_version:
         try:
             from src.services.browser.cores import bound_executable
@@ -146,14 +147,21 @@ async def run_browser(
         if not core_version:
             with launch_stage("install_check"):
                 await ensure_installed()
-        require_no_pending_delete(profile_dir)
-        data_root = ensure_data_dir(DATA_DIR)
-        with PinnedStorageRoot(
-            data_root,
-            mount_check=require_data_dir_mounted,
-            identity_fn=storage_root_identity,
-        ) as pinned:
-            pinned.clear_resolved_import_journals((profile_name,), strict=True)
+
+        def _prepare_storage() -> None:
+            require_no_pending_delete(profile_dir)
+            data_root = ensure_data_dir(DATA_DIR)
+            with PinnedStorageRoot(
+                data_root,
+                mount_check=require_data_dir_mounted,
+                identity_fn=storage_root_identity,
+            ) as pinned:
+                pinned.clear_resolved_import_journals((profile_name,), strict=True)
+
+        if hasattr(engine, "_before_profile_access"):
+            engine._before_profile_access = _prepare_storage
+        else:
+            _prepare_storage()
         with launch_stage("browser_start"):
             context = await engine.start()
     except asyncio.CancelledError:

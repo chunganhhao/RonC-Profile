@@ -19,6 +19,13 @@ import sys
 from dataclasses import dataclass
 
 _BASE = "https://github.com/adryfish/fingerprint-chromium/releases/download"
+_FURY_BASE = "https://github.com/furyteamtop/fury-antidetect-browser/releases/download"
+FURY_158_VERSION = "158.0.8127.89"
+FURY_158_MACOS_BUNDLE_SHA256 = "7d95d3767e35cab34955117d07a3370c5ce4b7aa28b799bc89db18709d686374"
+FURY_158_ACTIVATION_BLOCKED_REASON = (
+    "Fury 158 activation is blocked pending WAN/DNS packet-level release signoff; "
+    "staging and isolated disposable tests remain available"
+)
 
 
 @dataclass(frozen=True)
@@ -32,12 +39,14 @@ class Asset:
     executable: str
     # Per-platform artifact, enabled only after the native matrix + integrity review.
     native_realms: bool = False
+    bundle_sha256: str | None = None
 
 
 @dataclass(frozen=True)
 class Release:
     version: str
     assets: dict[str, Asset]
+    activation_blocked_reason: str | None = None
 
     def asset_for(self, host: str) -> Asset:
         try:
@@ -93,6 +102,20 @@ RELEASES: dict[str, Release] = {
             windows=("9ef3f471b7a6641b4224532522b29141ce3746e27d55788d88e2fd951f362579", 189767686),
             linux=("70d239830332e5820aa34dfcb284161cac0429eee25da642830afe04bda717f4", 141269020),
             macos=("b72f091e2e1a7583eed389c4b8e3534ed355e568af8c8bbf8fc30a25e23ca679", 140187500),
+        ),
+        Release(
+            version=FURY_158_VERSION,
+            assets={
+                "macos": Asset(
+                    url=f"{_FURY_BASE}/v0.7.5/fury-core-0.7.5-macos-arm64.tar.xz",
+                    sha256="8503663f768c5a9d04593e84cec8598edf1f9f9d9abc13b8489cb89c2cf0a509",
+                    size=109460412,
+                    kind="tar.xz",
+                    executable="Fury.app/Contents/MacOS/Fury",
+                    bundle_sha256=FURY_158_MACOS_BUNDLE_SHA256,
+                ),
+            },
+            activation_blocked_reason=FURY_158_ACTIVATION_BLOCKED_REASON,
         ),
     )
 }

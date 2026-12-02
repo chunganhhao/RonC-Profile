@@ -73,6 +73,7 @@ def open_core_manager(page: ft.Page, pm=None, bl=None) -> None:
             and bl
             and item.get("staged")
             and item.get("can_stage")
+            and item.get("can_activate", True)
             and profile_engines.get(profiles.value) == item.get("engine")
             and backup.value
             and apply_ack.value
@@ -85,6 +86,8 @@ def open_core_manager(page: ft.Page, pm=None, bl=None) -> None:
         apply_ack.value = False
         confirm.value = False
         prune_ack.value = False
+        item = candidates.get(choices.value, {})
+        result.value = item.get("blocked_reason") or item.get("activation_blocked_reason") or ""
         changed()
 
     def render():
@@ -118,9 +121,13 @@ def open_core_manager(page: ft.Page, pm=None, bl=None) -> None:
                 if not bl.is_running(p.name):
                     profile_engines[p.name] = p.engine
         profiles.options = [ft.dropdown.Option(name, name) for name in profile_engines]
-        result.value = "\n".join(
-            c["blocked_reason"] for c in data["candidates"] if c["blocked_reason"]
-        )
+        reasons = [
+            msg
+            for c in data["candidates"]
+            for msg in (c.get("blocked_reason"), c.get("activation_blocked_reason"))
+            if msg
+        ]
+        result.value = "\n".join(dict.fromkeys(reasons))
         if data.get("activation_blocked_reason"):
             result.value += "\n" + data["activation_blocked_reason"]
 

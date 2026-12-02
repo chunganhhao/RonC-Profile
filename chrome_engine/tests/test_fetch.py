@@ -2,6 +2,7 @@ import hashlib
 import io
 import json
 import os
+import struct
 import tarfile
 import time
 import zipfile
@@ -28,7 +29,7 @@ def _tar_xz(path, files):
             tf.addfile(info, io.BytesIO(data))
 
 
-def _release(archive, kind, executable, version="1.0.0", sha=None):
+def _release(archive, kind, executable, version="1.0.0", sha=None, host="test"):
     data = archive.read_bytes()
     asset = Asset(
         url=archive.as_uri(),
@@ -37,7 +38,7 @@ def _release(archive, kind, executable, version="1.0.0", sha=None):
         kind=kind,
         executable=executable,
     )
-    return Release(version=version, assets={"test": asset})
+    return Release(version=version, assets={host: asset})
 
 
 @pytest.fixture
@@ -1162,3 +1163,136 @@ def test_install_release_refuses_filesystem_without_exclusive_locking(
         with pytest.raises(FetchError, match="does not support exclusive locking"):
             fetch.install(rel.version, home=home, host="test")
         assert not (home / "1.0.0").exists()
+
+
+def _appledouble_bytes(finder_info: bytes = b"\x00" * 32, rsrc: bytes = b"") -> bytes:
+    header = struct.pack(">II16sH", 0x00051607, 0x00020000, b"Mac OS X        ", 2)
+    finder_off = len(header) + 24
+    rsrc_off = finder_off + len(finder_info)
+    entries = struct.pack(">III", 9, finder_off, len(finder_info)) + struct.pack(
+        ">III", 2, rsrc_off, len(rsrc)
+    )
+    return header + entries + finder_info + rsrc
+
+
+def test_extract_tar_generic_preserves_magic_prefix_and_none_mode(tmp_path, fake_release):
+    archive = tmp_path / "linux_like.tar.xz"
+    collision = b"\x00\x05\x16\x07not-an-AppleDouble-header"
+    valid_ad = _appledouble_bytes()
+    with tarfile.open(archive, "w:xz") as tf:
+        d = tarfile.TarInfo("bundle")
+        d.type = tarfile.DIRTYPE
+        d.mode = 0o755
+        tf.addfile(d)
+
+        exe_info = tarfile.TarInfo("bundle/chrome")
+        exe_info.size = 2
+        exe_info.mode = 0o755
+        tf.addfile(exe_info, io.BytesIO(b"#!"))
+
+        proto = tarfile.TarInfo("bundle/._protocol.bin")
+        proto.size = len(collision)
+        tf.addfile(proto, io.BytesIO(collision))
+
+        sidecar = tarfile.TarInfo("bundle/._chrome")
+        sidecar.size = len(valid_ad)
+        tf.addfile(sidecar, io.BytesIO(valid_ad))
+
+    rel = fake_release(_release(archive, "tar.xz", "bundle/chrome", host="linux-x64"))
+    home = tmp_path / "home"
+    exe = fetch.install(rel.version, home=home, host="linux-x64")
+    assert exe.read_bytes() == b"#!"
+    assert (exe.parent / "._protocol.bin").read_bytes() == collision
+    assert (exe.parent / "._chrome").read_bytes() == valid_ad
+
+
+def test_extract_tar_macos_app_strips_only_valid_appledouble_sidecars(tmp_path, fake_release):
+    archive = tmp_path / "fury_like.tar.xz"
+    valid_ad = _appledouble_bytes()
+    collision = b"\x00\x05\x16\x07not-an-AppleDouble-header"
+    truncated = (
+        struct.pack(">II16sH", 0x00051607, 0x00020000, b"Mac OS X        ", 2) + b"\x00\x00\x00\x09"
+    )
+    trailing = valid_ad + b"EXTRA_DATA"
+    data_fork_payload = b"example local fixture payload"
+    data_fork_ad = (
+        struct.pack(
+            ">II16sHIII",
+            0x00051607,
+            0x00020000,
+            b"Mac OS X        ",
+            1,
+            1,
+            38,
+            len(data_fork_payload),
+        )
+        + data_fork_payload
+    )
+    with tarfile.open(archive, "w:xz") as tf:
+        for dname in ("Fury.app", "Fury.app/Contents", "Fury.app/Contents/MacOS"):
+            d = tarfile.TarInfo(dname)
+            d.type = tarfile.DIRTYPE
+            d.mode = 0o755
+            tf.addfile(d)
+
+        for name, data, mode in [
+            ("._Fury.app", valid_ad, 0o644),
+            ("Fury.app/._Contents", valid_ad, 0o644),
+            ("Fury.app/Contents/Info.plist", b"<plist/>", 0o644),
+            ("Fury.app/Contents/._Info.plist", collision, 0o644),
+            ("Fury.app/Contents/trunc.bin", b"t", 0o644),
+            ("Fury.app/Contents/._trunc.bin", truncated, 0o644),
+            ("Fury.app/Contents/trailing.bin", b"x", 0o644),
+            ("Fury.app/Contents/._trailing.bin", trailing, 0o644),
+            ("Fury.app/Contents/datafork.bin", b"sibling", 0o644),
+            ("Fury.app/Contents/._datafork.bin", data_fork_ad, 0o644),
+            ("Fury.app/._protocol.bin", collision, 0o644),
+            ("Fury.app/._orphan", valid_ad, 0o644),
+            ("Fury.app/._real.txt", b"keep", 0o644),
+            ("Fury.app/Contents/MacOS/Fury", b"MACH", 0o755),
+            ("Fury.app/Contents/MacOS/._Fury", valid_ad, 0o644),
+        ]:
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            info.mode = mode
+            tf.addfile(info, io.BytesIO(data))
+
+    rel = fake_release(_release(archive, "tar.xz", "Fury.app/Contents/MacOS/Fury", host="macos"))
+    home = tmp_path / "home"
+    exe = fetch.install(rel.version, home=home, host="macos")
+    assert exe.read_bytes() == b"MACH"
+    app_dir = exe.parents[2]
+    assert not (home / rel.version / "._Fury.app").exists()
+    assert not (app_dir / "._Contents").exists()
+    assert not (exe.parent / "._Fury").exists()
+    assert (app_dir / "._protocol.bin").read_bytes() == collision
+    assert (app_dir / "Contents" / "._Info.plist").read_bytes() == collision
+    assert (app_dir / "Contents" / "._trunc.bin").read_bytes() == truncated
+    assert (app_dir / "Contents" / "._trailing.bin").read_bytes() == trailing
+    assert (app_dir / "Contents" / "._datafork.bin").read_bytes() == data_fork_ad
+    assert (app_dir / "._orphan").read_bytes() == valid_ad
+    assert (app_dir / "._real.txt").read_bytes() == b"keep"
+
+
+@pytest.mark.filterwarnings("ignore:Python 3.14 will:DeprecationWarning")
+def test_extract_tar_macos_app_requires_data_filter_for_symlinks(
+    tmp_path, fake_release, monkeypatch
+):
+    archive = tmp_path / "macos_links.tar.xz"
+    with tarfile.open(archive, "w:xz") as tf:
+        link = tarfile.TarInfo("Fury.app/Contents/Frameworks/Current")
+        link.type = tarfile.SYMTYPE
+        link.linkname = "A"
+        tf.addfile(link)
+
+        exe_info = tarfile.TarInfo("Fury.app/Contents/MacOS/Fury")
+        exe_info.size = 4
+        exe_info.mode = 0o755
+        tf.addfile(exe_info, io.BytesIO(b"MACH"))
+
+    rel = fake_release(_release(archive, "tar.xz", "Fury.app/Contents/MacOS/Fury", host="macos"))
+    home = tmp_path / "home"
+    monkeypatch.delattr(tarfile, "data_filter", raising=False)
+    with pytest.raises(FetchError, match="data_filter"):
+        fetch.install(rel.version, home=home, host="macos")
+    assert not (home / rel.version).exists()

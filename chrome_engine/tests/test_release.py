@@ -28,6 +28,29 @@ def test_current_assets_do_not_silently_retire_legacy_shield():
     )
 
 
+def test_fury_158_is_pinned_explicitly_for_macos_arm64_only():
+    assert release.DEFAULT_VERSION == "148.0.7778.215"
+    base_rel = release.get_release(release.DEFAULT_VERSION)
+    assert base_rel.activation_blocked_reason is None
+    fury_rel = release.get_release(release.FURY_158_VERSION)
+    assert fury_rel.activation_blocked_reason
+    assert "WAN/DNS" in fury_rel.activation_blocked_reason
+    assert set(fury_rel.assets) == {"macos"}
+    asset = fury_rel.asset_for("macos")
+    assert asset.url == (
+        "https://github.com/furyteamtop/fury-antidetect-browser/releases/download/"
+        "v0.7.5/fury-core-0.7.5-macos-arm64.tar.xz"
+    )
+    assert asset.sha256 == "8503663f768c5a9d04593e84cec8598edf1f9f9d9abc13b8489cb89c2cf0a509"
+    assert asset.size == 109460412
+    assert asset.kind == "tar.xz"
+    assert asset.executable == "Fury.app/Contents/MacOS/Fury"
+    assert asset.bundle_sha256 == release.FURY_158_MACOS_BUNDLE_SHA256
+    for unsupported in ("windows-x64", "linux-x64"):
+        with pytest.raises(UnsupportedPlatformError, match="no build for"):
+            fury_rel.asset_for(unsupported)
+
+
 def test_unknown_version():
     with pytest.raises(ValueError, match="Unknown fingerprint-chromium version"):
         release.get_release("1.2.3")
