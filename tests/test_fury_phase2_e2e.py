@@ -37,7 +37,6 @@ from chrome_engine.engine import ChromeEngine
 from chrome_engine.native_bundle import bundle_sha256
 from chrome_engine.persona import Persona
 from chrome_engine.release import (
-    FURY_158_ACTIVATION_BLOCKED_REASON,
     FURY_158_MACOS_BUNDLE_SHA256,
     FURY_158_VERSION,
     Asset,
@@ -243,7 +242,7 @@ def _stage_pinned_fury(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
         "staged": True,
         "activated": False,
     }
-    exe = cores.bound_executable("chrome", FURY_158_VERSION, allow_unreleased=True)
+    exe = cores.bound_executable("chrome", FURY_158_VERSION)
     assert exe.is_file()
     return exe
 
@@ -292,11 +291,9 @@ def test_fury_158_activation_gate_and_roundtrip_148_recovery(
     cand_158 = next(c for c in inv["candidates"] if c["version"] == FURY_158_VERSION)
     assert cand_158["staged"] is True
     assert cand_158["can_stage"] is True
-    assert cand_158["can_activate"] is False
-    assert cand_158["activation_blocked_reason"] == FURY_158_ACTIVATION_BLOCKED_REASON
-
-    with pytest.raises(cores.CoreError, match="WAN/DNS"):
-        cores.bound_executable("chrome", FURY_158_VERSION)
+    assert cand_158["can_activate"] is True
+    assert cand_158["activation_blocked_reason"] is None
+    assert cores.bound_executable("chrome", FURY_158_VERSION) == fury_exe
 
     data_dir = tmp_path / "data"
     profiles_file = tmp_path / "profiles.json"
@@ -314,59 +311,6 @@ def test_fury_158_activation_gate_and_roundtrip_148_recovery(
     )
     pm.save_profiles(strict=True)
     bl = BrowserLauncher()
-
-    with pytest.raises(cores.CoreError, match="WAN/DNS"):
-        cores.backup_and_apply(
-            pm,
-            bl,
-            "fury_e2e_prof",
-            "chrome",
-            FURY_158_VERSION,
-            confirm_backup=True,
-            confirm_apply=True,
-        )
-
-    # Normal runner must refuse a pre-existing or ZIP-imported Fury 158 core_version before launch.
-    blocked_prof = "fury_blocked_runner"
-    (data_dir / blocked_prof / "Default").mkdir(parents=True)
-    (data_dir / blocked_prof / "Default" / "Web Data").write_bytes(b"sqlite")
-    blocked_store = tmp_path / "blocked_profiles.json"
-    blocked_store.write_text(
-        json.dumps(
-            {
-                blocked_prof: {
-                    "name": blocked_prof,
-                    "os_type": "macos",
-                    "engine": "chrome",
-                    "core_version": FURY_158_VERSION,
-                }
-            }
-        ),
-        encoding="utf-8",
-    )
-    blocked_env = dict(os.environ)
-    blocked_env.update(
-        {
-            "FOXPROFILE_IGNORE_DOTENV": "1",
-            "FOXPROFILE_DATA_DIR": str(data_dir),
-            "FOXPROFILE_PROFILES_FILE": str(blocked_store),
-            "FOXPROFILE_CORE_HOME": str(cores.staging_home()),
-            "FOXPROFILE_CHROME_HOME": str(tmp_path / "installed"),
-            "FOXPROFILE_LOG_DIR": str(tmp_path / "logs"),
-            "FOXPROFILE_HEADLESS": "true",
-        }
-    )
-    blocked_run = subprocess.run(
-        [sys.executable, "-m", "chrome_engine.runner", blocked_prof, "None", "macos"],
-        cwd=str(Path(__file__).resolve().parents[1]),
-        env=blocked_env,
-        capture_output=True,
-        text=True,
-        timeout=15,
-        check=False,
-    )
-    assert blocked_run.returncode == 1
-    assert "LAUNCH_FAILED:" in blocked_run.stdout and "WAN/DNS" in blocked_run.stdout
 
     # Real round-trip P2-4: open disposable profile on pinned 148-029 -> upgrade to 158 ->
     # mutate state on 158 -> verify downgrade blocked with no data/binding change ->
@@ -436,7 +380,6 @@ def test_fury_158_activation_gate_and_roundtrip_148_recovery(
             FURY_158_VERSION,
             confirm_backup=True,
             confirm_apply=True,
-            allow_unreleased_activation=True,
         )
         assert res["applied"] is True
         assert res["version"] == FURY_158_VERSION
@@ -511,7 +454,6 @@ def test_fury_158_activation_gate_and_roundtrip_148_recovery(
                 PINNED_148_VERSION,
                 confirm_backup=True,
                 confirm_apply=True,
-                allow_unreleased_activation=True,
             )
         assert pm.profiles["fury_e2e_prof"].core_version == FURY_158_VERSION
         assert profiles_file.read_bytes() == pre_downgrade_store
@@ -994,7 +936,7 @@ def test_fury_158_concurrent_launches_cancellation_and_runner_lifecycle(
         }
     )
 
-    norm_cmd = [
+    cmd = [
         sys.executable,
         "-m",
         "chrome_engine.runner",
@@ -1004,30 +946,6 @@ def test_fury_158_concurrent_launches_cancellation_and_runner_lifecycle(
         "UTC",
         "en-US",
     ]
-    blocked_proc = subprocess.run(
-        norm_cmd,
-        cwd=str(Path(__file__).resolve().parents[1]),
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=15,
-        check=False,
-    )
-    assert blocked_proc.returncode == 1
-    assert "LAUNCH_FAILED:" in blocked_proc.stdout and "WAN/DNS" in blocked_proc.stdout
-
-    # Isolated test harness clearing activation_blocked_reason only inside this test subprocess
-    # to exercise full runner lifecycle, CONTROL ordering, lease contention, and SIGTERM exit.
-    harness_code = (
-        "import dataclasses, sys; "
-        "from chrome_engine import release, runner; "
-        "rel = release.RELEASES[release.FURY_158_VERSION]; "
-        "release.RELEASES[release.FURY_158_VERSION] = dataclasses.replace("
-        "rel, activation_blocked_reason=None); "
-        "sys.argv = ['chrome_engine.runner', sys.argv[1], 'None', 'macos', 'UTC', 'en-US']; "
-        "raise SystemExit(runner.main())"
-    )
-    cmd = [sys.executable, "-c", harness_code, prof_name]
     proc1 = subprocess.Popen(
         cmd,
         cwd=str(Path(__file__).resolve().parents[1]),
@@ -1088,7 +1006,7 @@ def test_fury_158_concurrent_launches_cancellation_and_runner_lifecycle(
     assert set(_ronc_temp_wrappers()) <= before_wrappers
 
 
-def test_fury_158_web_core_manager_dom_blocks_activation(
+def test_fury_158_web_core_manager_dom_opt_in_activation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
     import uvicorn
@@ -1120,6 +1038,9 @@ def test_fury_158_web_core_manager_dom_blocks_activation(
 
     data_dir = tmp_path / "web_data"
     profiles_file = tmp_path / "web_profiles.json"
+    (data_dir / "mac-prof" / "Default").mkdir(parents=True)
+    (data_dir / "mac-prof" / "Default" / "Preferences").write_text("{}", encoding="utf-8")
+    (data_dir / "mac-prof-untouched" / "Default").mkdir(parents=True)
     monkeypatch.setattr(manager, "DATA_DIR", str(data_dir))
     monkeypatch.setattr(manager, "PROFILES_FILE", str(profiles_file))
     monkeypatch.setattr(config, "DATA_DIR", str(data_dir))
@@ -1133,6 +1054,9 @@ def test_fury_158_web_core_manager_dom_blocks_activation(
 
     pm = manager.ProfileManager()
     pm.profiles["mac-prof"] = Profile("mac-prof", os_type="macos", engine="chrome")
+    pm.profiles["mac-prof-untouched"] = Profile(
+        "mac-prof-untouched", os_type="macos", engine="chrome"
+    )
     pm.save_profiles(strict=True)
     bl = BrowserLauncher()
     container = Container()
@@ -1186,36 +1110,27 @@ def test_fury_158_web_core_manager_dom_blocks_activation(
             await page.click("#cores-btn")
             await page.wait_for_selector("#core-choice", state="visible")
 
-            # Blocked candidate (158.0.8127.89): Stage allowed, Apply disabled with WAN/DNS reason.
+            # Unlocked candidate (158.0.8127.89): Stage enabled, no WAN/DNS block, Apply enabled with acks.
             await page.select_option("#core-choice", f"chrome:{FURY_158_VERSION}")
             await page.check("#core-confirm")
             assert await page.is_disabled("#core-stage") is False
             await page.select_option("#core-profile", "mac-prof")
-            await page.check("#core-backup")
-            await page.check("#core-apply-ack")
-            assert await page.is_disabled("#core-apply") is True
-            result_text = await page.inner_text("#core-result")
-            assert FURY_158_ACTIVATION_BLOCKED_REASON in result_text
-            opt_text = await page.eval_on_selector(
-                f'#core-choice option[value="chrome:{FURY_158_VERSION}"]',
-                "el => el.textContent",
-            )
-            assert "WAN/DNS" in (opt_text or "")
-
-            # Positive control (148.0.7778.215): clears stale warning and enables Apply.
-            await page.select_option("#core-choice", f"chrome:{PINNED_148_VERSION}")
             assert (await page.inner_text("#core-result")).strip() == ""
             await page.check("#core-backup")
             await page.check("#core-apply-ack")
             assert await page.is_disabled("#core-apply") is False
+            opt_text = await page.eval_on_selector(
+                f'#core-choice option[value="chrome:{FURY_158_VERSION}"]',
+                "el => el.textContent",
+            )
+            assert "WAN/DNS" not in (opt_text or "")
         finally:
             await asyncio.wait_for(eng.stop(), timeout=10.0)
 
     try:
         asyncio.run(verify_dom())
 
-        # Direct loopback POST /api/v1/cores/activate for Fury 158 must return 409 without mutating store.
-        before_store = profiles_file.read_bytes()
+        # Direct loopback POST /api/v1/cores/activate opts in mac-prof only, leaving mac-prof-untouched on default.
         req = urllib.request.Request(
             f"{base_url}/api/v1/cores/activate",
             data=json.dumps(
@@ -1230,12 +1145,271 @@ def test_fury_158_web_core_manager_dom_blocks_activation(
             headers={"Content-Type": "application/json"},
             method="POST",
         )
-        with pytest.raises(urllib.error.HTTPError) as exc_info:
-            urllib.request.urlopen(req, timeout=5)
-        assert exc_info.value.code == 409
-        detail = json.loads(exc_info.value.read().decode("utf-8"))["detail"]
-        assert FURY_158_ACTIVATION_BLOCKED_REASON in detail
-        assert profiles_file.read_bytes() == before_store
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            assert resp.status == 200
+            body = json.loads(resp.read().decode("utf-8"))
+        assert body["applied"] is True
+        assert body["version"] == FURY_158_VERSION
+        assert Path(body["backup_path"]).is_file()
+        assert pm.profiles["mac-prof"].core_version == FURY_158_VERSION
+        assert pm.profiles["mac-prof-untouched"].core_version is None
+        saved_store = json.loads(profiles_file.read_text(encoding="utf-8"))
+        assert saved_store["mac-prof"]["core_version"] == FURY_158_VERSION
+        assert saved_store["mac-prof-untouched"].get("core_version") is None
     finally:
         server.should_exit = True
         srv_thread.join(timeout=5)
+
+
+def test_fury_158_import_consent_gate_and_optin_runner_control(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import signal
+
+    import uvicorn
+
+    from chrome_engine import release as release_mod
+    from src.api import app as api_app
+    from src.api import auth as api_auth
+    from src.core.container import Container
+
+    fury_exe = _stage_pinned_fury(tmp_path, monkeypatch)
+    orig_installed_release = fetch.installed_release
+    stub_148 = tmp_path / "stub_148" / "Chromium.app" / "Contents" / "MacOS" / "Chromium"
+    stub_148.parent.mkdir(parents=True)
+    stub_148.write_bytes(b"INERT-148-FIXTURE")
+
+    monkeypatch.setattr(
+        fetch,
+        "installed_release",
+        lambda rel, home: (
+            stub_148 if rel.version == PINNED_148_VERSION else orig_installed_release(rel, home)
+        ),
+    )
+    monkeypatch.setattr(fetch, "installed_executable", lambda *_a, **_kw: stub_148)
+    monkeypatch.setattr(
+        cores,
+        "_camoufox_inventory",
+        lambda: {"engine": "camoufox", "selected_version": "fixture", "installed": True},
+    )
+
+    data_dir = tmp_path / "imp_data"
+    data_dir.mkdir(parents=True)
+    profiles_file = tmp_path / "imp_profiles.json"
+    monkeypatch.setattr(manager, "DATA_DIR", str(data_dir))
+    monkeypatch.setattr(manager, "PROFILES_FILE", str(profiles_file))
+    monkeypatch.setattr(config, "DATA_DIR", str(data_dir))
+    monkeypatch.setattr(config, "PROFILES_FILE", str(profiles_file))
+    monkeypatch.setattr(config, "PROXY_POOL_FILE", str(tmp_path / "imp_proxies.json"))
+    monkeypatch.setattr(config, "WARMING_FILE", str(tmp_path / "imp_warming.json"))
+    monkeypatch.setattr(config, "EXTENSIONS_DIR", str(tmp_path / "imp_extensions"))
+    monkeypatch.setattr(config, "LOG_DIR", str(tmp_path / "imp_logs"))
+    monkeypatch.setattr(api_app, "API_TOKEN", "")
+    monkeypatch.setattr(api_auth, "API_TOKEN", "")
+
+    pm = manager.ProfileManager()
+    pm.save_profiles(strict=True)
+    bl = BrowserLauncher()
+    container = Container()
+    container._instances["pm"] = pm
+    container._instances["bl"] = bl
+
+    # Loopback HTTP target to confirm which core User-Agent launches for opted-in profile.
+    ua_hits: list[str] = []
+    ua_event = threading.Event()
+
+    class ProbeHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            ua_hits.append(self.headers.get("User-Agent", ""))
+            ua_event.set()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.end_headers()
+            self.wfile.write(b"<!doctype html><html><body>ok</body></html>")
+
+        def log_message(self, *_args: object) -> None:
+            return
+
+    probe_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), ProbeHandler)
+    threading.Thread(target=probe_srv.serve_forever, daemon=True).start()
+    probe_url = f"http://127.0.0.1:{probe_srv.server_address[1]}/probe"
+
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        api_port = sock.getsockname()[1]
+
+    uv_config = uvicorn.Config(
+        api_app.create_app(container),
+        host="127.0.0.1",
+        port=api_port,
+        log_level="warning",
+    )
+    server = uvicorn.Server(uv_config)
+    server.install_signal_handlers = lambda: None  # type: ignore[method-assign]
+    srv_thread = threading.Thread(target=server.run, daemon=True)
+    srv_thread.start()
+    base_url = f"http://127.0.0.1:{api_port}"
+    for _ in range(100):
+        try:
+            with urllib.request.urlopen(f"{base_url}/api/v1/info", timeout=1) as resp:
+                if resp.status == 200:
+                    break
+        except OSError:
+            time.sleep(0.05)
+    else:
+        server.should_exit = True
+        srv_thread.join(timeout=5)
+        probe_srv.shutdown()
+        probe_srv.server_close()
+        pytest.fail("Loopback FastAPI server did not become ready")
+
+    def _build_zip(name: str, core_version: str | None, start_url: str | None = None) -> Path:
+        zpath = tmp_path / f"{name}.zip"
+        with zipfile.ZipFile(zpath, "w") as zf:
+            zf.writestr(
+                "profile.json",
+                json.dumps(
+                    {
+                        "name": name,
+                        "engine": "chrome",
+                        "os_type": "macos",
+                        "core_version": core_version,
+                        "start_url": start_url,
+                    }
+                ),
+            )
+            zf.writestr("data/Default/Preferences", "{}")
+        return zpath
+
+    def _post_json(path: str, payload: dict) -> tuple[int, dict]:
+        req = urllib.request.Request(
+            f"{base_url}{path}",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            return resp.status, json.loads(resp.read().decode("utf-8"))
+
+    runner_env = dict(os.environ)
+    runner_env.update(
+        {
+            "FOXPROFILE_IGNORE_DOTENV": "1",
+            "FOXPROFILE_DATA_DIR": str(data_dir),
+            "FOXPROFILE_PROFILES_FILE": str(profiles_file),
+            "FOXPROFILE_CORE_HOME": str(cores.staging_home()),
+            "FOXPROFILE_CORE_BACKUP_HOME": str(cores.backup_home()),
+            "FOXPROFILE_CHROME_HOME": str(stub_148.parents[4]),
+            "FOXPROFILE_LOG_DIR": str(tmp_path / "runner_logs"),
+            "FOXPROFILE_HEADLESS": "true",
+            "FOXPROFILE_RESTORE_TABS": "false",
+        }
+    )
+
+    try:
+        # 1. Pre-bound Fury 158 ZIP must be rejected on import without touching store or data_dir.
+        prebound_zip = _build_zip("imported-fury", FURY_158_VERSION, probe_url)
+        st, imp_res = _post_json("/api/v1/profiles/import", {"zip_path": str(prebound_zip)})
+        assert st == 200
+        assert imp_res["success"] is False
+        assert "Core Manager" in imp_res["error"]
+        assert not (data_dir / "imported-fury").exists()
+        assert "imported-fury" not in json.loads(profiles_file.read_text(encoding="utf-8"))
+
+        # Runner must also fail closed for the rejected profile name (never runs Fury).
+        blocked_proc = subprocess.run(
+            [sys.executable, "-m", "chrome_engine.runner", "imported-fury", "None", "macos"],
+            cwd=str(Path(__file__).resolve().parents[1]),
+            env=runner_env,
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        assert blocked_proc.returncode == 1
+        assert "LAUNCH_FAILED:" in blocked_proc.stdout
+        assert not ua_hits
+
+        # 2. Positive control: import unbound profiles -> opt-in one via Core Manager -> launch Fury.
+        optin_zip = _build_zip("imported-optin", None, probe_url)
+        untouched_zip = _build_zip("imported-untouched", None, None)
+        for zpath, pname in ((optin_zip, "imported-optin"), (untouched_zip, "imported-untouched")):
+            st, res = _post_json("/api/v1/profiles/import", {"zip_path": str(zpath)})
+            assert st == 200 and res["success"] is True and res["profile_name"] == pname
+            assert pm.profiles[pname].core_version is None
+
+        st, act = _post_json(
+            "/api/v1/cores/activate",
+            {
+                "name": "imported-optin",
+                "engine": "chrome",
+                "version": FURY_158_VERSION,
+                "confirm_backup": True,
+                "confirm_apply": True,
+            },
+        )
+        assert st == 200 and act["applied"] is True and act["version"] == FURY_158_VERSION
+        backup_zip = Path(act["backup_path"])
+        assert backup_zip.is_file() and (backup_zip.stat().st_mode & 0o077) == 0
+        assert pm.profiles["imported-optin"].core_version == FURY_158_VERSION
+        assert pm.profiles["imported-untouched"].core_version is None
+        assert release_mod.DEFAULT_VERSION == PINNED_148_VERSION
+
+        before_wrappers = set(_ronc_temp_wrappers())
+        proc = subprocess.Popen(
+            [
+                sys.executable,
+                "-m",
+                "chrome_engine.runner",
+                "imported-optin",
+                "None",
+                "macos",
+                "UTC",
+                "en-US",
+            ],
+            cwd=str(Path(__file__).resolve().parents[1]),
+            env=runner_env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            bufsize=0,
+        )
+        lines: list[str] = []
+        try:
+            deadline = time.monotonic() + 30.0
+            assert proc.stdout is not None
+            fd = proc.stdout.fileno()
+            buf = b""
+            with selectors.DefaultSelector() as sel:
+                sel.register(fd, selectors.EVENT_READ)
+                while time.monotonic() < deadline and "BROWSER_STARTED" not in lines:
+                    rem = max(0.0, deadline - time.monotonic())
+                    if not sel.select(timeout=rem):
+                        break
+                    chunk = os.read(fd, 4096)
+                    if not chunk:
+                        break
+                    buf += chunk
+                    while b"\n" in buf:
+                        raw_line, buf = buf.split(b"\n", 1)
+                        lines.append(raw_line.decode("utf-8", "replace").strip())
+                        if lines[-1] == "BROWSER_STARTED":
+                            break
+            assert "BROWSER_STARTED" in lines, lines
+            ctrl_idx = next((i for i, ln in enumerate(lines) if ln.startswith("CONTROL:")), -1)
+            assert 0 <= ctrl_idx < lines.index("BROWSER_STARTED"), lines
+            assert ua_event.wait(timeout=15.0), "Opted-in Fury runner did not load probe start_url"
+            assert any("Chrome/158." in ua for ua in ua_hits), ua_hits
+            assert fury_exe.is_file()
+        finally:
+            if proc.poll() is None:
+                proc.send_signal(signal.SIGTERM)
+                proc.wait(timeout=15)
+            with contextlib.suppress(Exception):
+                proc.stdout.close()
+        assert proc.returncode == 0, lines
+        assert set(_ronc_temp_wrappers()) <= before_wrappers
+    finally:
+        server.should_exit = True
+        srv_thread.join(timeout=5)
+        probe_srv.shutdown()
+        probe_srv.server_close()

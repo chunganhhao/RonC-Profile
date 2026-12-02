@@ -33,8 +33,7 @@ def test_fury_158_is_pinned_explicitly_for_macos_arm64_only():
     base_rel = release.get_release(release.DEFAULT_VERSION)
     assert base_rel.activation_blocked_reason is None
     fury_rel = release.get_release(release.FURY_158_VERSION)
-    assert fury_rel.activation_blocked_reason
-    assert "WAN/DNS" in fury_rel.activation_blocked_reason
+    assert fury_rel.activation_blocked_reason is None
     assert set(fury_rel.assets) == {"macos"}
     asset = fury_rel.asset_for("macos")
     assert asset.url == (

@@ -1065,6 +1065,14 @@ class ProfileManager:
                         False,
                         "Cannot change an existing core binding through import; use backed-up core management",
                     )
+            else:
+                raw_core = meta.get("core_version")
+                if isinstance(raw_core, str) and raw_core:
+                    return (
+                        False,
+                        f"Cannot import a new profile with pre-bound core '{raw_core}'; "
+                        "import an unbound profile and use backed-up Core Manager activation",
+                    )
             # Extraction and metadata commit must both succeed before discarding sessions.
             base = ensure_data_dir(DATA_DIR)
             known_names = tuple(self.profiles.keys())
@@ -1132,6 +1140,8 @@ class ProfileManager:
                         existing_key is not None
                         and profile.core_version != self.profiles[existing_key].core_version
                     ):
+                        return False, "Profile core binding changed during import"
+                    if existing_key is None and profile.core_version:
                         return False, "Profile core binding changed during import"
                     pinned.ensure_subdir((temp_name, "incoming", profile.name))
                     if pinned.exists(profile.name) and not (

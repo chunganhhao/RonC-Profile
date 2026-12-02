@@ -22,10 +22,6 @@ _BASE = "https://github.com/adryfish/fingerprint-chromium/releases/download"
 _FURY_BASE = "https://github.com/furyteamtop/fury-antidetect-browser/releases/download"
 FURY_158_VERSION = "158.0.8127.89"
 FURY_158_MACOS_BUNDLE_SHA256 = "7d95d3767e35cab34955117d07a3370c5ce4b7aa28b799bc89db18709d686374"
-FURY_158_ACTIVATION_BLOCKED_REASON = (
-    "Fury 158 activation is blocked pending WAN/DNS packet-level release signoff; "
-    "staging and isolated disposable tests remain available"
-)
 
 
 @dataclass(frozen=True)
@@ -115,7 +111,6 @@ RELEASES: dict[str, Release] = {
                     bundle_sha256=FURY_158_MACOS_BUNDLE_SHA256,
                 ),
             },
-            activation_blocked_reason=FURY_158_ACTIVATION_BLOCKED_REASON,
         ),
     )
 }

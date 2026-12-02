@@ -971,3 +971,101 @@ def test_cores_api_unmounted_external_volume_get_200_and_stage_409(tmp_path, mon
         )
         assert res_stage.status_code == 409
         assert "not mounted" in str(res_stage.json().get("detail", "")).lower()
+
+
+def test_new_profile_import_rejects_prebound_core_version_and_preserves_overwrite_rules(
+    tmp_path, monkeypatch
+):
+    import zipfile
+
+    from src.core import config as app_config
+    from src.models.profile import Profile
+    from src.services.profile import manager as pm_mod
+    from src.services.profile.transfer import export_to_zip
+
+    data_dir = tmp_path / "data"
+    data_dir.mkdir(parents=True)
+    profiles_file = tmp_path / "profiles.json"
+    monkeypatch.setattr(pm_mod, "DATA_DIR", str(data_dir))
+    monkeypatch.setattr(pm_mod, "PROFILES_FILE", str(profiles_file))
+    monkeypatch.setattr(app_config, "DATA_DIR", str(data_dir))
+    monkeypatch.setattr(app_config, "PROFILES_FILE", str(profiles_file))
+
+    pm = pm_mod.ProfileManager()
+    pm.save_profiles(strict=True)
+    before_store = profiles_file.read_bytes()
+
+    def _make_zip(name: str, core_version: str | None) -> Path:
+        zpath = tmp_path / f"{name}_{core_version or 'unbound'}.zip"
+        with zipfile.ZipFile(zpath, "w") as zf:
+            zf.writestr(
+                "profile.json",
+                json.dumps(
+                    {
+                        "name": name,
+                        "engine": "chrome",
+                        "os_type": "macos",
+                        "core_version": core_version,
+                    }
+                ),
+            )
+            zf.writestr("data/Default/Web Data", b"sqlite")
+        return zpath
+
+    # 1. New import with pre-bound canary core fails closed (both overwrite=False and True).
+    prebound_zip = _make_zip("canary-imp", "158.0.8127.89")
+    for overwrite in (False, True):
+        ok, msg = pm.import_profile(str(prebound_zip), overwrite=overwrite)
+        assert ok is False
+        assert "Core Manager" in msg
+        assert "canary-imp" not in pm.profiles
+        assert not (data_dir / "canary-imp").exists()
+        assert profiles_file.read_bytes() == before_store
+
+    # 2. TOCTOU guard: archive says None, mocked import_from_zip returns pre-bound Profile.
+    unbound_toctou = _make_zip("toctou-imp", None)
+    orig_import = pm_mod.import_from_zip
+    monkeypatch.setattr(
+        pm_mod,
+        "import_from_zip",
+        lambda *_a, **_kw: (
+            True,
+            Profile("toctou-imp", engine="chrome", os_type="macos", core_version="158.0.8127.89"),
+        ),
+    )
+    ok_toctou, msg_toctou = pm.import_profile(str(unbound_toctou))
+    monkeypatch.setattr(pm_mod, "import_from_zip", orig_import)
+    assert ok_toctou is False
+    assert "binding changed" in msg_toctou
+    assert "toctou-imp" not in pm.profiles
+    assert not (data_dir / "toctou-imp").exists()
+
+    # 3. Existing-profile overwrite rules remain intact:
+    #    - unbound local profile rejects overwrite with pre-bound archive
+    #    - locally opted-in profile accepts overwrite with matching core_version
+    unbound_new = _make_zip("existing-unbound", None)
+    assert pm.import_profile(str(unbound_new)) == (True, "existing-unbound")
+    assert pm.profiles["existing-unbound"].core_version is None
+    assert pm.import_profile(
+        str(_make_zip("existing-unbound", "158.0.8127.89")), overwrite=True
+    ) == (
+        False,
+        "Cannot change an existing core binding through import; use backed-up core management",
+    )
+    pm.profiles["existing-unbound"].core_version = "158.0.8127.89"
+    pm.save_profiles(strict=True)
+    ok_same, _ = pm.import_profile(
+        str(_make_zip("existing-unbound", "158.0.8127.89")), overwrite=True
+    )
+    assert ok_same is True
+    assert pm.profiles["existing-unbound"].core_version == "158.0.8127.89"
+
+    # Round-trip export/import of unbound profile preserves core_version=None.
+    ok_exp, exp_zip = export_to_zip(
+        Profile("unbound-rt", engine="chrome", os_type="macos", core_version=None),
+        str(data_dir / "unbound-rt"),
+        str(tmp_path),
+    )
+    assert ok_exp
+    assert pm.import_profile(exp_zip) == (True, "unbound-rt")
+    assert pm.profiles["unbound-rt"].core_version is None
