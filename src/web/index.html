@@ -1775,18 +1775,33 @@ function openEditor(p) {
           backupErr,
           h("div", { class: "hint" }, t("backup_codes_hint")))
       : field(t("backup_codes"), backupInput, t("backup_codes_hint"));
-    const initialExts = new Set(p?.extension_ids || []);
-    const selectedExts = new Set(initialExts);
-    const extChecks = h("div", { class: "ext-prof-list" },
-      extensions.length
+    let initialExts = new Set(p?.extension_ids || []);
+    let selectedExts = new Set(initialExts);
+    const extChecks = h("div", { class: "ext-prof-list" });
+    const renderExtChecks = () => extChecks.replaceChildren(
+      ...(extensions.length
         ? extensions.map((ext) => {
             const isGlobal = Boolean(ext.apply_to_all_chrome);
             const cb = h("input", { type: "checkbox", checked: isGlobal || selectedExts.has(ext.id), disabled: isGlobal,
               onchange: (ev) => { ev.target.checked ? selectedExts.add(ext.id) : selectedExts.delete(ext.id); } });
             return h("label", { class: "check", style: "margin-top:2px" }, cb, h("span", {}, `${ext.name} (v${ext.version})${isGlobal ? " · " + t("ext_apply_all_chrome") : ""}`));
           })
-        : h("span", { class: "muted", style: "font-size:12px" }, t("ext_empty_hint"))
+        : [h("span", { class: "muted", style: "font-size:12px" }, t("ext_empty_hint"))])
     );
+    const syncExtChecks = () => {
+      if (!extChecks.isConnected) return;
+      const latest = p && profiles.find((item) => item.name === p.name);
+      if (latest) {
+        const added = [...selectedExts].filter((id) => !initialExts.has(id));
+        const removed = [...initialExts].filter((id) => !selectedExts.has(id));
+        initialExts = new Set(latest.extension_ids || []);
+        selectedExts = new Set(initialExts);
+        for (const id of added) selectedExts.add(id);
+        for (const id of removed) selectedExts.delete(id);
+      }
+      renderExtChecks();
+    };
+    renderExtChecks();
     const msg = h("div", { class: "msg", role: "status" });
     const geo = h("div");
     const say = (cls, text) => { msg.className = "msg " + cls; msg.textContent = text; };
@@ -1889,7 +1904,7 @@ function openEditor(p) {
         fpSummaryBox,
         h("div", { class: "where-row", style: "margin-top:16px" },
           h("b", {}, t("ext_section_title")),
-          h("button", { type: "button", class: "btn btn-line", style: "height:30px;padding:0 10px;font-size:12px", onclick: () => { close(); openExtensionsModal(); } }, icon("ext", true), t("ext_manage_btn"))),
+          h("button", { type: "button", class: "btn btn-line", style: "height:30px;padding:0 10px;font-size:12px", onclick: () => openExtensionsModal(syncExtChecks) }, icon("ext", true), t("ext_manage_btn"))),
         extChecks),
       h("div", { class: "modal-foot" },
         h("button", { type: "button", class: "btn btn-line", onclick: close }, t("cancel")),
@@ -2001,12 +2016,17 @@ function openCookies(p) {
       download(`${p.name}_cookies.${format === "json" ? "json" : "txt"}`, text, format === "json" ? "application/json" : "text/plain");
       toast(t("exported", { n }));
     });
-    const file = h("input", { type: "file", accept: ".json,.txt", class: "hidden", onchange: () => run(async () => {
-      const content = await file.files[0].text();
-      const r = await api("POST", `/profiles/${enc(p.name)}/cookies`, { content });
-      if (!r.success) throw new Error(r.error);
-      toast(t("imported", { n: r.imported }));
-    }) });
+    const file = h("input", { type: "file", accept: ".json,.txt", class: "hidden", onchange: () => {
+      const picked = file.files[0];
+      file.value = "";
+      if (!picked) return;
+      return run(async () => {
+        const content = await picked.text();
+        const r = await api("POST", `/profiles/${enc(p.name)}/cookies`, { content });
+        if (!r.success) throw new Error(r.error);
+        toast(t("imported", { n: r.imported }));
+      });
+    } });
     const choice = (iconName, title, sub, fn) => {
       const b = h("button", { type: "button", onclick: fn }, icon(iconName), h("div", {}, h("b", {}, title), h("span", {}, sub)));
       actions.push(b);
@@ -2360,8 +2380,11 @@ function openExtensionSettingsModal(extEntry, onSaved) {
   });
 }
 
-async function openExtensionsModal() {
+async function openExtensionsModal(onChanged) {
+  const parent = $("modal-root").lastElementChild;
+  const epoch = authEpoch;
   await refresh();
+  if (epoch !== authEpoch || parent !== $("modal-root").lastElementChild) return;
   modal((close) => {
     const sub = h("p", { style: "margin:4px 0 0;color:var(--ink-2);font-size:13.5px" });
     const grid = h("div", { class: "ext-grid" });
@@ -2385,6 +2408,7 @@ async function openExtensionsModal() {
     } });
 
     const drawCards = () => {
+      onChanged?.();
       sub.textContent = t("ext_dialog_subtitle", { n: extensions.length });
       if (!extensions.length) {
         grid.replaceChildren(h("div", { class: "note calm", style: "grid-column:1/-1" }, icon("ext", true), h("span", {}, t("ext_empty_hint"))));
@@ -3202,7 +3226,7 @@ function openWarmingModal() {
   }, { wide: true, onDismiss: closeDialog });
 }
 $("warming-btn").onclick = openWarmingModal;
-$("ext-btn").onclick = openExtensionsModal;
+$("ext-btn").onclick = () => openExtensionsModal();
 $("cores-btn").onclick = openCores;
 $("new-btn").onclick = () => openEditor(null);
 $("mcp-btn").onclick = openMcpGuide;

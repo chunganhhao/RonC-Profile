@@ -14,6 +14,7 @@
 
 ### Sửa
 
+- Web panel giữ bản nháp khi mở Quản lý Tiện ích từ trình sửa profile và cho phép chọn lại cùng một tệp để nhập cookie.
 - Khi tạo, đổi tên hoặc nhập profile, chặn tên Unicode tương đương trỏ vào cùng thư mục; app desktop báo trùng tên ngay trong hộp thoại.
 - Màn hình xem trên web panel cập nhật tab đang mở và URL ngay cả khi thao tác trùng lúc đang lấy ảnh màn hình.
 - Web panel giữ tiêu điểm bàn phím trên nút phân trang và ô chọn số dòng khi bảng tải lại.
