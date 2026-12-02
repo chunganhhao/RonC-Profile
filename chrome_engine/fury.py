@@ -22,6 +22,12 @@ FURY_BUNDLES: frozenset[str] = frozenset({FURY_158_MACOS_BUNDLE_SHA256})
 _FURY_EXEC_SUFFIX = ("Fury.app", "Contents", "MacOS", "Fury")
 _VALID_WEBRTC_POLICIES = frozenset({"disable_non_proxied_udp", "default_public_interface_only"})
 _HEADLESS_SCREEN = (1920, 1080)
+# Chromium 158 macOS turns on KeychainKeyProviderUserDataDirProtection, wiping v10
+# mock-keychain cookies under custom --user-data-dir; DeviceBoundSessions breaks backup portability.
+_FURY_DISABLED_FEATURES: tuple[str, ...] = (
+    "KeychainKeyProviderUserDataDirProtection",
+    "DeviceBoundSessions",
+)
 
 _MACOS_CORE_FONTS: tuple[str, ...] = (
     "Al Bayan",
@@ -628,14 +634,25 @@ def build_fury_args(
 ) -> list[str]:
     """Build Chromium CLI switches for Fury 158 (persona traits flow via FD-5 JSON)."""
     args = [f"--lang={persona.locale}"] if persona.locale else []
+    disabled_features = list(_FURY_DISABLED_FEATURES)
+    filtered_extra: list[str] = []
+    for arg in extra_args:
+        if arg.startswith("--disable-features="):
+            for feat in arg.split("=", 1)[1].split(","):
+                feat = feat.strip()
+                if feat and feat not in disabled_features:
+                    disabled_features.append(feat)
+        else:
+            filtered_extra.append(arg)
     args += common_chromium_args(
         persona,
         proxy_url=proxy_url,
         headless=headless,
-        extra_args=extra_args,
+        extra_args=filtered_extra,
         extensions=extensions,
         include_display_profile=True,
     )
+    args.append(f"--disable-features={','.join(disabled_features)}")
     return args
 
 

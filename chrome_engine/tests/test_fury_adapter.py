@@ -1224,3 +1224,23 @@ def test_p2_3_immediate_spawn_error_drains_connection_task(
             pytest.fail("ChromeEngine should fail on immediate spawn error")
 
     asyncio.run(exercise(run_engine))
+
+
+def test_build_fury_args_disables_macos_cookie_wipe_and_merges_extra_features():
+    mac = Persona(seed=301, platform="macos", platform_version="15.6.1", hardware_concurrency=8)
+
+    default_args = fury_mod.build_fury_args(mac)
+    assert (
+        "--disable-features=KeychainKeyProviderUserDataDirProtection,DeviceBoundSessions"
+        in default_args
+    )
+
+    merged_args = fury_mod.build_fury_args(
+        mac,
+        extra_args=("--disable-features=DeviceBoundSessions,CustomFlag", "--mute-audio"),
+    )
+    disable_flags = [a for a in merged_args if a.startswith("--disable-features=")]
+    assert disable_flags == [
+        "--disable-features=KeychainKeyProviderUserDataDirProtection,DeviceBoundSessions,CustomFlag"
+    ]
+    assert "--mute-audio" in merged_args

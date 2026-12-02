@@ -421,9 +421,7 @@ def test_fury_158_activation_gate_and_roundtrip_148_recovery(
                 assert "Chrome/158." in state["ua"], state
                 assert state["mem"] == 8
                 assert state["prevKey"] == "from_148"
-                # 148 Chromium.app vs 158 Fury.app use distinct macOS Keychain Safe Storage keys
-                # for encrypted cookies; unencrypted localStorage migrates across cores while
-                # restoring the 148 snapshot below must recover both localStorage and cookies.
+                assert "roundtrip_token=v148_before_upgrade" in state["prevCookie"], state
                 # Verify both 158 writes persisted via independent navigation readback.
                 await page.goto(f"{origin_url}/verify", wait_until="domcontentloaded")
                 mutated = json.loads(await page.locator("#out").inner_text())
