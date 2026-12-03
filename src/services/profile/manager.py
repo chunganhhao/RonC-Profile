@@ -74,6 +74,15 @@ class ProfileImportConflict(str):
         return result
 
 
+class ProfileImportBusy(str):
+    def __new__(cls, name: str):
+        result = super().__new__(
+            cls, f"Stop the browser for '{name}' before importing this profile."
+        )
+        result.name = name
+        return result
+
+
 class ProfileExportUnavailable(str):
     pass
 
@@ -1049,8 +1058,17 @@ class ProfileManager:
         with (
             self._lock,
             store_lease(PROFILES_FILE),
-            profile_lease(self._data_path(self._find_name_conflict(name) or name)),
+            contextlib.ExitStack() as lease,
         ):
+            target = self._find_name_conflict(name) or name
+            try:
+                lease.enter_context(profile_lease(self._data_path(target)))
+            except OSError as exc:
+                if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK) or (
+                    os.name == "nt" and exc.errno == errno.EACCES
+                ):
+                    return False, ProfileImportBusy(target)
+                raise
             self._check_store_current()
             existing_key = self._find_name_conflict(name)
             if existing_key is not None:

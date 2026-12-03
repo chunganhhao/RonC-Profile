@@ -16,6 +16,7 @@ from .dialogs import open_log_dialog
 from .dialogs.modal import show_modal_dialog
 from .refs import UIRefs
 from .state import AppState
+from .theme.colors import COLORS
 
 
 class AppHandlers:
@@ -89,13 +90,13 @@ class AppHandlers:
             with contextlib.suppress(RuntimeError):
                 control.update()
         try:
-            conflicts = await import_profile(refs.file_picker, self._pm, self._log, self._refresh)
-            if conflicts and (page := self._get_page()) is not None:
+            errors = await import_profile(refs.file_picker, self._pm, self._log, self._refresh)
+            if errors and (page := self._get_page()) is not None:
                 dialog = ft.AlertDialog(
                     modal=True,
                     scrollable=True,
                     title=ft.Text(get_string("import_profile")),
-                    content=ft.Text("\n".join(conflicts)),
+                    content=ft.Text("\n".join(errors), color=COLORS["error"]),
                     actions=[ft.TextButton(get_string("close_btn"), on_click=lambda e: close(e))],
                 )
                 close = show_modal_dialog(page, dialog)

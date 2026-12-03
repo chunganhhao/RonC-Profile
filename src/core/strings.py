@@ -15,6 +15,7 @@ class ProfileStoreBusyMessage(str):
 STRINGS: dict[str, dict[str, str]] = {
     "en": {
         "import_profile_exists": "Profile '{name}' already exists",
+        "import_profile_busy": "Stop the browser for “{name}” before importing this profile.",
         "cookie_invalid_json": "Invalid cookie JSON. Check the file format and try again.",
         "edit_field": "Edit {field}",
         "copy_user": "Copy Gmail / user",
@@ -472,6 +473,7 @@ STRINGS: dict[str, dict[str, str]] = {
     },
     "vi": {
         "import_profile_exists": "Profile '{name}' đã tồn tại. Vui lòng đổi tên trước khi nhập.",
+        "import_profile_busy": "Hãy dừng trình duyệt của profile “{name}” trước khi nhập.",
         "cookie_invalid_json": "JSON cookie không hợp lệ. Vui lòng kiểm tra định dạng tệp và thử lại.",
         "edit_field": "Chỉnh sửa {field}",
         "copy_user": "Sao chép Gmail / user",

@@ -7,6 +7,7 @@ from ...core.strings import get_string
 from ...interfaces.protocols import IProfileManager
 from ...services.profile.manager import (
     ProfileExportUnavailable,
+    ProfileImportBusy,
     ProfileImportConflict,
     ProfileStoreChangedError,
 )
@@ -25,7 +26,7 @@ async def import_profile(
         dialog_title=get_string("import_profile"),
     )
     ok_count = 0
-    conflicts = []
+    errors = []
     for f in files or ():
         if f.path:
             try:
@@ -36,13 +37,16 @@ async def import_profile(
                 ok_count += 1
                 log(get_string("import_success") + f": {result}")
             else:
+                if isinstance(result, ProfileImportBusy):
+                    errors.append(get_string("import_profile_busy", name=result.name))
+                    continue
                 if isinstance(result, ProfileImportConflict):
                     result = get_string("import_profile_exists", name=result.name)
-                    conflicts.append(result)
+                    errors.append(result)
                 log(get_string("import_error", error=result))
     if ok_count:
         refresh()
-    return conflicts
+    return errors
 
 
 def export_profile(

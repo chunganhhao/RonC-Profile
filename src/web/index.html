@@ -617,7 +617,7 @@ input.ext-switch:checked::after { transform: translateX(16px); background: var(-
   </main>
 </div>
 
-<div id="viewer" class="viewer hidden">
+<div id="viewer" class="viewer hidden" aria-modal="true" aria-labelledby="v-name">
   <div class="viewer-bar">
     <button class="icon-btn" id="v-close" data-title="close"><svg class="i" aria-hidden="true"><use href="#i-x"/></svg></button>
     <b id="v-name"></b>
@@ -1206,6 +1206,7 @@ function render() {
   const sheet = $("sheet");
   const focused = document.activeElement;
   const focusedProfile = focused?.dataset.selectProfile;
+  const focusedViewer = focused?.dataset.viewProfile;
   const focusedSelectAll = focused?.id === "select-page";
   const focusedPager = focused?.closest(".sheet-foot") ? focused.id : null;
   const scrollLeft = $("sheet-scroll")?.scrollLeft ?? 0;
@@ -1224,6 +1225,8 @@ function render() {
     $("select-page").focus({ preventScroll: true });
   } else if (focusedProfile !== undefined) {
     inner.querySelector(`[data-select-profile="${CSS.escape(focusedProfile)}"]`)?.focus({ preventScroll: true });
+  } else if (focusedViewer !== undefined) {
+    inner.querySelector(`[data-view-profile="${CSS.escape(focusedViewer)}"]:not(:disabled)`)?.focus({ preventScroll: true });
   } else if (focusedPager) {
     const control = $(focusedPager);
     (control?.disabled ? $("page-size-select") : control)?.focus({ preventScroll: true });
@@ -1371,7 +1374,8 @@ function row(p) {
     ? h("button", { class: "btn btn-ink main", disabled: isBusy, onclick: () => toggle(p) }, icon("stop", true), t("stop"))
     : h("button", { class: "btn btn-line main", disabled: isBusy, onclick: () => toggle(p) }, icon("globe", true), t("launch"));
   const iconBtn = (name, label, fn, cls = "", disabled = false) =>
-    h("button", { class: "icon-btn " + cls, title: label, "aria-label": `${label}: ${p.name}`, disabled, onclick: fn }, icon(name));
+    h("button", { class: "icon-btn " + cls, title: label, "aria-label": `${label}: ${p.name}`, disabled, onclick: fn,
+      "data-view-profile": name === "monitor" ? p.name : null }, icon(name));
   const userCopied = copyFeedback.has(p.name + ":copy_user");
   const recCopied = copyFeedback.has(p.name + ":copy_recovery");
   const bkpSaved = copyFeedback.has(p.name + ":edit_backup_codes") || copyFeedback.has(p.name + ":copy_backup_codes");
@@ -2130,13 +2134,17 @@ async function openMcpGuide() {
 // --- Remote viewer -----------------------------------------------------------
 let viewing = null, viewTimer = null, shotUrl = null, shotInFlight = null, viewGeneration = 0;
 let tabsRefreshPending = false;
+let addressRevision = 0, addressDraft = false;
 function page(path) { return `/browser/${enc(viewing)}/page/${path}`; }
 async function openViewer(name) {
   resetViewer();
   viewing = name;
   const generation = viewGeneration;
   $("v-name").textContent = name;
+  $("viewer").setAttribute("role", "dialog");
   $("viewer").classList.remove("hidden");
+  $("app").inert = true;
+  $("v-close").focus();
   await updateScreen(true, generation);
   if (generation === viewGeneration) {
     viewTimer = setInterval(() => updateScreen(false, generation), 2000);
@@ -2149,11 +2157,16 @@ function resetViewer() {
   if (shotUrl) { URL.revokeObjectURL(shotUrl); shotUrl = null; }
   const img = $("v-screen"); if (img) img.src = "";
   $("v-tabs").textContent = "";
+  $("viewer").removeAttribute("role");
   $("v-url").value = "";
+  addressDraft = false;
+  $("app").inert = false;
 }
 function closeViewer() {
+  const name = viewing;
   resetViewer();
   $("viewer").classList.add("hidden");
+  if (name !== null) document.querySelector(`[data-view-profile="${CSS.escape(name)}"]:not(:disabled)`)?.focus({ preventScroll: true });
   refresh();
 }
 async function updateScreen(withTabs, generation) {
@@ -2186,7 +2199,7 @@ async function updateTabs(generation) {
   const { tabs } = await api("GET", page("tabs"));
   if (generation !== viewGeneration) return;
   const active = tabs.find((x) => x.active);
-  if (active && document.activeElement !== $("v-url")) $("v-url").value = active.url;
+  if (active && !addressDraft && document.activeElement !== $("v-url")) $("v-url").value = active.url;
   $("v-tabs").replaceChildren(...tabs.map((x) => h("button", { class: x.active ? "active" : "", title: x.url,
     onclick: () => act("POST", page(`tabs/${x.index}/select`)) }, x.title || x.url)));
 }
@@ -2200,7 +2213,28 @@ $("v-close").onclick = closeViewer;
 $("v-back").onclick = () => act("POST", page("back"));
 $("v-reload").onclick = () => act("POST", page("press"), { key: "F5" });
 $("v-newtab").onclick = () => act("POST", page("tabs"), { url: null });
-$("v-nav").onsubmit = (e) => { e.preventDefault(); act("POST", page("navigate"), { url: $("v-url").value.trim() }); };
+$("v-url").oninput = () => { addressRevision += 1; addressDraft = true; };
+$("v-nav").onsubmit = async (e) => {
+  e.preventDefault();
+  const generation = viewGeneration;
+  const revision = ++addressRevision;
+  const input = $("v-url");
+  addressDraft = false;
+  try {
+    const { url } = await api("POST", page("navigate"), { url: input.value.trim() });
+    if (generation === viewGeneration && revision === addressRevision) input.value = url;
+  } catch (e) {
+    if (generation === viewGeneration) toast(e.message, true);
+  }
+  await updateScreen(true, generation);
+};
+$("viewer").onkeydown = (e) => {
+  if (e.key !== "Tab") return;
+  const controls = [...$("viewer").querySelectorAll("button:not(:disabled), input:not(:disabled)")].filter(el => el.getClientRects().length);
+  const first = controls[0], last = controls.at(-1);
+  if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
+  else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
+};
 $("v-screen").onclick = (e) => {
   const img = e.currentTarget, rect = img.getBoundingClientRect();
   const x = (e.clientX - rect.left) * (img.naturalWidth / rect.width);
