@@ -2219,3 +2219,145 @@ def test_end_of_options_marker_and_v11_feature_rejection_leave_persona_and_files
             )
     assert not (v11_fresh / "chrome_persona.json").exists()
     assert json.loads((v11_saved / "chrome_persona.json").read_text("utf-8"))["locale"] == "en-US"
+
+
+def test_outer_whitespace_cli_tokens_rejected_before_profile_access_or_startup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Codex §20.1: outer-whitespace tokens must fail before profile access, writes, or driver startup."""
+    import asyncio
+    import json
+
+    from chrome_engine import engine as engine_mod
+    from chrome_engine import fetch as fetch_mod
+    from chrome_engine import fury as fury_mod
+    from chrome_engine import persona as personas_mod
+
+    fury_exe = tmp_path / "Fury.app" / "Contents" / "MacOS" / "Fury"
+    fury_exe.parent.mkdir(parents=True)
+    fury_exe.write_bytes(b"fake-fury")
+    digest = "c" * 64
+    monkeypatch.setattr(fury_mod, "verify_fury_bundle", lambda exe, cache=None: digest)
+    monkeypatch.setattr(fury_mod, "FURY_BUNDLES", frozenset({digest}))
+    monkeypatch.setattr(fetch_mod, "installed_executable", lambda ver=None: fury_exe)
+    fake_fury_rel = __import__("chrome_engine.release", fromlist=["Release"]).Release(
+        version=FURY_158_VERSION,
+        assets={
+            "darwin-arm64": __import__("chrome_engine.release", fromlist=["Asset"]).Asset(
+                url="https://example.invalid/fury.tar.xz",
+                sha256="0" * 64,
+                size=10,
+                kind="tar.xz",
+                executable="Fury.app/Contents/MacOS/Fury",
+                bundle_sha256=digest,
+            )
+        },
+    )
+    monkeypatch.setitem(
+        __import__("chrome_engine.release", fromlist=["RELEASES"]).RELEASES,
+        FURY_158_VERSION,
+        fake_fury_rel,
+    )
+
+    async def _fail_proxy(*_a, **_kw):
+        raise AssertionError("ProxyBridge must not start on outer-whitespace rejection")
+
+    async def _fail_pw(*_a, **_kw):
+        raise AssertionError("Playwright must not start on outer-whitespace rejection")
+
+    monkeypatch.setattr(engine_mod.ProxyBridge, "start", _fail_proxy)
+    monkeypatch.setattr(engine_mod, "_start_playwright", _fail_pw)
+
+    p = Persona(seed=42, platform="macos", platform_version="15.6.1", hardware_concurrency=8)
+    padded_cases = (
+        (" --",),
+        ("-- ",),
+        (" -- ", "--profile-directory=Profile 1"),
+        ("--profile-directory=Profile 1 ",),
+        (" --profile-directory=Profile 1",),
+        (f" --disable-features={fury_mod.FURY_V10_KEYCHAIN_FEATURE}",),
+        (f"--disable-features={fury_mod.FURY_V10_KEYCHAIN_FEATURE} ",),
+    )
+    for padded_args in padded_cases:
+        with pytest.raises(ValueError, match="outer whitespace"):
+            fury_mod.detect_cookie_key_mode(tmp_path / "nonexistent", extra_args=padded_args)
+        with pytest.raises(ValueError, match="outer whitespace"):
+            fury_mod.resolve_fury_disable_features(padded_args)
+        with pytest.raises(ValueError, match="outer whitespace"):
+            fury_mod.common_chromium_args(p, extra_args=padded_args)
+        with pytest.raises(ValueError, match="outer whitespace"):
+            fury_mod.build_fury_args(p, extra_args=padded_args)
+        with pytest.raises(ValueError, match="outer whitespace"):
+            engine_mod.build_args(p, extra_args=padded_args)
+
+    mixed_padded = tmp_path / "mixed_padded_engine"
+    (mixed_padded / "Default").mkdir(parents=True)
+    (mixed_padded / "Profile 1").mkdir(parents=True)
+    (mixed_padded / "Profile 1 ").mkdir(parents=True)
+    (mixed_padded / "Last Version").write_text(FURY_158_VERSION, encoding="utf-8")
+    (mixed_padded / "Local State").write_text(
+        json.dumps({"profile": {"last_used": "Default"}}), encoding="utf-8"
+    )
+    (mixed_padded / "Default" / "Preferences").write_text(
+        json.dumps({"extensions": {"last_chrome_version": "148.0.7778.215"}}), encoding="utf-8"
+    )
+    (mixed_padded / "Profile 1" / "Preferences").write_text(
+        json.dumps({"extensions": {"last_chrome_version": "148.0.7778.215"}}), encoding="utf-8"
+    )
+    (mixed_padded / "Profile 1 " / "Preferences").write_text(
+        json.dumps({"extensions": {"last_chrome_version": FURY_158_VERSION}}), encoding="utf-8"
+    )
+    _write_cookies_db(mixed_padded / "Profile 1 " / "Cookies", [b"v11"])
+    mixed_before = {path: path.read_bytes() for path in mixed_padded.rglob("*") if path.is_file()}
+
+    v11_saved = tmp_path / "v11_saved_padded"
+    (v11_saved / "Default").mkdir(parents=True)
+    (v11_saved / "Last Version").write_text(FURY_158_VERSION, encoding="utf-8")
+    (v11_saved / "Default" / "Preferences").write_text(
+        json.dumps({"extensions": {"last_chrome_version": FURY_158_VERSION}}), encoding="utf-8"
+    )
+    _write_cookies_db(v11_saved / "Default" / "Cookies", [b"v11"])
+    personas_mod.save(
+        v11_saved,
+        Persona(
+            seed=77,
+            platform="macos",
+            platform_version="15.6.1",
+            hardware_concurrency=8,
+            locale="en-US",
+        ),
+    )
+    saved_before = {path: path.read_bytes() for path in v11_saved.rglob("*") if path.is_file()}
+
+    def _fail_profile_access():
+        raise AssertionError("before_profile_access must not run on outer-whitespace rejection")
+
+    engine_cases = (
+        ("--profile-directory=Profile 1 ",),
+        (" --profile-directory=Profile 1",),
+        (" -- ",),
+        (" -- ", "--profile-directory=Profile 1"),
+        (f" --disable-features={fury_mod.FURY_V10_KEYCHAIN_FEATURE}",),
+    )
+    for pdir, before_map in ((mixed_padded, mixed_before), (v11_saved, saved_before)):
+        for bad_args in engine_cases:
+            for ver in (None, FURY_158_VERSION, "148.0.7778.215"):
+                eng = engine_mod.ChromeEngine(
+                    pdir,
+                    platform="macos",
+                    version=ver,
+                    executable=fury_exe if ver == FURY_158_VERSION else None,
+                    proxy="http://127.0.0.1:18080",
+                    locale="vi-VN",
+                    headless=True,
+                    geoip=False,
+                    extra_args=bad_args,
+                )
+                eng._before_profile_access = _fail_profile_access
+                with pytest.raises(engine_mod.EngineError, match="outer whitespace"):
+                    asyncio.run(eng.start())
+                assert {path: path.read_bytes() for path in pdir.rglob("*") if path.is_file()} == (
+                    before_map
+                )
+    assert not (mixed_padded / "chrome_persona.json").exists()
+    assert json.loads((v11_saved / "chrome_persona.json").read_text("utf-8"))["locale"] == "en-US"

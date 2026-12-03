@@ -145,19 +145,27 @@ def validate_subprofile_name(name: str) -> str:
 
 def parse_chromium_switch(arg: str) -> tuple[str, str, bool, str] | None:
     """Parse a Chromium CLI switch (`--`, `-`, or `/` prefix) with lowercased switch name."""
-    if arg == "--":
+    trimmed = arg.strip()
+    if trimmed == "--":
         return None
     for prefix in ("--", "-", "/"):
-        if arg.startswith(prefix) and len(arg) > len(prefix):
-            name, has_eq, value = arg[len(prefix) :].partition("=")
+        if trimmed.startswith(prefix) and len(trimmed) > len(prefix):
+            name, has_eq, value = trimmed[len(prefix) :].partition("=")
             return prefix, name.lower(), has_eq, value
     return None
 
 
 def requested_subprofiles(extra_args: tuple[str, ...] | list[str]) -> list[str]:
-    """Extract and validate --profile-directory subprofile names from Chromium CLI args."""
+    """Validate Chromium CLI args and extract canonical --profile-directory subprofile names."""
     names: list[str] = []
     for arg in extra_args:
+        if not isinstance(arg, str):
+            raise ValueError(f"Unsupported non-string Chromium argument: {arg!r}")
+        if arg != arg.strip():
+            raise ValueError(
+                f"Unsupported outer whitespace in Chromium argument {arg!r}; "
+                "pass trimmed arguments without leading or trailing whitespace"
+            )
         if arg == "--":
             raise ValueError(
                 "Unsupported '--' argument terminator in Chromium arguments; "

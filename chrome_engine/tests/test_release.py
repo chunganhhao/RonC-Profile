@@ -446,3 +446,57 @@ def test_infer_unbound_chrome_version_rejects_corrupt_stamps_and_unlisted_symlin
         )
         == release.FURY_158_VERSION
     )
+
+    # Codex §20.1 (P1): outer-whitespace tokens must fail closed before profile selection.
+    assert release.parse_chromium_switch(" -- ") is None
+    assert release.parse_chromium_switch(" --profile-directory=Default ") == (
+        "--",
+        "profile-directory",
+        "=",
+        "Default",
+    )
+    p_mixed_padded = tmp_path / "mixed_padded"
+    (p_mixed_padded / "Default").mkdir(parents=True)
+    (p_mixed_padded / "Profile 1").mkdir(parents=True)
+    (p_mixed_padded / "Profile 1 ").mkdir(parents=True)
+    (p_mixed_padded / "Last Version").write_text("158.0.8127.89", encoding="utf-8")
+    (p_mixed_padded / "Local State").write_text(
+        json.dumps({"profile": {"last_used": "Default"}}), encoding="utf-8"
+    )
+    (p_mixed_padded / "Default" / "Preferences").write_text(
+        json.dumps({"extensions": {"last_chrome_version": "148.0.7778.215"}}), encoding="utf-8"
+    )
+    (p_mixed_padded / "Profile 1" / "Preferences").write_text(
+        json.dumps({"extensions": {"last_chrome_version": "148.0.7778.215"}}), encoding="utf-8"
+    )
+    (p_mixed_padded / "Profile 1 " / "Preferences").write_text(
+        json.dumps({"extensions": {"last_chrome_version": "158.0.8127.89"}}), encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match="Conflicting Chromium version provenance"):
+        release.infer_unbound_chrome_version(
+            p_mixed_padded, extra_args=("--profile-directory=Profile 1",)
+        )
+    padded_args_list = (
+        ("--profile-directory=Profile 1 ",),
+        (" --profile-directory=Profile 1",),
+        ("\t--profile-directory=Profile 1\n",),
+        ("--profile-directory=Profile 1\u00a0",),
+        (" --",),
+        ("-- ",),
+        (" -- ",),
+        ("\t--\n",),
+        (" -- ", "--profile-directory=Profile 1"),
+        ("--profile-directory=Profile 1", " -- "),
+        (" --disable-features=KeychainKeyProviderUserDataDirProtection",),
+    )
+    for idx, padded_args in enumerate(padded_args_list):
+        with pytest.raises(ValueError, match="outer whitespace"):
+            release.requested_subprofiles(padded_args)
+        with pytest.raises(ValueError, match="outer whitespace"):
+            release.infer_unbound_chrome_version(p_mixed_padded, extra_args=padded_args)
+        with pytest.raises(ValueError, match="outer whitespace"):
+            release.infer_unbound_chrome_version(p_mixed_split, extra_args=padded_args)
+        with pytest.raises(ValueError, match="outer whitespace"):
+            release.infer_unbound_chrome_version(
+                tmp_path / f"fresh_padded_{idx}", extra_args=padded_args
+            )

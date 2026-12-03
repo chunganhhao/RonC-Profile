@@ -2106,6 +2106,47 @@ def test_fury_158_historical_148_default_plus_158_profile1_v11_unbound_reopen(
             v11_no_persona_before
         )
 
+        # Codex §20.1 (P1): outer-whitespace CLI tokens reject before profile/persona writes.
+        hist_padded = tmp_path / "hist_padded"
+        shutil.copytree(hist_src, hist_padded)
+        (hist_padded / "chrome_persona.json").unlink(missing_ok=True)
+        (hist_padded / "Profile 1 ").mkdir(parents=True)
+        shutil.copy2(
+            hist_padded / "Profile 1" / "Preferences",
+            hist_padded / "Profile 1 " / "Preferences",
+        )
+        (hist_padded / "Profile 1" / "Preferences").write_text(
+            json.dumps({"extensions": {"last_chrome_version": PINNED_148_VERSION}}),
+            encoding="utf-8",
+        )
+        padded_ls_path = hist_padded / "Local State"
+        padded_ls = json.loads(padded_ls_path.read_text("utf-8"))
+        padded_ls["profile"]["last_used"] = "Default"
+        padded_ls_path.write_text(json.dumps(padded_ls), encoding="utf-8")
+        padded_before = {p: p.read_bytes() for p in hist_padded.rglob("*") if p.is_file()}
+
+        for target_dir, before_map in ((hist_split, split_before), (hist_padded, padded_before)):
+            for padded_args in (
+                (" -- ",),
+                (" -- ", "--profile-directory=Profile 1"),
+                ("--profile-directory=Profile 1 ",),
+                (" --profile-directory=Profile 1",),
+            ):
+                eng_padded = ChromeEngine(
+                    target_dir,
+                    platform="macos",
+                    headless=True,
+                    geoip=False,
+                    locale="vi-VN",
+                    extra_args=padded_args,
+                )
+                with pytest.raises(EngineError, match="outer whitespace"):
+                    await eng_padded.start()
+                assert {p: p.read_bytes() for p in target_dir.rglob("*") if p.is_file()} == (
+                    before_map
+                )
+        assert not (hist_padded / "chrome_persona.json").exists()
+
         eng_eq = ChromeEngine(
             hist_split,
             platform="macos",
