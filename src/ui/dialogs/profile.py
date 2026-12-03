@@ -1712,27 +1712,28 @@ def _queue_on_reconnect(page: ft.Page, fn: Callable[[], None]) -> bool:
     return True
 
 
-def _flush_reconnect_callbacks(page: ft.Page) -> None:
+def _flush_reconnect_callbacks(page: ft.Page) -> int:
     """Run and clear pending reconnect recovery callbacks on *page*'s UI loop."""
     raw_sess = _raw_session(page)
     if raw_sess is None:
-        return
+        return 0
     if _live_session(page) is None:
         with _reconnect_lock, contextlib.suppress(AttributeError):
             delattr(raw_sess, _RECONNECT_ATTR)
-        return
+        return 0
     if not _ui_page_loop(page)[0]:
-        return
+        return 0
     with _reconnect_lock:
         callbacks = getattr(raw_sess, _RECONNECT_ATTR, None)
         if not callbacks:
-            return
+            return 0
         with contextlib.suppress(AttributeError):
             delattr(raw_sess, _RECONNECT_ATTR)
         pending = list(callbacks)
     for cb in pending:
         with contextlib.suppress(Exception):
             cb()
+    return len(pending)
 
 
 def _run_on_ui(page: ft.Page, fn: Callable[[], Any], *, timeout: float | None = None) -> Any:

@@ -1,4 +1,5 @@
 import asyncio
+import contextlib
 import os
 import sys
 import threading
@@ -39,7 +40,12 @@ from .dialogs.appearance import open_appearance_dialog
 from .dialogs.cores import open_core_manager
 from .dialogs.extensions import open_extensions_dialog
 from .dialogs.mcp_guide import open_mcp_guide
-from .dialogs.profile import _flush_reconnect_callbacks, _schedule_on_ui
+from .dialogs.profile import (
+    _flush_reconnect_callbacks,
+    _schedule_on_ui,
+    _session_alive,
+    _ui_page_loop,
+)
 from .dialogs.proxy_pool import open_proxy_pool_dialog
 from .dialogs.warming import open_warming_dialog
 from .handlers import AppHandlers
@@ -76,6 +82,8 @@ class App:
         self.state = AppState()
         self.page: ft.Page | None = None
         self._reconcile_started = False
+        self._reconcile_task: object | None = None
+        self._reconnect_nudge_task: object | None = None
         self.refs: UIRefs | None = None
         self.filter = "all"
         self.preferences_file = PREFERENCES_FILE
@@ -123,7 +131,37 @@ class App:
             os.environ.setdefault("FLET_NO_IMPELLER", "true")
         ft.run(self._main, assets_dir=ASSETS_DIR)
 
+    def _stop_reconcile_task(self) -> None:
+        task = getattr(self, "_reconcile_task", None)
+        self._reconcile_task = None
+        self._reconcile_started = False
+        if task is not None and callable(getattr(task, "cancel", None)):
+            with contextlib.suppress(Exception):
+                task.cancel()
+
+    def _stop_reconnect_nudge(self) -> None:
+        task = getattr(self, "_reconnect_nudge_task", None)
+        self._reconnect_nudge_task = None
+        if task is not None and callable(getattr(task, "cancel", None)):
+            with contextlib.suppress(Exception):
+                task.cancel()
+
+    def _on_page_close(self, e: object = None) -> None:
+        closed_page = getattr(e, "page", None) or getattr(e, "control", None)
+        if closed_page is not None and self.page is not closed_page:
+            return
+        self._stop_reconcile_task()
+        self._stop_reconnect_nudge()
+        self.page = None
+        self._refresh_warming_dialog = None
+        self._row_cache = {}
+        self.refs = None
+        self._file_picker = None
+        self.clipboard = None
+
     def _main(self, page: ft.Page) -> None:
+        self._stop_reconcile_task()
+        self._stop_reconnect_nudge()
         self._refresh_warming_dialog = None
         self._row_cache = {}
         self._header_cache_key = None
@@ -134,6 +172,7 @@ class App:
         configure_page(page, saved.window)
         page.window.on_event = self._on_window_event
         page.on_connect = self._on_page_connect
+        page.on_close = self._on_page_close
         fp = ft.FilePicker()
         page.services.append(fp)
         self.clipboard = ft.Clipboard()
@@ -147,9 +186,8 @@ class App:
         )
         self._build_ui()
         self.state._last_running_snapshot = self.bl.running_profile_names()
-        if not self._reconcile_started:
-            self._reconcile_started = True
-            page.run_task(self._ui_reconcile_loop)
+        self._reconcile_started = True
+        self._reconcile_task = page.run_task(self._ui_reconcile_loop, page)
 
     def _build_ui(self) -> None:
         """(Re)build every control; strings and theme colors are read at build time."""
@@ -342,11 +380,28 @@ class App:
             if prof_name == name and until > now
         }
 
+    async def _nudge_after_reconnect(self, owner_page: ft.Page) -> None:
+        for delay in (0.35, 0.75):
+            await asyncio.sleep(delay)
+            if self.page is not owner_page or not _session_alive(owner_page):
+                return
+            if _ui_page_loop(owner_page)[0]:
+                self._safe_update()
+
     def _on_page_connect(self, _: object = None) -> None:
-        if self.page is not None:
-            _flush_reconnect_callbacks(self.page)
+        page = self.page
+        flushed = _flush_reconnect_callbacks(page) if page is not None else 0
         if self.refs is not None:
             self._refresh_profiles()
+        if (
+            flushed > 0
+            and page is not None
+            and getattr(page, "web", False)
+            and callable(getattr(page, "run_task", None))
+        ):
+            self._stop_reconnect_nudge()
+            with contextlib.suppress(Exception):
+                self._reconnect_nudge_task = page.run_task(self._nudge_after_reconnect, page)
 
     def _reconcile_proxy_checks(self, profiles: list[Profile]) -> None:
         current_proxies = {p.name: (p.proxy or "").strip() for p in profiles}
@@ -1208,8 +1263,10 @@ class App:
                 pass
         self._safe_update()
 
-    async def _ui_reconcile_loop(self) -> None:
-        while self.page:
+    async def _ui_reconcile_loop(self, owner_page: ft.Page | None = None) -> None:
+        while self.page and (
+            owner_page is None or (self.page is owner_page and _session_alive(owner_page))
+        ):
             try:
                 now = time.monotonic()
                 expired_keys = [k for k, until in self._feedback_until.items() if until <= now]

@@ -3569,3 +3569,258 @@ def test_edit_proxy_abandoned_session_releases_page_and_rejects_late_close(tmp_p
     finally:
         ev_loop.call_soon_threadsafe(ev_loop.stop)
         loop_thread.join(timeout=3)
+
+
+def test_app_reconcile_loop_stops_on_close_keeps_running_on_disconnect_and_restarts_for_new_session(
+    tmp_path, monkeypatch
+):
+    import asyncio
+    import gc
+    import threading
+    import time
+    import weakref
+
+    from flet.messaging.session import Session
+
+    from src.services.profile import manager as pm_mod
+    from src.ui import app as app_mod
+
+    monkeypatch.setattr(pm_mod, "PROFILES_FILE", str(tmp_path / "profiles.json"))
+    monkeypatch.setattr(pm_mod, "DATA_DIR", str(tmp_path / "data"))
+    pm = pm_mod.ProfileManager()
+    assert pm.add_profile("ReconcileProf", "", "macos", engine="chrome")
+
+    loop_ready = threading.Event()
+    loop_holder: dict[str, asyncio.AbstractEventLoop] = {}
+
+    def _run_loop() -> None:
+        ev_loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(ev_loop)
+        loop_holder["loop"] = ev_loop
+        loop_ready.set()
+        ev_loop.run_forever()
+        ev_loop.close()
+
+    loop_thread = threading.Thread(target=_run_loop, daemon=True)
+    loop_thread.start()
+    assert loop_ready.wait(timeout=3)
+    ev_loop = loop_holder["loop"]
+
+    class _DummyConn:
+        def __init__(self, loop):
+            self.loop = loop
+            self.pubsubhub = SimpleNamespace(unsubscribe_all=lambda _sid: None)
+
+        def dispose(self):
+            pass
+
+    def _make_session_page() -> tuple[Session, ft.Page]:
+        sess = Session(_DummyConn(ev_loop))  # type: ignore[arg-type]
+        page = sess.page
+        page.update = lambda: None  # type: ignore[method-assign]
+        page.show_dialog = lambda _dlg: None  # type: ignore[method-assign]
+        page.pop_dialog = lambda: None  # type: ignore[method-assign]
+        return sess, page
+
+    try:
+        gui = app_mod.App(
+            SimpleNamespace(
+                profile_manager=pm,
+                browser_launcher=SimpleNamespace(
+                    is_running=lambda _: False,
+                    running_profile_names=lambda: set(),
+                    running_count=lambda: 0,
+                ),
+                proxy_service=SimpleNamespace(),
+                proxy_pool=SimpleNamespace(list_entries=lambda: []),
+                extension_service=SimpleNamespace(list_entries=lambda: []),
+                warming_scheduler=SimpleNamespace(
+                    list_tasks=lambda: [],
+                    start_daemon=lambda *a, **kw: None,
+                ),
+                event_bus=SimpleNamespace(subscribe=lambda *_: None),
+            )
+        )
+        gui.preferences_file = str(tmp_path / "preferences.json")
+
+        def _start_s1() -> tuple[weakref.ref[Session], weakref.ref[ft.Page], object]:
+            holder: dict[str, object] = {}
+
+            async def _init_and_wait() -> tuple[weakref.ref[Session], weakref.ref[ft.Page], object]:
+                sess1, page1 = _make_session_page()
+                gui._main(page1)
+                task1 = gui._reconcile_task
+                assert task1 is not None and not task1.done()
+                holder["refs"] = (sess1, page1, task1)
+                return weakref.ref(sess1), weakref.ref(page1), task1
+
+            wr_sess1, wr_page1, task1 = asyncio.run_coroutine_threadsafe(
+                _init_and_wait(), ev_loop
+            ).result(timeout=3)
+            sess1, page1, _ = holder.pop("refs")  # type: ignore[misc]
+
+            # 1. Temporary disconnect (no close) keeps reconcile loop alive on page1.
+            sess1._Session__conn = None  # type: ignore[attr-defined]
+            time.sleep(0.2)
+            assert gui.page is page1
+            assert not task1.done()  # type: ignore[attr-defined]
+
+            # 2. Session close + on_close stops task1 and drops all App refs to page1/sess1.
+            asyncio.run_coroutine_threadsafe(_async_call(sess1.close), ev_loop).result(timeout=3)
+            page1.on_close(SimpleNamespace(page=page1))  # type: ignore[arg-type]
+            deadline = time.monotonic() + 3
+            while time.monotonic() < deadline and not task1.done():  # type: ignore[attr-defined]
+                time.sleep(0.02)
+            assert task1.done()  # type: ignore[attr-defined]
+            asyncio.run_coroutine_threadsafe(asyncio.sleep(0.05), ev_loop).result(timeout=3)
+            assert gui.page is None
+            return wr_sess1, wr_page1, task1
+
+        wr_sess1, wr_page1, task1 = _start_s1()
+        del task1
+        gc.collect()
+        assert wr_sess1() is None
+        assert wr_page1() is None
+
+        # 3. Session 2 starts fresh reconcile loop, refreshes, and ignores stale close from Session 1.
+        sess2, page2 = _make_session_page()
+        gui._main(page2)
+        task2 = gui._reconcile_task
+        assert task2 is not None and not task2.done()
+        gui.state.schedule_refresh()
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline and gui.state._refresh_requested.is_set():
+            time.sleep(0.02)
+        assert not gui.state._refresh_requested.is_set()
+        gui._on_page_close(SimpleNamespace(page=SimpleNamespace()))
+        assert gui.page is page2
+        assert not task2.done()
+
+        # 4. Session 3 opening before Session 2's on_close fires immediately cancels task2.
+        sess3, page3 = _make_session_page()
+        gui._main(page3)
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline and not task2.done():
+            time.sleep(0.02)
+        assert task2.done()
+        assert gui.page is page3
+        assert gui._reconcile_task is not None and not gui._reconcile_task.done()
+
+        asyncio.run_coroutine_threadsafe(_async_call(sess3.close), ev_loop).result(timeout=3)
+        page3.on_close(SimpleNamespace(page=page3))  # type: ignore[arg-type]
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline and gui.page is not None:
+            time.sleep(0.02)
+        assert gui.page is None
+    finally:
+        ev_loop.call_soon_threadsafe(ev_loop.stop)
+        loop_thread.join(timeout=3)
+
+
+def test_app_web_reconnect_schedules_post_hydrate_nudge_only_when_flushed(tmp_path, monkeypatch):
+    import asyncio
+    import threading
+    import time
+
+    from src.services.profile import manager as pm_mod
+    from src.ui import app as app_mod
+    from src.ui.dialogs import profile as profile_dlg
+
+    monkeypatch.setattr(pm_mod, "PROFILES_FILE", str(tmp_path / "profiles.json"))
+    monkeypatch.setattr(pm_mod, "DATA_DIR", str(tmp_path / "data"))
+    pm = pm_mod.ProfileManager()
+
+    loop_ready = threading.Event()
+    loop_holder: dict[str, asyncio.AbstractEventLoop] = {}
+
+    def _run_loop() -> None:
+        ev_loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(ev_loop)
+        loop_holder["loop"] = ev_loop
+        loop_ready.set()
+        ev_loop.run_forever()
+        ev_loop.close()
+
+    loop_thread = threading.Thread(target=_run_loop, daemon=True)
+    loop_thread.start()
+    assert loop_ready.wait(timeout=3)
+    ev_loop = loop_holder["loop"]
+
+    class _DummySess:
+        def __init__(self, loop):
+            self.connection = SimpleNamespace(loop=loop)
+
+    class _NudgePage(ft.Page):
+        def __init__(self, *, web: bool):
+            self._sess_ref = _DummySess(ev_loop)
+            super().__init__(sess=self._sess_ref, web=web)
+            self.updates = 0
+
+        def run_task(self, handler, *args, **kwargs):
+            return asyncio.run_coroutine_threadsafe(handler(*args, **kwargs), ev_loop)
+
+        def update(self):
+            self.updates += 1
+
+    try:
+        gui = app_mod.App(
+            SimpleNamespace(
+                profile_manager=pm,
+                browser_launcher=SimpleNamespace(
+                    is_running=lambda _: False,
+                    running_profile_names=lambda: set(),
+                    running_count=lambda: 0,
+                ),
+                proxy_service=SimpleNamespace(),
+                proxy_pool=SimpleNamespace(list_entries=lambda: []),
+                extension_service=SimpleNamespace(list_entries=lambda: []),
+                warming_scheduler=SimpleNamespace(list_tasks=lambda: []),
+                event_bus=SimpleNamespace(subscribe=lambda *_: None),
+            )
+        )
+
+        # 1. Web page with 0 queued callbacks: no nudge scheduled.
+        web_page = _NudgePage(web=True)
+        gui.page = web_page
+        assert profile_dlg._flush_reconnect_callbacks(web_page) == 0
+        gui._on_page_connect()
+        assert gui._reconnect_nudge_task is None
+
+        # 2. Desktop page (web=False) with 1 queued callback: flushes without scheduling web nudge.
+        desk_page = _NudgePage(web=False)
+        gui.page = desk_page
+        ran_desk: list[bool] = []
+        setattr(desk_page._sess_ref, profile_dlg._RECONNECT_ATTR, [lambda: ran_desk.append(True)])
+        gui._on_page_connect()
+        assert ran_desk == [True]
+        assert gui._reconnect_nudge_task is None
+
+        # 3. Web page with 1 queued callback: flushes immediately, schedules finite nudge, and updates.
+        gui.page = web_page
+        ran_web: list[bool] = []
+        setattr(web_page._sess_ref, profile_dlg._RECONNECT_ATTR, [lambda: ran_web.append(True)])
+        gui._on_page_connect()
+        assert ran_web == [True]
+        nudge_task = gui._reconnect_nudge_task
+        assert nudge_task is not None
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline and not nudge_task.done():
+            time.sleep(0.05)
+        assert nudge_task.done()
+        assert web_page.updates >= 2
+
+        # 4. Closing the web page cancels an in-flight reconnect nudge task cleanly.
+        setattr(web_page._sess_ref, profile_dlg._RECONNECT_ATTR, [lambda: None])
+        gui._on_page_connect()
+        inflight = gui._reconnect_nudge_task
+        assert inflight is not None and not inflight.done()
+        asyncio.run_coroutine_threadsafe(asyncio.sleep(0.02), ev_loop).result(timeout=3)
+        gui._on_page_close(SimpleNamespace(page=web_page))
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline and not inflight.done():
+            time.sleep(0.02)
+        assert inflight.done()
+        assert gui._reconnect_nudge_task is None
+    finally:
+        ev_loop.call_soon_threadsafe(ev_loop.stop)
+        loop_thread.join(timeout=3)
