@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 from typing import TYPE_CHECKING
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
@@ -80,6 +81,10 @@ def launch_browser(
         raise HTTPException(status_code=409, detail="Browser already running")
 
     def _on_ready() -> None:
+        rec = getattr(pm, "record_launch", None)
+        if callable(rec):
+            with contextlib.suppress(Exception):
+                rec(name)
         bus.emit()
 
     def _on_stop() -> None:

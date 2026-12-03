@@ -60,6 +60,8 @@ def edit_profile(
     ps: IProxyService,
     log: Callable[[str], None],
     refresh: Callable[[], None],
+    *,
+    proxy_pool: Any = None,
 ) -> None:
     profile = pm.profiles.get(name)
     if not profile:
@@ -121,7 +123,7 @@ def edit_profile(
             return None
         return get_string("update_failed")
 
-    open_profile_dialog(page, ps, on_save, profile, profile_manager=pm)
+    open_profile_dialog(page, ps, on_save, profile, profile_manager=pm, proxy_pool=proxy_pool)
 
 
 def add_profile(
@@ -130,6 +132,8 @@ def add_profile(
     ps: IProxyService,
     log: Callable[[str], None],
     refresh: Callable[[], None],
+    *,
+    proxy_pool: Any = None,
 ) -> None:
     @_store_conflict
     def on_save(
@@ -151,4 +155,4 @@ def add_profile(
             return None
         return get_string("profile_exists")
 
-    open_profile_dialog(page, ps, on_save, profile_manager=pm)
+    open_profile_dialog(page, ps, on_save, profile_manager=pm, proxy_pool=proxy_pool)

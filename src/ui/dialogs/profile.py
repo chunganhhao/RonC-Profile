@@ -1,12 +1,15 @@
+import asyncio
 import contextlib
 import inspect
 import os
+import pathlib
 import threading
 from collections.abc import Callable
 from typing import Any
 
 import flet as ft
 
+from chrome_engine import release as chrome_release
 from chrome_engine.persona import macos_cpu_counts_for_seed
 from chrome_engine.release import host_os
 
@@ -21,7 +24,8 @@ from ...models.profile import (
 )
 from ...services.browser import fingerprint as fp_service
 from ...services.browser.extensions import ExtensionService
-from ...services.proxy.geo_check import GeoCheckResult, check_geo, compare
+from ...services.proxy.geo_check import GeoCheckResult, _short_error, check_geo, compare
+from ...utils.proxy_parser import normalize_proxy
 from ...utils.totp import clean_totp_secret, generate_totp, parse_account_line
 from ...utils.validation import (
     normalize_start_url,
@@ -96,12 +100,94 @@ def _build_dropdown(
     )
 
 
+def _format_pool_option(entry: Any, count: int) -> str:
+    label_prefix = f"[{entry.label}] " if getattr(entry, "label", "") else ""
+    status = getattr(entry, "status", "")
+    status_part = f" · {status}" if status and status != "untested" else ""
+    return f"{label_prefix}{entry.masked}{status_part} ({count})"
+
+
+def _sorted_pool_entries(proxy_pool: Any, profile_manager: Any) -> tuple[list[Any], dict[str, int]]:
+    if proxy_pool is None:
+        return [], {}
+    entries = list(proxy_pool.list_entries())
+    counts = (
+        proxy_pool.usage_counts(profile_manager)
+        if profile_manager is not None and hasattr(proxy_pool, "usage_counts")
+        else {}
+    )
+    entries.sort(
+        key=lambda e: (
+            1 if e.status == "dead" else 0,
+            counts.get(e.id, 0),
+            0 if e.status == "working" else 1,
+        )
+    )
+    return entries, counts
+
+
+def _installed_camoufox_version() -> str:
+    with contextlib.suppress(Exception):
+        from ...services.browser.cores import _camoufox_inventory
+
+        ver = _camoufox_inventory().get("selected_version")
+        if isinstance(ver, str) and ver.strip():
+            return ver.strip()
+    return fp_service._RUNTIME_FF_VERSION
+
+
+def _default_chrome_version() -> str:
+    fn = getattr(chrome_release, "default_version", None)
+    return fn() if callable(fn) else chrome_release.DEFAULT_VERSION
+
+
+def _extract_chrome_summary(
+    persona: dict[str, Any],
+    os_val: str,
+    bound_core: str | None,
+    prof_dir: str | None,
+) -> dict[str, Any]:
+    params = inspect.signature(fp_service.extract_chrome_details).parameters
+    if "core_version" in params and "profile_dir" in params:
+        return fp_service.extract_chrome_details(
+            persona,
+            os_val,
+            core_version=bound_core,
+            profile_dir=prof_dir,
+        )
+    return fp_service.extract_chrome_details(persona, os_val)
+
+
+def _browser_version_summary(
+    is_chrome_mode: bool,
+    bound_core: str | None,
+    prof_dir: str | None,
+    camoufox_ver: str,
+) -> str:
+    if is_chrome_mode:
+        ver: str | None = bound_core
+        infer_fn = getattr(chrome_release, "infer_unbound_chrome_version", None)
+        if not ver and prof_dir is not None and callable(infer_fn):
+            try:
+                ver = infer_fn(pathlib.Path(prof_dir))
+            except ValueError:
+                ver = None
+        elif not ver:
+            ver = _default_chrome_version()
+        if ver:
+            return f"Chrome (Chromium) · v{ver}"
+        return f"Chrome (Chromium) · {get_string('browser_version_unknown')}"
+    ver = bound_core or camoufox_ver
+    return f"Camoufox (Firefox) · v{ver}"
+
+
 def open_profile_dialog(
     page: ft.Page,
     proxy_service: IProxyService,
     on_save: Callable[..., str | None],
     profile: Profile | None = None,
     profile_manager: Any = None,
+    proxy_pool: Any = None,
 ) -> None:
     is_edit = profile is not None
     title = get_string("edit_profile") if is_edit else get_string("create_new_profile")
@@ -380,6 +466,7 @@ def open_profile_dialog(
 
     def _stop_totp_timer(_: object = None) -> None:
         global _active_totp_stop
+        _invalidate_proxy_checks(mark_closed=True, update_ui=False)
         with totp_timer_lock:
             totp_timer_state["active"] = False
             timer = totp_timer_state.get("timer")
@@ -585,16 +672,17 @@ def open_profile_dialog(
     )
 
     fp_summary_col = ft.Column(spacing=4, tight=True)
+    camoufox_ver = _installed_camoufox_version()
 
     def _render_fp_summary() -> None:
         os_val = os_dropdown.value or "windows"
         is_chrome_mode = engine_dropdown.value == "chrome"
         info = (
-            fp_service.extract_chrome_details(
+            _extract_chrome_summary(
                 chrome_state["persona"],
                 os_val,
-                core_version=bound_core,
-                profile_dir=prof_dir,
+                bound_core,
+                prof_dir,
             )
             if is_chrome_mode
             else fp_service.extract_details(fp_state["fp"], os_val)
@@ -612,7 +700,7 @@ def open_profile_dialog(
         ua = info.get("user_agent") or "Mozilla/5.0 (Firefox/158.0)"
         ua_short = ua[:59] + "..." if len(ua) > 62 else ua
 
-        def _kv(k: str, v: str) -> ft.Row:
+        def _kv(k: str, v: str, *, value_key: str | None = None) -> ft.Row:
             return ft.Row(
                 vertical_alignment=ft.CrossAxisAlignment.START,
                 controls=[
@@ -621,6 +709,7 @@ def open_profile_dialog(
                     ),
                     ft.Text(
                         v,
+                        key=value_key,
                         expand=7,
                         text_align=ft.TextAlign.RIGHT,
                         size=11.5,
@@ -636,9 +725,17 @@ def open_profile_dialog(
         )
         status_color = COLORS["success"]
 
+        browser_ver_text = _browser_version_summary(
+            is_chrome_mode, bound_core, prof_dir, camoufox_ver
+        )
         trait_sig = f"{info.get('trait_hash') or '#--------'} · Win {info.get('window_inner') or info.get('screen') or 'Auto'}"
         dpr_text = f" · DPR {info['dpr']}" if info["dpr"] is not None else ""
         fp_summary_col.controls = [
+            _kv(
+                get_string("fp_browser_version_label"),
+                browser_ver_text,
+                value_key="fp_browser_version_value",
+            ),
             _kv("OS / Platform", f"{info['os'].upper()} · {info['platform']}"),
             _kv(
                 "Screen / Display",
@@ -809,32 +906,108 @@ def open_profile_dialog(
     name_error = ft.Text("", size=12, color=COLORS["error"], visible=False)
     proxy_error = ft.Text("", size=12, color=COLORS["error"], visible=False)
 
-    check_btn = ft.OutlinedButton(
-        get_string("check_proxy"),
+    ip_btn = ft.OutlinedButton(
+        get_string("check_proxy_ip"),
+        key="profile_check_ip_btn",
         icon=ft.Icons.WIFI_FIND,
         height=36,
         style=OUTLINE_STYLE,
     )
-    ip_btn = ft.OutlinedButton(
-        get_string("check_ip"),
-        icon=ft.Icons.PUBLIC,
-        height=36,
-        style=OUTLINE_STYLE,
-    )
     pool_idx_state = {"idx": 0}
+    proxy_gen = {"v": 0, "closed": False}
+    proxy_ui_lock = threading.RLock()
+    pool_dropdown: ft.Dropdown | None = None
+
+    def _invalidate_proxy_checks(
+        *, clear_status: bool = False, mark_closed: bool = False, update_ui: bool = True
+    ) -> None:
+        with proxy_ui_lock:
+            proxy_gen["v"] += 1
+            if mark_closed:
+                proxy_gen["closed"] = True
+            geo_result.controls = []
+            geo_result.visible = False
+            if clear_status:
+                proxy_error.value = ""
+                proxy_error.visible = False
+            ip_btn.content = ft.Text(get_string("check_proxy_ip"))
+            ip_btn.disabled = False
+            if update_ui and not mark_closed:
+                with contextlib.suppress(Exception):
+                    page.update()
+
+    pool_entries, pool_counts = _sorted_pool_entries(proxy_pool, profile_manager)
+    initial_proxy_norm = normalize_proxy((proxy_field.value or "").strip())
+    matched_pool_id = next(
+        (e.id for e in pool_entries if e.proxy == initial_proxy_norm),
+        None,
+    )
+
+    def _on_proxy_change(_: object = None) -> None:
+        live_entries, _ = (
+            _sorted_pool_entries(proxy_pool, profile_manager)
+            if pool_dropdown is not None
+            else ([], {})
+        )
+        with proxy_ui_lock:
+            if pool_dropdown is not None:
+                typed = normalize_proxy((proxy_field.value or "").strip())
+                pool_dropdown.value = next(
+                    (e.id for e in live_entries if e.proxy == typed),
+                    None,
+                )
+            _invalidate_proxy_checks(clear_status=True, update_ui=True)
+
+    proxy_field.on_change = _on_proxy_change
+
+    if pool_entries:
+
+        def _on_pool_select(ev: ft.ControlEvent) -> None:
+            sel_id = getattr(ev.control, "value", None) or getattr(ev, "data", None)
+            live_entries, _ = _sorted_pool_entries(proxy_pool, profile_manager)
+            chosen = next((e for e in live_entries if e.id == sel_id), None)
+            if chosen is None:
+                return
+            with proxy_ui_lock:
+                _invalidate_proxy_checks(clear_status=False, update_ui=False)
+                proxy_field.value = chosen.proxy
+                proxy_error.value = get_string("picked_pool_proxy", masked=chosen.masked)
+                proxy_error.color = COLORS["success"]
+                proxy_error.visible = True
+                with contextlib.suppress(Exception):
+                    page.update()
+
+        pool_dropdown = ft.Dropdown(
+            key="profile_proxy_pool_dropdown",
+            label=get_string("nav_proxy_pool"),
+            value=matched_pool_id,
+            bgcolor=COLORS["input_bg"],
+            color=COLORS["text_main"],
+            border_color=COLORS["rule_strong"],
+            focused_border_color=COLORS["accent"],
+            label_style=ft.TextStyle(color=COLORS["text_sub"]),
+            border_radius=8,
+            text_size=13,
+            options=[
+                ft.dropdown.Option(e.id, _format_pool_option(e, pool_counts.get(e.id, 0)))
+                for e in pool_entries
+            ],
+            on_select=_on_pool_select,
+        )
 
     def _on_pick_from_pool(_: ft.ControlEvent) -> None:
         from ...services.profile.manager import ProfileManager
         from ...services.proxy.pool import ProxyPoolService
 
-        pool = ProxyPoolService()
+        pool = proxy_pool if proxy_pool is not None else ProxyPoolService()
         entries = [e for e in pool.list_entries() if e.status != "dead"] or pool.list_entries()
         if not entries:
-            proxy_error.value = get_string("proxy_pool_empty_hint")
-            proxy_error.color = COLORS["warning"]
-            proxy_error.visible = True
-            with contextlib.suppress(Exception):
-                page.update()
+            with proxy_ui_lock:
+                proxy_error.value = get_string("proxy_pool_empty_hint")
+                proxy_error.color = COLORS["warning"]
+                proxy_error.visible = True
+                with contextlib.suppress(Exception):
+                    page.update()
             return
         pm_inst = profile_manager if profile_manager is not None else ProfileManager()
         counts = pool.usage_counts(pm_inst)
@@ -845,12 +1018,16 @@ def open_profile_dialog(
             else entries[pool_idx_state["idx"] % len(entries)]
         )
         pool_idx_state["idx"] += 1
-        proxy_field.value = chosen.proxy
-        proxy_error.value = get_string("picked_pool_proxy", masked=chosen.masked)
-        proxy_error.color = COLORS["success"]
-        proxy_error.visible = True
-        with contextlib.suppress(Exception):
-            page.update()
+        with proxy_ui_lock:
+            _invalidate_proxy_checks(clear_status=False, update_ui=False)
+            proxy_field.value = chosen.proxy
+            if pool_dropdown is not None and any(o.key == chosen.id for o in pool_dropdown.options):
+                pool_dropdown.value = chosen.id
+            proxy_error.value = get_string("picked_pool_proxy", masked=chosen.masked)
+            proxy_error.color = COLORS["success"]
+            proxy_error.visible = True
+            with contextlib.suppress(Exception):
+                page.update()
 
     pick_pool_btn = ft.OutlinedButton(
         get_string("pick_pool_proxy_btn"),
@@ -859,11 +1036,16 @@ def open_profile_dialog(
         style=OUTLINE_STYLE,
         on_click=_on_pick_from_pool,
     )
+    _proxy_token = lambda: (proxy_gen["v"], proxy_gen["closed"])  # noqa: E731
     ip_btn.on_click = lambda _: _do_ip_check(
-        page, proxy_field, timezone_field, locale_field, geo_result, ip_btn
-    )
-    check_btn.on_click = lambda _: _do_proxy_check(
-        page, proxy_field, proxy_error, check_btn, proxy_service
+        page,
+        proxy_field,
+        timezone_field,
+        locale_field,
+        geo_result,
+        ip_btn,
+        get_generation=_proxy_token,
+        publish_lock=proxy_ui_lock,
     )
 
     ext_service = ExtensionService()
@@ -1141,9 +1323,12 @@ def open_profile_dialog(
             ),
             engine_note,
             _field(get_string("proxy_optional"), proxy_field, get_string("proxy_format_hint")),
-            ft.Row(
-                spacing=8, run_spacing=8, wrap=True, controls=[check_btn, ip_btn, pick_pool_btn]
+            *(
+                [ft.Container(pool_dropdown, padding=ft.Padding.only(top=4))]
+                if pool_dropdown is not None
+                else []
             ),
+            ft.Row(spacing=8, run_spacing=8, wrap=True, controls=[ip_btn, pick_pool_btn]),
             proxy_error,
             ft.Row(
                 spacing=10,
@@ -1457,49 +1642,214 @@ def _field(label: str, control: ft.Control, hint: str | None = None) -> ft.Colum
     )
 
 
-def _do_proxy_check(
-    page: ft.Page,
-    proxy_field: ft.TextField,
-    proxy_error: ft.Text,
-    check_btn: ft.OutlinedButton,
-    proxy_service: IProxyService,
-) -> None:
-    proxy = (proxy_field.value or "").strip()
-    if not proxy:
-        proxy_error.value = get_string("enter_proxy_to_check")
-        proxy_error.color = COLORS["warning"]
-        proxy_error.visible = True
-        page.update()
+_UI_ABORTED = object()
+_UI_DISCONNECTED = object()
+_UI_TIMEOUT = object()
+_UI_RUN_TIMEOUT = 5.0
+_ThreadingEvent = threading.Event
+_reconnect_lock = threading.Lock()
+_RECONNECT_ATTR = "_ronc_reconnect_callbacks"
+
+
+def _raw_session(page: ft.Page) -> Any | None:
+    """Return the underlying session object without retaining it globally."""
+    if not isinstance(page, ft.Page):
+        return getattr(page, "session", None) or page
+    try:
+        return page.session
+    except RuntimeError:
+        return None
+
+
+def _live_session(page: ft.Page) -> Any | None:
+    """Return the active (non-closed) session for *page*, or None."""
+    sess = _raw_session(page)
+    if sess is None or getattr(sess, "_Session__closed", False) or getattr(sess, "closed", False):
+        return None
+    return sess
+
+
+def _session_alive(page: ft.Page) -> bool:
+    """True if page is not a real ft.Page or its Flet session is still alive."""
+    if not isinstance(page, ft.Page):
+        return True
+    return _live_session(page) is not None
+
+
+def _ui_page_loop(page: ft.Page) -> tuple[bool, Any]:
+    """Return (alive, event_loop_or_none) for Flet's UI session."""
+    if not isinstance(page, ft.Page):
+        return True, None
+    sess = _live_session(page)
+    if sess is None:
+        return False, None
+    conn = getattr(sess, "connection", None)
+    if conn is None:
+        return False, None
+    page_loop = getattr(conn, "loop", None)
+    if page_loop is None or page_loop.is_closed():
+        return False, None
+    return True, page_loop
+
+
+def _queue_on_reconnect(page: ft.Page, fn: Callable[[], None]) -> bool:
+    """Queue a UI recovery callback on *page*'s Session until transport reconnects."""
+    sess = _live_session(page)
+    if sess is None:
+        return False
+
+    with _reconnect_lock:
+        if _live_session(page) is not sess:
+            return False
+        callbacks = getattr(sess, _RECONNECT_ATTR, None)
+        if callbacks is None:
+            setattr(sess, _RECONNECT_ATTR, [fn])
+        else:
+            callbacks.append(fn)
+
+    if _ui_page_loop(page)[0]:
+        _schedule_on_ui(page, lambda: _flush_reconnect_callbacks(page))
+    return True
+
+
+def _flush_reconnect_callbacks(page: ft.Page) -> None:
+    """Run and clear pending reconnect recovery callbacks on *page*'s UI loop."""
+    raw_sess = _raw_session(page)
+    if raw_sess is None:
         return
-
-    check_btn.content = ft.Text(get_string("proxy_checking"))
-    check_btn.disabled = True
-    proxy_error.visible = False
-    page.update()
-
-    def do_check() -> None:
-        success, message = proxy_service.check_proxy_sync(proxy)
-        check_btn.content = ft.Text(get_string("check_proxy"))
-        check_btn.disabled = False
-        proxy_error.value = message
-        proxy_error.color = COLORS["success"] if success else COLORS["error"]
-        proxy_error.visible = True
+    if _live_session(page) is None:
+        with _reconnect_lock, contextlib.suppress(AttributeError):
+            delattr(raw_sess, _RECONNECT_ATTR)
+        return
+    if not _ui_page_loop(page)[0]:
+        return
+    with _reconnect_lock:
+        callbacks = getattr(raw_sess, _RECONNECT_ATTR, None)
+        if not callbacks:
+            return
+        with contextlib.suppress(AttributeError):
+            delattr(raw_sess, _RECONNECT_ATTR)
+        pending = list(callbacks)
+    for cb in pending:
         with contextlib.suppress(Exception):
-            page.update()
+            cb()
 
-    threading.Thread(target=do_check, daemon=True).start()
+
+def _run_on_ui(page: ft.Page, fn: Callable[[], Any], *, timeout: float | None = None) -> Any:
+    """Run a short non-blocking UI read/write synchronously on Flet's event loop."""
+    run_task = getattr(page, "run_task", None)
+    if not callable(run_task):
+        return fn()
+    alive, page_loop = _ui_page_loop(page)
+    if not alive:
+        return _UI_DISCONNECTED if _session_alive(page) else _UI_ABORTED
+    if page_loop is not None:
+        try:
+            if asyncio.get_running_loop() is page_loop:
+                return fn()
+        except RuntimeError:
+            pass
+
+    cancelled = _ThreadingEvent()
+
+    async def _runner() -> Any:
+        if cancelled.is_set():
+            return None
+        return fn()
+
+    try:
+        fut = run_task(_runner)
+        wait_s = _UI_RUN_TIMEOUT if timeout is None else timeout
+        return fut.result(timeout=wait_s)
+    except TimeoutError:
+        cancelled.set()
+        with contextlib.suppress(Exception):
+            fut.cancel()
+        return _UI_TIMEOUT
+    except Exception:
+        return _UI_DISCONNECTED if _session_alive(page) else _UI_ABORTED
+
+
+def _schedule_on_ui(page: ft.Page, fn: Callable[[], Any]) -> bool:
+    """Schedule a non-blocking UI callback onto Flet's event loop without waiting."""
+    run_task = getattr(page, "run_task", None)
+    if not callable(run_task):
+        fn()
+        return True
+    alive, page_loop = _ui_page_loop(page)
+    if not alive:
+        return False
+    if page_loop is not None:
+        try:
+            if asyncio.get_running_loop() is page_loop:
+                fn()
+                return True
+        except RuntimeError:
+            pass
+
+    async def _runner() -> None:
+        fn()
+
+    try:
+        run_task(_runner)
+        return True
+    except Exception:
+        return False
 
 
 def _resolve_ip_timezone(result: GeoCheckResult) -> str | None:
     """Return the best validated IANA timezone detected for the exit IP."""
     for s in result.sources:
-        if not s.error and s.timezone and validate_timezone(s.timezone)[0]:
+        if (
+            not s.error
+            and isinstance(s.timezone, str)
+            and s.timezone
+            and validate_timezone(s.timezone)[0]
+        ):
             return s.timezone
-    if result.auto_timezone and validate_timezone(result.auto_timezone)[0]:
+    if (
+        isinstance(result.auto_timezone, str)
+        and result.auto_timezone
+        and validate_timezone(result.auto_timezone)[0]
+    ):
         return result.auto_timezone
-    if result.timezone and validate_timezone(result.timezone)[0]:
+    if (
+        isinstance(result.timezone, str)
+        and result.timezone
+        and validate_timezone(result.timezone)[0]
+    ):
         return result.timezone
     return None
+
+
+def _recompute_geo_result(res: GeoCheckResult, cur_tz: str, cur_loc: str) -> GeoCheckResult:
+    """Recompute GeoCheckResult pinned labels and warnings for the live TZ/Locale draft."""
+    if res.exit_ip is None:
+        return res
+    eff_tz = cur_tz or res.auto_timezone
+    kept_loc = res.locale if not res.locale_pinned else None
+    eff_loc = cur_loc or kept_loc
+    updated_warnings = compare(
+        res.exit_ip,
+        res.country,
+        eff_tz,
+        eff_loc,
+        bool(cur_loc),
+        res.sources,
+    )
+    return GeoCheckResult(
+        exit_ip=res.exit_ip,
+        country=res.country,
+        auto_timezone=res.auto_timezone,
+        suggested_locale=res.suggested_locale,
+        timezone=eff_tz,
+        timezone_pinned=bool(cur_tz),
+        locale=eff_loc,
+        locale_pinned=bool(cur_loc),
+        sources=res.sources,
+        warnings=updated_warnings,
+        error=res.error,
+    )
 
 
 def _do_ip_check(
@@ -1509,90 +1859,139 @@ def _do_ip_check(
     locale_field: ft.TextField,
     geo_result: ft.Column,
     ip_btn: ft.OutlinedButton,
+    *,
+    get_generation: Callable[[], object] | None = None,
+    publish_lock: Any = None,
 ) -> None:
-    proxy = (proxy_field.value or "").strip()
-    timezone = (timezone_field.value or "").strip()
-    locale = (locale_field.value or "").strip()
-    for validate, value in (
-        (validate_proxy_format, proxy),
-        (validate_timezone, timezone),
-        (validate_locale, locale),
-    ):
-        valid, err = validate(value)
-        if not valid:
-            geo_result.controls = [ft.Text(err, size=12, color=COLORS["error"])]
-            geo_result.visible = True
-            page.update()
-            return
+    lock = publish_lock if publish_lock is not None else contextlib.nullcontext()
+    token = object()
+    with lock:
+        proxy = (proxy_field.value or "").strip()
+        timezone = (timezone_field.value or "").strip()
+        locale = (locale_field.value or "").strip()
+        for validate, value in (
+            (validate_proxy_format, proxy),
+            (validate_timezone, timezone),
+            (validate_locale, locale),
+        ):
+            valid, err = validate(value)
+            if not valid:
+                geo_result.controls = [ft.Text(err, size=12, color=COLORS["error"])]
+                geo_result.visible = True
+                page.update()
+                return
 
-    ip_btn.content = ft.Text(get_string("ip_checking"))
-    ip_btn.disabled = True
-    geo_result.visible = False
-    page.update()
+        start_gen = get_generation() if get_generation is not None else None
+        object.__setattr__(ip_btn, "_ip_check_token", token)
+        ip_btn.content = ft.Text(get_string("proxy_ip_checking"))
+        ip_btn.disabled = True
+        geo_result.visible = False
+        page.update()
+
+    def _is_current() -> bool:
+        if get_generation is not None and get_generation() != start_gen:
+            return False
+        if getattr(ip_btn, "_ip_check_token", None) is not token:
+            return False
+        return (proxy_field.value or "").strip() == proxy
+
+    def _reset_stale_btn() -> None:
+        if get_generation is None and getattr(ip_btn, "_ip_check_token", None) is token:
+            ip_btn.content = ft.Text(get_string("check_proxy_ip"))
+            ip_btn.disabled = False
+            with contextlib.suppress(Exception):
+                page.update()
+
+    def _schedule_disconnect_recovery() -> None:
+        def _apply_disconnect() -> None:
+            if not _session_alive(page):
+                return
+            with lock:
+                if not _is_current():
+                    _reset_stale_btn()
+                    return
+                object.__setattr__(ip_btn, "_ip_check_token", None)
+                geo_result.controls = []
+                geo_result.visible = False
+                ip_btn.content = ft.Text(get_string("check_proxy_ip"))
+                ip_btn.disabled = False
+                with contextlib.suppress(Exception):
+                    page.update()
+
+        _queue_on_reconnect(page, _apply_disconnect)
+
+    def _publish_error(msg: str) -> None:
+        err_lines = [
+            ft.Text(
+                get_string("geo_check_failed", error=msg or "unknown"),
+                size=12,
+                color=COLORS["error"],
+            )
+        ]
+
+        def _apply() -> None:
+            with lock:
+                if not _is_current():
+                    _reset_stale_btn()
+                    return
+                geo_result.controls = err_lines
+                ip_btn.content = ft.Text(get_string("check_proxy_ip"))
+                ip_btn.disabled = False
+                geo_result.visible = True
+                with contextlib.suppress(Exception):
+                    page.update()
+
+        outcome = _run_on_ui(page, _apply)
+        if outcome is _UI_TIMEOUT:
+            if not _schedule_on_ui(page, _apply):
+                _schedule_disconnect_recovery()
+        elif outcome is _UI_DISCONNECTED:
+            _schedule_disconnect_recovery()
+
+    def _schedule_timeout_recovery() -> None:
+        err_lines = [
+            ft.Text(
+                get_string("geo_check_failed", error=get_string("ui_busy_timeout")),
+                size=12,
+                color=COLORS["error"],
+            )
+        ]
+
+        def _apply_timeout() -> None:
+            with lock:
+                if not _is_current():
+                    _reset_stale_btn()
+                    return
+                geo_result.controls = err_lines
+                ip_btn.content = ft.Text(get_string("check_proxy_ip"))
+                ip_btn.disabled = False
+                geo_result.visible = True
+                with contextlib.suppress(Exception):
+                    page.update()
+
+        if not _schedule_on_ui(page, _apply_timeout):
+            _schedule_disconnect_recovery()
 
     state_holder: dict[str, GeoCheckResult | None] = {"res": None}
 
-    def _rerender_geo() -> None:
-        res = state_holder["res"]
-        if res is None:
-            return
-        cur_tz = (timezone_field.value or "").strip()
-        cur_loc = (locale_field.value or "").strip()
-        eff_tz = cur_tz or res.auto_timezone
-        eff_loc = cur_loc or res.locale
-        updated_warnings = compare(
-            res.exit_ip,
-            res.country,
-            eff_tz,
-            eff_loc,
-            bool(cur_loc),
-            res.sources,
-        )
-        updated = GeoCheckResult(
-            exit_ip=res.exit_ip,
-            country=res.country,
-            auto_timezone=res.auto_timezone,
-            suggested_locale=res.suggested_locale,
-            timezone=eff_tz,
-            timezone_pinned=bool(cur_tz),
-            locale=eff_loc,
-            locale_pinned=bool(cur_loc),
-            sources=res.sources,
-            warnings=updated_warnings,
-            error=res.error,
-        )
-        geo_result.controls = _geo_lines(
-            updated,
-            use_locale,
-            use_timezone=use_timezone,
-            use_both=use_both,
-            current_tz=cur_tz,
-            current_locale=cur_loc,
-        )
-        with contextlib.suppress(Exception):
-            page.update()
-
-    def use_locale(value: str) -> None:
-        locale_field.value = value
-        _rerender_geo()
-
-    def use_timezone(value: str) -> None:
-        timezone_field.value = value
-        _rerender_geo()
-
-    def use_both(tz_val: str, loc_val: str) -> None:
-        timezone_field.value = tz_val
-        locale_field.value = loc_val
-        _rerender_geo()
-
-    def do_check() -> None:
-        try:
-            result = check_geo(proxy or None, timezone or None, locale or None)
-            state_holder["res"] = result
+    def _apply_sync(*, tz_val: str | None = None, loc_val: str | None = None) -> None:
+        with lock:
+            if not _is_current():
+                return
+            if tz_val is not None:
+                timezone_field.value = tz_val
+            if loc_val is not None:
+                locale_field.value = loc_val
+            res = state_holder["res"]
+            if res is None:
+                return
             cur_tz = (timezone_field.value or "").strip()
             cur_loc = (locale_field.value or "").strip()
-            geo_result.controls = _geo_lines(
-                result,
+
+        try:
+            updated = _recompute_geo_result(res, cur_tz, cur_loc)
+            lines = _geo_lines(
+                updated,
                 use_locale,
                 use_timezone=use_timezone,
                 use_both=use_both,
@@ -1600,14 +1999,155 @@ def _do_ip_check(
                 current_locale=cur_loc,
             )
         except Exception as e:
-            geo_result.controls = [
-                ft.Text(get_string("geo_check_failed", error=e), size=12, color=COLORS["error"])
-            ]
-        ip_btn.content = ft.Text(get_string("check_ip"))
-        ip_btn.disabled = False
-        geo_result.visible = True
-        with contextlib.suppress(Exception):
-            page.update()
+            _publish_error(_short_error(e))
+            return
+        with lock:
+            live = ((timezone_field.value or "").strip(), (locale_field.value or "").strip())
+            if not _is_current() or live != (cur_tz, cur_loc):
+                return
+            geo_result.controls = lines
+            with contextlib.suppress(Exception):
+                page.update()
+
+    def use_locale(value: str) -> None:
+        _apply_sync(loc_val=value)
+
+    def use_timezone(value: str) -> None:
+        _apply_sync(tz_val=value)
+
+    def use_both(tz_val: str, loc_val: str) -> None:
+        _apply_sync(tz_val=tz_val, loc_val=loc_val)
+
+    def do_check() -> None:
+        try:
+            result = check_geo(proxy or None, timezone or None, locale or None)
+        except Exception as e:
+            _publish_error(_short_error(e))
+            return
+
+        def _snapshot() -> tuple[str, str] | None:
+            with lock:
+                if not _is_current():
+                    _reset_stale_btn()
+                    return None
+                return (
+                    (timezone_field.value or "").strip(),
+                    (locale_field.value or "").strip(),
+                )
+
+        def _clear_exhausted() -> None:
+            with lock:
+                if not _is_current():
+                    _reset_stale_btn()
+                    return
+                geo_result.controls = []
+                geo_result.visible = False
+                ip_btn.content = ft.Text(get_string("check_proxy_ip"))
+                ip_btn.disabled = False
+                with contextlib.suppress(Exception):
+                    page.update()
+
+        for _ in range(3):
+            snap = _run_on_ui(page, _snapshot)
+            if snap is _UI_TIMEOUT:
+                _schedule_timeout_recovery()
+                return
+            if snap is _UI_DISCONNECTED:
+                _schedule_disconnect_recovery()
+                return
+            if snap is None or snap is _UI_ABORTED:
+                return
+            cur_tz, cur_loc = snap
+
+            draft_changed = (cur_tz, cur_loc) != (timezone, locale)
+            if draft_changed and not (validate_timezone(cur_tz)[0] and validate_locale(cur_loc)[0]):
+
+                def _clear_invalid(cur_tz: str = cur_tz, cur_loc: str = cur_loc) -> str:
+                    with lock:
+                        if not _is_current():
+                            _reset_stale_btn()
+                            return "done"
+                        live = (
+                            (timezone_field.value or "").strip(),
+                            (locale_field.value or "").strip(),
+                        )
+                        if live != (cur_tz, cur_loc):
+                            return "retry"
+                        geo_result.controls = []
+                        geo_result.visible = False
+                        ip_btn.content = ft.Text(get_string("check_proxy_ip"))
+                        ip_btn.disabled = False
+                        with contextlib.suppress(Exception):
+                            page.update()
+                        return "done"
+
+                outcome = _run_on_ui(page, _clear_invalid)
+                if outcome is _UI_TIMEOUT:
+                    _schedule_timeout_recovery()
+                    return
+                if outcome is _UI_DISCONNECTED:
+                    _schedule_disconnect_recovery()
+                    return
+                if outcome == "retry":
+                    continue
+                return
+
+            try:
+                effective = (
+                    _recompute_geo_result(result, cur_tz, cur_loc) if draft_changed else result
+                )
+                lines = _geo_lines(
+                    effective,
+                    use_locale,
+                    use_timezone=use_timezone,
+                    use_both=use_both,
+                    current_tz=cur_tz,
+                    current_locale=cur_loc,
+                )
+            except Exception as e:
+                _publish_error(_short_error(e))
+                return
+
+            def _publish(
+                cur_tz: str = cur_tz,
+                cur_loc: str = cur_loc,
+                lines: list[ft.Control] = lines,
+            ) -> str:
+                with lock:
+                    if not _is_current():
+                        _reset_stale_btn()
+                        return "done"
+                    live = (
+                        (timezone_field.value or "").strip(),
+                        (locale_field.value or "").strip(),
+                    )
+                    if live != (cur_tz, cur_loc):
+                        return "retry"
+                    state_holder["res"] = result
+                    geo_result.controls = lines
+                    ip_btn.content = ft.Text(get_string("check_proxy_ip"))
+                    ip_btn.disabled = False
+                    geo_result.visible = True
+                    with contextlib.suppress(Exception):
+                        page.update()
+                    return "done"
+
+            outcome = _run_on_ui(page, _publish)
+            if outcome is _UI_TIMEOUT:
+                _schedule_timeout_recovery()
+                return
+            if outcome is _UI_DISCONNECTED:
+                _schedule_disconnect_recovery()
+                return
+            if outcome == "retry":
+                continue
+            return
+
+        exhausted = _run_on_ui(page, _clear_exhausted)
+        if exhausted is _UI_TIMEOUT:
+            _schedule_timeout_recovery()
+        elif exhausted is _UI_DISCONNECTED:
+            _schedule_disconnect_recovery()
 
     threading.Thread(target=do_check, daemon=True).start()
 

@@ -40,17 +40,17 @@ def build_ui_refs(
     search_field = ft.TextField(
         hint_text=get_string("search_hint"),
         prefix_icon=ft.Icons.SEARCH,
-        width=320,
-        height=40,
+        width=300,
+        height=36,
         dense=True,
         border_radius=8,
         bgcolor=COLORS["input_bg"],
         color=COLORS["text_main"],
-        text_size=14,
-        border_color=COLORS["rule_strong"],
+        text_size=13,
+        border_color=COLORS["card_border"],
         focused_border_color=COLORS["accent"],
         cursor_color=COLORS["accent"],
-        hint_style=ft.TextStyle(color=COLORS["text_dim"]),
+        hint_style=ft.TextStyle(color=COLORS["text_dim"], size=13),
         on_change=lambda e: on_search(e.control.value or ""),
     )
 
@@ -73,10 +73,20 @@ def build_ui_refs(
     return UIRefs(
         stats_text=ft.Text(
             get_string("total_profiles", count=len(pm.profiles)),
-            size=12,
-            color=COLORS["cover_muted"],
+            size=11.5,
+            font_family=FONT_SEMIBOLD,
+            color=COLORS["cover_ink"],
+            no_wrap=True,
+            overflow=ft.TextOverflow.ELLIPSIS,
         ),
-        running_text=ft.Text("", size=12, color=COLORS["cover_muted"]),
+        running_text=ft.Text(
+            "",
+            size=11.5,
+            font_family=FONT_SEMIBOLD,
+            color=COLORS["cover_ink"],
+            no_wrap=True,
+            overflow=ft.TextOverflow.ELLIPSIS,
+        ),
         log_text=log_text,
         log_column=ft.Container(
             content=ft.Column(
@@ -162,7 +172,7 @@ def build_ui_refs(
             get_string("toolbar_running_filter", count=0),
             key="toolbar_running_filter_btn",
             icon=ft.Icons.PLAY_CIRCLE_OUTLINE_ROUNDED,
-            height=36,
+            height=34,
             tooltip=get_string("toolbar_running_tooltip"),
             style=OUTLINE_STYLE,
             on_click=lambda _: on_toggle_running_filter() if on_toggle_running_filter else None,

@@ -31,11 +31,18 @@ def _filter_row(
     icon: str | None = None,
 ) -> ft.Container:
     is_dark = current_theme_mode() == "dark"
-    active_bg = COLORS["cover_deep"]
+    active_bg = COLORS["accent_soft"]
     active_fg = COLORS["cover_ink"]
     idle_fg = COLORS["cover_muted"] if is_dark else COLORS["text_sub"]
 
-    left_controls: list[ft.Control] = []
+    left_controls: list[ft.Control] = [
+        ft.Container(
+            width=3,
+            height=16,
+            border_radius=2,
+            bgcolor=COLORS["accent"] if on else ft.Colors.TRANSPARENT,
+        )
+    ]
     if icon:
         left_controls.append(
             ft.Icon(
@@ -57,9 +64,10 @@ def _filter_row(
     )
 
     count_badge = ft.Container(
-        padding=ft.Padding.symmetric(horizontal=8, vertical=2),
+        padding=ft.Padding.symmetric(horizontal=7, vertical=2),
         border_radius=5,
         bgcolor=COLORS["proxy_pill_bg"] if on else COLORS["cover_deep"],
+        border=ft.Border.all(1, COLORS["proxy_pill_border"]) if on else None,
         content=ft.Text(
             str(count),
             size=11,
@@ -73,9 +81,9 @@ def _filter_row(
         key=f"filter_{fid}",
         height=34,
         border_radius=7,
-        padding=ft.Padding.symmetric(horizontal=12),
+        padding=ft.Padding.only(left=8, right=10),
         bgcolor=active_bg if on else None,
-        border=ft.Border.all(1, COLORS["card_border"]) if on else None,
+        border=ft.Border.all(1, COLORS["proxy_pill_border"]) if on else None,
         tooltip=f"{label} ({count})",
         ink=True,
         on_click=lambda _, f=fid: on_filter(f),
@@ -86,7 +94,7 @@ def _filter_row(
             controls=[
                 ft.Row(
                     expand=True,
-                    spacing=8,
+                    spacing=7,
                     vertical_alignment=ft.CrossAxisAlignment.CENTER,
                     controls=left_controls,
                 ),
@@ -108,7 +116,14 @@ def _nav_action_row(
             spacing=8,
             vertical_alignment=ft.CrossAxisAlignment.CENTER,
             controls=[
-                ft.Icon(icon, size=16, color=COLORS["cover_muted"]),
+                ft.Container(
+                    width=24,
+                    height=24,
+                    border_radius=6,
+                    bgcolor=COLORS["cover_deep"],
+                    alignment=ft.Alignment(0, 0),
+                    content=ft.Icon(icon, size=14, color=COLORS["cover_muted"]),
+                ),
                 ft.Text(
                     label,
                     expand=True,
@@ -129,16 +144,17 @@ def _nav_action_row(
         badge_text.no_wrap = True
         controls.append(
             ft.Container(
-                padding=ft.Padding.symmetric(horizontal=8, vertical=2),
+                padding=ft.Padding.symmetric(horizontal=7, vertical=2),
                 border_radius=5,
                 bgcolor=COLORS["cover_deep"],
+                border=ft.Border.all(1, COLORS["card_border"]),
                 content=badge_text,
             )
         )
     return ft.Container(
         height=34,
         border_radius=7,
-        padding=ft.Padding.symmetric(horizontal=12),
+        padding=ft.Padding.only(left=8, right=10),
         ink=True,
         on_click=on_click,
         content=ft.Row(
@@ -152,7 +168,7 @@ def _nav_action_row(
 
 def _section_header(title: str) -> ft.Container:
     return ft.Container(
-        padding=ft.Padding.only(left=12, top=12, bottom=4),
+        padding=ft.Padding.only(left=10, top=14, bottom=4),
         content=ft.Text(
             title,
             size=11.5,
@@ -311,7 +327,7 @@ def build_sidebar(
     )
 
     header_block = ft.Container(
-        padding=ft.Padding.only(left=12, right=12, top=16, bottom=8),
+        padding=ft.Padding.only(left=12, right=12, top=16, bottom=10),
         content=ft.Column(
             spacing=0,
             tight=True,
@@ -320,13 +336,22 @@ def build_sidebar(
                     spacing=10,
                     vertical_alignment=ft.CrossAxisAlignment.CENTER,
                     controls=[
-                        ft.Image(
-                            src="logo.png" if is_dark else "logo-light.png",
-                            width=46,
-                            height=46,
+                        ft.Container(
+                            width=42,
+                            height=42,
+                            border_radius=10,
+                            padding=4,
+                            bgcolor=COLORS["cover_deep"],
+                            border=ft.Border.all(1, COLORS["card_border"]),
+                            alignment=ft.Alignment(0, 0),
+                            content=ft.Image(
+                                src="logo.png" if is_dark else "logo-light.png",
+                                width=32,
+                                height=32,
+                            ),
                         ),
                         ft.Column(
-                            spacing=0,
+                            spacing=1,
                             expand=True,
                             controls=[
                                 ft.Row(
@@ -335,7 +360,7 @@ def build_sidebar(
                                     controls=[
                                         ft.Text(
                                             get_string("app_name"),
-                                            size=17,
+                                            size=16.5,
                                             font_family=FONT_BOLD,
                                             color=COLORS["cover_ink"],
                                         ),
@@ -343,6 +368,7 @@ def build_sidebar(
                                             padding=ft.Padding.symmetric(horizontal=5, vertical=1),
                                             border_radius=4,
                                             bgcolor=COLORS["cover_deep"],
+                                            border=ft.Border.all(1, COLORS["card_border"]),
                                             content=ft.Text(
                                                 "v2.5",
                                                 size=10,
@@ -363,15 +389,39 @@ def build_sidebar(
                         ),
                     ],
                 ),
-                ft.Container(height=8),
-                stats_text,
-                ft.Container(height=2),
-                running_text,
+                ft.Container(height=10),
+                ft.Container(
+                    border_radius=8,
+                    bgcolor=COLORS["cover_deep"],
+                    border=ft.Border.all(1, COLORS["card_border"]),
+                    padding=ft.Padding.symmetric(horizontal=10, vertical=8),
+                    content=ft.Column(
+                        spacing=6,
+                        tight=True,
+                        controls=[
+                            ft.Row(
+                                spacing=6,
+                                vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                                controls=[
+                                    ft.Icon(
+                                        ft.Icons.FOLDER_COPY_OUTLINED,
+                                        size=13,
+                                        color=COLORS["cover_muted"],
+                                    ),
+                                    ft.Container(content=stats_text, expand=True),
+                                ],
+                            ),
+                            ft.Container(height=1, bgcolor=COLORS["card_border"]),
+                            running_text,
+                        ],
+                    ),
+                ),
                 ft.Container(height=10),
                 ft.Button(
-                    f"+ {get_string('new_profile')}",
+                    get_string("new_profile"),
+                    icon=ft.Icons.ADD_ROUNDED,
                     width=228,
-                    height=40,
+                    height=38,
                     style=cta_style,
                     on_click=on_new_profile,
                 ),

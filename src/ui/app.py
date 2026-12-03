@@ -1,6 +1,7 @@
 import asyncio
 import os
 import sys
+import threading
 import time
 from collections.abc import Callable
 
@@ -18,7 +19,9 @@ from ..core.container import Container
 from ..core.logging import get_logger
 from ..core.strings import current_language, get_string, localize_launch_error, set_language
 from ..interfaces.protocols import IBrowserLauncher, IProfileManager, IProxyService
+from ..models.profile import Profile
 from ..services.browser import fingerprint
+from ..services.proxy.geo_check import _short_error
 from ..utils.totp import generate_totp
 from . import preferences
 from .components import (
@@ -30,12 +33,13 @@ from .components import (
     rebuild_bulk_bar,
 )
 from .components.bulk_bar import layout_bulk_bar
-from .components.profile_card import ProfileRow, build_header_row
+from .components.profile_card import ProfileRow, build_header_row, format_last_launched
 from .components.sidebar import build_filter_buttons
 from .dialogs.appearance import open_appearance_dialog
 from .dialogs.cores import open_core_manager
 from .dialogs.extensions import open_extensions_dialog
 from .dialogs.mcp_guide import open_mcp_guide
+from .dialogs.profile import _flush_reconnect_callbacks, _schedule_on_ui
 from .dialogs.proxy_pool import open_proxy_pool_dialog
 from .dialogs.warming import open_warming_dialog
 from .handlers import AppHandlers
@@ -80,6 +84,10 @@ class App:
         self._window_save_pending = False
         self._live_since: dict[str, str] = {}
         self._feedback_until: dict[tuple[str, str], float] = {}
+        self._proxy_check_lock = threading.Lock()
+        self._proxy_checks: dict[str, tuple[int, str, str, str]] = {}
+        self._proxy_check_seq: dict[str, int] = {}
+        self._last_reltime_tick: float = time.monotonic()
         self._toast_until: float = 0.0
         self._toast_message = ""
         self._toast_text = ft.Text("", size=12, font_family=FONT_SEMIBOLD)
@@ -107,6 +115,7 @@ class App:
             log_fn=self._log,
             refresh_fn=self._refresh_profiles,
             get_page_profiles=self._get_page_profiles,
+            proxy_pool=self.proxy_pool,
         )
 
     def run(self) -> None:
@@ -124,6 +133,7 @@ class App:
         saved = self._apply_preferences()
         configure_page(page, saved.window)
         page.window.on_event = self._on_window_event
+        page.on_connect = self._on_page_connect
         fp = ft.FilePicker()
         page.services.append(fp)
         self.clipboard = ft.Clipboard()
@@ -331,6 +341,91 @@ class App:
             for (prof_name, key), until in self._feedback_until.items()
             if prof_name == name and until > now
         }
+
+    def _on_page_connect(self, _: object = None) -> None:
+        if self.page is not None:
+            _flush_reconnect_callbacks(self.page)
+        if self.refs is not None:
+            self._refresh_profiles()
+
+    def _reconcile_proxy_checks(self, profiles: list[Profile]) -> None:
+        current_proxies = {p.name: (p.proxy or "").strip() for p in profiles}
+        with self._proxy_check_lock:
+            for name in list(self._proxy_checks):
+                _, cached_proxy, _, _ = self._proxy_checks[name]
+                if current_proxies.get(name, "") != cached_proxy:
+                    self._proxy_checks.pop(name, None)
+                    self._proxy_check_seq[name] = self._proxy_check_seq.get(name, 0) + 1
+
+    def _proxy_check_state_for(self, profile: Profile) -> tuple[str, str] | None:
+        proxy = (profile.proxy or "").strip()
+        if not proxy:
+            return None
+        with self._proxy_check_lock:
+            entry = self._proxy_checks.get(profile.name)
+            if entry is None or entry[1] != proxy:
+                return None
+            return entry[2], entry[3]
+
+    def _on_check_profile_proxy(self, name: str) -> None:
+        page = self.page
+        proxy_service = getattr(self, "ps", None)
+        if not page or proxy_service is None or not hasattr(proxy_service, "check_proxy_sync"):
+            return
+        profile = self.pm.profiles.get(name)
+        proxy = (profile.proxy or "").strip() if profile else ""
+        if not proxy:
+            return
+        with self._proxy_check_lock:
+            existing = self._proxy_checks.get(name)
+            if existing is not None and existing[1] == proxy and existing[2] == "checking":
+                return
+            seq = self._proxy_check_seq.get(name, 0) + 1
+            self._proxy_check_seq[name] = seq
+            self._proxy_checks[name] = (seq, proxy, "checking", get_string("proxy_checking"))
+        self._refresh_profiles()
+
+        def _commit_result(ok: bool, msg: str) -> str:
+            with self._proxy_check_lock:
+                existing = self._proxy_checks.get(name)
+                if (
+                    self._proxy_check_seq.get(name) != seq
+                    or existing is None
+                    or existing[0] != seq
+                    or existing[2] != "checking"
+                ):
+                    return "stale"
+                cur = self.pm.profiles.get(name)
+                if cur is None or (cur.proxy or "").strip() != proxy:
+                    self._proxy_checks.pop(name, None)
+                    self._proxy_check_seq[name] = seq + 1
+                    return "cleared"
+                self._proxy_checks[name] = (seq, proxy, "ok" if ok else "fail", msg)
+                return "updated"
+
+        def _worker() -> None:
+            try:
+                ok, msg = proxy_service.check_proxy_sync(proxy)
+            except Exception as exc:
+                ok, msg = False, _short_error(exc)
+
+            def _finish() -> None:
+                outcome = _commit_result(ok, msg)
+                if outcome == "stale":
+                    return
+                if outcome == "updated":
+                    self._log(f"[{name}] {msg}")
+                self._refresh_profiles()
+
+            if not _schedule_on_ui(page, _finish):
+                outcome = _commit_result(ok, msg)
+                if outcome == "updated":
+                    self.state.add_log(f"[{name}] {msg}")
+                    self.state.schedule_refresh()
+                elif outcome == "cleared":
+                    self.state.schedule_refresh()
+
+        threading.Thread(target=_worker, daemon=True).start()
 
     def _open_proxy_pool(self, _: object = None) -> None:
         if not self.page:
@@ -558,20 +653,33 @@ class App:
         def save(value: object) -> str | None:
             if field == "name" and value != name and self.bl.is_running(name):
                 return get_string("stop_before_rename")
-            # Use the latest in-process values, never a stale dialog-wide snapshot.
-            current = self.pm.profiles.get(name)
-            if not current:
-                return get_string("update_failed")
             try:
-                ok = self.pm.update_profile(
-                    name,
-                    str(value) if field == "name" else name,
-                    str(value) if field == "proxy" else current.proxy or "",
-                    current.os_type,
-                    current.timezone,
-                    current.locale,
-                    **({field: value} if field not in ("name", "proxy") else {}),
-                )
+                if field == "proxy":
+                    delta = (
+                        {
+                            k: str(v)
+                            for k, v in value.items()
+                            if k in ("proxy", "timezone", "locale")
+                        }
+                        if isinstance(value, dict)
+                        else {"proxy": str(value)}
+                    )
+                    ok = self.pm.patch_profile(name, **delta)
+                else:
+                    # Use the latest in-process values, never a stale dialog-wide snapshot.
+                    current = self.pm.profiles.get(name)
+                    if not current:
+                        return get_string("update_failed")
+                    extra = {field: value} if field != "name" else {}
+                    ok = self.pm.update_profile(
+                        name,
+                        str(value) if field == "name" else name,
+                        current.proxy or "",
+                        current.os_type,
+                        current.timezone,
+                        current.locale,
+                        **extra,
+                    )
             except WarmingTargetSaveError:
                 return get_string("warming_rename_save_error")
             except (ProfileStoreChangedError, OSError, ValueError) as exc:
@@ -622,6 +730,9 @@ class App:
             row_index=row_index,
             known_tags=sorted({tag for p in self.pm.list_profiles() for tag in p.effective_tags}),
             on_copy_code=copy_code,
+            proxy_service=getattr(self, "ps", None),
+            proxy_pool=getattr(self, "proxy_pool", None),
+            profile_manager=self.pm,
         )
 
     def _on_copy_user(self, name: str) -> None:
@@ -695,6 +806,7 @@ class App:
         r = self.refs
         assert r is not None
         everything = self.pm.list_profiles()
+        self._reconcile_proxy_checks(everything)
         self._drop_stale_tag_filter(everything)
         self._update_stats()
         self._flush_log()
@@ -755,6 +867,8 @@ class App:
                 failed = self.state.failed.get(p.name, "")
                 row_index = global_positions[p.name]
                 active_fb = self._active_feedback_for(p.name, now)
+                proxy_check_state = self._proxy_check_state_for(p)
+                last_launched_text, last_launched_tooltip = format_last_launched(p.last_launched_at)
                 row_key = (
                     p.name,
                     p.proxy,
@@ -779,6 +893,9 @@ class App:
                     row_index,
                     frozenset(active_fb),
                     is_stopping,
+                    proxy_check_state,
+                    last_launched_text,
+                    last_launched_tooltip,
                 )
                 cached = prev_cache.get(p.name)
                 if cached is not None and cached[0] == row_key:
@@ -810,6 +927,10 @@ class App:
                         active_feedback=active_fb,
                         layout_width=self._profile_table_width,
                         is_stopping=is_stopping,
+                        on_check_proxy=self._on_check_profile_proxy,
+                        proxy_check_state=proxy_check_state,
+                        last_launched_text=last_launched_text,
+                        last_launched_tooltip=last_launched_tooltip,
                     )
                 new_cache[p.name] = (row_key, row)
                 new_controls.append(row)
@@ -1102,11 +1223,18 @@ class App:
                 if changed:
                     self.state._last_running_snapshot = running_now
                 refresh_requested = self.state.consume_refresh()
+                last_rel_tick = getattr(self, "_last_reltime_tick", now)
+                reltime_due = now - last_rel_tick >= 60.0 and any(
+                    p.last_launched_at is not None for p in self.pm.profiles.values()
+                )
                 if refresh_requested:
+                    self._last_reltime_tick = now
                     if self._refresh_warming_dialog is not None:
                         self._refresh_warming_dialog()
                     self._refresh_profiles_and_extensions()
-                elif changed or expired_keys:
+                elif changed or expired_keys or reltime_due:
+                    if reltime_due:
+                        self._last_reltime_tick = now
                     self._refresh_profiles()
                 elif self._flush_log():
                     self._safe_update()

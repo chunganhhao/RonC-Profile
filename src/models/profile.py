@@ -1,3 +1,4 @@
+import math
 import re
 import sys
 from dataclasses import asdict, dataclass, field
@@ -131,6 +132,21 @@ def valid_display_order(value: object) -> bool:
     return value is None or (type(value) is int and 1 <= value <= MAX_DISPLAY_ORDER)
 
 
+MAX_TIMESTAMP = 32_503_680_000.0  # 3000-01-01T00:00:00Z; safe for localtime on all OSes.
+
+
+def valid_timestamp(value: object) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        ts = float(value)
+    except (OverflowError, ValueError):
+        return None
+    if math.isfinite(ts) and 0 < ts <= MAX_TIMESTAMP:
+        return ts
+    return None
+
+
 @dataclass
 class Profile:
     name: str
@@ -157,6 +173,7 @@ class Profile:
     tags: list[str] = field(default_factory=list)
     extension_ids: list[str] = field(default_factory=list)
     display_order: int | None = None
+    last_launched_at: float | None = None
 
     def __post_init__(self) -> None:
         if self.os_type is None:

@@ -55,8 +55,11 @@ OUTLINE_STYLE = ft.ButtonStyle(
     bgcolor={
         ft.ControlState.DISABLED: COLORS["paper_sunk"],
         ft.ControlState.DEFAULT: COLORS["card_bg"],
+        ft.ControlState.HOVERED: COLORS["paper_sunk"],
     },
     text_style=ft.TextStyle(font_family=FONT_MEDIUM, size=13),
+    padding=_PAD,
+    elevation=0,
 )
 
 # Outline buttons sitting on the sidebar rail.
@@ -70,7 +73,7 @@ RAIL_STYLE = ft.ButtonStyle(
 )
 
 ICON_STYLE = ft.ButtonStyle(shape=_SHAPE, overlay_color=COLORS["paper_sunk"])
-DANGER_ICON_STYLE = ft.ButtonStyle(shape=_SHAPE, overlay_color=COLORS["warn_tint"])
+DANGER_ICON_STYLE = ft.ButtonStyle(shape=_SHAPE, overlay_color=COLORS["error_tint"])
 
 DLG_FIELD_KWARGS: dict[str, Any] = dict(
     border_radius=8,
@@ -111,6 +114,7 @@ def refresh_styles() -> None:
     OUTLINE_STYLE.bgcolor = {
         ft.ControlState.DISABLED: COLORS["paper_sunk"],
         ft.ControlState.DEFAULT: COLORS["card_bg"],
+        ft.ControlState.HOVERED: COLORS["paper_sunk"],
     }
 
     RAIL_STYLE.side = ft.BorderSide(1, COLORS["cover_line"])
@@ -118,7 +122,7 @@ def refresh_styles() -> None:
     RAIL_STYLE.overlay_color = COLORS["cover_deep"]
 
     ICON_STYLE.overlay_color = COLORS["paper_sunk"]
-    DANGER_ICON_STYLE.overlay_color = COLORS["warn_tint"]
+    DANGER_ICON_STYLE.overlay_color = COLORS["error_tint"]
 
     DLG_FIELD_KWARGS.update(
         bgcolor=COLORS["input_bg"],

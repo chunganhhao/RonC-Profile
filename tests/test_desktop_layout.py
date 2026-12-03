@@ -219,3 +219,136 @@ def test_profile_dialog_reflows_without_losing_draft():
             id(c) for c in walk(dialog.content) if isinstance(c, ft.TextField)
         ] == original_fields
         assert field.value == "Unsaved layout draft"
+
+
+def test_tag_colors_adapt_to_theme_mode():
+    from src.ui.components.profile_card import _tag_colors
+    from src.ui.theme.colors import current_theme_mode, set_theme_mode
+    from src.ui.theme.styles import refresh_styles
+
+    orig = current_theme_mode()
+    try:
+        set_theme_mode("dark")
+        refresh_styles()
+        dark_pair = _tag_colors("Gmail")
+        set_theme_mode("light")
+        refresh_styles()
+        light_pair = _tag_colors("Gmail")
+        assert len(dark_pair) == 3 and len(light_pair) == 3
+        assert dark_pair != light_pair
+    finally:
+        set_theme_mode(orig)
+        refresh_styles()
+
+
+def test_profile_row_accent_borders_for_running_and_selected():
+    from src.ui.theme.colors import COLORS
+
+    running_row = build_profile_card(
+        Profile("Run", engine="chrome"),
+        False,
+        True,
+        lambda _: None,
+        lambda _: None,
+        lambda _: None,
+    )
+    assert running_row.bgcolor == COLORS["live_tint"]
+    assert running_row.border.left.width == 3
+    assert running_row.border.left.color == COLORS["live"]
+
+    selected_row = build_profile_card(
+        Profile("Sel", engine="camoufox"),
+        False,
+        False,
+        lambda _: None,
+        lambda _: None,
+        lambda _: None,
+        is_selected=True,
+    )
+    assert selected_row.bgcolor == COLORS["card_selected_bg"]
+    assert selected_row.border.left.width == 3
+    assert selected_row.border.left.color == COLORS["card_selected_border"]
+
+
+def test_content_area_has_single_refresh_button():
+    area = build_content_area(
+        ft.Text(""),
+        ft.Column(),
+        ft.IconButton(),
+        ft.IconButton(),
+        ft.Text("1 / 1"),
+        on_refresh=lambda _: None,
+    )
+    controls = list(walk(area))
+    header_refresh = [c for c in controls if getattr(c, "key", None) == "header_refresh_btn"]
+    assert len(header_refresh) == 1
+    toolbar = next(c for c in controls if getattr(c, "key", None) == "profiles_toolbar")
+    toolbar_refresh = [
+        c
+        for c in walk(toolbar)
+        if isinstance(c, ft.IconButton) and c.icon == ft.Icons.REFRESH_ROUNDED
+    ]
+    assert toolbar_refresh == []
+
+
+def test_redesigned_launch_button_zero_phantom_style_ops():
+    import msgpack
+    from flet.controls.object_patch import ObjectPatch
+    from flet.messaging.protocol import configure_encode_object_for_msgpack
+
+    from src.ui.components.launch_button import build_launch_button
+    from src.ui.theme.styles import StableButton
+
+    enc = configure_encode_object_for_msgpack(ft.BaseControl)
+    for loading, running in ((False, False), (False, True)):
+        btn = build_launch_button("Demo", loading, running, lambda _: None)
+        assert isinstance(btn, StableButton)
+        p0, _, _ = ObjectPatch.from_diff(None, btn, control_cls=ft.BaseControl)
+        msgpack.packb(p0.to_message(), default=enc)
+        btn.before_update()
+        patch, _, _ = ObjectPatch.from_diff(btn, btn, control_cls=ft.BaseControl)
+        assert patch.patch == []
+
+
+def test_launch_button_wcag_aa_contrast_all_presets_and_states():
+    from src.ui.components.launch_button import build_launch_button
+    from src.ui.theme.colors import (
+        ACCENT_PRESETS,
+        current_accent_color,
+        current_theme_mode,
+        set_accent_color,
+        set_theme_mode,
+    )
+    from src.ui.theme.styles import StableButton, refresh_styles
+
+    def _rel_luminance(hex_color: str) -> float:
+        h = hex_color.lstrip("#")
+        channels = [int(h[i : i + 2], 16) / 255.0 for i in (0, 2, 4)]
+        linear = [c / 12.92 if c <= 0.03928 else ((c + 0.055) / 1.055) ** 2.4 for c in channels]
+        return 0.2126 * linear[0] + 0.7152 * linear[1] + 0.0722 * linear[2]
+
+    def _contrast(fg: str, bg: str) -> float:
+        l1, l2 = sorted((_rel_luminance(fg), _rel_luminance(bg)), reverse=True)
+        return (l1 + 0.05) / (l2 + 0.05)
+
+    orig_mode, orig_accent = current_theme_mode(), current_accent_color()
+    try:
+        for preset, modes in ACCENT_PRESETS.items():
+            for mode in ("light", "dark"):
+                tokens = modes[mode]
+                default_cr = _contrast(tokens["launch_fg"], tokens["launch_bg"])
+                hover_cr = _contrast(tokens["launch_hover_fg"], tokens["launch_hover_bg"])
+                assert default_cr >= 4.5, f"{preset}/{mode} default contrast {default_cr:.2f} < 4.5"
+                assert hover_cr >= 4.5, f"{preset}/{mode} hover contrast {hover_cr:.2f} < 4.5"
+
+                set_theme_mode(mode)
+                set_accent_color(preset)
+                refresh_styles()
+                btn = build_launch_button("ContrastDemo", False, False, lambda _: None)
+                assert isinstance(btn, StableButton)
+                assert btn.style.bgcolor[ft.ControlState.HOVERED] == tokens["launch_hover_bg"]
+                assert btn.style.color[ft.ControlState.HOVERED] == tokens["launch_hover_fg"]
+    finally:
+        set_theme_mode(orig_mode)
+        set_accent_color(orig_accent)
+        refresh_styles()

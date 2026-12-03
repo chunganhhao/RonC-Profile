@@ -58,22 +58,22 @@ def build_launch_button(
             on_click=None if is_stopping else lambda _, n=name: on_launch(n),
         )
 
-    launch_bg = COLORS["paper_sunk"] if is_dark else "#FFFFFF"
-    launch_hover = COLORS["rule_strong"] if is_dark else COLORS["paper_sunk"]
-    launch_side = ft.BorderSide(1, COLORS["rule_strong"])
     return StableButton(
         get_string("launch"),
-        icon=ft.Icons.LANGUAGE,
+        icon=ft.Icons.PLAY_ARROW_ROUNDED,
         width=_WIDTH,
         height=_HEIGHT,
         style=ft.ButtonStyle(
             shape=shape,
-            side=launch_side,
+            side=ft.BorderSide(1, COLORS["launch_border"]),
             bgcolor={
-                ft.ControlState.DEFAULT: launch_bg,
-                ft.ControlState.HOVERED: launch_hover,
+                ft.ControlState.DEFAULT: COLORS["launch_bg"],
+                ft.ControlState.HOVERED: COLORS["launch_hover_bg"],
             },
-            color=COLORS["text_main"],
+            color={
+                ft.ControlState.DEFAULT: COLORS["launch_fg"],
+                ft.ControlState.HOVERED: COLORS["launch_hover_fg"],
+            },
             text_style=label_style,
             padding=ft.Padding.symmetric(horizontal=10),
             elevation=0,

@@ -13,7 +13,7 @@ from ..theme.colors import (
     FONT_SEMIBOLD,
     current_theme_mode,
 )
-from ..theme.styles import ICON_STYLE, OUTLINE_STYLE
+from ..theme.styles import OUTLINE_STYLE
 from .profile_card import ProfileRow
 
 
@@ -50,7 +50,7 @@ def _toolbar_btn(
     return ft.OutlinedButton(
         label,
         icon=icon,
-        height=36,
+        height=34,
         style=OUTLINE_STYLE,
         on_click=on_click,
     )
@@ -179,29 +179,26 @@ def build_content_area(
     toolbar_right: list[ft.Control] = []
     if search_field is not None:
         toolbar_right.append(search_field)
-    if on_refresh is not None:
-        toolbar_right.append(
-            ft.IconButton(
-                icon=ft.Icons.REFRESH_ROUNDED,
-                icon_size=18,
-                icon_color=COLORS["text_sub"],
-                tooltip=get_string("toolbar_sync"),
-                style=ICON_STYLE,
-                on_click=on_refresh,
-            )
-        )
 
     top_right_controls: list[ft.Control] = []
     if on_refresh is not None:
         top_right_controls.append(
-            ft.IconButton(
+            ft.Container(
                 key="header_refresh_btn",
-                icon=ft.Icons.SYNC_ROUNDED,
-                icon_size=19,
-                icon_color=COLORS["text_sub"],
+                width=36,
+                height=36,
+                border_radius=9,
+                bgcolor=COLORS["paper_sunk"],
+                border=ft.Border.all(1, COLORS["card_border"]),
+                alignment=ft.Alignment(0, 0),
+                ink=True,
                 tooltip=get_string("toolbar_sync"),
-                style=ICON_STYLE,
                 on_click=on_refresh,
+                content=ft.Icon(
+                    ft.Icons.SYNC_ROUNDED,
+                    size=18,
+                    color=COLORS["text_main"],
+                ),
             )
         )
     if on_open_appearance is not None or on_toggle_theme is not None:
@@ -234,17 +231,6 @@ def build_content_area(
     def _status_sep() -> ft.Container:
         return ft.Container(width=1, height=13, bgcolor=COLORS["card_border"])
 
-    def _status_item(icon: str, text_ctrl: ft.Control, icon_color: str | None = None) -> ft.Row:
-        return ft.Row(
-            spacing=5,
-            tight=True,
-            vertical_alignment=ft.CrossAxisAlignment.CENTER,
-            controls=[
-                ft.Icon(icon, size=13, color=icon_color or COLORS["text_dim"]),
-                text_ctrl,
-            ],
-        )
-
     status_bar = ft.Container(
         padding=ft.Padding.symmetric(horizontal=18, vertical=7),
         bgcolor=COLORS["status_bar_bg"],
@@ -255,15 +241,24 @@ def build_content_area(
             wrap=True,
             vertical_alignment=ft.CrossAxisAlignment.CENTER,
             controls=[
-                _status_item(
-                    ft.Icons.SIGNAL_CELLULAR_ALT_ROUNDED,
-                    ft.Text(
-                        get_string("footer_connection_ok"),
-                        size=11.5,
-                        font_family=FONT_MEDIUM,
-                        color=COLORS["live"],
-                    ),
-                    icon_color=COLORS["live"],
+                ft.Row(
+                    spacing=6,
+                    tight=True,
+                    vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                    controls=[
+                        ft.Container(
+                            width=7,
+                            height=7,
+                            border_radius=4,
+                            bgcolor=COLORS["live"],
+                        ),
+                        ft.Text(
+                            get_string("footer_connection_ok"),
+                            size=11.5,
+                            font_family=FONT_MEDIUM,
+                            color=COLORS["live_ink"],
+                        ),
+                    ],
                 ),
                 _status_sep(),
                 ft.Text(
@@ -393,11 +388,28 @@ def build_content_area(
                                     if page_size_dropdown is not None
                                     else []
                                 ),
-                                page_label,
-                                *([first_btn] if first_btn is not None else []),
-                                prev_btn,
-                                next_btn,
-                                *([last_btn] if last_btn is not None else []),
+                                ft.Container(
+                                    key="pagination_bar",
+                                    padding=ft.Padding.symmetric(horizontal=6, vertical=2),
+                                    border_radius=8,
+                                    bgcolor=COLORS["paper_sunk"],
+                                    border=ft.Border.all(1, COLORS["card_border"]),
+                                    content=ft.Row(
+                                        spacing=2,
+                                        tight=True,
+                                        vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                                        controls=[
+                                            *([first_btn] if first_btn is not None else []),
+                                            prev_btn,
+                                            ft.Container(
+                                                padding=ft.Padding.symmetric(horizontal=8),
+                                                content=page_label,
+                                            ),
+                                            next_btn,
+                                            *([last_btn] if last_btn is not None else []),
+                                        ],
+                                    ),
+                                ),
                             ],
                         ),
                     ],

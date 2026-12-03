@@ -30,6 +30,7 @@ from ...models.profile import (
     normalize_tags,
     split_recovery_and_notes,
     valid_display_order,
+    valid_timestamp,
 )
 from ...utils.totp import clean_totp_secret
 from ...utils.validation import (
@@ -272,6 +273,7 @@ def import_from_zip(
                 canvas_mode=profile_data.get("canvas_mode")
                 if profile_data.get("canvas_mode") in CANVAS_MODES
                 else "auto",
+                last_launched_at=valid_timestamp(profile_data.get("last_launched_at")),
             )
 
             data_files = [f for f in zipf.namelist() if f.startswith("data/")]

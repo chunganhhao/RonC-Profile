@@ -1,11 +1,12 @@
+import time
 from collections.abc import Callable
 
 import flet as ft
 
 from ...core.strings import get_string, localize_launch_error
-from ...models.profile import Profile, extract_backup_code_tokens
+from ...models.profile import Profile, extract_backup_code_tokens, valid_timestamp
 from ...utils.proxy_parser import mask_proxy
-from ..theme.colors import COLORS, FONT_DATA, FONT_SEMIBOLD
+from ..theme.colors import COLORS, FONT_DATA, FONT_SEMIBOLD, current_theme_mode
 from ..theme.styles import DANGER_ICON_STYLE, ICON_STYLE, StableIconButton
 from .launch_button import build_launch_button
 
@@ -15,14 +16,23 @@ _OS_ICONS = {
     "linux": ft.Icons.TERMINAL_ROUNDED,
 }
 
-# Tag pill color pairs: (bg_color, text_color)
-_TAG_PALETTES = (
-    ("#86EFAC", "#064E3B"),  # Mint green
-    ("#F9A8D4", "#831843"),  # Soft pink
-    ("#93C5FD", "#1E3A8A"),  # Sky blue
-    ("#FDE68A", "#78350F"),  # Amber gold
-    ("#C4B5FD", "#4C1D95"),  # Lavender violet
-    ("#67E8F9", "#164E63"),  # Cyan
+# Tag pill color tuples: (bg_color, text_color, border_color)
+_TAG_PALETTES_DARK = (
+    ("#0D281E", "#6EE7B7", "#166534"),  # Mint emerald
+    ("#2C1220", "#F9A8D4", "#831843"),  # Rose pink
+    ("#0F223A", "#93C5FD", "#1E3A8A"),  # Cobalt sky
+    ("#2B1F0B", "#FCD34D", "#78350F"),  # Amber gold
+    ("#1F1735", "#C4B5FD", "#4C1D95"),  # Lavender violet
+    ("#0C252E", "#67E8F9", "#155E75"),  # Cyan
+)
+
+_TAG_PALETTES_LIGHT = (
+    ("#ECFDF5", "#065F46", "#A7F3D0"),  # Mint emerald
+    ("#FDF2F8", "#9D174D", "#FBCFE8"),  # Rose pink
+    ("#EFF6FF", "#1E40AF", "#BFDBFE"),  # Cobalt sky
+    ("#FFFBEB", "#92400E", "#FDE68A"),  # Amber gold
+    ("#F5F3FF", "#5B21B6", "#DDD6FE"),  # Lavender violet
+    ("#ECFEFF", "#155E75", "#A5F3FC"),  # Cyan
 )
 
 # Table grid: (expand, fixed_width)
@@ -34,7 +44,7 @@ COLUMNS = {
     "proxy": (6, None),
     "recovery": (7, None),
     "notes": (10, None),
-    "status": (None, 92),
+    "status": (None, 108),
     "actions": (None, 276),
 }
 ROW_HEIGHT = 72
@@ -129,18 +139,19 @@ def _cell(key: str, content: ft.Control | None) -> ft.Container:
     return ft.Container(content=content, expand=expand, width=width)
 
 
-def _tag_colors(tag: str) -> tuple[str, str]:
+def _tag_colors(tag: str) -> tuple[str, str, str]:
+    palettes = _TAG_PALETTES_DARK if current_theme_mode() == "dark" else _TAG_PALETTES_LIGHT
     low = tag.lower()
     if "google" in low or "gmail" in low or "gemini" in low:
-        return ("#F9A8D4", "#831843")
+        return palettes[1]
     if "facebook" in low or "fb" in low or "agy" in low:
-        return ("#86EFAC", "#064E3B")
+        return palettes[0]
     if "tiktok" in low or "x" in low or "twitter" in low:
-        return ("#93C5FD", "#1E3A8A")
+        return palettes[2]
     if "crypto" in low or "airdrop" in low:
-        return ("#FDE68A", "#78350F")
-    idx = sum(ord(ch) for ch in tag) % len(_TAG_PALETTES)
-    return _TAG_PALETTES[idx]
+        return palettes[3]
+    idx = sum(ord(ch) for ch in tag) % len(palettes)
+    return palettes[idx]
 
 
 def build_header_row(
@@ -152,7 +163,7 @@ def build_header_row(
 ) -> ft.Container:
     def label(key: str) -> ft.Text:
         return ft.Text(
-            get_string(key), size=12, font_family=FONT_SEMIBOLD, color=COLORS["text_sub"]
+            get_string(key), size=11.5, font_family=FONT_SEMIBOLD, color=COLORS["text_sub"]
         )
 
     select_cell = _cell(
@@ -169,7 +180,7 @@ def build_header_row(
         height=40,
         padding=ft.Padding.symmetric(horizontal=14),
         bgcolor=COLORS["paper_sunk"],
-        border=ft.Border.only(bottom=ft.BorderSide(1, COLORS["card_border"])),
+        border=ft.Border.only(bottom=ft.BorderSide(1, COLORS["rule_strong"])),
     )
     if bulk_actions is not None:
         return ft.Container(
@@ -205,6 +216,39 @@ def build_header_row(
     return container
 
 
+def format_last_launched(ts: float | None, *, now: float | None = None) -> tuple[str, str]:
+    """Return (short_relative_label, full_tooltip) in the active UI language."""
+    clean_ts = valid_timestamp(ts)
+    if clean_ts is None:
+        return get_string("last_launched_never"), get_string("last_launched_never_tooltip")
+    try:
+        at = time.strftime("%Y-%m-%d %H:%M", time.localtime(clean_ts))
+    except (OSError, OverflowError, ValueError):
+        return get_string("last_launched_never"), get_string("last_launched_never_tooltip")
+    ref_now = time.time() if now is None else now
+    delta = max(0, int(ref_now - clean_ts))
+    if delta < 60:
+        short = get_string("last_launched_just_now")
+    elif delta < 3600:
+        n = delta // 60
+        short = get_string(
+            "last_launched_minute_one" if n == 1 else "last_launched_minute_many", n=n
+        )
+    elif delta < 86400:
+        n = delta // 3600
+        short = get_string("last_launched_hour_one" if n == 1 else "last_launched_hour_many", n=n)
+    elif delta < 30 * 86400:
+        n = delta // 86400
+        short = get_string("last_launched_day_one" if n == 1 else "last_launched_day_many", n=n)
+    elif delta < 365 * 86400:
+        n = max(1, delta // (30 * 86400))
+        short = get_string("last_launched_month_one" if n == 1 else "last_launched_month_many", n=n)
+    else:
+        n = delta // (365 * 86400)
+        short = get_string("last_launched_year_one" if n == 1 else "last_launched_year_many", n=n)
+    return short, get_string("last_launched_tooltip", at=at, ago=short)
+
+
 def build_profile_card(
     profile: Profile,
     is_loading: bool,
@@ -228,16 +272,29 @@ def build_profile_card(
     active_feedback: set[str] | None = None,
     layout_width: float | None = None,
     is_stopping: bool = False,
+    on_check_proxy: Callable[[str], None] | None = None,
+    proxy_check_state: tuple[str, str] | None = None,
+    last_launched_text: str | None = None,
+    last_launched_tooltip: str | None = None,
 ) -> ProfileRow:
     """One profile as a table row."""
     fb = active_feedback or set()
     is_busy = is_loading or is_stopping
     if is_running:
-        bg = COLORS["card_hover"]
+        bg = COLORS["live_tint"]
+        row_border = ft.Border(
+            left=ft.BorderSide(3, COLORS["live"]),
+            bottom=ft.BorderSide(1, COLORS["card_border"]),
+        )
     elif is_selected:
         bg = COLORS["card_selected_bg"]
+        row_border = ft.Border(
+            left=ft.BorderSide(3, COLORS["card_selected_border"]),
+            bottom=ft.BorderSide(1, COLORS["card_border"]),
+        )
     else:
         bg = COLORS["card_bg"]
+        row_border = ft.Border.only(bottom=ft.BorderSide(1, COLORS["card_border"]))
 
     def editable(field: str, content: ft.Control) -> ft.Control:
         if not on_edit_field:
@@ -280,11 +337,17 @@ def build_profile_card(
         if on_edit_field is not None
         else None
     )
+    if last_launched_text is None or last_launched_tooltip is None:
+        calc_text, calc_tip = format_last_launched(profile.last_launched_at)
+        if last_launched_text is None:
+            last_launched_text = calc_text
+        if last_launched_tooltip is None:
+            last_launched_tooltip = calc_tip
 
     container = ProfileRow(
         padding=ft.Padding.symmetric(horizontal=14, vertical=10),
         bgcolor=bg,
-        border=ft.Border.only(bottom=ft.BorderSide(1, COLORS["card_border"])),
+        border=row_border,
         content=ft.Row(
             spacing=10,
             vertical_alignment=ft.CrossAxisAlignment.CENTER,
@@ -321,7 +384,17 @@ def build_profile_card(
                     ),
                 ),
                 _cell("group", editable("tags", _group_and_engine_badges(profile))),
-                _cell("proxy", editable("proxy", _proxy_badge(profile))),
+                _cell(
+                    "proxy",
+                    editable(
+                        "proxy",
+                        _proxy_badge(
+                            profile,
+                            on_check_proxy=on_check_proxy,
+                            proxy_check_state=proxy_check_state,
+                        ),
+                    ),
+                ),
                 _cell(
                     "recovery",
                     _recovery_cell(
@@ -335,10 +408,23 @@ def build_profile_card(
                 _cell("notes", editable("notes", _notes_and_device(profile, device))),
                 _cell(
                     "status",
-                    ft.Row(
+                    ft.Column(
+                        spacing=2,
+                        tight=True,
+                        alignment=ft.MainAxisAlignment.CENTER,
+                        horizontal_alignment=ft.CrossAxisAlignment.START,
                         controls=[
-                            _stamp(is_loading, is_running, since, failed, is_stopping=is_stopping)
-                        ]
+                            _stamp(is_loading, is_running, since, failed, is_stopping=is_stopping),
+                            ft.Text(
+                                last_launched_text,
+                                key=f"status_last_launched_{profile.name}",
+                                size=10,
+                                color=COLORS["text_dim"],
+                                no_wrap=True,
+                                overflow=ft.TextOverflow.ELLIPSIS,
+                                tooltip=last_launched_tooltip,
+                            ),
+                        ],
                     ),
                 ),
                 _cell(
@@ -461,12 +547,13 @@ def _profile_identity(
 def _group_and_engine_badges(profile: Profile) -> ft.Control:
     tag_pills: list[ft.Control] = []
     for tag in profile.effective_tags:
-        bg_col, fg_col = _tag_colors(tag)
+        bg_col, fg_col, border_col = _tag_colors(tag)
         tag_pills.append(
             ft.Container(
                 padding=ft.Padding.symmetric(horizontal=8, vertical=2),
                 border_radius=5,
                 bgcolor=bg_col,
+                border=ft.Border.all(1, border_col),
                 tooltip=tag,
                 content=ft.Text(
                     tag,
@@ -477,18 +564,28 @@ def _group_and_engine_badges(profile: Profile) -> ft.Control:
                 ),
             )
         )
-    engine_label = "Chrome" if profile.engine == "chrome" else "Camoufox"
+    is_chrome = profile.engine == "chrome"
+    engine_label = "Chrome" if is_chrome else "Camoufox"
+    engine_dot = COLORS["engine_chrome_dot"] if is_chrome else COLORS["engine_fox_dot"]
     engine_pill = ft.Container(
-        padding=ft.Padding.symmetric(horizontal=6, vertical=1.5),
+        padding=ft.Padding.symmetric(horizontal=6, vertical=2),
         border_radius=4,
         bgcolor=COLORS["paper_sunk"],
         border=ft.Border.all(1, COLORS["card_border"]),
-        content=ft.Text(
-            engine_label,
-            size=10.5,
-            font_family=FONT_DATA,
-            color=COLORS["text_sub"],
-            no_wrap=True,
+        content=ft.Row(
+            spacing=5,
+            tight=True,
+            vertical_alignment=ft.CrossAxisAlignment.CENTER,
+            controls=[
+                ft.Container(width=6, height=6, border_radius=3, bgcolor=engine_dot),
+                ft.Text(
+                    engine_label,
+                    size=10.5,
+                    font_family=FONT_DATA,
+                    color=COLORS["text_sub"],
+                    no_wrap=True,
+                ),
+            ],
         ),
     )
     return ft.Column(
@@ -509,45 +606,87 @@ def _group_and_engine_badges(profile: Profile) -> ft.Control:
     )
 
 
-def _proxy_badge(profile: Profile) -> ft.Control:
+def _proxy_badge(
+    profile: Profile,
+    *,
+    on_check_proxy: Callable[[str], None] | None = None,
+    proxy_check_state: tuple[str, str] | None = None,
+) -> ft.Control:
     server = mask_proxy(profile.proxy)
     if not server:
         return ft.Text(get_string("direct_short"), size=12.5, color=COLORS["text_dim"])
     scheme, _, rest = server.partition("://")
-    return ft.Row(
-        spacing=6,
-        vertical_alignment=ft.CrossAxisAlignment.CENTER,
-        controls=[
-            ft.Container(
-                expand=True,
-                padding=ft.Padding.symmetric(horizontal=8, vertical=3),
-                border_radius=6,
-                bgcolor=COLORS["proxy_pill_bg"],
-                border=ft.Border.all(1, COLORS["proxy_pill_border"]),
-                tooltip=f"{scheme.upper()}://{rest}",
-                content=ft.Row(
-                    spacing=5,
-                    tight=False,
-                    vertical_alignment=ft.CrossAxisAlignment.CENTER,
-                    controls=[
-                        ft.Text(
-                            rest,
-                            expand=True,
-                            size=11.5,
-                            font_family=FONT_DATA,
-                            color=COLORS["proxy_pill_fg"],
-                            no_wrap=True,
-                            overflow=ft.TextOverflow.ELLIPSIS,
-                        ),
-                        ft.Icon(
-                            ft.Icons.LOCK_OUTLINE,
-                            size=12,
-                            color=COLORS["proxy_pill_fg"],
-                        ),
-                    ],
-                ),
+    controls: list[ft.Control] = [
+        ft.Container(
+            expand=True,
+            padding=ft.Padding.symmetric(horizontal=8, vertical=3),
+            border_radius=6,
+            bgcolor=COLORS["proxy_pill_bg"],
+            border=ft.Border.all(1, COLORS["proxy_pill_border"]),
+            tooltip=f"{scheme.upper()}://{rest}",
+            content=ft.Row(
+                spacing=5,
+                tight=False,
+                vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                controls=[
+                    ft.Text(
+                        rest,
+                        expand=True,
+                        size=11.5,
+                        font_family=FONT_DATA,
+                        color=COLORS["proxy_pill_fg"],
+                        no_wrap=True,
+                        overflow=ft.TextOverflow.ELLIPSIS,
+                    ),
+                    ft.Icon(
+                        ft.Icons.LOCK_OUTLINE,
+                        size=12,
+                        color=COLORS["proxy_pill_fg"],
+                    ),
+                ],
+            ),
+        )
+    ]
+    if on_check_proxy is not None:
+        state_kind, state_msg = proxy_check_state or ("", "")
+        if state_kind == "checking":
+            icon = ft.Icons.HOURGLASS_TOP_ROUNDED
+            color = COLORS["warning"]
+            tooltip = state_msg or get_string("proxy_checking")
+            disabled = True
+        elif state_kind == "ok":
+            icon = ft.Icons.CHECK_CIRCLE_OUTLINE_ROUNDED
+            color = COLORS["live"]
+            tooltip = state_msg or get_string("tooltip_check_proxy_row")
+            disabled = False
+        elif state_kind == "fail":
+            icon = ft.Icons.ERROR_OUTLINE_ROUNDED
+            color = COLORS["error"]
+            tooltip = state_msg or get_string("tooltip_check_proxy_row")
+            disabled = False
+        else:
+            icon = ft.Icons.WIFI_FIND
+            color = COLORS["text_sub"]
+            tooltip = get_string("tooltip_check_proxy_row")
+            disabled = False
+        controls.append(
+            StableIconButton(
+                key=f"row_check_proxy_btn_{profile.name}",
+                icon=icon,
+                icon_size=14,
+                width=24,
+                height=24,
+                icon_color=color,
+                tooltip=tooltip,
+                disabled=disabled,
+                style=ICON_STYLE,
+                on_click=lambda _, n=profile.name: on_check_proxy(n),
             )
-        ],
+        )
+    return ft.Row(
+        spacing=4,
+        vertical_alignment=ft.CrossAxisAlignment.CENTER,
+        controls=controls,
     )
 
 
@@ -685,41 +824,96 @@ def _stamp(
         return ft.Container(
             padding=ft.Padding.symmetric(horizontal=8, vertical=3),
             border_radius=5,
-            border=ft.Border.all(1, COLORS["error"]),
+            bgcolor=COLORS["error_tint"],
+            border=ft.Border.all(1, COLORS["error_border"]),
             tooltip=localize_launch_error(failed),
-            content=ft.Text(
-                get_string("stamp_failed"),
-                size=11,
-                font_family=FONT_SEMIBOLD,
-                color=COLORS["error"],
+            content=ft.Row(
+                spacing=5,
+                tight=True,
+                vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                controls=[
+                    ft.Container(width=6, height=6, border_radius=3, bgcolor=COLORS["error"]),
+                    ft.Text(
+                        get_string("stamp_failed"),
+                        size=11,
+                        font_family=FONT_SEMIBOLD,
+                        color=COLORS["error"],
+                    ),
+                ],
             ),
         )
     if is_loading or is_stopping:
         return ft.Container(
             padding=ft.Padding.symmetric(horizontal=8, vertical=3),
             border_radius=5,
-            border=ft.Border.all(1, COLORS["text_sub"]),
-            content=ft.Text(
-                get_string("stamp_stopping" if is_stopping else "stamp_starting"),
-                size=11,
-                font_family=FONT_DATA,
-                color=COLORS["text_sub"],
+            bgcolor=COLORS["paper_sunk"],
+            border=ft.Border.all(1, COLORS["rule_strong"]),
+            content=ft.Row(
+                spacing=5,
+                tight=True,
+                vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                controls=[
+                    ft.Container(width=6, height=6, border_radius=3, bgcolor=COLORS["warning"]),
+                    ft.Text(
+                        get_string("stamp_stopping" if is_stopping else "stamp_starting"),
+                        size=11,
+                        font_family=FONT_DATA,
+                        color=COLORS["text_sub"],
+                    ),
+                ],
             ),
         )
     if not is_running:
-        return ft.Text(get_string("stamp_idle"), size=12, color=COLORS["text_dim"])
+        return ft.Container(
+            padding=ft.Padding.symmetric(horizontal=8, vertical=3),
+            border_radius=5,
+            bgcolor=COLORS["paper_sunk"],
+            border=ft.Border.all(1, COLORS["card_border"]),
+            content=ft.Row(
+                spacing=5,
+                tight=True,
+                vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                controls=[
+                    ft.Container(width=5, height=5, border_radius=3, bgcolor=COLORS["text_sub"]),
+                    ft.Text(
+                        get_string("stamp_idle"),
+                        size=11,
+                        font_family=FONT_SEMIBOLD,
+                        color=COLORS["text_sub"],
+                    ),
+                ],
+            ),
+        )
 
     label = get_string("stamp_live")
     return ft.Container(
         padding=ft.Padding.symmetric(horizontal=8, vertical=3),
         border_radius=5,
         bgcolor=COLORS["live_tint"],
+        border=ft.Border.all(1, COLORS["live_border"]),
         content=ft.Column(
             spacing=0,
             tight=True,
             controls=[
-                ft.Text(label, size=11, font_family=FONT_SEMIBOLD, color=COLORS["live_ink"]),
-                *([ft.Text(since, size=10, color=COLORS["text_sub"])] if since else []),
+                ft.Row(
+                    spacing=5,
+                    tight=True,
+                    vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                    controls=[
+                        ft.Container(width=6, height=6, border_radius=3, bgcolor=COLORS["live"]),
+                        ft.Text(
+                            label,
+                            size=11,
+                            font_family=FONT_SEMIBOLD,
+                            color=COLORS["live_ink"],
+                        ),
+                    ],
+                ),
+                *(
+                    [ft.Text(since, size=10, font_family=FONT_DATA, color=COLORS["text_sub"])]
+                    if since
+                    else []
+                ),
             ],
         ),
     )

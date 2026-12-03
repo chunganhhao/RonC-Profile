@@ -17,6 +17,20 @@ def build_empty_state(on_create: Callable) -> ft.Container:
             spacing=6,
             tight=True,
             controls=[
+                ft.Container(
+                    width=52,
+                    height=52,
+                    border_radius=12,
+                    bgcolor=COLORS["accent_soft"],
+                    border=ft.Border.all(1, COLORS["proxy_pill_border"]),
+                    alignment=ft.Alignment(0, 0),
+                    content=ft.Icon(
+                        ft.Icons.DASHBOARD_CUSTOMIZE_OUTLINED,
+                        size=24,
+                        color=COLORS["accent"],
+                    ),
+                ),
+                ft.Container(height=6),
                 ft.Text(
                     get_string("no_profiles_yet"),
                     size=18,

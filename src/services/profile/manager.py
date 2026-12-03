@@ -43,6 +43,7 @@ from ...models.profile import (
     normalize_tags,
     split_recovery_and_notes,
     valid_display_order,
+    valid_timestamp,
 )
 from ...utils.totp import clean_totp_secret
 from ...utils.validation import (
@@ -239,6 +240,7 @@ class ProfileManager:
                             "start_url": normalize_start_url(p_data.get("start_url")) or None,
                             "webrtc_mode": _webrtc_or_default(p_data.get("webrtc_mode")),
                             "canvas_mode": _canvas_or_default(p_data.get("canvas_mode")),
+                            "last_launched_at": valid_timestamp(p_data.get("last_launched_at")),
                         }
                         self.profiles[name] = Profile(**clean_data)
                         tx_token = p_data.get("_import_tx")
@@ -453,6 +455,26 @@ class ProfileManager:
                         )
             logger.info("Created profile: %s", name)
             return True
+
+    def record_launch(self, name: str, timestamp: float | None = None) -> bool:
+        """Persist the latest launch timestamp without disturbing other profile fields."""
+        ts = time.time() if timestamp is None else valid_timestamp(timestamp)
+        if ts is None:
+            return False
+        for attempt in range(2):
+            try:
+                with self._lock, store_lease(PROFILES_FILE):
+                    self._check_store_current()
+                    profile = self.profiles.get(name)
+                    if profile is None:
+                        return False
+                    profile.last_launched_at = ts
+                    self.save_profiles(strict=True)
+                    return True
+            except ProfileStoreChangedError:
+                if attempt == 1:
+                    raise
+        return False
 
     def patch_profile(self, original_name: str, **changes: Any) -> bool:
         """Resolve omitted base fields and commit under the same locks."""

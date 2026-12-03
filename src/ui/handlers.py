@@ -2,6 +2,7 @@
 
 import contextlib
 from collections.abc import Callable
+from typing import Any
 
 import flet as ft
 
@@ -31,6 +32,7 @@ class AppHandlers:
         log_fn: Callable[[str], None],
         refresh_fn: Callable[[], None],
         get_page_profiles: Callable[[], tuple],
+        proxy_pool: Any = None,
     ) -> None:
         self._pm = pm
         self._bl = bl
@@ -41,6 +43,7 @@ class AppHandlers:
         self._log = log_fn
         self._refresh = refresh_fn
         self._get_page_profiles = get_page_profiles
+        self._proxy_pool = proxy_pool
         self._importing = False
 
     def on_launch(self, name: str) -> None:
@@ -63,6 +66,7 @@ class AppHandlers:
             self._ps,
             self._log,
             self._refresh,
+            proxy_pool=self._proxy_pool,
         )
 
     def on_cookies(self, name: str) -> None:
@@ -74,7 +78,14 @@ class AppHandlers:
     def open_add_dialog(self) -> None:
         page = self._get_page()
         assert page is not None
-        add_profile(page, self._pm, self._ps, self._log, self._refresh)
+        add_profile(
+            page,
+            self._pm,
+            self._ps,
+            self._log,
+            self._refresh,
+            proxy_pool=self._proxy_pool,
+        )
 
     async def on_import(self, e: ft.ControlEvent | None = None) -> None:
         control = e.control if e else None

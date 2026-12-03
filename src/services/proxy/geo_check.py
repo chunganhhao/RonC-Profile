@@ -122,6 +122,10 @@ def _camoufox_geo(ip: str) -> tuple[str, str, str]:
     return country, geo.timezone, normalize_locale(f"{language}-{country}").as_string
 
 
+def _opt_str(value: Any) -> str | None:
+    return value if isinstance(value, str) and value else None
+
+
 def _cloudflare(proxies: dict[str, str] | None) -> SourceResult:
     text = _get("https://www.cloudflare.com/cdn-cgi/trace", proxies).text
     data = dict(line.split("=", 1) for line in text.splitlines() if "=" in line)
@@ -130,12 +134,14 @@ def _cloudflare(proxies: dict[str, str] | None) -> SourceResult:
 
 def _ipinfo(proxies: dict[str, str] | None) -> SourceResult:
     data = _get("https://ipinfo.io/json", proxies).json()
+    if not isinstance(data, dict):
+        return SourceResult("ipinfo", error="unexpected response")
     return SourceResult(
         "ipinfo",
-        ip=data.get("ip"),
-        country=data.get("country"),
-        city=data.get("city"),
-        timezone=data.get("timezone"),
+        ip=_opt_str(data.get("ip")),
+        country=_opt_str(data.get("country")),
+        city=_opt_str(data.get("city")),
+        timezone=_opt_str(data.get("timezone")),
     )
 
 
@@ -143,14 +149,16 @@ def _ipapi(proxies: dict[str, str] | None) -> SourceResult:
     # The free ip-api endpoint is HTTP only.
     fields = "status,message,query,countryCode,city,timezone,hosting"
     data = _get(f"http://ip-api.com/json?fields={fields}", proxies).json()
+    if not isinstance(data, dict):
+        return SourceResult("ip-api", error="unexpected response")
     if data.get("status") != "success":
         return SourceResult("ip-api", error=str(data.get("message") or data))
     return SourceResult(
         "ip-api",
-        ip=data.get("query"),
-        country=data.get("countryCode"),
-        city=data.get("city"),
-        timezone=data.get("timezone"),
+        ip=_opt_str(data.get("query")),
+        country=_opt_str(data.get("countryCode")),
+        city=_opt_str(data.get("city")),
+        timezone=_opt_str(data.get("timezone")),
         hosting=bool(data.get("hosting")),
     )
 

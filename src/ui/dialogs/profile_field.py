@@ -1,6 +1,9 @@
 """Small editors: draft locally; commit only the chosen field on confirmation."""
 
+import contextlib
+import threading
 from collections.abc import Callable
+from typing import Any
 
 import flet as ft
 
@@ -11,7 +14,13 @@ from ...models.profile import (
     extract_backup_code_tokens,
     normalize_backup_codes,
 )
-from ...utils.validation import validate_profile_name, validate_proxy_format
+from ...utils.proxy_parser import normalize_proxy
+from ...utils.validation import (
+    validate_locale,
+    validate_profile_name,
+    validate_proxy_format,
+    validate_timezone,
+)
 from ..theme.colors import COLORS, FONT_DATA, FONT_SEMIBOLD
 from ..theme.styles import ACCENT_STYLE, DLG_FIELD_KWARGS, OUTLINE_STYLE
 from .modal import show_profile_editor
@@ -37,6 +46,9 @@ def open_profile_field_dialog(
     row_index: int = 1,
     known_tags: list[str] | None = None,
     on_copy_code: Callable[[str], None] | None = None,
+    proxy_service: Any = None,
+    proxy_pool: Any = None,
+    profile_manager: Any = None,
 ) -> None:
     if field not in FIELD_LABELS:
         raise ValueError("Unsupported profile field")
@@ -59,7 +71,11 @@ def open_profile_field_dialog(
     entry = ft.TextField(
         label=label,
         value="" if field == "tags" else str(value or ""),
-        hint_text=get_string("backup_codes_placeholder") if field == "backup_codes" else None,
+        hint_text=(
+            get_string("backup_codes_placeholder")
+            if field == "backup_codes"
+            else (get_string("proxy_format_hint") if field == "proxy" else None)
+        ),
         autofocus=True,
         multiline=is_multi,
         min_lines=6 if field == "backup_codes" else (3 if field == "notes" else 1),
@@ -68,6 +84,31 @@ def open_profile_field_dialog(
         if field == "backup_codes"
         else None,
         **DLG_FIELD_KWARGS,
+    )
+    initial_proxy = (profile.proxy or "").strip() if field == "proxy" else ""
+    initial_tz = (profile.timezone or "").strip() if field == "proxy" else ""
+    initial_loc = (profile.locale or "").strip() if field == "proxy" else ""
+    timezone_field = (
+        ft.TextField(
+            key="field_proxy_timezone",
+            label=get_string("timezone_optional"),
+            value=initial_tz,
+            hint_text=get_string("timezone_hint"),
+            **DLG_FIELD_KWARGS,
+        )
+        if field == "proxy"
+        else None
+    )
+    locale_field = (
+        ft.TextField(
+            key="field_proxy_locale",
+            label=get_string("locale_optional"),
+            value=initial_loc,
+            hint_text=get_string("locale_hint"),
+            **DLG_FIELD_KWARGS,
+        )
+        if field == "proxy"
+        else None
     )
     error = ft.Text("", color=COLORS["error"], size=12, visible=False)
     chips = ft.Row(wrap=True, spacing=6, run_spacing=6)
@@ -148,15 +189,44 @@ def open_profile_field_dialog(
             if draft == value:
                 cancel()
                 return
-        elif field in ("name", "proxy"):
-            valid, message = (
-                validate_profile_name(str(draft), allow_reserved=(str(draft) == str(value)))
-                if field == "name"
-                else validate_proxy_format(str(draft))
+        elif field == "name":
+            valid, message = validate_profile_name(
+                str(draft), allow_reserved=(str(draft) == str(value))
             )
             if not valid:
                 report(message)
                 return
+        elif field == "proxy":
+            assert timezone_field is not None and locale_field is not None
+            draft_proxy = str(draft)
+            draft_tz = (timezone_field.value or "").strip()
+            draft_loc = (locale_field.value or "").strip()
+            for validate, val in (
+                (validate_proxy_format, draft_proxy),
+                (validate_timezone, draft_tz),
+                (validate_locale, draft_loc),
+            ):
+                valid, message = validate(val)
+                if not valid:
+                    report(message)
+                    return
+            proxy_changed = draft_proxy != initial_proxy
+            tz_changed = draft_tz != initial_tz
+            loc_changed = draft_loc != initial_loc
+            if not (proxy_changed or tz_changed or loc_changed):
+                cancel()
+                return
+            if tz_changed or loc_changed:
+                delta: dict[str, str] = {}
+                if proxy_changed:
+                    delta["proxy"] = draft_proxy
+                if tz_changed:
+                    delta["timezone"] = draft_tz
+                if loc_changed:
+                    delta["locale"] = draft_loc
+                draft = delta
+            else:
+                draft = draft_proxy
         elif field == "backup_codes":
             try:
                 draft = normalize_backup_codes(entry.value or "")
@@ -172,11 +242,19 @@ def open_profile_field_dialog(
             return
         cancel()
 
+    invalidate_proxy_checks: Callable[..., None] | None = None
+
     def cancel(_: ft.ControlEvent | None = None) -> None:
+        if invalidate_proxy_checks is not None:
+            invalidate_proxy_checks(mark_closed=True, update_ui=False)
         if close is not None:
             close(None)
 
     entry.on_submit = (lambda _: add(entry.value or "")) if field == "tags" else submit
+    if timezone_field is not None:
+        timezone_field.on_submit = submit
+    if locale_field is not None:
+        locale_field.on_submit = submit
     controls: list[ft.Control] = []
     field_box = ft.Container(entry, padding=ft.Padding.only(top=8), expand=field == "tags")
     if field == "tags":
@@ -208,6 +286,178 @@ def open_profile_field_dialog(
         )
     else:
         controls.append(field_box)
+        if field == "proxy":
+            assert timezone_field is not None and locale_field is not None
+            from .profile import _do_ip_check, _format_pool_option, _sorted_pool_entries
+
+            proxy_status = ft.Text("", size=12, color=COLORS["text_sub"], visible=False)
+            geo_result = ft.Column(spacing=5, tight=True, visible=False)
+            proxy_gen = {"v": 0, "closed": False}
+            proxy_ui_lock = threading.RLock()
+            _proxy_token = lambda: (proxy_gen["v"], proxy_gen["closed"])  # noqa: E731
+            ip_btn: ft.OutlinedButton | None = None
+            pool_dropdown: ft.Dropdown | None = None
+
+            def _invalidate_proxy_checks(
+                *, clear_status: bool = False, mark_closed: bool = False, update_ui: bool = True
+            ) -> None:
+                with proxy_ui_lock:
+                    proxy_gen["v"] += 1
+                    if mark_closed:
+                        proxy_gen["closed"] = True
+                    geo_result.controls = []
+                    geo_result.visible = False
+                    if clear_status:
+                        proxy_status.value = ""
+                        proxy_status.visible = False
+                    if ip_btn is not None:
+                        ip_btn.content = ft.Text(get_string("check_proxy_ip"))
+                        ip_btn.disabled = False
+                    if update_ui and not mark_closed:
+                        with contextlib.suppress(Exception):
+                            page.update()
+
+            invalidate_proxy_checks = _invalidate_proxy_checks
+
+            pool_entries, pool_counts = _sorted_pool_entries(proxy_pool, profile_manager)
+            initial_norm = normalize_proxy(initial_proxy) if initial_proxy else ""
+            matched_pool_id = next(
+                (e.id for e in pool_entries if e.proxy == initial_norm),
+                None,
+            )
+
+            def _on_proxy_change(_: object = None) -> None:
+                live_entries, _ = (
+                    _sorted_pool_entries(proxy_pool, profile_manager)
+                    if pool_dropdown is not None
+                    else ([], {})
+                )
+                with proxy_ui_lock:
+                    error.visible = False
+                    if pool_dropdown is not None:
+                        typed = normalize_proxy((entry.value or "").strip())
+                        matched = next((e.id for e in live_entries if e.proxy == typed), None)
+                        pool_dropdown.value = matched
+                    _invalidate_proxy_checks(clear_status=True, update_ui=True)
+
+            entry.on_change = _on_proxy_change
+
+            if pool_entries:
+
+                def _on_pool_select(ev: ft.ControlEvent) -> None:
+                    sel_id = getattr(ev.control, "value", None) or getattr(ev, "data", None)
+                    live_entries, _ = _sorted_pool_entries(proxy_pool, profile_manager)
+                    chosen = next((e for e in live_entries if e.id == sel_id), None)
+                    if chosen is None:
+                        return
+                    with proxy_ui_lock:
+                        _invalidate_proxy_checks(clear_status=False, update_ui=False)
+                        entry.value = chosen.proxy
+                        proxy_status.value = get_string("picked_pool_proxy", masked=chosen.masked)
+                        proxy_status.color = COLORS["success"]
+                        proxy_status.visible = True
+                        error.visible = False
+                        with contextlib.suppress(Exception):
+                            page.update()
+
+                pool_dropdown = ft.Dropdown(
+                    key="field_proxy_pool_dropdown",
+                    label=get_string("nav_proxy_pool"),
+                    value=matched_pool_id,
+                    bgcolor=COLORS["input_bg"],
+                    color=COLORS["text_main"],
+                    border_color=COLORS["rule_strong"],
+                    focused_border_color=COLORS["accent"],
+                    label_style=ft.TextStyle(color=COLORS["text_sub"]),
+                    border_radius=8,
+                    text_size=13,
+                    options=[
+                        ft.dropdown.Option(e.id, _format_pool_option(e, pool_counts.get(e.id, 0)))
+                        for e in pool_entries
+                    ],
+                    on_select=_on_pool_select,
+                )
+                controls.append(pool_dropdown)
+
+            action_buttons: list[ft.Control] = []
+            ip_btn = ft.OutlinedButton(
+                get_string("check_proxy_ip"),
+                key="field_check_ip_btn",
+                icon=ft.Icons.WIFI_FIND,
+                height=34,
+                style=OUTLINE_STYLE,
+            )
+            ip_btn.on_click = lambda _: _do_ip_check(
+                page,
+                entry,
+                timezone_field,
+                locale_field,
+                geo_result,
+                ip_btn,
+                get_generation=_proxy_token,
+                publish_lock=proxy_ui_lock,
+            )
+            action_buttons.append(ip_btn)
+
+            pool_idx_state = {"idx": 0}
+
+            def _on_pick_from_pool(_: object = None) -> None:
+                live_entries, _ = _sorted_pool_entries(proxy_pool, profile_manager)
+                candidates = [e for e in live_entries if e.status != "dead"] or live_entries
+                if not candidates:
+                    with proxy_ui_lock:
+                        proxy_status.value = get_string("proxy_pool_empty_hint")
+                        proxy_status.color = COLORS["warning"]
+                        proxy_status.visible = True
+                        with contextlib.suppress(Exception):
+                            page.update()
+                    return
+                if (
+                    pool_idx_state["idx"] == 0
+                    and profile_manager is not None
+                    and hasattr(proxy_pool, "pick_least_used")
+                ):
+                    chosen = proxy_pool.pick_least_used(profile_manager) or candidates[0]
+                else:
+                    chosen = candidates[pool_idx_state["idx"] % len(candidates)]
+                pool_idx_state["idx"] += 1
+                with proxy_ui_lock:
+                    _invalidate_proxy_checks(clear_status=False, update_ui=False)
+                    entry.value = chosen.proxy
+                    if pool_dropdown is not None and any(
+                        o.key == chosen.id for o in pool_dropdown.options
+                    ):
+                        pool_dropdown.value = chosen.id
+                    proxy_status.value = get_string("picked_pool_proxy", masked=chosen.masked)
+                    proxy_status.color = COLORS["success"]
+                    proxy_status.visible = True
+                    error.visible = False
+                    with contextlib.suppress(Exception):
+                        page.update()
+
+            pick_pool_btn = ft.OutlinedButton(
+                get_string("pick_pool_proxy_btn"),
+                key="field_pick_pool_proxy_btn",
+                icon=ft.Icons.STORAGE_OUTLINED,
+                height=34,
+                style=OUTLINE_STYLE,
+                on_click=_on_pick_from_pool,
+            )
+            action_buttons.append(pick_pool_btn)
+            controls.extend(
+                [
+                    ft.Row(spacing=8, run_spacing=8, wrap=True, controls=action_buttons),
+                    proxy_status,
+                    ft.Row(
+                        spacing=10,
+                        controls=[
+                            ft.Container(timezone_field, expand=1),
+                            ft.Container(locale_field, expand=1),
+                        ],
+                    ),
+                    geo_result,
+                ]
+            )
         if field == "backup_codes":
             code_chips = ft.Row(wrap=True, spacing=6, run_spacing=6)
 
@@ -254,17 +504,19 @@ def open_profile_field_dialog(
         "notes": "field_notes_hint",
     }[field]
     controls.extend([ft.Text(get_string(hint), size=12, color=COLORS["text_sub"]), error])
+    base_w = 540 if field == "proxy" else 480
     base_h = (
         340
-        if field == "backup_codes"
+        if field in ("backup_codes", "proxy")
         else 300
         if field == "tags"
         else 230
         if field == "notes"
         else 180
     )
+    max_h = 560 if field == "proxy" else 420
     body_container = ft.Container(
-        width=480,
+        width=base_w,
         height=base_h,
         content=ft.Column(
             controls,
@@ -280,6 +532,11 @@ def open_profile_field_dialog(
         shape=ft.RoundedRectangleBorder(radius=12),
         title=ft.Text(get_string("edit_field", field=label), size=19, font_family=FONT_SEMIBOLD),
         content=body_container,
+        on_dismiss=(
+            (lambda _: invalidate_proxy_checks(mark_closed=True, update_ui=False))
+            if invalidate_proxy_checks is not None
+            else None
+        ),
         actions=[
             ft.TextButton(get_string("cancel"), on_click=cancel),
             ft.Button(get_string("save_changes"), style=ACCENT_STYLE, on_click=submit),
@@ -291,14 +548,14 @@ def open_profile_field_dialog(
             page,
             dlg,
             body_container,
-            base_width=480,
+            base_width=base_w,
             base_height=base_h,
             width_ratio=0.58,
-            height_ratio=0.50,
+            height_ratio=0.56 if field == "proxy" else 0.50,
             min_width=360,
             max_width=640,
             min_height=base_h,
-            max_height=420,
+            max_height=max_h,
         )
 
     close = show_profile_editor(page, dlg, prepare_dialog)

@@ -809,3 +809,2720 @@ def test_flet_all_tags_scrollable_notes_backup_codes_pagination_and_running_filt
     refs.first_btn.on_click(None)
     refs.last_btn.on_click(None)
     assert pages_nav == ["first", "last"]
+
+
+def test_proxy_field_dialog_pool_dropdown_pick_and_no_credential_leak(tmp_path, monkeypatch):
+    from src.core.strings import get_string
+    from src.services.profile import manager as pm_mod
+    from src.services.proxy.pool import ProxyPoolService
+
+    monkeypatch.setattr(pm_mod, "PROFILES_FILE", str(tmp_path / "profiles.json"))
+    monkeypatch.setattr(pm_mod, "DATA_DIR", str(tmp_path / "data"))
+    pm = pm_mod.ProfileManager()
+    assert pm.add_profile("P1", "http://user:secretpass@198.51.100.10:8080", "macos")
+    assert pm.add_profile("P2", "", "macos")
+
+    pool = ProxyPoolService(file_path=str(tmp_path / "proxies.json"))
+    entry_us = pool.add_proxy("http://user:secretpass@198.51.100.10:8080", label="US-Resi")
+    entry_vn = pool.add_proxy("socks5://203.0.113.20:1080", label="VN-4G")
+    assert entry_us is not None and entry_vn is not None
+
+    page, saved = Page(), []
+    open_profile_field_dialog(
+        page,
+        pm.profiles["P2"],
+        "proxy",
+        saved.append,
+        proxy_pool=pool,
+        profile_manager=pm,
+    )
+    by_key = {
+        getattr(c, "key", None): c for c in walk(page.dialog.content) if getattr(c, "key", None)
+    }
+    dropdown = by_key["field_proxy_pool_dropdown"]
+    assert {opt.key for opt in dropdown.options} == {entry_us.id, entry_vn.id}
+    assert all("secretpass" not in (opt.text or "") for opt in dropdown.options)
+
+    proxy_entry = next(c for c in walk(page.dialog.content) if c.__class__.__name__ == "TextField")
+    # Selecting an entry from dropdown fills proxy field and displays masked status only.
+    dropdown.value = entry_us.id
+    dropdown.on_select(SimpleNamespace(control=dropdown, data=entry_us.id))
+    assert proxy_entry.value == entry_us.proxy
+    assert any(
+        getattr(c, "value", "") == get_string("picked_pool_proxy", masked=entry_us.masked)
+        for c in walk(page.dialog.content)
+    )
+    assert all(
+        "secretpass" not in (getattr(c, "value", "") or "")
+        for c in walk(page.dialog.content)
+        if c is not proxy_entry
+    )
+
+    # Pick from Pool prefers the unused entry (VN-4G) and syncs dropdown.
+    by_key["field_pick_pool_proxy_btn"].on_click(None)
+    assert proxy_entry.value == entry_vn.proxy
+    assert dropdown.value == entry_vn.id
+
+    # Empty pool shows warning hint instead of failing.
+    empty_pool = ProxyPoolService(file_path=str(tmp_path / "empty_proxies.json"))
+    empty_page = Page()
+    open_profile_field_dialog(
+        empty_page,
+        pm.profiles["P2"],
+        "proxy",
+        saved.append,
+        proxy_pool=empty_pool,
+        profile_manager=pm,
+    )
+    empty_keys = {
+        getattr(c, "key", None): c
+        for c in walk(empty_page.dialog.content)
+        if getattr(c, "key", None)
+    }
+    assert "field_proxy_pool_dropdown" not in empty_keys
+    empty_keys["field_pick_pool_proxy_btn"].on_click(None)
+    assert any(
+        getattr(c, "value", "") == get_string("proxy_pool_empty_hint")
+        for c in walk(empty_page.dialog.content)
+    )
+
+
+def test_proxy_field_dialog_check_ip_sync_and_end_to_end_save(tmp_path, monkeypatch):
+    from src.core.strings import get_string
+    from src.services.profile import manager as pm_mod
+    from src.services.proxy.geo_check import GeoCheckResult, SourceResult
+    from src.services.proxy.pool import ProxyPoolService
+    from src.ui.app import App
+    from src.ui.dialogs import profile as profile_dlg
+
+    monkeypatch.setattr(pm_mod, "PROFILES_FILE", str(tmp_path / "profiles.json"))
+    monkeypatch.setattr(pm_mod, "DATA_DIR", str(tmp_path / "data"))
+    pm = pm_mod.ProfileManager()
+    assert pm.add_profile("ProxyDemo", "", "macos", engine="chrome")
+
+    pool = ProxyPoolService(file_path=str(tmp_path / "proxies.json"))
+    entry = pool.add_proxy("socks5://203.0.113.20:1080", label="JP-Resi")
+    assert entry is not None
+
+    monkeypatch.setattr(
+        profile_dlg,
+        "threading",
+        SimpleNamespace(Thread=lambda target, daemon=True: SimpleNamespace(start=target)),
+    )
+    monkeypatch.setattr(
+        profile_dlg,
+        "check_geo",
+        lambda proxy, tz, loc: GeoCheckResult(
+            exit_ip="203.0.113.20",
+            country="JP",
+            auto_timezone="Asia/Tokyo",
+            suggested_locale="ja-JP",
+            timezone="Asia/Tokyo",
+            timezone_pinned=False,
+            locale="ja-JP",
+            locale_pinned=False,
+            sources=[SourceResult("stub", ip="203.0.113.20", country="JP", timezone="Asia/Tokyo")],
+            warnings=[],
+        ),
+    )
+
+    page = Page()
+    toasts = []
+    app_stub = SimpleNamespace(
+        pm=pm,
+        bl=SimpleNamespace(is_running=lambda _: False),
+        ps=SimpleNamespace(check_proxy_sync=lambda p: (True, f"OK {p}")),
+        proxy_pool=pool,
+        page=page,
+        clipboard=None,
+        _trigger_feedback=lambda *args: toasts.append(args),
+    )
+    App._on_edit_field(app_stub, "ProxyDemo", "proxy", 1)
+    by_key = {
+        getattr(c, "key", None): c for c in walk(page.dialog.content) if getattr(c, "key", None)
+    }
+    assert "field_check_proxy_btn" not in by_key
+    assert "field_check_ip_btn" in by_key
+    chk_content = by_key["field_check_ip_btn"].content
+    assert (getattr(chk_content, "value", None) or chk_content) == get_string("check_proxy_ip")
+    by_key["field_pick_pool_proxy_btn"].on_click(None)
+
+    by_key["field_check_ip_btn"].on_click(None)
+    sync_both_btn = next(
+        c
+        for c in walk(page.dialog.content)
+        if isinstance(c, ft.Button)
+        and getattr(c, "text", getattr(c, "content", None))
+        == get_string("geo_use_both", tz="Asia/Tokyo", loc="ja-JP")
+    )
+    sync_both_btn.on_click(None)
+    assert by_key["field_proxy_timezone"].value == "Asia/Tokyo"
+    assert by_key["field_proxy_locale"].value == "ja-JP"
+
+    page.dialog.actions[-1].on_click(None)
+    assert page.closed
+    saved_profile = pm.profiles["ProxyDemo"]
+    assert saved_profile.proxy == entry.proxy
+    assert saved_profile.timezone == "Asia/Tokyo"
+    assert saved_profile.locale == "ja-JP"
+    assert toasts and toasts[0][1] == "edit_proxy"
+
+
+def test_proxy_field_dialog_delta_save_concurrency_and_validation(tmp_path, monkeypatch):
+    from src.services.profile import manager as pm_mod
+    from src.ui.app import App
+
+    monkeypatch.setattr(pm_mod, "PROFILES_FILE", str(tmp_path / "profiles.json"))
+    monkeypatch.setattr(pm_mod, "DATA_DIR", str(tmp_path / "data"))
+    pm = pm_mod.ProfileManager()
+    assert pm.add_profile(
+        "Delta",
+        "http://198.51.100.1:8080",
+        "macos",
+        timezone="America/New_York",
+        locale="en-US",
+    )
+
+    # 1. Invalid timezone/locale blocks save without closing or calling on_save.
+    page, calls = Page(), []
+    open_profile_field_dialog(page, pm.profiles["Delta"], "proxy", calls.append)
+    keys = {
+        getattr(c, "key", None): c for c in walk(page.dialog.content) if getattr(c, "key", None)
+    }
+    assert "field_check_proxy_btn" not in keys
+    keys["field_proxy_timezone"].value = "Invalid/Zone"
+    page.dialog.actions[-1].on_click(None)
+    assert not page.closed and calls == []
+
+    # 2. No-op save skips write and preserves concurrent peer updates.
+    page = Page()
+    app_stub = SimpleNamespace(
+        pm=pm,
+        bl=SimpleNamespace(is_running=lambda _: False),
+        page=page,
+        clipboard=None,
+        _trigger_feedback=lambda *_: None,
+    )
+    App._on_edit_field(app_stub, "Delta", "proxy", 1)
+    assert pm.patch_profile("Delta", timezone="Europe/London")
+    page.dialog.actions[-1].on_click(None)
+    assert page.closed and pm.profiles["Delta"].timezone == "Europe/London"
+
+    # 3. Proxy-only edit preserves concurrent peer timezone/locale updates.
+    page = Page()
+    app_stub.page = page
+    App._on_edit_field(app_stub, "Delta", "proxy", 1)
+    assert pm.patch_profile("Delta", locale="en-GB")
+    proxy_entry = next(c for c in walk(page.dialog.content) if c.__class__.__name__ == "TextField")
+    proxy_entry.value = "socks5://203.0.113.5:1080"
+    page.dialog.actions[-1].on_click(None)
+    assert page.closed
+    assert pm.profiles["Delta"].proxy == "socks5://203.0.113.5:1080"
+    assert pm.profiles["Delta"].timezone == "Europe/London"
+    assert pm.profiles["Delta"].locale == "en-GB"
+
+    # 4. Timezone-only sync preserves concurrent peer proxy/locale updates, and clearing persists None.
+    page = Page()
+    app_stub.page = page
+    App._on_edit_field(app_stub, "Delta", "proxy", 1)
+    assert pm.patch_profile("Delta", proxy="http://198.51.100.99:8080")
+    keys = {
+        getattr(c, "key", None): c for c in walk(page.dialog.content) if getattr(c, "key", None)
+    }
+    keys["field_proxy_timezone"].value = ""
+    page.dialog.actions[-1].on_click(None)
+    assert page.closed
+    assert pm.profiles["Delta"].proxy == "http://198.51.100.99:8080"
+    assert pm.profiles["Delta"].timezone is None
+    assert pm.profiles["Delta"].locale == "en-GB"
+
+
+def test_proxy_checker_masks_credentials_on_http_407_and_connect_errors(monkeypatch):
+    import socket
+    import threading
+
+    from src.services.proxy.service import ProxyService
+    from src.utils import proxy_checker
+
+    def _start_407_proxy():
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(4)
+        port = srv.getsockname()[1]
+
+        def _serve():
+            while True:
+                try:
+                    conn, _ = srv.accept()
+                except OSError:
+                    break
+                with conn:
+                    conn.recv(4096)
+                    conn.sendall(
+                        b"HTTP/1.1 407 Proxy Authentication Required\r\n"
+                        b'Proxy-Authenticate: Basic realm="test"\r\n'
+                        b"Content-Length: 0\r\n\r\n"
+                    )
+
+        t = threading.Thread(target=_serve, daemon=True)
+        t.start()
+        return srv, port
+
+    monkeypatch.setattr(proxy_checker, "_CHECK_URL", "http://proxy-test.invalid/ip")
+    srv, port = _start_407_proxy()
+    try:
+        ok, msg = ProxyService().check_proxy_sync(
+            f"http://alice_secret:p4ss_w0rd_99@127.0.0.1:{port}", timeout=3
+        )
+        assert not ok
+        assert "407" in msg
+        assert f"127.0.0.1:{port}" in msg
+        assert "alice_secret" not in msg
+        assert "p4ss_w0rd_99" not in msg
+    finally:
+        srv.close()
+
+    # Closed loopback port must also never leak credentials.
+    closed_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    closed_sock.bind(("127.0.0.1", 0))
+    closed_port = closed_sock.getsockname()[1]
+    closed_sock.close()
+    ok2, msg2 = ProxyService().check_proxy_sync(
+        f"http://bob_secret:sup3r_s3cr3t@127.0.0.1:{closed_port}", timeout=3
+    )
+    assert not ok2
+    assert "bob_secret" not in msg2
+    assert "sup3r_s3cr3t" not in msg2
+    assert f"127.0.0.1:{closed_port}" in msg2
+
+
+def test_proxy_checker_uses_socks5h_protocol_and_masks_auth_errors(monkeypatch):
+    import socket
+    import struct
+    import threading
+
+    from src.services.proxy.service import ProxyService
+    from src.utils import proxy_checker
+
+    def _run_socks5_server(*, reject_auth: bool):
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(4)
+        port = srv.getsockname()[1]
+        captured = {"greetings": [], "atyp": None, "host": None}
+
+        def _recv_exact(conn, n):
+            buf = bytearray()
+            while len(buf) < n:
+                chunk = conn.recv(n - len(buf))
+                if not chunk:
+                    raise EOFError
+                buf.extend(chunk)
+            return bytes(buf)
+
+        def _serve():
+            while True:
+                try:
+                    conn, _ = srv.accept()
+                except OSError:
+                    break
+                with conn:
+                    try:
+                        ver, nmethods = _recv_exact(conn, 2)
+                        methods = _recv_exact(conn, nmethods)
+                        captured["greetings"].append((ver, methods))
+                        if 0x02 in methods:
+                            conn.sendall(b"\x05\x02")
+                            _auth_ver = _recv_exact(conn, 1)
+                            ulen = _recv_exact(conn, 1)[0]
+                            _recv_exact(conn, ulen)
+                            plen = _recv_exact(conn, 1)[0]
+                            _recv_exact(conn, plen)
+                            if reject_auth:
+                                conn.sendall(b"\x01\x01")
+                                continue
+                            conn.sendall(b"\x01\x00")
+                        else:
+                            conn.sendall(b"\x05\x00")
+                        req = _recv_exact(conn, 4)
+                        atyp = req[3]
+                        captured["atyp"] = atyp
+                        if atyp == 0x03:
+                            hlen = _recv_exact(conn, 1)[0]
+                            captured["host"] = _recv_exact(conn, hlen).decode()
+                        elif atyp == 0x01:
+                            _recv_exact(conn, 4)
+                        _recv_exact(conn, 2)  # port
+                        conn.sendall(b"\x05\x00\x00\x01\x7f\x00\x00\x01" + struct.pack("!H", 80))
+                        _http_req = conn.recv(4096)
+                        body = b'{"origin": "203.0.113.55"}'
+                        conn.sendall(
+                            b"HTTP/1.1 200 OK\r\n"
+                            b"Content-Type: application/json\r\n"
+                            + f"Content-Length: {len(body)}\r\n".encode()
+                            + b"Connection: close\r\n\r\n"
+                            + body
+                        )
+                    except Exception:
+                        pass
+
+        t = threading.Thread(target=_serve, daemon=True)
+        t.start()
+        return srv, port, captured
+
+    monkeypatch.setattr(proxy_checker, "_CHECK_URL", "http://socks-test.invalid/ip")
+    srv_ok, port_ok, cap_ok = _run_socks5_server(reject_auth=False)
+    try:
+        ok, msg = ProxyService().check_proxy_sync(
+            f"socks5://s5user:s5pass@127.0.0.1:{port_ok}", timeout=3
+        )
+        assert ok, msg
+        assert "203.0.113.55" in msg
+        assert cap_ok["greetings"] and cap_ok["greetings"][0][0] == 0x05
+        assert cap_ok["atyp"] == 0x03
+        assert cap_ok["host"] == "socks-test.invalid"
+    finally:
+        srv_ok.close()
+
+    srv_bad, port_bad, cap_bad = _run_socks5_server(reject_auth=True)
+    try:
+        ok2, msg2 = ProxyService().check_proxy_sync(
+            f"socks5://s5user_bad:s5pass_bad@127.0.0.1:{port_bad}", timeout=3
+        )
+        assert not ok2
+        assert cap_bad["greetings"] and cap_bad["greetings"][0][0] == 0x05
+        assert "s5user_bad" not in msg2
+        assert "s5pass_bad" not in msg2
+        assert f"127.0.0.1:{port_bad}" in msg2
+    finally:
+        srv_bad.close()
+
+
+def test_proxy_field_dialog_discards_stale_inflight_checks_and_sync_callbacks(
+    tmp_path, monkeypatch
+):
+    import threading
+
+    from src.core.strings import get_string
+    from src.services.profile import manager as pm_mod
+    from src.services.proxy.geo_check import GeoCheckResult, SourceResult
+    from src.services.proxy.pool import ProxyPoolService
+    from src.ui.app import App
+    from src.ui.dialogs import profile as profile_dlg
+
+    monkeypatch.setattr(pm_mod, "PROFILES_FILE", str(tmp_path / "profiles.json"))
+    monkeypatch.setattr(pm_mod, "DATA_DIR", str(tmp_path / "data"))
+    pm = pm_mod.ProfileManager()
+    assert pm.add_profile("RaceGeo", "", "macos", engine="chrome")
+
+    pool = ProxyPoolService(file_path=str(tmp_path / "proxies.json"))
+    entry_a = pool.add_proxy("http://198.51.100.10:8080", label="FR-A")
+    entry_b = pool.add_proxy("http://203.0.113.20:8080", label="JP-B")
+    assert entry_a is not None and entry_b is not None
+
+    gate_a_started = threading.Event()
+    gate_a_release = threading.Event()
+    workers: list[threading.Thread] = []
+    orig_thread = threading.Thread
+
+    def _tracked_thread(*, target, daemon=True):
+        t = orig_thread(target=target, daemon=daemon)
+        workers.append(t)
+        return t
+
+    monkeypatch.setattr(profile_dlg, "threading", SimpleNamespace(Thread=_tracked_thread))
+
+    def _fake_geo(proxy, tz, loc):
+        if proxy == entry_a.proxy:
+            gate_a_started.set()
+            gate_a_release.wait(timeout=5)
+            return GeoCheckResult(
+                exit_ip="198.51.100.10",
+                country="FR",
+                auto_timezone="Europe/Paris",
+                suggested_locale="fr-FR",
+                timezone="Europe/Paris",
+                timezone_pinned=False,
+                locale="fr-FR",
+                locale_pinned=False,
+                sources=[
+                    SourceResult("stub", ip="198.51.100.10", country="FR", timezone="Europe/Paris")
+                ],
+                warnings=[],
+            )
+        return GeoCheckResult(
+            exit_ip="203.0.113.20",
+            country="JP",
+            auto_timezone="Asia/Tokyo",
+            suggested_locale="ja-JP",
+            timezone="Asia/Tokyo",
+            timezone_pinned=False,
+            locale="ja-JP",
+            locale_pinned=False,
+            sources=[SourceResult("stub", ip="203.0.113.20", country="JP", timezone="Asia/Tokyo")],
+            warnings=[],
+        )
+
+    monkeypatch.setattr(profile_dlg, "check_geo", _fake_geo)
+    page = Page()
+    app_stub = SimpleNamespace(
+        pm=pm,
+        bl=SimpleNamespace(is_running=lambda _: False),
+        ps=SimpleNamespace(check_proxy_sync=lambda p: (True, f"OK {p}")),
+        proxy_pool=pool,
+        page=page,
+        clipboard=None,
+        _trigger_feedback=lambda *_: None,
+    )
+    App._on_edit_field(app_stub, "RaceGeo", "proxy", 1)
+    by_key = {
+        getattr(c, "key", None): c for c in walk(page.dialog.content) if getattr(c, "key", None)
+    }
+    proxy_entry = next(c for c in walk(page.dialog.content) if c.__class__.__name__ == "TextField")
+
+    # 1. Start Check Proxy & IP on A, then switch via Pick from Pool to B before A finishes.
+    by_key["field_pick_pool_proxy_btn"].on_click(None)
+    assert proxy_entry.value == entry_a.proxy
+    by_key["field_check_ip_btn"].on_click(None)
+    assert gate_a_started.wait(timeout=3)
+
+    by_key["field_pick_pool_proxy_btn"].on_click(None)
+    assert proxy_entry.value == entry_b.proxy
+    assert not by_key["field_check_ip_btn"].disabled
+
+    # Release A's worker and verify stale Paris geo is discarded.
+    gate_a_release.set()
+    for w in workers:
+        w.join(timeout=3)
+    assert not any(
+        "Europe/Paris" in (getattr(c, "value", "") or "") for c in walk(page.dialog.content)
+    )
+
+    # 2. Complete Check IP on B, capture Sync Both, then mutate draft manually -> Sync Both must no-op.
+    workers.clear()
+    by_key["field_check_ip_btn"].on_click(None)
+    for w in workers:
+        w.join(timeout=3)
+    sync_both_btn = next(
+        c
+        for c in walk(page.dialog.content)
+        if isinstance(c, ft.Button)
+        and getattr(c, "text", getattr(c, "content", None))
+        == get_string("geo_use_both", tz="Asia/Tokyo", loc="ja-JP")
+    )
+    proxy_entry.value = "http://198.51.100.77:8080"
+    proxy_entry.on_change(None)
+    assert by_key["field_proxy_timezone"].value == ""
+    assert by_key["field_proxy_locale"].value == ""
+    sync_both_btn.on_click(None)
+    assert by_key["field_proxy_timezone"].value == ""
+    assert by_key["field_proxy_locale"].value == ""
+
+
+def test_proxy_field_dialog_atomic_patch_preserves_interleaved_peer_updates(tmp_path, monkeypatch):
+    import threading
+
+    from src.services.profile import manager as pm_mod
+    from src.ui.app import App
+
+    monkeypatch.setattr(pm_mod, "PROFILES_FILE", str(tmp_path / "profiles.json"))
+    monkeypatch.setattr(pm_mod, "DATA_DIR", str(tmp_path / "data"))
+    pm = pm_mod.ProfileManager()
+    assert pm.add_profile(
+        "Interleave",
+        "http://198.51.100.1:8080",
+        "macos",
+        timezone="America/New_York",
+        locale="en-US",
+    )
+
+    page = Page()
+    app_stub = SimpleNamespace(
+        pm=pm,
+        bl=SimpleNamespace(is_running=lambda _: False),
+        page=page,
+        clipboard=None,
+        _trigger_feedback=lambda *_: None,
+    )
+    App._on_edit_field(app_stub, "Interleave", "proxy", 1)
+    by_key = {
+        getattr(c, "key", None): c for c in walk(page.dialog.content) if getattr(c, "key", None)
+    }
+    by_key["field_proxy_timezone"].value = "Europe/Paris"
+
+    orig_patch = pm.patch_profile
+    entered_save = threading.Event()
+    release_peer = threading.Event()
+
+    def _interleaved_patch(original_name, **changes):
+        if "timezone" in changes and changes["timezone"] == "Europe/Paris":
+            entered_save.set()
+            release_peer.wait(timeout=5)
+        return orig_patch(original_name, **changes)
+
+    monkeypatch.setattr(pm, "patch_profile", _interleaved_patch)
+    save_thread = threading.Thread(
+        target=lambda: page.dialog.actions[-1].on_click(None), daemon=True
+    )
+    save_thread.start()
+    assert entered_save.wait(timeout=3)
+    # Peer patches proxy & locale AFTER Save entered app handler and BEFORE patch_profile reads state.
+    assert orig_patch("Interleave", proxy="http://203.0.113.2:8080", locale="ja-JP")
+    release_peer.set()
+    save_thread.join(timeout=5)
+
+    assert page.closed
+    reloaded = pm_mod.ProfileManager().profiles["Interleave"]
+    assert reloaded.proxy == "http://203.0.113.2:8080"
+    assert reloaded.locale == "ja-JP"
+    assert reloaded.timezone == "Europe/Paris"
+
+    # Also verify clearing locale alone preserves proxy/timezone and writes None to JSON.
+    page2 = Page()
+    app_stub.page = page2
+    monkeypatch.setattr(pm, "patch_profile", orig_patch)
+    App._on_edit_field(app_stub, "Interleave", "proxy", 1)
+    by_key2 = {
+        getattr(c, "key", None): c for c in walk(page2.dialog.content) if getattr(c, "key", None)
+    }
+    by_key2["field_proxy_locale"].value = ""
+    page2.dialog.actions[-1].on_click(None)
+    assert page2.closed
+    reloaded2 = pm_mod.ProfileManager().profiles["Interleave"]
+    assert reloaded2.proxy == "http://203.0.113.2:8080"
+    assert reloaded2.timezone == "Europe/Paris"
+    assert reloaded2.locale is None
+
+
+def test_proxy_field_dialog_late_publish_after_render_does_not_overwrite_newer_geo(
+    tmp_path, monkeypatch
+):
+    import threading
+
+    from src.core.strings import get_string
+    from src.services.profile import manager as pm_mod
+    from src.services.proxy.geo_check import GeoCheckResult, SourceResult
+    from src.services.proxy.pool import ProxyPoolService
+    from src.ui.app import App
+    from src.ui.dialogs import profile as profile_dlg
+
+    monkeypatch.setattr(pm_mod, "PROFILES_FILE", str(tmp_path / "profiles.json"))
+    monkeypatch.setattr(pm_mod, "DATA_DIR", str(tmp_path / "data"))
+    pm = pm_mod.ProfileManager()
+    assert pm.add_profile("PublishRace", "", "macos", engine="chrome")
+
+    pool = ProxyPoolService(file_path=str(tmp_path / "proxies.json"))
+    entry_a = pool.add_proxy("http://198.51.100.10:8080", label="FR-A")
+    entry_b = pool.add_proxy("http://203.0.113.20:8080", label="JP-B")
+    assert entry_a is not None and entry_b is not None
+
+    a_in_render = threading.Event()
+    release_a_render = threading.Event()
+    orig_geo_lines = profile_dlg._geo_lines
+    orig_thread = threading.Thread
+    workers: list[threading.Thread] = []
+
+    def _tracked_thread(*, target, daemon=True):
+        t = orig_thread(target=target, daemon=daemon)
+        workers.append(t)
+        return t
+
+    monkeypatch.setattr(profile_dlg, "threading", SimpleNamespace(Thread=_tracked_thread))
+
+    def _gated_geo_lines(result, *args, **kwargs):
+        if result.exit_ip == "198.51.100.10":
+            a_in_render.set()
+            assert release_a_render.wait(timeout=5)
+        return orig_geo_lines(result, *args, **kwargs)
+
+    monkeypatch.setattr(profile_dlg, "_geo_lines", _gated_geo_lines)
+
+    def _fake_geo(proxy, tz, loc):
+        if proxy == entry_a.proxy:
+            return GeoCheckResult(
+                exit_ip="198.51.100.10",
+                country="FR",
+                auto_timezone="Europe/Paris",
+                suggested_locale="fr-FR",
+                timezone="Europe/Paris",
+                timezone_pinned=False,
+                locale="fr-FR",
+                locale_pinned=False,
+                sources=[
+                    SourceResult("stub", ip="198.51.100.10", country="FR", timezone="Europe/Paris")
+                ],
+                warnings=[],
+            )
+        return GeoCheckResult(
+            exit_ip="203.0.113.20",
+            country="JP",
+            auto_timezone="Asia/Tokyo",
+            suggested_locale="ja-JP",
+            timezone="Asia/Tokyo",
+            timezone_pinned=False,
+            locale="ja-JP",
+            locale_pinned=False,
+            sources=[SourceResult("stub", ip="203.0.113.20", country="JP", timezone="Asia/Tokyo")],
+            warnings=[],
+        )
+
+    monkeypatch.setattr(profile_dlg, "check_geo", _fake_geo)
+    page = Page()
+    app_stub = SimpleNamespace(
+        pm=pm,
+        bl=SimpleNamespace(is_running=lambda _: False),
+        ps=SimpleNamespace(check_proxy_sync=lambda p: (True, f"OK {p}")),
+        proxy_pool=pool,
+        page=page,
+        clipboard=None,
+        _trigger_feedback=lambda *_: None,
+    )
+    App._on_edit_field(app_stub, "PublishRace", "proxy", 1)
+    by_key = {
+        getattr(c, "key", None): c for c in walk(page.dialog.content) if getattr(c, "key", None)
+    }
+
+    # 1. Start Check IP on A and pause AFTER A passes _is_current() inside _geo_lines(A).
+    by_key["field_pick_pool_proxy_btn"].on_click(None)
+    by_key["field_check_ip_btn"].on_click(None)
+    assert a_in_render.wait(timeout=3)
+    worker_a = workers[-1]
+
+    # 2. Switch to B, complete Check IP on B so Tokyo Sync Both is displayed, then release A.
+    by_key["field_pick_pool_proxy_btn"].on_click(None)
+    by_key["field_check_ip_btn"].on_click(None)
+    worker_b = workers[-1]
+    worker_b.join(timeout=3)
+    sync_b = next(
+        c
+        for c in walk(page.dialog.content)
+        if isinstance(c, ft.Button)
+        and getattr(c, "text", getattr(c, "content", None))
+        == get_string("geo_use_both", tz="Asia/Tokyo", loc="ja-JP")
+    )
+    release_a_render.set()
+    worker_a.join(timeout=3)
+
+    # 3. B's Tokyo UI must still be shown (never overwritten by A's Paris), and Sync B saves B+Tokyo.
+    texts = [getattr(c, "value", "") or "" for c in walk(page.dialog.content)]
+    assert not any("Europe/Paris" in t for t in texts)
+    assert any("Asia/Tokyo" in t for t in texts)
+    sync_b.on_click(None)
+    page.dialog.actions[-1].on_click(None)
+    assert page.closed
+    saved = pm_mod.ProfileManager().profiles["PublishRace"]
+    assert saved.proxy == entry_b.proxy
+    assert saved.timezone == "Asia/Tokyo"
+    assert saved.locale == "ja-JP"
+
+
+def test_proxy_field_dialog_recomputes_geo_when_tz_and_locale_edited_during_lookup(
+    tmp_path, monkeypatch
+):
+    import threading
+
+    from src.core.strings import get_string
+    from src.services.profile import manager as pm_mod
+    from src.services.proxy.geo_check import GeoCheckResult, GeoWarning, SourceResult
+    from src.ui.app import App
+    from src.ui.dialogs import profile as profile_dlg
+
+    monkeypatch.setattr(pm_mod, "PROFILES_FILE", str(tmp_path / "profiles.json"))
+    monkeypatch.setattr(pm_mod, "DATA_DIR", str(tmp_path / "data"))
+    pm = pm_mod.ProfileManager()
+    assert pm.add_profile(
+        "MidEdit",
+        "http://198.51.100.10:8080",
+        "macos",
+        timezone="Asia/Tokyo",
+        locale="ja-JP",
+        engine="chrome",
+    )
+
+    in_lookup = threading.Event()
+    release_lookup = threading.Event()
+    orig_thread = threading.Thread
+    workers: list[threading.Thread] = []
+
+    def _tracked_thread(*, target, daemon=True):
+        t = orig_thread(target=target, daemon=daemon)
+        workers.append(t)
+        return t
+
+    monkeypatch.setattr(profile_dlg, "threading", SimpleNamespace(Thread=_tracked_thread))
+
+    def _gated_geo(proxy, tz, loc):
+        in_lookup.set()
+        assert release_lookup.wait(timeout=5)
+        return GeoCheckResult(
+            exit_ip="198.51.100.10",
+            country="FR",
+            auto_timezone="Europe/Paris",
+            suggested_locale="fr-FR",
+            timezone=tz or "Europe/Paris",
+            timezone_pinned=bool(tz),
+            locale=loc,
+            locale_pinned=bool(loc),
+            sources=[
+                SourceResult("ipinfo", ip="198.51.100.10", country="FR", timezone="Europe/Paris")
+            ],
+            warnings=[
+                GeoWarning(
+                    "timezone_mismatch",
+                    {"source": "ipinfo", "got": "Europe/Paris", "expected": tz or "Europe/Paris"},
+                ),
+                GeoWarning("locale_country", {"locale": loc or "", "country": "FR"}),
+            ],
+        )
+
+    monkeypatch.setattr(profile_dlg, "check_geo", _gated_geo)
+    page = Page()
+    app_stub = SimpleNamespace(
+        pm=pm,
+        bl=SimpleNamespace(is_running=lambda _: False),
+        ps=SimpleNamespace(check_proxy_sync=lambda p: (True, f"OK {p}")),
+        proxy_pool=None,
+        page=page,
+        clipboard=None,
+        _trigger_feedback=lambda *_: None,
+    )
+    App._on_edit_field(app_stub, "MidEdit", "proxy", 1)
+    by_key = {
+        getattr(c, "key", None): c for c in walk(page.dialog.content) if getattr(c, "key", None)
+    }
+
+    # Sub-case 1: Edit both TZ & Locale to match FR exit IP while lookup is in flight.
+    by_key["field_check_ip_btn"].on_click(None)
+    assert in_lookup.wait(timeout=3)
+    by_key["field_proxy_timezone"].value = "Europe/Paris"
+    by_key["field_proxy_locale"].value = "fr-FR"
+    release_lookup.set()
+    workers[-1].join(timeout=3)
+
+    texts = [
+        getattr(c, "value", "") or "" for c in walk(page.dialog.content) if isinstance(c, ft.Text)
+    ]
+    assert any("Europe/Paris" in t and get_string("geo_pinned") in t for t in texts)
+    assert any("fr-FR" in t and get_string("geo_pinned") in t for t in texts)
+    assert any(get_string("geo_all_good") in t for t in texts)
+    assert not any("Asia/Tokyo" in t or "ja-JP" in t or "\u26a0" in t for t in texts)
+    assert not any(
+        isinstance(c, (ft.OutlinedButton, ft.Button))
+        and getattr(c, "content", None) is not None
+        and "Sync" in str(getattr(c.content, "value", ""))
+        for c in walk(page.dialog.content)
+    )
+    assert by_key["field_check_ip_btn"].disabled is False
+
+    # Sub-case 2: Edit TZ & Locale to America/New_York / en-US mid-lookup -> self-consistent panel, no stale Paris/Tokyo.
+    in_lookup.clear()
+    release_lookup.clear()
+    by_key["field_check_ip_btn"].on_click(None)
+    assert in_lookup.wait(timeout=3)
+    by_key["field_proxy_timezone"].value = "America/New_York"
+    by_key["field_proxy_locale"].value = "en-US"
+    release_lookup.set()
+    workers[-1].join(timeout=3)
+
+    texts2 = [
+        getattr(c, "value", "") or "" for c in walk(page.dialog.content) if isinstance(c, ft.Text)
+    ]
+    assert any("America/New_York" in t and get_string("geo_pinned") in t for t in texts2)
+    assert any("en-US" in t and get_string("geo_pinned") in t for t in texts2)
+    assert not any("Asia/Tokyo" in t or "ja-JP" in t for t in texts2)
+    assert any(
+        isinstance(c, ft.Button)
+        and getattr(c, "text", getattr(c, "content", None))
+        == get_string("geo_use_both", tz="Europe/Paris", loc="fr-FR")
+        for c in walk(page.dialog.content)
+    )
+
+
+def test_proxy_field_dialog_render_error_recovers_check_ip_button_and_keeps_stale_error_isolated(
+    tmp_path, monkeypatch
+):
+    import threading
+
+    from src.core.strings import get_string
+    from src.services.profile import manager as pm_mod
+    from src.services.proxy.geo_check import GeoCheckResult, SourceResult
+    from src.services.proxy.pool import ProxyPoolService
+    from src.ui.app import App
+    from src.ui.dialogs import profile as profile_dlg
+
+    monkeypatch.setattr(pm_mod, "PROFILES_FILE", str(tmp_path / "profiles.json"))
+    monkeypatch.setattr(pm_mod, "DATA_DIR", str(tmp_path / "data"))
+    pm = pm_mod.ProfileManager()
+    assert pm.add_profile("RenderRecover", "", "macos", engine="chrome")
+
+    pool = ProxyPoolService(file_path=str(tmp_path / "proxies.json"))
+    entry_a = pool.add_proxy("http://198.51.100.10:8080", label="FR-A")
+    entry_b = pool.add_proxy("http://203.0.113.20:8080", label="JP-B")
+    assert entry_a is not None and entry_b is not None
+
+    orig_geo_lines = profile_dlg._geo_lines
+    orig_thread = threading.Thread
+    workers: list[threading.Thread] = []
+
+    def _tracked_thread(*, target, daemon=True):
+        t = orig_thread(target=target, daemon=daemon)
+        workers.append(t)
+        return t
+
+    monkeypatch.setattr(profile_dlg, "threading", SimpleNamespace(Thread=_tracked_thread))
+
+    a_in_render = threading.Event()
+    release_a_render = threading.Event()
+    b_in_lookup = threading.Event()
+    release_b_lookup = threading.Event()
+    mode = {"phase": "fail_once"}
+
+    def _fake_geo(proxy, tz, loc):
+        if proxy == entry_b.proxy:
+            b_in_lookup.set()
+            assert release_b_lookup.wait(timeout=5)
+            return GeoCheckResult(
+                exit_ip="203.0.113.20",
+                country="JP",
+                auto_timezone="Asia/Tokyo",
+                suggested_locale="ja-JP",
+                timezone="Asia/Tokyo",
+                timezone_pinned=False,
+                locale="ja-JP",
+                locale_pinned=False,
+                sources=[
+                    SourceResult("stub", ip="203.0.113.20", country="JP", timezone="Asia/Tokyo")
+                ],
+                warnings=[],
+            )
+        return GeoCheckResult(
+            exit_ip="198.51.100.10",
+            country="FR",
+            auto_timezone="Europe/Paris",
+            suggested_locale="fr-FR",
+            timezone="Europe/Paris",
+            timezone_pinned=False,
+            locale="fr-FR",
+            locale_pinned=False,
+            sources=[
+                SourceResult("stub", ip="198.51.100.10", country="FR", timezone="Europe/Paris")
+            ],
+            warnings=[],
+        )
+
+    def _faulty_geo_lines(result, *args, **kwargs):
+        if mode["phase"] == "fail_once":
+            mode["phase"] = "ok"
+            raise TypeError("unhashable type: 'list'")
+        if mode["phase"] == "stale_a_raise" and result.exit_ip == "198.51.100.10":
+            a_in_render.set()
+            assert release_a_render.wait(timeout=5)
+            raise TypeError("stale worker boom")
+        return orig_geo_lines(result, *args, **kwargs)
+
+    monkeypatch.setattr(profile_dlg, "check_geo", _fake_geo)
+    monkeypatch.setattr(profile_dlg, "_geo_lines", _faulty_geo_lines)
+
+    page = Page()
+    app_stub = SimpleNamespace(
+        pm=pm,
+        bl=SimpleNamespace(is_running=lambda _: False),
+        ps=SimpleNamespace(check_proxy_sync=lambda p: (True, f"OK {p}")),
+        proxy_pool=pool,
+        page=page,
+        clipboard=None,
+        _trigger_feedback=lambda *_: None,
+    )
+    App._on_edit_field(app_stub, "RenderRecover", "proxy", 1)
+    by_key = {
+        getattr(c, "key", None): c for c in walk(page.dialog.content) if getattr(c, "key", None)
+    }
+
+    # 1. First Check IP on A raises TypeError during _geo_lines -> error shown & button re-enabled.
+    by_key["field_pick_pool_proxy_btn"].on_click(None)
+    by_key["field_check_ip_btn"].on_click(None)
+    workers[-1].join(timeout=3)
+
+    texts1 = [
+        getattr(c, "value", "") or "" for c in walk(page.dialog.content) if isinstance(c, ft.Text)
+    ]
+    assert any("unhashable type: 'list'" in t for t in texts1)
+    assert by_key["field_check_ip_btn"].disabled is False
+    assert by_key["field_check_ip_btn"].content.value == get_string("check_proxy_ip")
+
+    # 2. Retry Check IP on same proxy A without reopening modal -> succeeds.
+    by_key["field_check_ip_btn"].on_click(None)
+    workers[-1].join(timeout=3)
+    texts2 = [
+        getattr(c, "value", "") or "" for c in walk(page.dialog.content) if isinstance(c, ft.Text)
+    ]
+    assert any("Europe/Paris" in t for t in texts2)
+    assert by_key["field_check_ip_btn"].disabled is False
+
+    # 3. Stale worker A raises AFTER switching to B and starting Check IP on B -> B stays disabled, no A error.
+    mode["phase"] = "stale_a_raise"
+    by_key["field_check_ip_btn"].on_click(None)
+    assert a_in_render.wait(timeout=3)
+    worker_a = workers[-1]
+
+    by_key["field_pick_pool_proxy_btn"].on_click(None)
+    by_key["field_check_ip_btn"].on_click(None)
+    assert b_in_lookup.wait(timeout=3)
+    worker_b = workers[-1]
+    assert by_key["field_check_ip_btn"].disabled is True
+
+    release_a_render.set()
+    worker_a.join(timeout=3)
+    assert by_key["field_check_ip_btn"].disabled is True
+    texts_mid = [
+        getattr(c, "value", "") or "" for c in walk(page.dialog.content) if isinstance(c, ft.Text)
+    ]
+    assert not any("stale worker boom" in t for t in texts_mid)
+
+    release_b_lookup.set()
+    worker_b.join(timeout=3)
+    texts3 = [
+        getattr(c, "value", "") or "" for c in walk(page.dialog.content) if isinstance(c, ft.Text)
+    ]
+    assert any("Asia/Tokyo" in t for t in texts3)
+    assert by_key["field_check_ip_btn"].disabled is False
+
+
+def test_proxy_field_dialog_publishes_on_ui_event_loop_and_rejects_boundary_edit(
+    tmp_path, monkeypatch
+):
+    import asyncio
+    import threading
+
+    from src.core.strings import get_string
+    from src.services.profile import manager as pm_mod
+    from src.services.proxy.geo_check import GeoCheckResult, GeoWarning, SourceResult
+    from src.ui.app import App
+    from src.ui.dialogs import profile as profile_dlg
+
+    monkeypatch.setattr(pm_mod, "PROFILES_FILE", str(tmp_path / "profiles.json"))
+    monkeypatch.setattr(pm_mod, "DATA_DIR", str(tmp_path / "data"))
+    pm = pm_mod.ProfileManager()
+    assert pm.add_profile(
+        "LoopBoundary",
+        "http://198.51.100.10:8080",
+        "macos",
+        timezone="Asia/Tokyo",
+        locale="ja-JP",
+        engine="chrome",
+    )
+
+    loop_ready = threading.Event()
+    loop_holder: dict[str, asyncio.AbstractEventLoop] = {}
+
+    def _run_loop() -> None:
+        ev_loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(ev_loop)
+        loop_holder["loop"] = ev_loop
+        loop_ready.set()
+        ev_loop.run_forever()
+        ev_loop.close()
+
+    loop_thread = threading.Thread(target=_run_loop, daemon=True)
+    loop_thread.start()
+    assert loop_ready.wait(timeout=3)
+    ev_loop = loop_holder["loop"]
+
+    try:
+        workers: list[threading.Thread] = []
+        orig_thread = threading.Thread
+
+        def _tracked_thread(*, target, daemon=True):
+            worker_active.set()
+            t = orig_thread(target=target, daemon=daemon)
+            workers.append(t)
+            return t
+
+        monkeypatch.setattr(profile_dlg, "threading", SimpleNamespace(Thread=_tracked_thread))
+
+        def _fake_geo(proxy, tz, loc):
+            return GeoCheckResult(
+                exit_ip="198.51.100.10",
+                country="FR",
+                auto_timezone="Europe/Paris",
+                suggested_locale="fr-FR",
+                timezone=tz or "Europe/Paris",
+                timezone_pinned=bool(tz),
+                locale=loc,
+                locale_pinned=bool(loc),
+                sources=[
+                    SourceResult(
+                        "ipinfo", ip="198.51.100.10", country="FR", timezone="Europe/Paris"
+                    )
+                ],
+                warnings=[
+                    GeoWarning(
+                        "timezone_mismatch",
+                        {
+                            "source": "ipinfo",
+                            "got": "Europe/Paris",
+                            "expected": tz or "Europe/Paris",
+                        },
+                    ),
+                    GeoWarning("locale_country", {"locale": loc or "", "country": "FR"}),
+                ],
+            )
+
+        monkeypatch.setattr(profile_dlg, "check_geo", _fake_geo)
+
+        worker_active = threading.Event()
+        publish_updates: list[tuple[bool, list[str]]] = []
+
+        class LoopPage(Page):
+            def run_task(self, handler, *args, **kwargs):
+                return asyncio.run_coroutine_threadsafe(handler(*args, **kwargs), ev_loop)
+
+            def update(self):
+                if worker_active.is_set() and self.dialog is not None:
+                    try:
+                        on_loop = asyncio.get_running_loop() is ev_loop
+                    except RuntimeError:
+                        on_loop = False
+                    texts = [
+                        getattr(c, "value", "") or ""
+                        for c in walk(self.dialog.content)
+                        if isinstance(c, ft.Text) and getattr(c, "visible", True) is not False
+                    ]
+                    publish_updates.append((on_loop, texts))
+
+        page = LoopPage()
+        app_stub = SimpleNamespace(
+            pm=pm,
+            bl=SimpleNamespace(is_running=lambda _: False),
+            ps=SimpleNamespace(check_proxy_sync=lambda p: (True, f"OK {p}")),
+            proxy_pool=None,
+            page=page,
+            clipboard=None,
+            _trigger_feedback=lambda *_: None,
+        )
+        App._on_edit_field(app_stub, "LoopBoundary", "proxy", 1)
+        by_key = {
+            getattr(c, "key", None): c for c in walk(page.dialog.content) if getattr(c, "key", None)
+        }
+
+        orig_geo_lines = profile_dlg._geo_lines
+        orig_run_on_ui = profile_dlg._run_on_ui
+        rendered_tokyo = threading.Event()
+        at_publish_boundary = threading.Event()
+        release_publish = threading.Event()
+
+        def _spy_geo_lines(result, *args, **kwargs):
+            lines = orig_geo_lines(result, *args, **kwargs)
+            if any("Asia/Tokyo" in (getattr(c, "value", "") or "") for c in lines):
+                rendered_tokyo.set()
+            return lines
+
+        def _gated_run_on_ui(p, fn):
+            if rendered_tokyo.is_set() and not at_publish_boundary.is_set():
+                at_publish_boundary.set()
+                assert release_publish.wait(timeout=5)
+            return orig_run_on_ui(p, fn)
+
+        monkeypatch.setattr(profile_dlg, "_geo_lines", _spy_geo_lines)
+        monkeypatch.setattr(profile_dlg, "_run_on_ui", _gated_run_on_ui)
+
+        by_key["field_check_ip_btn"].on_click(None)
+        assert at_publish_boundary.wait(timeout=3)
+
+        # Simulate Flet session.apply_patch updating fields directly on the UI event loop
+        # (without acquiring proxy_ui_lock) right after worker rendered stale Tokyo lines.
+        patch_done = threading.Event()
+
+        def _apply_flet_patch() -> None:
+            by_key["field_proxy_timezone"].value = "Europe/Paris"
+            by_key["field_proxy_locale"].value = "fr-FR"
+            patch_done.set()
+
+        ev_loop.call_soon_threadsafe(_apply_flet_patch)
+        assert patch_done.wait(timeout=3)
+
+        release_publish.set()
+        workers[-1].join(timeout=3)
+
+        assert publish_updates, "Expected worker to call page.update() on UI event loop"
+        assert all(on_loop for on_loop, _ in publish_updates)
+        assert not any("Asia/Tokyo" in t for _, texts in publish_updates for t in texts), (
+            publish_updates
+        )
+
+        final_texts = [
+            getattr(c, "value", "") or ""
+            for c in walk(page.dialog.content)
+            if isinstance(c, ft.Text)
+        ]
+        assert any("Europe/Paris" in t and get_string("geo_pinned") in t for t in final_texts)
+        assert any("fr-FR" in t and get_string("geo_pinned") in t for t in final_texts)
+        assert any(get_string("geo_all_good") in t for t in final_texts)
+        assert not any("Asia/Tokyo" in t or "ja-JP" in t or "\u26a0" in t for t in final_texts)
+        assert not any(
+            isinstance(c, (ft.OutlinedButton, ft.Button))
+            and getattr(c, "content", None) is not None
+            and "Sync" in str(getattr(c.content, "value", ""))
+            for c in walk(page.dialog.content)
+        )
+        assert by_key["field_check_ip_btn"].disabled is False
+    finally:
+        ev_loop.call_soon_threadsafe(ev_loop.stop)
+        loop_thread.join(timeout=3)
+
+
+def test_run_on_ui_aborts_cleanly_when_flet_session_is_destroyed():
+    import gc
+    import weakref
+
+    from src.ui.dialogs.profile import _UI_ABORTED, _run_on_ui
+
+    class _DummySession:
+        pass
+
+    sess = _DummySession()
+    real_page = ft.Page(sess=sess)  # type: ignore[arg-type]
+    assert weakref.ref(sess)() is sess
+    del sess
+    gc.collect()
+
+    called = {"n": 0}
+    res = _run_on_ui(real_page, lambda: called.__setitem__("n", called["n"] + 1))
+    assert res is _UI_ABORTED
+    assert called["n"] == 0
+
+
+def test_check_ip_recovers_after_live_event_loop_timeout_and_isolates_stale_token(
+    tmp_path, monkeypatch
+):
+    import asyncio
+    import threading
+    import time
+
+    from src.core.strings import get_string
+    from src.services.profile import manager as pm_mod
+    from src.services.proxy.geo_check import GeoCheckResult, SourceResult
+    from src.ui.app import App
+    from src.ui.dialogs import profile as profile_dlg
+
+    monkeypatch.setattr(pm_mod, "PROFILES_FILE", str(tmp_path / "profiles.json"))
+    monkeypatch.setattr(pm_mod, "DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setattr(profile_dlg, "_UI_RUN_TIMEOUT", 0.05)
+
+    pm = pm_mod.ProfileManager()
+    assert pm.add_profile("TimeoutRec", "http://198.51.100.10:8080", "macos", engine="chrome")
+
+    loop_ready = threading.Event()
+    loop_holder: dict[str, asyncio.AbstractEventLoop] = {}
+
+    def _run_loop() -> None:
+        ev_loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(ev_loop)
+        loop_holder["loop"] = ev_loop
+        loop_ready.set()
+        ev_loop.run_forever()
+        ev_loop.close()
+
+    loop_thread = threading.Thread(target=_run_loop, daemon=True)
+    loop_thread.start()
+    assert loop_ready.wait(timeout=3)
+    ev_loop = loop_holder["loop"]
+
+    try:
+        workers: list[threading.Thread] = []
+        orig_thread = threading.Thread
+
+        def _tracked_thread(*, target, daemon=True):
+            t = orig_thread(target=target, daemon=daemon)
+            workers.append(t)
+            return t
+
+        monkeypatch.setattr(profile_dlg, "threading", SimpleNamespace(Thread=_tracked_thread))
+
+        class _DummySess:
+            def __init__(self, loop):
+                self.connection = SimpleNamespace(loop=loop)
+
+        class LiveLoopPage(ft.Page):
+            def __init__(self):
+                self._sess_ref = _DummySess(ev_loop)
+                super().__init__(sess=self._sess_ref)
+                self._dialog = None
+                self.closed = False
+                self.updates = 0
+
+            def show_dialog(self, dialog):
+                dialog.open = True
+                self._dialog = dialog
+                self.dialog = dialog
+
+            def pop_dialog(self):
+                if self._dialog:
+                    self._dialog.open = False
+                self.closed = True
+
+            def run_task(self, handler, *args, **kwargs):
+                return asyncio.run_coroutine_threadsafe(handler(*args, **kwargs), ev_loop)
+
+            def update(self):
+                self.updates += 1
+
+        # 1. Timeout at _snapshot while loop is stalled; releasing loop recovers button & shows timeout error.
+        page = LiveLoopPage()
+        app_stub = SimpleNamespace(
+            pm=pm,
+            bl=SimpleNamespace(is_running=lambda _: False),
+            ps=SimpleNamespace(check_proxy_sync=lambda p: (True, f"OK {p}")),
+            proxy_pool=None,
+            page=page,
+            clipboard=None,
+            _trigger_feedback=lambda *_: None,
+        )
+        monkeypatch.setattr(
+            profile_dlg,
+            "check_geo",
+            lambda proxy, tz, loc: GeoCheckResult(
+                exit_ip="198.51.100.10",
+                country="FR",
+                auto_timezone="Europe/Paris",
+                suggested_locale="fr-FR",
+                timezone="Europe/Paris",
+                timezone_pinned=False,
+                locale="fr-FR",
+                locale_pinned=False,
+                sources=[
+                    SourceResult("stub", ip="198.51.100.10", country="FR", timezone="Europe/Paris")
+                ],
+                warnings=[],
+            ),
+        )
+        App._on_edit_field(app_stub, "TimeoutRec", "proxy", 1)
+        by_key = {
+            getattr(c, "key", None): c for c in walk(page.dialog.content) if getattr(c, "key", None)
+        }
+
+        loop_paused = threading.Event()
+        release_loop = threading.Event()
+
+        def _stall_loop() -> None:
+            loop_paused.set()
+            assert release_loop.wait(timeout=5)
+
+        ev_loop.call_soon_threadsafe(_stall_loop)
+        assert loop_paused.wait(timeout=3)
+
+        by_key["field_check_ip_btn"].on_click(None)
+        worker1 = workers[-1]
+        worker1.join(timeout=3)
+        assert not worker1.is_alive()
+
+        release_loop.set()
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline and by_key["field_check_ip_btn"].disabled:
+            time.sleep(0.01)
+
+        assert by_key["field_check_ip_btn"].disabled is False
+        assert by_key["field_check_ip_btn"].content.value == get_string("check_proxy_ip")
+        texts1 = [
+            getattr(c, "value", "") or ""
+            for c in walk(page.dialog.content)
+            if isinstance(c, ft.Text)
+        ]
+        assert any(get_string("ui_busy_timeout") in t for t in texts1)
+
+        # Retry on the SAME proxy after recovery -> succeeds cleanly.
+        by_key["field_check_ip_btn"].on_click(None)
+        workers[-1].join(timeout=3)
+        assert by_key["field_check_ip_btn"].disabled is False
+        texts2 = [
+            getattr(c, "value", "") or ""
+            for c in walk(page.dialog.content)
+            if isinstance(c, ft.Text)
+        ]
+        assert any("Europe/Paris" in t for t in texts2)
+
+        # 2. Timeout at _publish + newer check on SAME proxy -> stale timeout callback must NOT clobber newer check.
+        orig_geo_lines = profile_dlg._geo_lines
+        render_gate = threading.Event()
+        loop_paused2 = threading.Event()
+        release_loop2 = threading.Event()
+
+        def _spy_geo(result, *args, **kwargs):
+            res_lines = orig_geo_lines(result, *args, **kwargs)
+            if not render_gate.is_set():
+                render_gate.set()
+                ev_loop.call_soon_threadsafe(
+                    lambda: (loop_paused2.set(), release_loop2.wait(timeout=5))
+                )
+                assert loop_paused2.wait(timeout=3)
+            return res_lines
+
+        monkeypatch.setattr(profile_dlg, "_geo_lines", _spy_geo)
+        by_key["field_check_ip_btn"].on_click(None)
+        stale_worker = workers[-1]
+        stale_worker.join(timeout=3)
+        assert not stale_worker.is_alive()
+
+        # Start a newer check on the SAME proxy before releasing the stalled loop.
+        release_geo2 = threading.Event()
+        monkeypatch.setattr(
+            profile_dlg,
+            "check_geo",
+            lambda proxy, tz, loc: (
+                release_geo2.wait(timeout=5),
+                GeoCheckResult(
+                    exit_ip="203.0.113.99",
+                    country="JP",
+                    auto_timezone="Asia/Tokyo",
+                    suggested_locale="ja-JP",
+                    timezone="Asia/Tokyo",
+                    timezone_pinned=False,
+                    locale="ja-JP",
+                    locale_pinned=False,
+                    sources=[
+                        SourceResult("stub", ip="203.0.113.99", country="JP", timezone="Asia/Tokyo")
+                    ],
+                    warnings=[],
+                ),
+            )[1],
+        )
+        by_key["field_check_ip_btn"].on_click(None)
+        newer_worker = workers[-1]
+        assert by_key["field_check_ip_btn"].disabled is True
+
+        release_loop2.set()
+        done = threading.Event()
+        ev_loop.call_soon_threadsafe(done.set)
+        assert done.wait(timeout=3)
+        # Stale timeout recovery must NOT have re-enabled the newer check's button or shown timeout error.
+        assert by_key["field_check_ip_btn"].disabled is True
+
+        release_geo2.set()
+        newer_worker.join(timeout=3)
+        assert by_key["field_check_ip_btn"].disabled is False
+        texts3 = [
+            getattr(c, "value", "") or ""
+            for c in walk(page.dialog.content)
+            if isinstance(c, ft.Text)
+        ]
+        assert any("Asia/Tokyo" in t for t in texts3)
+    finally:
+        ev_loop.call_soon_threadsafe(ev_loop.stop)
+        loop_thread.join(timeout=3)
+
+
+def test_dashboard_row_quick_check_proxy_icon_and_stale_guard(tmp_path, monkeypatch):
+    import threading
+
+    from src.core.strings import get_string
+    from src.services.profile import manager as pm_mod
+    from src.ui import app as app_mod
+    from src.ui.components.factory import build_ui_refs
+
+    monkeypatch.setattr(pm_mod, "PROFILES_FILE", str(tmp_path / "profiles.json"))
+    monkeypatch.setattr(pm_mod, "DATA_DIR", str(tmp_path / "data"))
+    pm = pm_mod.ProfileManager()
+    assert pm.add_profile("WithProxy", "http://alice:s3cr3t@198.51.100.10:8080", "macos")
+    assert pm.add_profile("DirectProf", "", "macos")
+
+    # 1. Direct row has no check icon; proxy row keeps exact 5 inline-edit buttons + 1 quick check button.
+    checked_calls: list[str] = []
+    card_direct = build_profile_card(
+        pm.profiles["DirectProf"],
+        False,
+        False,
+        lambda _: None,
+        lambda _: None,
+        lambda _: None,
+        on_edit_field=lambda *_: None,
+        on_check_proxy=checked_calls.append,
+    )
+    assert not any(
+        getattr(c, "key", "") == "row_check_proxy_btn_DirectProf" for c in walk(card_direct)
+    )
+
+    card_proxy = build_profile_card(
+        pm.profiles["WithProxy"],
+        False,
+        False,
+        lambda _: None,
+        lambda _: None,
+        lambda _: None,
+        on_edit_field=lambda *_: None,
+        on_check_proxy=checked_calls.append,
+        proxy_check_state=("ok", "Proxy working. IP: 198.51.100.10"),
+    )
+    buttons = [c for c in walk(card_proxy) if c.__class__.__name__ == "IconButton"]
+    edits = [
+        c
+        for c in buttons
+        if getattr(c, "icon_size", None) == 14 and c.width == 28 and c.height == 36
+    ]
+    assert len(edits) == 5
+    row_chk = next(c for c in buttons if getattr(c, "key", None) == "row_check_proxy_btn_WithProxy")
+    assert row_chk.icon == ft.Icons.CHECK_CIRCLE_OUTLINE_ROUNDED
+    row_chk.on_click(None)
+    assert checked_calls == ["WithProxy"]
+
+    # 2. App._on_check_profile_proxy masks exception credentials & discards stale result when proxy changes mid-check.
+    started = threading.Event()
+    release = threading.Event()
+    workers: list[threading.Thread] = []
+    orig_thread = threading.Thread
+
+    def _tracked_thread(*, target, daemon=True):
+        t = orig_thread(target=target, daemon=daemon)
+        workers.append(t)
+        return t
+
+    monkeypatch.setattr(app_mod.threading, "Thread", _tracked_thread)
+
+    def _boom_check(_proxy):
+        started.set()
+        assert release.wait(timeout=5)
+        raise RuntimeError("connect failed http://alice:s3cr3t@198.51.100.10:8080")
+
+    container = SimpleNamespace(
+        profile_manager=pm,
+        browser_launcher=SimpleNamespace(
+            is_running=lambda _: False,
+            running_profile_names=lambda: set(),
+            running_count=lambda: 0,
+        ),
+        proxy_service=SimpleNamespace(check_proxy_sync=_boom_check),
+        proxy_pool=SimpleNamespace(list_entries=lambda: []),
+        extension_service=SimpleNamespace(list_entries=lambda: []),
+        warming_scheduler=SimpleNamespace(list_tasks=lambda: []),
+        event_bus=SimpleNamespace(subscribe=lambda *_: None),
+    )
+    gui = app_mod.App(container)
+    gui.page = Page()
+    gui._sidebar_proxy_badge = ft.Text("0")
+    gui._sidebar_warming_badge = ft.Text("0")
+    gui.refs = build_ui_refs(
+        pm=pm,
+        on_change_page=lambda _: None,
+        file_picker=None,
+        on_search=lambda _: None,
+    )
+    gui._refresh_profiles()
+    gui._on_check_profile_proxy("WithProxy")
+    assert gui._proxy_check_state_for(pm.profiles["WithProxy"]) == (
+        "checking",
+        get_string("proxy_checking"),
+    )
+    assert started.wait(timeout=3)
+    release.set()
+    workers[-1].join(timeout=3)
+
+    state_after = gui._proxy_check_state_for(pm.profiles["WithProxy"])
+    assert state_after is not None and state_after[0] == "fail"
+    assert "s3cr3t" not in state_after[1]
+
+    # Changing the profile's proxy invalidates cached state immediately.
+    assert pm.patch_profile("WithProxy", proxy="http://203.0.113.55:8080")
+    assert gui._proxy_check_state_for(pm.profiles["WithProxy"]) is None
+
+
+def test_edit_profile_proxy_pool_dropdown_and_browser_version_summary(tmp_path, monkeypatch):
+    from chrome_engine import release as chrome_release
+    from src.services.profile import manager as pm_mod
+    from src.services.proxy.pool import ProxyPoolService
+    from src.ui.dialogs import profile as profile_dlg
+    from src.ui.dialogs.profile import open_profile_dialog
+
+    expected_ver_fn = getattr(chrome_release, "default_version", None)
+    expected_ver = (
+        expected_ver_fn() if callable(expected_ver_fn) else chrome_release.DEFAULT_VERSION
+    )
+
+    monkeypatch.setattr(pm_mod, "PROFILES_FILE", str(tmp_path / "profiles.json"))
+    monkeypatch.setattr(pm_mod, "DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setattr(profile_dlg, "DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setattr(profile_dlg, "_installed_camoufox_version", lambda: "158.0.1-beta.41")
+
+    pm = pm_mod.ProfileManager()
+    assert pm.add_profile(
+        "ChromeProf", "http://user:hiddenpw@198.51.100.10:8080", "macos", engine="chrome"
+    )
+    assert pm.add_profile("FoxProf", "", "macos", engine="camoufox")
+
+    pool = ProxyPoolService(file_path=str(tmp_path / "proxies.json"))
+    e1 = pool.add_proxy("http://user:hiddenpw@198.51.100.10:8080", label="US-1")
+    e2 = pool.add_proxy("socks5://203.0.113.20:1080", label="VN-2")
+    assert e1 is not None and e2 is not None
+
+    page = Page()
+    open_profile_dialog(
+        page,
+        None,
+        lambda *a, **kw: None,
+        pm.profiles["ChromeProf"],
+        profile_manager=pm,
+        proxy_pool=pool,
+    )
+    by_key = {
+        getattr(c, "key", None): c for c in walk(page.dialog.content) if getattr(c, "key", None)
+    }
+    dd = by_key["profile_proxy_pool_dropdown"]
+    assert dd.value == e1.id
+    assert all("hiddenpw" not in (opt.text or "") for opt in dd.options)
+    ver_ctrl = by_key["fp_browser_version_value"]
+    assert ver_ctrl.value == f"Chrome (Chromium) · v{expected_ver}"
+
+    # Selecting entry 2 updates the proxy field without exposing credentials in dropdown/status.
+    dd.value = e2.id
+    dd.on_select(SimpleNamespace(control=dd, data=e2.id))
+    proxy_box = next(
+        c for c in walk(page.dialog.content) if isinstance(c, ft.TextField) and c.value == e2.proxy
+    )
+    assert proxy_box.value == e2.proxy
+    page.dialog.on_dismiss(None)
+
+    # Camoufox profile shows Camoufox version in Pinned Machine Summary.
+    page2 = Page()
+    open_profile_dialog(
+        page2,
+        None,
+        lambda *a, **kw: None,
+        pm.profiles["FoxProf"],
+        profile_manager=pm,
+        proxy_pool=pool,
+    )
+    by_key2 = {
+        getattr(c, "key", None): c for c in walk(page2.dialog.content) if getattr(c, "key", None)
+    }
+    assert by_key2["fp_browser_version_value"].value == "Camoufox (Firefox) · v158.0.1-beta.41"
+    page2.dialog.on_dismiss(None)
+
+
+def test_last_launched_at_persistence_transfer_and_bilingual_subtext(tmp_path, monkeypatch):
+    import time
+
+    from src.core.strings import current_language, set_language
+    from src.services.profile import manager as pm_mod
+    from src.services.profile.transfer import export_to_zip, import_from_zip
+    from src.ui.components.profile_card import format_last_launched
+
+    monkeypatch.setattr(pm_mod, "PROFILES_FILE", str(tmp_path / "profiles.json"))
+    monkeypatch.setattr(pm_mod, "DATA_DIR", str(tmp_path / "data"))
+    pm = pm_mod.ProfileManager()
+    assert pm.add_profile("LaunchMeta", "", "macos", engine="chrome")
+    assert pm.profiles["LaunchMeta"].last_launched_at is None
+
+    now = time.time()
+    assert pm.record_launch("LaunchMeta", timestamp=now - 5 * 60)
+    reloaded = pm_mod.ProfileManager()
+    assert reloaded.profiles["LaunchMeta"].last_launched_at == now - 5 * 60
+
+    export_dir = tmp_path / "export"
+    export_dir.mkdir()
+    exp_ok, zip_path = export_to_zip(
+        reloaded.profiles["LaunchMeta"], str(tmp_path / "data"), str(export_dir)
+    )
+    assert exp_ok
+    ok, imported = import_from_zip(zip_path, str(tmp_path / "import_data"))
+    assert ok and imported.last_launched_at == now - 5 * 60
+
+    prev_lang = current_language()
+    try:
+        cases = [
+            (None, "Never launched", "Chưa từng mở"),
+            (now - 20, "Just now", "Vừa xong"),
+            (now - 60, "1 minute ago", "1 phút trước"),
+            (now - 5 * 60, "5 minutes ago", "5 phút trước"),
+            (now - 3600, "1 hour ago", "1 giờ trước"),
+            (now - 14 * 3600, "14 hours ago", "14 giờ trước"),
+            (now - 86400, "1 day ago", "1 ngày trước"),
+            (now - 4 * 86400, "4 days ago", "4 ngày trước"),
+            (now - 30 * 86400, "1 month ago", "1 tháng trước"),
+            (now - 3 * 30 * 86400, "3 months ago", "3 tháng trước"),
+            (now - 365 * 86400, "1 year ago", "1 năm trước"),
+            (now - 2 * 365 * 86400, "2 years ago", "2 năm trước"),
+        ]
+        for ts, exp_en, exp_vi in cases:
+            set_language("en")
+            txt_en, _ = format_last_launched(ts, now=now)
+            assert txt_en == exp_en
+            set_language("vi")
+            txt_vi, _ = format_last_launched(ts, now=now)
+            assert txt_vi == exp_vi
+
+        set_language("vi")
+        card = build_profile_card(
+            reloaded.profiles["LaunchMeta"],
+            False,
+            False,
+            lambda _: None,
+            lambda _: None,
+            lambda _: None,
+        )
+        sub = next(
+            c for c in walk(card) if getattr(c, "key", None) == "status_last_launched_LaunchMeta"
+        )
+        assert sub.value == "5 phút trước"
+    finally:
+        set_language(prev_lang)
+
+
+def test_profile_dialog_base_release_and_two_arg_fingerprint_compat(tmp_path, monkeypatch):
+    from src.services.profile import manager as pm_mod
+    from src.ui.dialogs import profile as profile_dlg
+
+    monkeypatch.setattr(pm_mod, "PROFILES_FILE", str(tmp_path / "profiles.json"))
+    monkeypatch.setattr(pm_mod, "DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setattr(profile_dlg, "DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setattr(
+        profile_dlg,
+        "chrome_release",
+        SimpleNamespace(DEFAULT_VERSION="148.0.7778.215", host_os=lambda: "macos"),
+    )
+
+    calls: list[tuple[dict, str]] = []
+
+    def _base_extract(persona_data, os_type="windows"):
+        calls.append((persona_data, os_type))
+        return {
+            "os": os_type,
+            "platform": "MacIntel",
+            "screen": "1920x1080",
+            "window_inner": "1920x1080",
+            "dpr": 2,
+            "color_depth": 24,
+            "hardware_concurrency": 8,
+            "gpu_vendor": "Apple",
+            "gpu_renderer": "Apple M2",
+            "audio_sample_rate": 48000,
+            "fonts_count": 30,
+            "trait_hash": "#base148",
+            "user_agent": "Mozilla/5.0 Chrome/148.0.0.0",
+        }
+
+    monkeypatch.setattr(profile_dlg.fp_service, "extract_chrome_details", _base_extract)
+
+    pm = pm_mod.ProfileManager()
+    assert pm.add_profile("BaseChrome", "", "macos", engine="chrome")
+
+    page = Page()
+    profile_dlg.open_profile_dialog(
+        page,
+        None,
+        lambda *a, **kw: None,
+        pm.profiles["BaseChrome"],
+        profile_manager=pm,
+    )
+    by_key = {
+        getattr(c, "key", None): c for c in walk(page.dialog.content) if getattr(c, "key", None)
+    }
+    assert by_key["fp_browser_version_value"].value == "Chrome (Chromium) · v148.0.7778.215"
+    assert len(calls) >= 1
+    page.dialog.on_dismiss(None)
+
+
+def test_dashboard_quick_check_a_b_a_clears_cache_and_allows_recheck(tmp_path, monkeypatch):
+    import threading
+
+    from src.services.profile import manager as pm_mod
+    from src.ui import app as app_mod
+    from src.ui.components.factory import build_ui_refs
+
+    monkeypatch.setattr(pm_mod, "PROFILES_FILE", str(tmp_path / "profiles.json"))
+    monkeypatch.setattr(pm_mod, "DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setattr(app_mod, "_schedule_on_ui", lambda _page, fn: (fn(), True)[1])
+
+    pm = pm_mod.ProfileManager()
+    proxy_a = "http://198.51.100.10:8080"
+    proxy_b = "http://203.0.113.20:8080"
+    assert pm.add_profile("SwapProf", proxy_a, "macos")
+
+    started = threading.Event()
+    release = threading.Event()
+    workers: list[threading.Thread] = []
+    orig_thread = threading.Thread
+    seen_proxies: list[str] = []
+
+    def _tracked_thread(*, target, daemon=True):
+        t = orig_thread(target=target, daemon=daemon)
+        workers.append(t)
+        return t
+
+    monkeypatch.setattr(app_mod.threading, "Thread", _tracked_thread)
+
+    def _check(proxy):
+        seen_proxies.append(proxy)
+        if len(seen_proxies) == 1:
+            started.set()
+            assert release.wait(timeout=5)
+        return True, "Proxy working. IP: 198.51.100.10"
+
+    container = SimpleNamespace(
+        profile_manager=pm,
+        browser_launcher=SimpleNamespace(
+            is_running=lambda _: False,
+            running_profile_names=lambda: set(),
+            running_count=lambda: 0,
+        ),
+        proxy_service=SimpleNamespace(check_proxy_sync=_check),
+        proxy_pool=SimpleNamespace(list_entries=lambda: []),
+        extension_service=SimpleNamespace(list_entries=lambda: []),
+        warming_scheduler=SimpleNamespace(list_tasks=lambda: []),
+        event_bus=SimpleNamespace(subscribe=lambda *_: None),
+    )
+    gui = app_mod.App(container)
+    gui.page = Page()
+    gui._sidebar_proxy_badge = ft.Text("0")
+    gui._sidebar_warming_badge = ft.Text("0")
+    gui.refs = build_ui_refs(
+        pm=pm,
+        on_change_page=lambda _: None,
+        file_picker=None,
+        on_search=lambda _: None,
+    )
+    gui._refresh_profiles()
+
+    # Start check on A and hold worker 1.
+    gui._on_check_profile_proxy("SwapProf")
+    assert started.wait(timeout=3)
+    assert gui._proxy_check_state_for(pm.profiles["SwapProf"])[0] == "checking"
+
+    # Change A -> B and refresh dashboard before worker 1 finishes.
+    assert pm.patch_profile("SwapProf", proxy=proxy_b)
+    gui._refresh_profiles()
+    assert gui._proxy_check_state_for(pm.profiles["SwapProf"]) is None
+
+    # Release worker 1 while B is stored; stale token/entry must not survive.
+    release.set()
+    workers[0].join(timeout=3)
+    assert "SwapProf" not in gui._proxy_checks
+
+    # Change B -> A and refresh: icon must be ready, and a 2nd click must trigger a 2nd request.
+    assert pm.patch_profile("SwapProf", proxy=proxy_a)
+    gui._refresh_profiles()
+    assert gui._proxy_check_state_for(pm.profiles["SwapProf"]) is None
+    row = gui._row_cache["SwapProf"][1]
+    row_btn = next(
+        c for c in walk(row) if getattr(c, "key", None) == "row_check_proxy_btn_SwapProf"
+    )
+    assert row_btn.disabled is False
+    assert row_btn.icon == ft.Icons.WIFI_FIND
+
+    gui._on_check_profile_proxy("SwapProf")
+    workers[1].join(timeout=3)
+    assert seen_proxies == [proxy_a, proxy_a]
+    assert gui._proxy_check_state_for(pm.profiles["SwapProf"]) == (
+        "ok",
+        "Proxy working. IP: 198.51.100.10",
+    )
+
+    # Changing proxy to Direct clears cache too.
+    assert pm.patch_profile("SwapProf", proxy="")
+    gui._refresh_profiles()
+    assert "SwapProf" not in gui._proxy_checks
+
+    # Off-page / filtered-out profile proxy change still clears cache before pagination.
+    assert pm.patch_profile("SwapProf", proxy=proxy_a)
+    gui._refresh_profiles()
+    gui._on_check_profile_proxy("SwapProf")
+    workers[2].join(timeout=3)
+    assert "SwapProf" in gui._proxy_checks
+    gui.state.search_query = "other"
+    assert pm.patch_profile("SwapProf", proxy=proxy_b)
+    gui._refresh_profiles()
+    assert "SwapProf" not in gui._proxy_checks
+    gui.state.search_query = ""
+
+    # Late worker completion before any refresh cleans up its own entry on mismatch.
+    started_late = threading.Event()
+    release_late = threading.Event()
+
+    def _late_check(proxy):
+        seen_proxies.append(proxy)
+        if len(seen_proxies) == 4:
+            started_late.set()
+            assert release_late.wait(timeout=5)
+        return True, "Proxy working. IP: 203.0.113.20"
+
+    gui.ps = SimpleNamespace(check_proxy_sync=_late_check)
+    gui._refresh_profiles()
+    gui._on_check_profile_proxy("SwapProf")
+    assert started_late.wait(timeout=3)
+    assert pm.patch_profile("SwapProf", proxy=proxy_a)
+    release_late.set()
+    workers[3].join(timeout=3)
+    assert "SwapProf" not in gui._proxy_checks
+
+
+def test_out_of_range_last_launched_timestamp_sanitized_in_zip_and_formatter(tmp_path, monkeypatch):
+    import json
+    import time
+    import zipfile
+
+    from src.models.profile import valid_timestamp
+    from src.services.profile import manager as pm_mod
+    from src.ui import app as app_mod
+    from src.ui.components.factory import build_ui_refs
+    from src.ui.components.profile_card import format_last_launched
+
+    assert valid_timestamp(1_800_000_000_000_000_000) is None
+    assert valid_timestamp(1_800_000_000_000) is None
+    assert valid_timestamp(10**400) is None
+    assert valid_timestamp(float("inf")) is None
+    assert valid_timestamp(float("nan")) is None
+    assert valid_timestamp(True) is None
+    assert valid_timestamp(0) is None
+    assert valid_timestamp(-5) is None
+
+    monkeypatch.setattr(pm_mod, "PROFILES_FILE", str(tmp_path / "profiles.json"))
+    monkeypatch.setattr(pm_mod, "DATA_DIR", str(tmp_path / "data"))
+    pm = pm_mod.ProfileManager()
+    assert pm.add_profile("GoodProf", "", "macos")
+    assert pm.record_launch("GoodProf", timestamp=time.time() - 120)
+    assert pm.record_launch("GoodProf", timestamp=1_800_000_000_000_000_000) is False
+
+    bad_zip = tmp_path / "bad_ts.zip"
+    with zipfile.ZipFile(bad_zip, "w") as zf:
+        zf.writestr(
+            "profile.json",
+            json.dumps(
+                {
+                    "name": "NanoTsProf",
+                    "os_type": "macos",
+                    "engine": "camoufox",
+                    "last_launched_at": 1_800_000_000_000_000_000,
+                }
+            ),
+        )
+    ok, _ = pm.import_profile(str(bad_zip))
+    assert ok is True
+
+    reloaded = pm_mod.ProfileManager()
+    assert reloaded.profiles["NanoTsProf"].last_launched_at is None
+    assert reloaded.profiles["GoodProf"].last_launched_at is not None
+
+    container = SimpleNamespace(
+        profile_manager=reloaded,
+        browser_launcher=SimpleNamespace(
+            is_running=lambda _: False,
+            running_profile_names=lambda: set(),
+            running_count=lambda: 0,
+        ),
+        proxy_service=SimpleNamespace(),
+        proxy_pool=SimpleNamespace(list_entries=lambda: []),
+        extension_service=SimpleNamespace(list_entries=lambda: []),
+        warming_scheduler=SimpleNamespace(list_tasks=lambda: []),
+        event_bus=SimpleNamespace(subscribe=lambda *_: None),
+    )
+    gui = app_mod.App(container)
+    gui.page = Page()
+    gui._sidebar_proxy_badge = ft.Text("0")
+    gui._sidebar_warming_badge = ft.Text("0")
+    gui.refs = build_ui_refs(
+        pm=reloaded,
+        on_change_page=lambda _: None,
+        file_picker=None,
+        on_search=lambda _: None,
+    )
+    gui._refresh_profiles()
+    assert set(gui._row_cache) == {"GoodProf", "NanoTsProf"}
+
+    assert format_last_launched(1_800_000_000_000_000_000)[0] == "Never launched"
+    monkeypatch.setattr(
+        "src.ui.components.profile_card.time.localtime",
+        lambda _ts: (_ for _ in ()).throw(OSError(84, "Value too large")),
+    )
+    assert format_last_launched(1_700_000_000.0)[0] == "Never launched"
+
+
+def test_dashboard_quick_check_recovers_after_disconnected_session_reconnect(tmp_path, monkeypatch):
+    import asyncio
+    import threading
+
+    from src.services.profile import manager as pm_mod
+    from src.ui import app as app_mod
+    from src.ui.components.factory import build_ui_refs
+    from src.ui.dialogs.profile import _schedule_on_ui, _ui_page_loop
+
+    monkeypatch.setattr(pm_mod, "PROFILES_FILE", str(tmp_path / "profiles.json"))
+    monkeypatch.setattr(pm_mod, "DATA_DIR", str(tmp_path / "data"))
+
+    pm = pm_mod.ProfileManager()
+    proxy_a = "http://198.51.100.10:8080"
+    assert pm.add_profile("ReconnectProf", proxy_a, "macos")
+
+    loop_ready = threading.Event()
+    loop_holder: dict[str, asyncio.AbstractEventLoop] = {}
+
+    def _run_loop() -> None:
+        ev_loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(ev_loop)
+        loop_holder["loop"] = ev_loop
+        loop_ready.set()
+        ev_loop.run_forever()
+        ev_loop.close()
+
+    loop_thread = threading.Thread(target=_run_loop, daemon=True)
+    loop_thread.start()
+    assert loop_ready.wait(timeout=3)
+    ev_loop = loop_holder["loop"]
+
+    try:
+        workers: list[threading.Thread] = []
+        orig_thread = threading.Thread
+
+        def _tracked_thread(*, target, daemon=True):
+            t = orig_thread(target=target, daemon=daemon)
+            workers.append(t)
+            return t
+
+        monkeypatch.setattr(app_mod.threading, "Thread", _tracked_thread)
+
+        class _DummySess:
+            def __init__(self, loop):
+                self.connection = SimpleNamespace(loop=loop)
+
+        class ReconnectPage(ft.Page):
+            def __init__(self):
+                self._sess_ref = _DummySess(ev_loop)
+                super().__init__(sess=self._sess_ref)
+                self.run_task_calls = 0
+                self.updates = 0
+
+            def run_task(self, handler, *args, **kwargs):
+                self.run_task_calls += 1
+                return asyncio.run_coroutine_threadsafe(handler(*args, **kwargs), ev_loop)
+
+            def update(self):
+                self.updates += 1
+
+        page = ReconnectPage()
+        started = threading.Event()
+        release = threading.Event()
+        seen_proxies: list[str] = []
+
+        def _check(proxy):
+            seen_proxies.append(proxy)
+            if len(seen_proxies) == 1:
+                started.set()
+                assert release.wait(timeout=5)
+            return True, "Proxy working. IP: 198.51.100.10"
+
+        container = SimpleNamespace(
+            profile_manager=pm,
+            browser_launcher=SimpleNamespace(
+                is_running=lambda _: False,
+                running_profile_names=lambda: set(),
+                running_count=lambda: 0,
+            ),
+            proxy_service=SimpleNamespace(check_proxy_sync=_check),
+            proxy_pool=SimpleNamespace(list_entries=lambda: []),
+            extension_service=SimpleNamespace(list_entries=lambda: []),
+            warming_scheduler=SimpleNamespace(list_tasks=lambda: []),
+            event_bus=SimpleNamespace(subscribe=lambda *_: None),
+        )
+        gui = app_mod.App(container)
+        gui.page = page
+        gui._sidebar_proxy_badge = ft.Text("0")
+        gui._sidebar_warming_badge = ft.Text("0")
+        gui.refs = build_ui_refs(
+            pm=pm,
+            on_change_page=lambda _: None,
+            file_picker=None,
+            on_search=lambda _: None,
+        )
+        gui._refresh_profiles()
+
+        # Disconnected real ft.Page never invokes page.run_task and reports unschedulable.
+        page._sess_ref.connection = None
+        assert _ui_page_loop(page) == (False, None)
+        assert _schedule_on_ui(page, lambda: None) is False
+        assert page.run_task_calls == 0
+
+        # Reconnect, start quick check, then drop WebSocket connection before worker finishes.
+        page._sess_ref.connection = SimpleNamespace(loop=ev_loop)
+        gui._on_check_profile_proxy("ReconnectProf")
+        assert started.wait(timeout=3)
+        assert gui._proxy_check_state_for(pm.profiles["ReconnectProf"])[0] == "checking"
+
+        page._sess_ref.connection = None
+        release.set()
+        workers[0].join(timeout=3)
+
+        assert page.run_task_calls == 0
+        seq, cached_proxy, status, msg = gui._proxy_checks["ReconnectProf"]
+        assert (cached_proxy, status, msg) == (proxy_a, "ok", "Proxy working. IP: 198.51.100.10")
+        assert gui.state.consume_refresh() is True
+        assert any(
+            "[ReconnectProf] Proxy working." in line for line in gui.state.get_all_log_lines()
+        )
+
+        # Restore real result via reconnect + _on_page_connect, and verify same-proxy recheck works.
+        page._sess_ref.connection = SimpleNamespace(loop=ev_loop)
+        gui._on_page_connect()
+
+        row = gui._row_cache["ReconnectProf"][1]
+        row_btn = next(
+            c for c in walk(row) if getattr(c, "key", None) == "row_check_proxy_btn_ReconnectProf"
+        )
+        assert row_btn.disabled is False
+        assert row_btn.icon == ft.Icons.CHECK_CIRCLE_OUTLINE_ROUNDED
+
+        gui._on_check_profile_proxy("ReconnectProf")
+        workers[1].join(timeout=3)
+        ev_loop.call_soon_threadsafe(lambda: None)
+        deadline = threading.Event()
+        for _ in range(50):
+            if gui._proxy_check_state_for(pm.profiles["ReconnectProf"]) == (
+                "ok",
+                "Proxy working. IP: 198.51.100.10",
+            ):
+                break
+            deadline.wait(0.02)
+        assert seen_proxies == [proxy_a, proxy_a]
+        assert gui._proxy_check_state_for(pm.profiles["ReconnectProf"]) == (
+            "ok",
+            "Proxy working. IP: 198.51.100.10",
+        )
+
+        # Stale worker completion arriving while disconnected must not overwrite a newer checking entry.
+        started_stale = threading.Event()
+        release_stale = threading.Event()
+
+        def _stale_check(proxy):
+            seen_proxies.append(proxy)
+            if len(seen_proxies) == 3:
+                started_stale.set()
+                assert release_stale.wait(timeout=5)
+                return False, "Stale failure"
+            return True, "Proxy working. IP: 198.51.100.10"
+
+        gui.ps = SimpleNamespace(check_proxy_sync=_stale_check)
+        gui._on_check_profile_proxy("ReconnectProf")
+        assert started_stale.wait(timeout=3)
+        with gui._proxy_check_lock:
+            newer_seq = gui._proxy_check_seq["ReconnectProf"] + 1
+            gui._proxy_check_seq["ReconnectProf"] = newer_seq
+            gui._proxy_checks["ReconnectProf"] = (newer_seq, proxy_a, "checking", "Checking...")
+        page._sess_ref.connection = None
+        release_stale.set()
+        workers[2].join(timeout=3)
+        assert gui._proxy_checks["ReconnectProf"] == (newer_seq, proxy_a, "checking", "Checking...")
+    finally:
+        ev_loop.call_soon_threadsafe(ev_loop.stop)
+        loop_thread.join(timeout=3)
+
+
+def test_dashboard_row_cache_updates_last_launched_tooltip_within_same_relative_bucket(
+    tmp_path, monkeypatch
+):
+    import json
+    import time
+    import zipfile
+
+    from src.core.strings import current_language, set_language
+    from src.services.profile import manager as pm_mod
+    from src.ui import app as app_mod
+    from src.ui.components.factory import build_ui_refs
+    from src.ui.components.profile_card import format_last_launched
+
+    monkeypatch.setattr(pm_mod, "PROFILES_FILE", str(tmp_path / "profiles.json"))
+    monkeypatch.setattr(pm_mod, "DATA_DIR", str(tmp_path / "data"))
+
+    prev_lang = current_language()
+    set_language("en")
+    try:
+        now = time.time()
+        ts1 = now - 790 * 86400
+        ts2 = now - 730 * 86400
+        text1, tip1 = format_last_launched(ts1)
+        text2, tip2 = format_last_launched(ts2)
+        assert text1 == text2 == "2 years ago"
+        assert tip1 != tip2
+
+        pm = pm_mod.ProfileManager()
+        assert pm.add_profile("TooltipProf", "", "macos")
+        assert pm.record_launch("TooltipProf", timestamp=ts1)
+
+        container = SimpleNamespace(
+            profile_manager=pm,
+            browser_launcher=SimpleNamespace(
+                is_running=lambda _: False,
+                running_profile_names=lambda: set(),
+                running_count=lambda: 0,
+            ),
+            proxy_service=SimpleNamespace(),
+            proxy_pool=SimpleNamespace(list_entries=lambda: []),
+            extension_service=SimpleNamespace(list_entries=lambda: []),
+            warming_scheduler=SimpleNamespace(list_tasks=lambda: []),
+            event_bus=SimpleNamespace(subscribe=lambda *_: None),
+        )
+        gui = app_mod.App(container)
+        gui.page = Page()
+        gui._sidebar_proxy_badge = ft.Text("0")
+        gui._sidebar_warming_badge = ft.Text("0")
+        gui.refs = build_ui_refs(
+            pm=pm,
+            on_change_page=lambda _: None,
+            file_picker=None,
+            on_search=lambda _: None,
+        )
+        gui._refresh_profiles()
+
+        row1 = gui._row_cache["TooltipProf"][1]
+        sub1 = next(
+            c for c in walk(row1) if getattr(c, "key", None) == "status_last_launched_TooltipProf"
+        )
+        assert sub1.value == text1
+        assert sub1.tooltip == tip1
+
+        zip_path = tmp_path / "overwrite_ts.zip"
+        with zipfile.ZipFile(zip_path, "w") as zf:
+            zf.writestr(
+                "profile.json",
+                json.dumps(
+                    {
+                        "name": "TooltipProf",
+                        "os_type": "macos",
+                        "engine": "camoufox",
+                        "display_order": pm.profiles["TooltipProf"].display_order,
+                        "last_launched_at": ts2,
+                    }
+                ),
+            )
+        ok, _ = pm.import_profile(str(zip_path), overwrite=True)
+        assert ok is True
+
+        gui._refresh_profiles()
+        row2 = gui._row_cache["TooltipProf"][1]
+        sub2 = next(
+            c for c in walk(row2) if getattr(c, "key", None) == "status_last_launched_TooltipProf"
+        )
+        assert row2 is not row1
+        assert sub2.value == text2
+        assert sub2.tooltip == tip2
+    finally:
+        set_language(prev_lang)
+
+
+@pytest.mark.parametrize("mode", ["success", "error"])
+def test_edit_proxy_modal_check_ip_recovers_after_same_session_reconnect(
+    tmp_path, monkeypatch, mode
+):
+    import asyncio
+    import threading
+
+    from src.core.strings import get_string
+    from src.services.profile import manager as pm_mod
+    from src.services.proxy.geo_check import GeoCheckResult, SourceResult
+    from src.ui import app as app_mod
+    from src.ui.dialogs import profile as profile_dlg
+
+    monkeypatch.setattr(pm_mod, "PROFILES_FILE", str(tmp_path / "profiles.json"))
+    monkeypatch.setattr(pm_mod, "DATA_DIR", str(tmp_path / "data"))
+    pm = pm_mod.ProfileManager()
+    proxy_a = "http://198.51.100.10:8080"
+    assert pm.add_profile("ModalReconnect", proxy_a, "macos")
+
+    loop_ready = threading.Event()
+    loop_holder: dict[str, asyncio.AbstractEventLoop] = {}
+
+    def _run_loop() -> None:
+        ev_loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(ev_loop)
+        loop_holder["loop"] = ev_loop
+        loop_ready.set()
+        ev_loop.run_forever()
+        ev_loop.close()
+
+    loop_thread = threading.Thread(target=_run_loop, daemon=True)
+    loop_thread.start()
+    assert loop_ready.wait(timeout=3)
+    ev_loop = loop_holder["loop"]
+
+    try:
+        workers: list[threading.Thread] = []
+        orig_thread = threading.Thread
+
+        def _tracked_thread(*, target, daemon=True):
+            t = orig_thread(target=target, daemon=daemon)
+            workers.append(t)
+            return t
+
+        monkeypatch.setattr(profile_dlg, "threading", SimpleNamespace(Thread=_tracked_thread))
+
+        class _DummySess:
+            def __init__(self, loop):
+                self.connection = SimpleNamespace(loop=loop)
+
+        class ModalReconnectPage(ft.Page):
+            def __init__(self):
+                self._sess_ref = _DummySess(ev_loop)
+                super().__init__(sess=self._sess_ref)
+                self.dialog = None
+                self.run_task_calls = 0
+                self.update_threads: list[bool] = []
+
+            def show_dialog(self, dialog):
+                dialog.open = True
+                self.dialog = dialog
+                self.dialog_stack = ft.Column(controls=[dialog])
+                dialog._parent = ref(self.dialog_stack)
+
+            def pop_dialog(self):
+                if self.dialog is not None:
+                    self.dialog.open = False
+
+            def run_task(self, handler, *args, **kwargs):
+                self.run_task_calls += 1
+                return asyncio.run_coroutine_threadsafe(handler(*args, **kwargs), ev_loop)
+
+            def update(self):
+                try:
+                    on_loop = asyncio.get_running_loop() is ev_loop
+                except RuntimeError:
+                    on_loop = False
+                self.update_threads.append(on_loop)
+
+        page = ModalReconnectPage()
+        gui = app_mod.App(
+            SimpleNamespace(
+                profile_manager=pm,
+                browser_launcher=SimpleNamespace(
+                    is_running=lambda _: False,
+                    running_profile_names=lambda: set(),
+                    running_count=lambda: 0,
+                ),
+                proxy_service=SimpleNamespace(),
+                proxy_pool=SimpleNamespace(list_entries=lambda: []),
+                extension_service=SimpleNamespace(list_entries=lambda: []),
+                warming_scheduler=SimpleNamespace(list_tasks=lambda: []),
+                event_bus=SimpleNamespace(subscribe=lambda *_: None),
+            )
+        )
+        gui.page = page
+
+        geo_entered = threading.Event()
+        geo_release = threading.Event()
+        geo_calls: list[str] = []
+
+        def _fake_geo(proxy, _tz, _loc):
+            geo_calls.append(proxy or "")
+            if len(geo_calls) == 1:
+                geo_entered.set()
+                assert geo_release.wait(timeout=5)
+                if mode == "error":
+                    raise RuntimeError("transient geo failure")
+            return GeoCheckResult(
+                exit_ip="198.51.100.10",
+                country="FR",
+                auto_timezone="Europe/Paris",
+                suggested_locale="fr-FR",
+                timezone="Europe/Paris",
+                timezone_pinned=False,
+                locale="fr-FR",
+                locale_pinned=False,
+                sources=[
+                    SourceResult(
+                        "ipinfo", ip="198.51.100.10", country="FR", timezone="Europe/Paris"
+                    )
+                ],
+                warnings=[],
+            )
+
+        monkeypatch.setattr(profile_dlg, "check_geo", _fake_geo)
+
+        open_profile_field_dialog(
+            page,
+            pm.profiles["ModalReconnect"],
+            "proxy",
+            lambda _val: None,
+        )
+        ip_btn = next(
+            c for c in walk(page.dialog.content) if getattr(c, "key", None) == "field_check_ip_btn"
+        )
+        page.run_task_calls = 0
+        page.update_threads.clear()
+
+        # Start lookup, then drop transport while session stays alive.
+        ip_btn.on_click(None)
+        assert geo_entered.wait(timeout=3)
+        assert ip_btn.disabled is True
+        page.update_threads.clear()
+
+        page._sess_ref.connection = None
+        geo_release.set()
+        workers[-1].join(timeout=3)
+
+        # Worker must not invoke run_task or mutate controls off-loop when disconnected.
+        assert page.run_task_calls == 0
+        assert ip_btn.disabled is True
+        assert len(geo_calls) == 1
+
+        # Reconnect same Page/Session and fire App._on_page_connect on UI loop.
+        page._sess_ref.connection = SimpleNamespace(loop=ev_loop)
+        done = threading.Event()
+
+        async def _on_reconnect() -> None:
+            gui._on_page_connect()
+            done.set()
+
+        asyncio.run_coroutine_threadsafe(_on_reconnect(), ev_loop).result(timeout=3)
+        assert done.wait(timeout=3)
+
+        assert page.dialog.open is True
+        assert ip_btn.disabled is False
+        assert ip_btn.content.value == get_string("check_proxy_ip")
+        assert len(geo_calls) == 1  # Never auto-reruns WAN check on reconnect.
+        assert page.update_threads and all(page.update_threads)
+
+        # Second click on the same proxy in the still-open modal runs and completes.
+        ip_btn.on_click(None)
+        workers[-1].join(timeout=3)
+        assert len(geo_calls) == 2
+        assert ip_btn.disabled is False
+        rendered_texts = [
+            c.value
+            for c in walk(page.dialog.content)
+            if isinstance(c, ft.Text) and isinstance(c.value, str)
+        ]
+        assert any("198.51.100.10" in txt for txt in rendered_texts)
+        assert any("Europe/Paris" in txt for txt in rendered_texts)
+        page.dialog.on_dismiss(None)
+    finally:
+        ev_loop.call_soon_threadsafe(ev_loop.stop)
+        loop_thread.join(timeout=3)
+
+
+def test_edit_proxy_reconnect_recovery_guards_closed_changed_newer_and_destroyed(
+    tmp_path, monkeypatch
+):
+    import asyncio
+    import threading
+
+    from src.services.profile import manager as pm_mod
+    from src.services.proxy.geo_check import GeoCheckResult, SourceResult
+    from src.ui.dialogs import profile as profile_dlg
+
+    monkeypatch.setattr(pm_mod, "PROFILES_FILE", str(tmp_path / "profiles.json"))
+    monkeypatch.setattr(pm_mod, "DATA_DIR", str(tmp_path / "data"))
+    pm = pm_mod.ProfileManager()
+    assert pm.add_profile("GuardProf", "http://198.51.100.10:8080", "macos")
+
+    loop_ready = threading.Event()
+    loop_holder: dict[str, asyncio.AbstractEventLoop] = {}
+
+    def _run_loop() -> None:
+        ev_loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(ev_loop)
+        loop_holder["loop"] = ev_loop
+        loop_ready.set()
+        ev_loop.run_forever()
+        ev_loop.close()
+
+    loop_thread = threading.Thread(target=_run_loop, daemon=True)
+    loop_thread.start()
+    assert loop_ready.wait(timeout=3)
+    ev_loop = loop_holder["loop"]
+
+    try:
+        workers: list[threading.Thread] = []
+        orig_thread = threading.Thread
+
+        def _tracked_thread(*, target, daemon=True):
+            t = orig_thread(target=target, daemon=daemon)
+            workers.append(t)
+            return t
+
+        monkeypatch.setattr(profile_dlg, "threading", SimpleNamespace(Thread=_tracked_thread))
+
+        class _DummySess:
+            def __init__(self, loop):
+                self.connection = SimpleNamespace(loop=loop)
+
+        class GuardPage(ft.Page):
+            def __init__(self):
+                self._sess_ref = _DummySess(ev_loop)
+                super().__init__(sess=self._sess_ref)
+                self.dialog = None
+
+            def show_dialog(self, dialog):
+                dialog.open = True
+                self.dialog = dialog
+                self.dialog_stack = ft.Column(controls=[dialog])
+                dialog._parent = ref(self.dialog_stack)
+
+            def run_task(self, handler, *args, **kwargs):
+                return asyncio.run_coroutine_threadsafe(handler(*args, **kwargs), ev_loop)
+
+            def update(self):
+                pass
+
+        def _make_geo(entered: threading.Event, release: threading.Event):
+            def _geo(_proxy, _tz, _loc):
+                entered.set()
+                assert release.wait(timeout=5)
+                return GeoCheckResult(
+                    exit_ip="198.51.100.10",
+                    country="FR",
+                    auto_timezone="Europe/Paris",
+                    suggested_locale="fr-FR",
+                    timezone="Europe/Paris",
+                    timezone_pinned=False,
+                    locale="fr-FR",
+                    locale_pinned=False,
+                    sources=[
+                        SourceResult(
+                            "ipinfo", ip="198.51.100.10", country="FR", timezone="Europe/Paris"
+                        )
+                    ],
+                    warnings=[],
+                )
+
+            return _geo
+
+        # 1. Closed dialog before reconnect -> flush is a no-op.
+        p1 = GuardPage()
+        e1, r1 = threading.Event(), threading.Event()
+        monkeypatch.setattr(profile_dlg, "check_geo", _make_geo(e1, r1))
+        open_profile_field_dialog(p1, pm.profiles["GuardProf"], "proxy", lambda _v: None)
+        btn1 = next(
+            c for c in walk(p1.dialog.content) if getattr(c, "key", None) == "field_check_ip_btn"
+        )
+        btn1.on_click(None)
+        assert e1.wait(timeout=3)
+        p1._sess_ref.connection = None
+        r1.set()
+        workers[-1].join(timeout=3)
+        p1.dialog.on_dismiss(None)
+        p1._sess_ref.connection = SimpleNamespace(loop=ev_loop)
+        asyncio.run_coroutine_threadsafe(
+            _async_call(lambda: profile_dlg._flush_reconnect_callbacks(p1)),
+            ev_loop,
+        ).result(timeout=3)
+        assert not hasattr(profile_dlg, "_reconnect_callbacks")
+        assert not getattr(p1._sess_ref, profile_dlg._RECONNECT_ATTR, None)
+
+        # 2. Proxy changed while disconnected -> flush must not touch newer check's button.
+        p2 = GuardPage()
+        e2, r2 = threading.Event(), threading.Event()
+        monkeypatch.setattr(profile_dlg, "check_geo", _make_geo(e2, r2))
+        open_profile_field_dialog(p2, pm.profiles["GuardProf"], "proxy", lambda _v: None)
+        btn2 = next(
+            c for c in walk(p2.dialog.content) if getattr(c, "key", None) == "field_check_ip_btn"
+        )
+        proxy_box2 = next(
+            c
+            for c in walk(p2.dialog.content)
+            if isinstance(c, ft.TextField) and "198.51.100.10" in (c.value or "")
+        )
+        btn2.on_click(None)
+        assert e2.wait(timeout=3)
+        p2._sess_ref.connection = None
+        r2.set()
+        workers[-1].join(timeout=3)
+        proxy_box2.value = "http://203.0.113.99:8080"
+        proxy_box2.on_change(None)
+        # Reconnect and immediately start a newer check; stale queued callback must not unlock btn2.
+        p2._sess_ref.connection = SimpleNamespace(loop=ev_loop)
+        e2_new, r2_new = threading.Event(), threading.Event()
+        monkeypatch.setattr(profile_dlg, "check_geo", _make_geo(e2_new, r2_new))
+        btn2.on_click(None)
+        assert e2_new.wait(timeout=3)
+        asyncio.run_coroutine_threadsafe(
+            _async_call(lambda: profile_dlg._flush_reconnect_callbacks(p2)), ev_loop
+        ).result(timeout=3)
+        assert btn2.disabled is True
+        r2_new.set()
+        workers[-1].join(timeout=3)
+        rendered_texts2 = [
+            c.value
+            for c in walk(p2.dialog.content)
+            if isinstance(c, ft.Text) and isinstance(c.value, str)
+        ]
+        assert any("198.51.100.10" in txt for txt in rendered_texts2)
+        assert any("Europe/Paris" in txt for txt in rendered_texts2)
+        p2.dialog.on_dismiss(None)
+
+        # 3. Destroyed session -> _run_on_ui returns _UI_ABORTED and _queue_on_reconnect returns False.
+        import gc
+
+        class _DeadSess:
+            pass
+
+        dead_sess = _DeadSess()
+        dead_page = ft.Page(sess=dead_sess)  # type: ignore[arg-type]
+        del dead_sess
+        gc.collect()
+        assert profile_dlg._session_alive(dead_page) is False
+        assert profile_dlg._run_on_ui(dead_page, lambda: 1) is profile_dlg._UI_ABORTED
+        assert profile_dlg._queue_on_reconnect(dead_page, lambda: None) is False
+
+        # 4. Race window: _queue_on_reconnect flushes immediately if transport already reconnected.
+        p3 = GuardPage()
+        ran = threading.Event()
+        assert profile_dlg._queue_on_reconnect(p3, ran.set) is True
+        assert ran.wait(timeout=3)
+    finally:
+        ev_loop.call_soon_threadsafe(ev_loop.stop)
+        loop_thread.join(timeout=3)
+
+
+async def _async_call(fn):
+    fn()
+
+
+def test_edit_proxy_abandoned_session_releases_page_and_rejects_late_close(tmp_path, monkeypatch):
+    import asyncio
+    import gc
+    import threading
+    import weakref
+
+    from flet.messaging.session import Session
+
+    from src.services.profile import manager as pm_mod
+    from src.services.proxy.geo_check import GeoCheckResult, SourceResult
+    from src.ui.dialogs import profile as profile_dlg
+
+    monkeypatch.setattr(pm_mod, "PROFILES_FILE", str(tmp_path / "profiles.json"))
+    monkeypatch.setattr(pm_mod, "DATA_DIR", str(tmp_path / "data"))
+    pm = pm_mod.ProfileManager()
+    assert pm.add_profile("AbandonedProf", "http://198.51.100.10:8080", "macos")
+
+    loop_ready = threading.Event()
+    loop_holder: dict[str, asyncio.AbstractEventLoop] = {}
+
+    def _run_loop() -> None:
+        ev_loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(ev_loop)
+        loop_holder["loop"] = ev_loop
+        loop_ready.set()
+        ev_loop.run_forever()
+        ev_loop.close()
+
+    loop_thread = threading.Thread(target=_run_loop, daemon=True)
+    loop_thread.start()
+    assert loop_ready.wait(timeout=3)
+    ev_loop = loop_holder["loop"]
+
+    try:
+        workers: list[threading.Thread] = []
+        orig_thread = threading.Thread
+
+        def _tracked_thread(*, target, daemon=True):
+            t = orig_thread(target=target, daemon=daemon)
+            workers.append(t)
+            return t
+
+        monkeypatch.setattr(profile_dlg, "threading", SimpleNamespace(Thread=_tracked_thread))
+
+        class _DummyConn:
+            def __init__(self, loop):
+                self.loop = loop
+                self.pubsubhub = SimpleNamespace(unsubscribe_all=lambda _sid: None)
+
+            def dispose(self):
+                pass
+
+        def _make_geo(entered: threading.Event, release: threading.Event):
+            def _geo(_proxy, _tz, _loc):
+                entered.set()
+                assert release.wait(timeout=5)
+                return GeoCheckResult(
+                    exit_ip="198.51.100.10",
+                    country="FR",
+                    auto_timezone="Europe/Paris",
+                    suggested_locale="fr-FR",
+                    timezone="Europe/Paris",
+                    timezone_pinned=False,
+                    locale="fr-FR",
+                    locale_pinned=False,
+                    sources=[
+                        SourceResult(
+                            "ipinfo", ip="198.51.100.10", country="FR", timezone="Europe/Paris"
+                        )
+                    ],
+                    warnings=[],
+                )
+
+            return _geo
+
+        def _attach_modal_stubs(page: ft.Page) -> None:
+            def _show_dialog(dialog):
+                dialog.open = True
+                page.overlay.append(dialog)
+
+            def _pop_dialog():
+                for dlg in page.overlay:
+                    dlg.open = False
+
+            page.show_dialog = _show_dialog  # type: ignore[method-assign]
+            page.pop_dialog = _pop_dialog  # type: ignore[method-assign]
+            page.run_task = (  # type: ignore[method-assign]
+                lambda handler, *args, **kwargs: asyncio.run_coroutine_threadsafe(
+                    handler(*args, **kwargs), ev_loop
+                )
+            )
+            page.update = lambda: None  # type: ignore[method-assign]
+
+        # 1. Abandoned tab before lookup finishes (no reconnect): Session eviction frees Page.
+        def _run_abandoned() -> tuple[weakref.ref[Session], weakref.ref[ft.Page]]:
+            entered, release = threading.Event(), threading.Event()
+            monkeypatch.setattr(profile_dlg, "check_geo", _make_geo(entered, release))
+            sess = Session(_DummyConn(ev_loop))  # type: ignore[arg-type]
+            page = sess.page
+            _attach_modal_stubs(page)
+            open_profile_field_dialog(page, pm.profiles["AbandonedProf"], "proxy", lambda _v: None)
+            ip_btn = next(
+                c
+                for c in walk(page.overlay[-1].content)
+                if getattr(c, "key", None) == "field_check_ip_btn"
+            )
+            ip_btn.on_click(None)
+            assert entered.wait(timeout=3)
+            sess._Session__conn = None
+            release.set()
+            workers[-1].join(timeout=3)
+            workers.clear()
+            assert not hasattr(profile_dlg, "_reconnect_callbacks")
+            pending = getattr(sess, profile_dlg._RECONNECT_ATTR, None)
+            assert isinstance(pending, list) and len(pending) == 1
+            return weakref.ref(sess), weakref.ref(page)
+
+        wr_sess, wr_page = _run_abandoned()
+        gc.collect()
+        assert wr_sess() is None
+        assert wr_page() is None
+
+        # 2. Late worker completion after Session.close() before GC must not enqueue or run.
+        entered2, release2 = threading.Event(), threading.Event()
+        monkeypatch.setattr(profile_dlg, "check_geo", _make_geo(entered2, release2))
+        sess2 = Session(_DummyConn(ev_loop))  # type: ignore[arg-type]
+        page2 = sess2.page
+        _attach_modal_stubs(page2)
+        open_profile_field_dialog(page2, pm.profiles["AbandonedProf"], "proxy", lambda _v: None)
+        ip_btn2 = next(
+            c
+            for c in walk(page2.overlay[-1].content)
+            if getattr(c, "key", None) == "field_check_ip_btn"
+        )
+        ip_btn2.on_click(None)
+        assert entered2.wait(timeout=3)
+        sess2._Session__conn = None
+        asyncio.run_coroutine_threadsafe(_async_call(sess2.close), ev_loop).result(timeout=3)
+        release2.set()
+        workers[-1].join(timeout=3)
+        workers.clear()
+
+        assert profile_dlg._session_alive(page2) is False
+        assert profile_dlg._run_on_ui(page2, lambda: 1) is profile_dlg._UI_ABORTED
+        assert profile_dlg._queue_on_reconnect(page2, lambda: None) is False
+        assert getattr(sess2, profile_dlg._RECONNECT_ATTR, None) is None
+
+        # Pre-queued callback on a subsequently closed session is discarded by flush, never run.
+        ran_after_close: list[bool] = []
+        setattr(sess2, profile_dlg._RECONNECT_ATTR, [lambda: ran_after_close.append(True)])
+        profile_dlg._flush_reconnect_callbacks(page2)
+        assert ran_after_close == []
+        assert getattr(sess2, profile_dlg._RECONNECT_ATTR, None) is None
+    finally:
+        ev_loop.call_soon_threadsafe(ev_loop.stop)
+        loop_thread.join(timeout=3)

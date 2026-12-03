@@ -1,3 +1,4 @@
+import contextlib
 import threading
 from collections.abc import Callable
 
@@ -50,6 +51,10 @@ def launch_or_stop(
         ready.set()
         state.failed.pop(name, None)
         state.set_loading(name, False)
+        rec = getattr(pm, "record_launch", None)
+        if callable(rec):
+            with contextlib.suppress(Exception):
+                rec(name)
         state.schedule_refresh()
 
     def _on_stop() -> None:
