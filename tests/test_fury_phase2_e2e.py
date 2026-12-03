@@ -18,6 +18,7 @@ import re
 import selectors
 import shutil
 import socket
+import sqlite3
 import struct
 import subprocess
 import sys
@@ -49,9 +50,21 @@ from src.services.profile import manager
 
 PINNED_ARCHIVE = Path("/tmp/fury-158-test/fury-core-0.7.5-macos-arm64.tar.xz")
 PINNED_148_VERSION = "148.0.7778.215"
+_SCRATCH_148_EXE = Path(
+    "/tmp/fury-158-test/chromium-148/148.0.7778.215/Chromium.app/Contents/MacOS/Chromium"
+)
 PINNED_148_EXE = Path(
     "/Volumes/KINGSTON/RonC-Profile-Storage/chrome/148.0.7778.215/Chromium.app/Contents/MacOS/Chromium"
 )
+
+
+def _resolve_148_exe() -> Path | None:
+    env_148 = os.environ.get("RONC_TEST_148_EXECUTABLE")
+    for candidate in (Path(env_148) if env_148 else None, _SCRATCH_148_EXE, PINNED_148_EXE):
+        if candidate is not None and candidate.is_file():
+            return candidate
+    return None
+
 
 pytestmark = pytest.mark.skipif(
     sys.platform != "darwin"
@@ -254,7 +267,9 @@ def _ronc_temp_wrappers() -> list[Path]:
 def test_fury_158_activation_gate_and_roundtrip_148_recovery(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
-    assert PINNED_148_EXE.is_file(), f"Missing read-only baseline 148 core at {PINNED_148_EXE}"
+    baseline_148_exe = _resolve_148_exe()
+    if baseline_148_exe is None:
+        pytest.skip(f"Baseline 148 core missing: {_SCRATCH_148_EXE} / {PINNED_148_EXE}")
     fury_exe = _stage_pinned_fury(tmp_path, monkeypatch)
     app_dir = fury_exe.parents[2]
     assert list(app_dir.parent.rglob("._*")) == []
@@ -276,13 +291,17 @@ def test_fury_158_activation_gate_and_roundtrip_148_recovery(
     assert gk.returncode == 0 and "accepted" in gk_out, gk_out
 
     # Verify P1-1 gate on inventory, normal backup_and_apply, bound_executable, and runner.
-    monkeypatch.setattr(fetch, "installed_executable", lambda *_a, **_kw: PINNED_148_EXE)
+    monkeypatch.setattr(
+        fetch,
+        "installed_executable",
+        lambda ver=None, *_a, **_kw: baseline_148_exe if ver == PINNED_148_VERSION else fury_exe,
+    )
     orig_installed_release = fetch.installed_release
     monkeypatch.setattr(
         fetch,
         "installed_release",
         lambda rel, home: (
-            PINNED_148_EXE
+            baseline_148_exe
             if rel.version == PINNED_148_VERSION
             else orig_installed_release(rel, home)
         ),
@@ -350,7 +369,7 @@ def test_fury_158_activation_gate_and_roundtrip_148_recovery(
             prof_dir,
             platform="macos",
             version=PINNED_148_VERSION,
-            executable=PINNED_148_EXE,
+            executable=baseline_148_exe,
             headless=True,
             geoip=False,
         )
@@ -483,7 +502,7 @@ def test_fury_158_activation_gate_and_roundtrip_148_recovery(
                 "FOXPROFILE_DATA_DIR": str(data_dir),
                 "FOXPROFILE_PROFILES_FILE": str(profiles_file),
                 "FOXPROFILE_CORE_HOME": str(cores.staging_home()),
-                "FOXPROFILE_CHROME_HOME": str(PINNED_148_EXE.parents[4]),
+                "FOXPROFILE_CHROME_HOME": str(baseline_148_exe.parents[4]),
                 "FOXPROFILE_LOG_DIR": str(tmp_path / "runner_logs"),
                 "FOXPROFILE_HEADLESS": "true",
                 "FOXPROFILE_RESTORE_TABS": "false",
@@ -1027,7 +1046,7 @@ def test_fury_158_web_core_manager_dom_opt_in_activation(
             stub_148 if rel.version == PINNED_148_VERSION else orig_installed_release(rel, home)
         ),
     )
-    monkeypatch.setattr(fetch, "installed_executable", lambda *_a, **_kw: stub_148)
+    monkeypatch.setattr(fetch, "installed_executable", lambda *_a, **_kw: fury_exe)
     monkeypatch.setattr(
         cores,
         "_camoufox_inventory",
@@ -1184,7 +1203,7 @@ def test_fury_158_import_consent_gate_and_optin_runner_control(
             stub_148 if rel.version == PINNED_148_VERSION else orig_installed_release(rel, home)
         ),
     )
-    monkeypatch.setattr(fetch, "installed_executable", lambda *_a, **_kw: stub_148)
+    monkeypatch.setattr(fetch, "installed_executable", lambda *_a, **_kw: fury_exe)
     monkeypatch.setattr(
         cores,
         "_camoufox_inventory",
@@ -1297,7 +1316,7 @@ def test_fury_158_import_consent_gate_and_optin_runner_control(
             "FOXPROFILE_PROFILES_FILE": str(profiles_file),
             "FOXPROFILE_CORE_HOME": str(cores.staging_home()),
             "FOXPROFILE_CORE_BACKUP_HOME": str(cores.backup_home()),
-            "FOXPROFILE_CHROME_HOME": str(stub_148.parents[4]),
+            "FOXPROFILE_CHROME_HOME": str(fury_exe.parents[4]),
             "FOXPROFILE_LOG_DIR": str(tmp_path / "runner_logs"),
             "FOXPROFILE_HEADLESS": "true",
             "FOXPROFILE_RESTORE_TABS": "false",
@@ -1351,7 +1370,7 @@ def test_fury_158_import_consent_gate_and_optin_runner_control(
         assert backup_zip.is_file() and (backup_zip.stat().st_mode & 0o077) == 0
         assert pm.profiles["imported-optin"].core_version == FURY_158_VERSION
         assert pm.profiles["imported-untouched"].core_version is None
-        assert release_mod.DEFAULT_VERSION == PINNED_148_VERSION
+        assert release_mod.DEFAULT_VERSION == FURY_158_VERSION
 
         before_wrappers = set(_ronc_temp_wrappers())
         proc = subprocess.Popen(
@@ -1411,3 +1430,796 @@ def test_fury_158_import_consent_gate_and_optin_runner_control(
         srv_thread.join(timeout=5)
         probe_srv.shutdown()
         probe_srv.server_close()
+
+
+def test_fury_158_cookie_key_mode_preserves_v10_and_prefixed_v11_and_blocks_mixed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import sqlite3
+
+    from chrome_engine import engine as engine_mod
+    from chrome_engine import fury as fury_mod
+    from chrome_engine import release as release_mod
+    from chrome_engine.engine import EngineError
+
+    fury_exe = _stage_pinned_fury(tmp_path, monkeypatch)
+
+    class CookieHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            if self.path == "/set-v11":
+                self.send_header("Set-Cookie", "fury_tok=prefixed_v11; Max-Age=86400; Path=/")
+            elif self.path == "/set-v10":
+                self.send_header("Set-Cookie", "fury_tok=mock_v10; Max-Age=86400; Path=/")
+            self.end_headers()
+            self.wfile.write(
+                b'<!doctype html><html><body><pre id="c"></pre><script>'
+                b'document.getElementById("c").textContent = document.cookie;'
+                b"</script></body></html>"
+            )
+
+        def log_message(self, *_args: object) -> None:
+            return
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), CookieHandler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    url = f"http://127.0.0.1:{srv.server_address[1]}"
+
+    def _prefixes(pdir: Path) -> list[tuple[str, bytes]]:
+        cdb = pdir / "Default" / "Cookies"
+        assert cdb.is_file()
+        con = sqlite3.connect(f"file:{cdb}?mode=ro", uri=True)
+        try:
+            return [
+                (name, bytes(pref))
+                for name, pref in con.execute(
+                    "SELECT name, substr(encrypted_value, 1, 3) FROM cookies"
+                ).fetchall()
+            ]
+        finally:
+            con.close()
+
+    async def exercise() -> None:
+        # 1. Pre-fix Fury launch (without disabling KeychainKeyProviderUserDataDirProtection)
+        # writes a real v11 cookie.
+        p_v11_src = tmp_path / "p_v11_src"
+        (p_v11_src / "Default").mkdir(parents=True)
+        (p_v11_src / "Default" / "Web Data").write_bytes(b"sqlite")
+        orig_build = engine_mod.build_fury_args
+        monkeypatch.setattr(
+            engine_mod,
+            "build_fury_args",
+            lambda *a, **kw: orig_build(*a, **{**kw, "disable_keychain_udir_protection": False}),
+        )
+        eng_prefix = ChromeEngine(
+            p_v11_src,
+            platform="macos",
+            version=FURY_158_VERSION,
+            executable=fury_exe,
+            headless=True,
+            geoip=False,
+        )
+        async with eng_prefix as ctx:
+            pg = ctx.pages[0] if ctx.pages else await ctx.new_page()
+            await pg.goto(f"{url}/set-v11")
+            await pg.goto(f"{url}/get")
+            assert "fury_tok=prefixed_v11" in await pg.locator("#c").inner_text()
+        monkeypatch.setattr(engine_mod, "build_fury_args", orig_build)
+        assert _prefixes(p_v11_src) == [("fury_tok", b"v11")]
+
+        # 2. Reopening a copy via normal ChromeEngine must detect v11, omit the v10 switch,
+        # read the cookie back, and NOT delete its SQLite row.
+        p_v11_copy = tmp_path / "p_v11_copy"
+        shutil.copytree(p_v11_src, p_v11_copy)
+        eng_v11 = ChromeEngine(
+            p_v11_copy,
+            platform="macos",
+            version=FURY_158_VERSION,
+            executable=fury_exe,
+            headless=True,
+            geoip=False,
+        )
+        async with eng_v11 as ctx:
+            assert not any(fury_mod.FURY_V10_KEYCHAIN_FEATURE in a for a in eng_v11.args), (
+                eng_v11.args
+            )
+            pg = ctx.pages[0] if ctx.pages else await ctx.new_page()
+            await pg.goto(f"{url}/get")
+            assert "fury_tok=prefixed_v11" in await pg.locator("#c").inner_text()
+        assert _prefixes(p_v11_copy) == [("fury_tok", b"v11")]
+
+        # 3. Fresh profile via normal ChromeEngine writes v10 (without DeviceBoundSessions),
+        # and persists across reopen.
+        p_v10 = tmp_path / "p_v10"
+        (p_v10 / "Default").mkdir(parents=True)
+        (p_v10 / "Default" / "Web Data").write_bytes(b"sqlite")
+        eng_v10 = ChromeEngine(
+            p_v10,
+            platform="macos",
+            version=FURY_158_VERSION,
+            executable=fury_exe,
+            headless=True,
+            geoip=False,
+        )
+        async with eng_v10 as ctx:
+            assert f"--disable-features={fury_mod.FURY_V10_KEYCHAIN_FEATURE}" in eng_v10.args
+            assert all("DeviceBoundSessions" not in a for a in eng_v10.args)
+            pg = ctx.pages[0] if ctx.pages else await ctx.new_page()
+            await pg.goto(f"{url}/set-v10")
+            await pg.goto(f"{url}/get")
+            assert "fury_tok=mock_v10" in await pg.locator("#c").inner_text()
+        assert _prefixes(p_v10) == [("fury_tok", b"v10")]
+
+        eng_v10_reopen = ChromeEngine(
+            p_v10,
+            platform="macos",
+            version=FURY_158_VERSION,
+            executable=fury_exe,
+            headless=True,
+            geoip=False,
+        )
+        async with eng_v10_reopen as ctx:
+            pg = ctx.pages[0] if ctx.pages else await ctx.new_page()
+            await pg.goto(f"{url}/get")
+            assert "fury_tok=mock_v10" in await pg.locator("#c").inner_text()
+
+        # 4. Mixed v10 + v11 DB fails closed BEFORE browser startup and preserves rows.
+        p_mixed = tmp_path / "p_mixed"
+        shutil.copytree(p_v10, p_mixed)
+        con = sqlite3.connect(p_mixed / "Default" / "Cookies")
+        try:
+            con.execute(
+                "INSERT INTO cookies SELECT "
+                "creation_utc + 1, host_key, top_frame_site_key, 'v11_row', value, "
+                "CAST(X'763131706179' AS BLOB), path, expires_utc, is_secure, is_httponly, "
+                "last_access_utc, has_expires, is_persistent, priority, samesite, source_scheme, "
+                "source_port, last_update_utc, source_type, has_cross_site_ancestor "
+                "FROM cookies LIMIT 1"
+            )
+            con.commit()
+        finally:
+            con.close()
+
+        eng_mixed = ChromeEngine(
+            p_mixed,
+            platform="macos",
+            version=FURY_158_VERSION,
+            executable=fury_exe,
+            headless=True,
+            geoip=False,
+        )
+        with pytest.raises(EngineError, match="mixes v10 and v11"):
+            await eng_mixed.start()
+        assert sorted(name for name, _ in _prefixes(p_mixed)) == ["fury_tok", "v11_row"]
+
+        # 5. Last-used non-default subprofile ("Profile 1") keeps v11 cookie + 158 inference
+        # on normal reopen WITHOUT --profile-directory, and conflicting Default+Profile 1 fails closed.
+        p_sub_src = tmp_path / "p_sub_src"
+        orig_build2 = engine_mod.build_fury_args
+        monkeypatch.setattr(
+            engine_mod,
+            "build_fury_args",
+            lambda *a, **kw: orig_build2(*a, **{**kw, "disable_keychain_udir_protection": False}),
+        )
+        eng_sub_prefix = ChromeEngine(
+            p_sub_src,
+            platform="macos",
+            version=FURY_158_VERSION,
+            executable=fury_exe,
+            headless=True,
+            geoip=False,
+            extra_args=("--profile-directory=Profile 1",),
+        )
+        async with eng_sub_prefix as ctx:
+            pg = ctx.pages[0] if ctx.pages else await ctx.new_page()
+            await pg.goto(f"{url}/set-v11")
+            await pg.goto(f"{url}/get")
+            assert "fury_tok=prefixed_v11" in await pg.locator("#c").inner_text()
+        monkeypatch.setattr(engine_mod, "build_fury_args", orig_build2)
+        assert (
+            json.loads((p_sub_src / "Local State").read_text("utf-8"))["profile"]["last_used"]
+            == "Profile 1"
+        )
+        assert release_mod.infer_unbound_chrome_version(p_sub_src) == FURY_158_VERSION
+
+        p_sub_copy = tmp_path / "p_sub_copy"
+        shutil.copytree(p_sub_src, p_sub_copy)
+        eng_sub_reopen = ChromeEngine(
+            p_sub_copy,
+            platform="macos",
+            executable=fury_exe,
+            headless=True,
+            geoip=False,
+        )
+        async with eng_sub_reopen as ctx:
+            assert eng_sub_reopen._target_version() == FURY_158_VERSION
+            assert not any(fury_mod.FURY_V10_KEYCHAIN_FEATURE in a for a in eng_sub_reopen.args)
+            pg = ctx.pages[0] if ctx.pages else await ctx.new_page()
+            await pg.goto(f"{url}/get")
+            assert "fury_tok=prefixed_v11" in await pg.locator("#c").inner_text()
+        con_sub = sqlite3.connect(f"file:{p_sub_copy / 'Profile 1' / 'Cookies'}?mode=ro", uri=True)
+        try:
+            assert [
+                (n, bytes(p))
+                for n, p in con_sub.execute(
+                    "SELECT name, substr(encrypted_value, 1, 3) FROM cookies"
+                ).fetchall()
+            ] == [("fury_tok", b"v11")]
+        finally:
+            con_sub.close()
+
+        # Adding a v10 Default DB alongside Profile 1 v11 DB fails closed before Playwright.
+        p_sub_conflict = tmp_path / "p_sub_conflict"
+        shutil.copytree(p_sub_copy, p_sub_conflict)
+        shutil.copytree(p_v10 / "Default", p_sub_conflict / "Default", dirs_exist_ok=True)
+        eng_sub_conflict = ChromeEngine(
+            p_sub_conflict,
+            platform="macos",
+            version=FURY_158_VERSION,
+            executable=fury_exe,
+            headless=True,
+            geoip=False,
+        )
+        with pytest.raises(EngineError, match="mixes v10 and v11"):
+            await eng_sub_conflict.start()
+
+    try:
+        asyncio.run(exercise())
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_fury_158_staging_only_148_roundtrip_restore_and_runner_launch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from chrome_engine import release as release_mod
+
+    baseline_148_exe = _resolve_148_exe()
+    if baseline_148_exe is None:
+        pytest.skip(f"Baseline 148 core missing: {_SCRATCH_148_EXE} / {PINNED_148_EXE}")
+    fury_exe = _stage_pinned_fury(tmp_path, monkeypatch)
+
+    data_dir = tmp_path / "data"
+    profiles_file = tmp_path / "profiles.json"
+    active_chrome_home = tmp_path / "active_chrome"
+    staging_home = cores.staging_home()
+    backup_home = cores.backup_home()
+    data_dir.mkdir()
+    active_chrome_home.mkdir()
+    staging_chrome = staging_home / "chrome"
+    staging_chrome.mkdir(parents=True, exist_ok=True)
+
+    # Copy real pinned 148 ONLY into staging (active_chrome_home has ONLY Fury 158) with real .installed marker.
+    staged_148_ver_dir = staging_chrome / PINNED_148_VERSION
+    shutil.copytree(baseline_148_exe.parents[3], staged_148_ver_dir, symlinks=True)
+    staged_148_exe = staged_148_ver_dir / "Chromium.app" / "Contents" / "MacOS" / "Chromium"
+    assert staged_148_exe.is_file()
+    rel_148 = release_mod.get_release(PINNED_148_VERSION)
+    asset_148 = rel_148.asset_for("macos")
+    (staged_148_ver_dir / fetch.MARKER).write_text(
+        json.dumps(
+            {
+                "version": PINNED_148_VERSION,
+                "sha256": asset_148.sha256,
+                "executable": asset_148.executable,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(config, "DATA_DIR", str(data_dir))
+    monkeypatch.setattr(config, "PROFILES_FILE", str(profiles_file))
+    monkeypatch.setattr(manager, "DATA_DIR", str(data_dir))
+    monkeypatch.setattr(manager, "PROFILES_FILE", str(profiles_file))
+    monkeypatch.setattr(cores, "_stack", lambda: dict(cores.PAIRED_STACK))
+    monkeypatch.setenv("FOXPROFILE_DATA_DIR", str(data_dir))
+    monkeypatch.setenv("FOXPROFILE_PROFILES_FILE", str(profiles_file))
+    monkeypatch.setenv("FOXPROFILE_CHROME_HOME", str(active_chrome_home))
+
+    orig_installed = fetch.installed_executable
+    monkeypatch.setattr(
+        fetch,
+        "installed_executable",
+        lambda ver=None, *_a, **_kw: (
+            fury_exe if (ver or FURY_158_VERSION) == FURY_158_VERSION else None
+        ),
+    )
+
+    pm = manager.ProfileManager()
+    assert pm.add_profile("staged_148_prof", "", "macos", engine="chrome")
+    prof_dir = data_dir / "staged_148_prof"
+
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.end_headers()
+            self.wfile.write(
+                b'<!doctype html><html><body><pre id="out"></pre><script>'
+                b"document.getElementById('out').textContent = JSON.stringify({"
+                b"ua: navigator.userAgent, cookie: document.cookie"
+                b"});</script></body></html>"
+            )
+
+        def log_message(self, *_a: object) -> None:
+            return
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    origin_url = f"http://127.0.0.1:{srv.server_address[1]}"
+    try:
+
+        async def _seed_148() -> None:
+            async with ChromeEngine(
+                prof_dir,
+                platform="macos",
+                version=PINNED_148_VERSION,
+                executable=staged_148_exe,
+                headless=True,
+                geoip=False,
+            ) as ctx:
+                pg = ctx.pages[0] if ctx.pages else await ctx.new_page()
+                await pg.goto(f"{origin_url}/seed", wait_until="domcontentloaded")
+                await pg.evaluate(
+                    "() => { document.cookie = 'staged148_tok=keep_me; path=/; max-age=3600'; }"
+                )
+
+        asyncio.run(_seed_148())
+
+        res = cores.backup_and_apply(
+            pm,
+            BrowserLauncher(),
+            "staged_148_prof",
+            "chrome",
+            FURY_158_VERSION,
+            confirm_backup=True,
+            confirm_apply=True,
+        )
+        assert res["applied"] is True
+        backup_zip = Path(res["backup_path"])
+        recovery = json.loads((backup_zip.parent / "recovery.json").read_text("utf-8"))
+        assert recovery["previous_core"] == PINNED_148_VERSION
+        assert recovery["previous_binding"] is None
+        assert recovery["previous_executable"] == str(staged_148_exe)
+
+        # Simulate restore back to null binding and launch via real chrome_engine.runner subprocess
+        # with ONLY staged 148 present (no active 148).
+        shutil.rmtree(prof_dir)
+        prof_dir.mkdir(parents=True)
+        with zipfile.ZipFile(backup_zip) as zf:
+            for member in zf.infolist():
+                if not member.filename.startswith("data/") or member.is_dir():
+                    continue
+                rel = Path(member.filename.removeprefix("data/"))
+                target = prof_dir / rel
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(zf.read(member.filename))
+        pm.profiles["staged_148_prof"].core_version = None
+        pm.save_profiles(strict=True)
+
+        runner_env = os.environ.copy()
+        runner_env.update(
+            {
+                "FOXPROFILE_IGNORE_DOTENV": "1",
+                "FOXPROFILE_DATA_DIR": str(data_dir),
+                "FOXPROFILE_PROFILES_FILE": str(profiles_file),
+                "FOXPROFILE_CORE_HOME": str(staging_home),
+                "FOXPROFILE_CORE_BACKUP_HOME": str(backup_home),
+                "FOXPROFILE_CHROME_HOME": str(active_chrome_home),
+                "FOXPROFILE_LOG_DIR": str(tmp_path / "runner_logs"),
+                "FOXPROFILE_HEADLESS": "true",
+                "FOXPROFILE_RESTORE_TABS": "false",
+            }
+        )
+
+        proc = subprocess.Popen(
+            [sys.executable, "-m", "chrome_engine.runner", "staged_148_prof", "None", "macos"],
+            cwd=str(Path(__file__).resolve().parents[1]),
+            env=runner_env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+        lines: list[str] = []
+        try:
+            deadline = time.monotonic() + 30.0
+            assert proc.stdout is not None
+            while time.monotonic() < deadline and "BROWSER_STARTED" not in lines:
+                line = proc.stdout.readline()
+                if not line:
+                    break
+                lines.append(line.strip())
+            assert "BROWSER_STARTED" in lines, lines
+            ctrl_line = next(ln for ln in lines if ln.startswith("CONTROL:"))
+            _, port_s, ctrl_token = ctrl_line.split(":", 2)
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port_s}/action",
+                data=json.dumps(
+                    {"action": "navigate", "params": {"url": f"{origin_url}/verify"}}
+                ).encode("utf-8"),
+                headers={"Content-Type": "application/json", "X-Control-Token": ctrl_token},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                assert json.loads(resp.read().decode("utf-8"))["ok"] is True
+            req_txt = urllib.request.Request(
+                f"http://127.0.0.1:{port_s}/action",
+                data=json.dumps({"action": "text", "params": {"selector": "#out"}}).encode("utf-8"),
+                headers={"Content-Type": "application/json", "X-Control-Token": ctrl_token},
+                method="POST",
+            )
+            with urllib.request.urlopen(req_txt, timeout=15) as resp:
+                txt_res = json.loads(resp.read().decode("utf-8"))
+            state = json.loads(txt_res["result"]["text"])
+            assert "Chrome/148." in state["ua"], state
+            assert "staged148_tok=keep_me" in state["cookie"], state
+            proc.terminate()
+            proc.wait(timeout=15)
+            assert proc.returncode == 0, lines
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
+            if proc.stdout is not None:
+                proc.stdout.close()
+    finally:
+        monkeypatch.setattr(fetch, "installed_executable", orig_installed)
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_fury_158_historical_148_default_plus_158_profile1_v11_unbound_reopen(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from chrome_engine import fury as fury_mod
+    from chrome_engine import release as release_mod
+
+    baseline_148_exe = _resolve_148_exe()
+    if baseline_148_exe is None:
+        pytest.skip(f"Baseline 148 core missing: {_SCRATCH_148_EXE} / {PINNED_148_EXE}")
+    fury_exe = _stage_pinned_fury(tmp_path, monkeypatch)
+
+    # Expose BOTH real pinned 148 and Fury 158 through active cache for unbound ChromeEngine.
+    monkeypatch.setattr(
+        fetch,
+        "installed_executable",
+        lambda ver=None: (
+            baseline_148_exe
+            if ver == PINNED_148_VERSION
+            else (fury_exe if (ver or FURY_158_VERSION) == FURY_158_VERSION else None)
+        ),
+    )
+
+    class _CookieHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            if self.path == "/set-v11":
+                self.send_header("Set-Cookie", "fury_tok=hist_v11; Path=/; Max-Age=3600")
+            elif self.path == "/set-v10":
+                self.send_header("Set-Cookie", "def_tok=hist_v10; Path=/; Max-Age=3600")
+            self.end_headers()
+            self.wfile.write(
+                b"<!doctype html><html><body><pre id='c'></pre>"
+                b"<script>document.getElementById('c').textContent=document.cookie;</script>"
+                b"</body></html>"
+            )
+
+        def log_message(self, *_a: object) -> None:
+            return
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _CookieHandler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    url = f"http://127.0.0.1:{srv.server_address[1]}"
+
+    def _rows(db_path: Path) -> list[tuple[str, bytes]]:
+        con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        try:
+            return [
+                (n, bytes(p))
+                for n, p in con.execute(
+                    "SELECT name, substr(encrypted_value, 1, 3) FROM cookies ORDER BY name"
+                ).fetchall()
+            ]
+        finally:
+            con.close()
+
+    async def _exercise() -> None:
+        from chrome_engine.engine import EngineError
+
+        hist_src = tmp_path / "hist_src"
+        # 1. Seed Default in real pinned 148.
+        async with ChromeEngine(
+            hist_src,
+            platform="macos",
+            version=PINNED_148_VERSION,
+            executable=baseline_148_exe,
+            headless=True,
+            geoip=False,
+        ) as ctx:
+            pg = ctx.pages[0] if ctx.pages else await ctx.new_page()
+            await pg.goto(f"{url}/")
+
+        # 2. Reopen same dir in pre-fix Fury 158 on Profile 1 and write a persistent v11 cookie.
+        orig_build = engine_mod.build_fury_args
+        monkeypatch.setattr(
+            engine_mod,
+            "build_fury_args",
+            lambda *a, **kw: orig_build(*a, **{**kw, "disable_keychain_udir_protection": False}),
+        )
+        try:
+            async with ChromeEngine(
+                hist_src,
+                platform="macos",
+                version=FURY_158_VERSION,
+                executable=fury_exe,
+                headless=True,
+                geoip=False,
+                extra_args=("--profile-directory=Profile 1",),
+            ) as ctx:
+                pg = ctx.pages[0] if ctx.pages else await ctx.new_page()
+                await pg.goto(f"{url}/set-v11")
+                await pg.goto(f"{url}/get")
+                assert "fury_tok=hist_v11" in await pg.locator("#c").inner_text()
+        finally:
+            monkeypatch.setattr(engine_mod, "build_fury_args", orig_build)
+
+        assert (hist_src / "Last Version").read_text("utf-8").strip() == FURY_158_VERSION
+        assert (
+            json.loads((hist_src / "Local State").read_text("utf-8"))["profile"]["last_used"]
+            == "Profile 1"
+        )
+        assert (
+            json.loads((hist_src / "Default" / "Preferences").read_text("utf-8"))["extensions"][
+                "last_chrome_version"
+            ]
+            == PINNED_148_VERSION
+        )
+        assert (
+            json.loads((hist_src / "Profile 1" / "Preferences").read_text("utf-8"))["extensions"][
+                "last_chrome_version"
+            ]
+            == FURY_158_VERSION
+        )
+        assert _rows(hist_src / "Profile 1" / "Cookies") == [("fury_tok", b"v11")]
+        assert release_mod.infer_unbound_chrome_version(hist_src) == FURY_158_VERSION
+
+        # 3. Unbound launch without --profile-directory chooses Fury 158 and preserves v11 cookie.
+        hist_reopen = tmp_path / "hist_reopen"
+        shutil.copytree(hist_src, hist_reopen)
+        eng_unbound = ChromeEngine(hist_reopen, platform="macos", headless=True, geoip=False)
+        async with eng_unbound as ctx:
+            assert eng_unbound._target_version() == FURY_158_VERSION
+            assert not any(fury_mod.FURY_V10_KEYCHAIN_FEATURE in a for a in eng_unbound.args)
+            pg = ctx.pages[0] if ctx.pages else await ctx.new_page()
+            await pg.goto(f"{url}/get")
+            assert "fury_tok=hist_v11" in await pg.locator("#c").inner_text()
+        assert _rows(hist_reopen / "Profile 1" / "Cookies") == [("fury_tok", b"v11")]
+
+        # 4. Unbound launch explicitly targeting stale Default fails closed BEFORE browser writes.
+        hist_def = tmp_path / "hist_def"
+        shutil.copytree(hist_src, hist_def)
+        eng_def = ChromeEngine(
+            hist_def,
+            platform="macos",
+            headless=True,
+            geoip=False,
+            extra_args=("--profile-directory=Default",),
+        )
+        with pytest.raises(EngineError, match="Conflicting Chromium version provenance"):
+            await eng_def.start()
+        assert _rows(hist_def / "Profile 1" / "Cookies") == [("fury_tok", b"v11")]
+
+        # 5. Adding a real v10 cookie in Default fails closed BEFORE Playwright startup, keeping both rows.
+        hist_mixed = tmp_path / "hist_mixed"
+        shutil.copytree(hist_src, hist_mixed)
+        async with ChromeEngine(
+            hist_mixed,
+            platform="macos",
+            version=PINNED_148_VERSION,
+            executable=baseline_148_exe,
+            headless=True,
+            geoip=False,
+            extra_args=("--profile-directory=Default",),
+        ) as ctx:
+            pg = ctx.pages[0] if ctx.pages else await ctx.new_page()
+            await pg.goto(f"{url}/set-v10")
+        assert _rows(hist_mixed / "Default" / "Cookies") == [("def_tok", b"v10")]
+
+        eng_mixed_unbound = ChromeEngine(hist_mixed, platform="macos", headless=True, geoip=False)
+        with pytest.raises(EngineError, match="Conflicting Chromium version provenance"):
+            await eng_mixed_unbound.start()
+        eng_mixed_fury = ChromeEngine(
+            hist_mixed,
+            platform="macos",
+            version=FURY_158_VERSION,
+            executable=fury_exe,
+            headless=True,
+            geoip=False,
+        )
+        with pytest.raises(EngineError, match="mixes v10 and v11"):
+            await eng_mixed_fury.start()
+        assert _rows(hist_mixed / "Default" / "Cookies") == [("def_tok", b"v10")]
+        assert _rows(hist_mixed / "Profile 1" / "Cookies") == [("fury_tok", b"v11")]
+
+    try:
+        asyncio.run(_exercise())
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_fury_158_staging_only_148_unbound_protected_across_prune_and_runner_launch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from chrome_engine import release as release_mod
+
+    baseline_148_exe = _resolve_148_exe()
+    if baseline_148_exe is None:
+        pytest.skip(f"Baseline 148 core missing: {_SCRATCH_148_EXE} / {PINNED_148_EXE}")
+    fury_exe = _stage_pinned_fury(tmp_path, monkeypatch)
+
+    data_dir = tmp_path / "data"
+    profiles_file = tmp_path / "profiles.json"
+    active_chrome_home = tmp_path / "active_chrome"
+    staging_home = cores.staging_home()
+    backup_home = cores.backup_home()
+    data_dir.mkdir()
+    active_chrome_home.mkdir()
+    staging_chrome = staging_home / "chrome"
+    staging_chrome.mkdir(parents=True, exist_ok=True)
+
+    staged_148_ver_dir = staging_chrome / PINNED_148_VERSION
+    shutil.copytree(baseline_148_exe.parents[3], staged_148_ver_dir, symlinks=True)
+    staged_148_exe = staged_148_ver_dir / "Chromium.app" / "Contents" / "MacOS" / "Chromium"
+    rel_148 = release_mod.get_release(PINNED_148_VERSION)
+    asset_148 = rel_148.asset_for("macos")
+    (staged_148_ver_dir / fetch.MARKER).write_text(
+        json.dumps(
+            {
+                "version": PINNED_148_VERSION,
+                "sha256": asset_148.sha256,
+                "executable": asset_148.executable,
+            }
+        ),
+        encoding="utf-8",
+    )
+    unused_dir = staging_chrome / "999.0.0.4"
+    unused_dir.mkdir()
+    (unused_dir / "chrome").write_bytes(b"unused-core")
+
+    monkeypatch.setattr(config, "DATA_DIR", str(data_dir))
+    monkeypatch.setattr(config, "PROFILES_FILE", str(profiles_file))
+    monkeypatch.setattr(manager, "DATA_DIR", str(data_dir))
+    monkeypatch.setattr(manager, "PROFILES_FILE", str(profiles_file))
+    monkeypatch.setattr(cores, "_stack", lambda: dict(cores.PAIRED_STACK))
+    monkeypatch.setenv("FOXPROFILE_DATA_DIR", str(data_dir))
+    monkeypatch.setenv("FOXPROFILE_PROFILES_FILE", str(profiles_file))
+    monkeypatch.setenv("FOXPROFILE_CHROME_HOME", str(active_chrome_home))
+
+    orig_installed = fetch.installed_executable
+    monkeypatch.setattr(
+        fetch,
+        "installed_executable",
+        lambda ver=None, *_a, **_kw: (
+            fury_exe if (ver or FURY_158_VERSION) == FURY_158_VERSION else None
+        ),
+    )
+
+    pm = manager.ProfileManager()
+    assert pm.add_profile("staged_148_prune", "", "macos", engine="chrome")
+    prof_dir = data_dir / "staged_148_prune"
+
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.end_headers()
+            self.wfile.write(
+                b'<!doctype html><html><body><pre id="out"></pre><script>'
+                b"document.getElementById('out').textContent = JSON.stringify({"
+                b"ua: navigator.userAgent, cookie: document.cookie"
+                b"});</script></body></html>"
+            )
+
+        def log_message(self, *_a: object) -> None:
+            return
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    origin_url = f"http://127.0.0.1:{srv.server_address[1]}"
+    try:
+
+        async def _seed_148() -> None:
+            async with ChromeEngine(
+                prof_dir,
+                platform="macos",
+                version=PINNED_148_VERSION,
+                executable=staged_148_exe,
+                headless=True,
+                geoip=False,
+            ) as ctx:
+                pg = ctx.pages[0] if ctx.pages else await ctx.new_page()
+                await pg.goto(f"{origin_url}/seed", wait_until="domcontentloaded")
+                await pg.evaluate(
+                    "() => { document.cookie = 'prune_148_tok=still_here; path=/; max-age=3600'; }"
+                )
+
+        asyncio.run(_seed_148())
+
+        # No backup exists; staged-only 148 MUST survive prune while unbound staged 158 and 999.0.0.4 are removed.
+        assert not backup_home.exists() or not any(backup_home.glob("core-*"))
+        pruned = cores.prune_unused(pm, BrowserLauncher(), confirm_prune=True)
+        assert set(pruned["removed_cores"]) == {"chrome:158.0.8127.89", "chrome:999.0.0.4"}
+        assert staged_148_exe.is_file()
+
+        runner_env = os.environ.copy()
+        runner_env.update(
+            {
+                "FOXPROFILE_IGNORE_DOTENV": "1",
+                "FOXPROFILE_DATA_DIR": str(data_dir),
+                "FOXPROFILE_PROFILES_FILE": str(profiles_file),
+                "FOXPROFILE_CORE_HOME": str(staging_home),
+                "FOXPROFILE_CORE_BACKUP_HOME": str(backup_home),
+                "FOXPROFILE_CHROME_HOME": str(active_chrome_home),
+                "FOXPROFILE_LOG_DIR": str(tmp_path / "runner_logs"),
+                "FOXPROFILE_HEADLESS": "true",
+                "FOXPROFILE_RESTORE_TABS": "false",
+            }
+        )
+        proc = subprocess.Popen(
+            [sys.executable, "-m", "chrome_engine.runner", "staged_148_prune", "None", "macos"],
+            cwd=str(Path(__file__).resolve().parents[1]),
+            env=runner_env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+        lines: list[str] = []
+        try:
+            deadline = time.monotonic() + 30.0
+            assert proc.stdout is not None
+            while time.monotonic() < deadline and "BROWSER_STARTED" not in lines:
+                line = proc.stdout.readline()
+                if not line:
+                    break
+                lines.append(line.strip())
+            assert "BROWSER_STARTED" in lines, lines
+            ctrl_line = next(ln for ln in lines if ln.startswith("CONTROL:"))
+            _, port_s, ctrl_token = ctrl_line.split(":", 2)
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port_s}/action",
+                data=json.dumps(
+                    {"action": "navigate", "params": {"url": f"{origin_url}/verify"}}
+                ).encode("utf-8"),
+                headers={"Content-Type": "application/json", "X-Control-Token": ctrl_token},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                assert json.loads(resp.read().decode("utf-8"))["ok"] is True
+            req_txt = urllib.request.Request(
+                f"http://127.0.0.1:{port_s}/action",
+                data=json.dumps({"action": "text", "params": {"selector": "#out"}}).encode("utf-8"),
+                headers={"Content-Type": "application/json", "X-Control-Token": ctrl_token},
+                method="POST",
+            )
+            with urllib.request.urlopen(req_txt, timeout=15) as resp:
+                txt_res = json.loads(resp.read().decode("utf-8"))
+            state = json.loads(txt_res["result"]["text"])
+            assert "Chrome/148." in state["ua"], state
+            assert "prune_148_tok=still_here" in state["cookie"], state
+            proc.terminate()
+            proc.wait(timeout=15)
+            assert proc.returncode == 0, lines
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
+            if proc.stdout is not None:
+                proc.stdout.close()
+    finally:
+        monkeypatch.setattr(fetch, "installed_executable", orig_installed)
+        srv.shutdown()
+        srv.server_close()

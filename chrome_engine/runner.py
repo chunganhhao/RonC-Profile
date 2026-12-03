@@ -17,13 +17,14 @@ import logging
 import os
 import signal
 import sys
+from pathlib import Path
 from time import perf_counter
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from chrome_engine import fetch
-from chrome_engine.engine import ChromeEngine, EngineError
-from chrome_engine.release import DEFAULT_VERSION
+from chrome_engine.engine import ChromeEngine, EngineError, EngineNotInstalled
+from chrome_engine.release import default_version, infer_unbound_chrome_version
 from src.core.config import (
     DATA_DIR,
     HEADLESS,
@@ -70,10 +71,16 @@ def _install_progress() -> fetch.Progress:
     return report
 
 
-async def ensure_installed() -> None:
-    """Download the pinned browser build on first use."""
-    if fetch.installed_executable():
+async def ensure_installed(version: str | None = None) -> None:
+    """Download the pinned default browser build on first use; never silently substitute for legacy."""
+    target = version or default_version()
+    if fetch.installed_executable(target):
         return
+    if target != default_version():
+        raise EngineNotInstalled(
+            f"Legacy unbound Chrome {target} profile requires installed Chrome {target} "
+            f"or a backed-up Core Manager upgrade to {default_version()}"
+        )
     _say("Chrome engine is not installed yet; downloading it once...")
     await asyncio.to_thread(fetch.install, progress=_install_progress())
     _say("Chrome engine installed")
@@ -105,13 +112,29 @@ async def run_browser(
         extra = _read_profile_extra(profile_name)
     if extra.get("core_version"):
         core_version = extra["core_version"]
-    engine_kwargs: dict[str, object] = {"version": core_version or DEFAULT_VERSION}
+    try:
+        effective_version = core_version or infer_unbound_chrome_version(Path(profile_dir))
+    except ValueError as exc:
+        _say(f"LAUNCH_FAILED: {_compact(exc, 220)}")
+        return 1
+    engine_kwargs: dict[str, object] = {"version": effective_version}
     if core_version:
         try:
             from src.services.browser.cores import bound_executable
 
             with launch_stage("core_resolve"):
                 engine_kwargs["executable"] = bound_executable("chrome", core_version)
+        except (ValueError, OSError, RuntimeError) as exc:
+            _say(f"LAUNCH_FAILED: {_compact(exc, 220)}")
+            return 1
+    elif effective_version != default_version():
+        try:
+            from src.services.browser.cores import resolve_legacy_unbound_chrome_executable
+
+            with launch_stage("core_resolve"):
+                legacy_exe = resolve_legacy_unbound_chrome_executable(effective_version)
+            if legacy_exe is not None:
+                engine_kwargs["executable"] = legacy_exe
         except (ValueError, OSError, RuntimeError) as exc:
             _say(f"LAUNCH_FAILED: {_compact(exc, 220)}")
             return 1
@@ -144,9 +167,12 @@ async def run_browser(
     )
     _say(f"Starting Chrome engine for {profile_name}...")
     try:
-        if not core_version:
+        if not core_version and "executable" not in engine_kwargs:
             with launch_stage("install_check"):
-                await ensure_installed()
+                if effective_version == default_version():
+                    await ensure_installed()
+                else:
+                    await ensure_installed(effective_version)
 
         def _prepare_storage() -> None:
             require_no_pending_delete(profile_dir)

@@ -642,11 +642,26 @@ def test_chrome_extensions_zip_recovery_email_split_and_chrome_persona(tmp_path,
     assert p_legacy.effective_notes == ""
 
     # 2. Chrome Persona generator & extractor
+    from chrome_engine.release import FURY_158_VERSION, LEGACY_148_VERSION, default_version
+
     cp = fingerprint.generate_chrome_persona("macos", cpu_cores=12, seed=987654321)
     cd = fingerprint.extract_chrome_details(cp, "macos")
     assert cd["trait_hash"].startswith("#SEED-")
     assert cd["hardware_concurrency"] == 12
-    assert "Chrome/148.0.0.0" in cd["user_agent"]
+    default_major = default_version().split(".", 1)[0]
+    assert f"Chrome/{default_major}.0.0.0" in cd["user_agent"]
+    assert (
+        "Chrome/158.0.0.0"
+        in fingerprint.extract_chrome_details(cp, "macos", core_version=FURY_158_VERSION)[
+            "user_agent"
+        ]
+    )
+    assert (
+        "Chrome/148.0.0.0"
+        in fingerprint.extract_chrome_details(cp, "macos", core_version=LEGACY_148_VERSION)[
+            "user_agent"
+        ]
+    )
     persona_path = fingerprint.save_chrome_persona(str(tmp_path / "cprof"), cp)
     assert fingerprint.load_saved_chrome_persona(str(tmp_path / "cprof"))["seed"] == cd["seed"]
     assert persona_path.endswith("chrome_persona.json")

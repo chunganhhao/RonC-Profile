@@ -36,7 +36,7 @@ try:
 except ImportError:  # Windows
     fcntl = None  # type: ignore[assignment]
 
-from .release import Asset, Release, get_release, host_platform
+from .release import Asset, Release, default_version, get_release, host_platform
 
 MARKER = ".installed"
 _CHUNK = 1 << 20
@@ -329,12 +329,12 @@ def install(
     process holds `<version>.lock` and installs; the others wait for it, then
     use its install instead of downloading the build again.
     """
-    release = get_release(version)
+    release = get_release(version or default_version(host))
+    asset = release.asset_for(host or host_platform())
     home = home or engine_home()
     existing = installed_release(release, home)
     if existing:
         return existing
-    asset = release.asset_for(host or host_platform())
     return install_release(release, asset, home, progress)
 
 

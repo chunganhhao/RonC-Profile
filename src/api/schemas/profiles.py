@@ -74,6 +74,7 @@ class ProfileResponse(BaseModel):
     locale: str | None = None
     engine: str = "camoufox"
     core_version: str | None = None
+    effective_core_version: str | None = None
     group: str | None = None
     tags: list[str] | None = Field(None, max_length=20)
     extension_ids: list[str] | None = None

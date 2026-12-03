@@ -189,6 +189,7 @@ def test_chrome_engine_block_webrtc_and_init_script_injection(
         },
     )
     monkeypatch.setattr(release_mod, "get_release", lambda _: mixed)
+    monkeypatch.setattr(engine_mod, "get_release", lambda _: mixed)
     monkeypatch.setattr(release_mod, "host_platform", lambda: selected_host)
     monkeypatch.setattr(engine_mod.fetch, "installed_executable", lambda _: exe)
     from chrome_engine import search

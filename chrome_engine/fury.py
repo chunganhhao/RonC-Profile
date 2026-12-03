@@ -8,26 +8,34 @@ import json
 import os
 import shlex
 import shutil
+import sqlite3
+import stat
 import tempfile
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
 from . import persona as personas
 from .geo import ExitGeo
 from .native_bundle import bundle_sha256
-from .release import FURY_158_MACOS_BUNDLE_SHA256, FURY_158_VERSION, Release, host_platform
+from .release import (
+    CHROMIUM_RUNTIME_SYMLINKS,
+    FURY_158_MACOS_BUNDLE_SHA256,
+    FURY_158_VERSION,
+    Release,
+    host_platform,
+    is_standard_subprofile_name,
+    local_state_subprofiles,
+    requested_subprofiles,
+)
 
 FURY_BUNDLES: frozenset[str] = frozenset({FURY_158_MACOS_BUNDLE_SHA256})
 _FURY_EXEC_SUFFIX = ("Fury.app", "Contents", "MacOS", "Fury")
 _VALID_WEBRTC_POLICIES = frozenset({"disable_non_proxied_udp", "default_public_interface_only"})
 _HEADLESS_SCREEN = (1920, 1080)
 # Chromium 158 macOS turns on KeychainKeyProviderUserDataDirProtection, wiping v10
-# mock-keychain cookies under custom --user-data-dir; DeviceBoundSessions breaks backup portability.
-_FURY_DISABLED_FEATURES: tuple[str, ...] = (
-    "KeychainKeyProviderUserDataDirProtection",
-    "DeviceBoundSessions",
-)
+# mock-keychain cookies under custom --user-data-dir; pre-fix Fury profiles hold v11 rows.
+FURY_V10_KEYCHAIN_FEATURE = "KeychainKeyProviderUserDataDirProtection"
 
 _MACOS_CORE_FONTS: tuple[str, ...] = (
     "Al Bayan",
@@ -444,19 +452,168 @@ def _brand_list(major: int, version: str, full: bool, *, brand: str = "Chrome") 
     return out
 
 
-def build_fury_config(
-    persona: personas.Persona,
-    *,
-    webrtc_policy: str,
-    geo: ExitGeo | None = None,
-    chrome_version: str = FURY_158_VERSION,
-) -> dict[str, Any]:
-    """Serialize a RonCProfile `Persona` into Fury `schema_version: 1` JSON."""
-    if persona.platform != "macos":
-        raise ValueError("Fury 158 adapter supports macos personas only")
-    if webrtc_policy not in _VALID_WEBRTC_POLICIES:
-        raise ValueError(f"Unsupported Fury WebRTC policy: {webrtc_policy!r}")
+def _requested_subprofiles(extra_args: tuple[str, ...] | list[str]) -> set[str]:
+    return set(requested_subprofiles(extra_args))
 
+
+def _copy_nofollow_regular(src: Path, dst: Path) -> None:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    fd = os.open(src, flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"Unexpected non-regular Cookies database file: {src}")
+        with os.fdopen(fd, "rb") as in_f:
+            fd = -1
+            with dst.open("wb") as out_f:
+                shutil.copyfileobj(in_f, out_f)
+    finally:
+        if fd >= 0:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+
+
+def _inspect_cookies_db_prefixes(db: Path) -> set[bytes]:
+    sidecars = tuple(db.with_name(db.name + suffix) for suffix in ("-wal", "-shm", "-journal"))
+    for sidecar in sidecars:
+        if sidecar.is_symlink():
+            raise ValueError(f"Refusing symlinked Cookies sidecar: {sidecar}")
+        if sidecar.exists() and not sidecar.is_file():
+            raise ValueError(f"Unexpected non-regular Cookies sidecar: {sidecar}")
+
+    wal, _shm, journal = sidecars
+    if not db.exists():
+        if wal.exists() or journal.exists():
+            raise ValueError(
+                f"Orphan SQLite Cookies sidecar without database ({db}); refusing launch"
+            )
+        return set()
+    if not db.is_file():
+        raise ValueError(f"Unexpected non-regular Cookies database: {db}")
+
+    try:
+        db_size = db.stat().st_size
+        wal_size = wal.stat().st_size if wal.exists() else 0
+    except OSError as exc:
+        raise ValueError(
+            f"Cannot inspect Chromium cookie key mode ({db}): {exc}; refusing launch to protect cookies"
+        ) from exc
+    if db_size == 0 and wal_size == 0:
+        return set()
+
+    prefixes: set[bytes] = set()
+    with tempfile.TemporaryDirectory(prefix="ronc-cookie-inspect-") as tmp_dir:
+        tmp_path = Path(tmp_dir)
+        tmp_db = tmp_path / db.name
+        try:
+            _copy_nofollow_regular(db, tmp_db)
+            for sidecar in sidecars:
+                if sidecar.exists():
+                    _copy_nofollow_regular(sidecar, tmp_path / sidecar.name)
+            con = sqlite3.connect(str(tmp_db))
+            try:
+                has_table = con.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='cookies'"
+                ).fetchone()
+                if not has_table:
+                    raise ValueError(
+                        f"Cookies database missing 'cookies' table ({db}); refusing launch to protect cookies"
+                    )
+                rows = con.execute(
+                    "SELECT DISTINCT typeof(encrypted_value), "
+                    "CASE WHEN typeof(encrypted_value) = 'blob' AND length(encrypted_value) >= 3 "
+                    "THEN substr(encrypted_value, 1, 3) ELSE NULL END "
+                    "FROM cookies "
+                    "WHERE encrypted_value IS NOT NULL AND length(encrypted_value) > 0"
+                ).fetchall()
+            finally:
+                con.close()
+        except ValueError:
+            raise
+        except (sqlite3.Error, OSError) as exc:
+            raise ValueError(
+                f"Cannot inspect Chromium cookie key mode ({db}): {exc}; refusing launch to protect cookies"
+            ) from exc
+
+    for val_type, prefix in rows:
+        if val_type != "blob" or not isinstance(prefix, (bytes, bytearray)):
+            raise ValueError(
+                f"Malformed Chromium encrypted_value in {db} (type={val_type!r}); "
+                "refusing launch to protect cookies"
+            )
+        prefixes.add(bytes(prefix))
+    return prefixes
+
+
+def detect_cookie_key_mode(
+    profile_dir: Path, *, extra_args: tuple[str, ...] | list[str] = ()
+) -> str:
+    """Inspect all reachable Cookies DBs read-only and return `'v10'` or `'v11'`; fail closed on ambiguity."""
+    if profile_dir.is_symlink():
+        raise ValueError(f"Refusing symlinked profile directory: {profile_dir}")
+    if not profile_dir.exists():
+        return "v10"
+    if not profile_dir.is_dir():
+        raise ValueError(f"Unexpected non-directory profile path: {profile_dir}")
+
+    candidates = (
+        {"Default"} | local_state_subprofiles(profile_dir) | _requested_subprofiles(extra_args)
+    )
+    try:
+        entries = sorted(profile_dir.iterdir(), key=lambda p: p.name)
+    except OSError as exc:
+        raise ValueError(f"Cannot inspect profile directory ({profile_dir}): {exc}") from exc
+    for entry in entries:
+        if entry.name in candidates or is_standard_subprofile_name(entry.name):
+            if entry.is_symlink():
+                raise ValueError(f"Refusing symlinked Cookies directory: {entry}")
+            if entry.is_dir():
+                candidates.add(entry.name)
+        elif entry.is_symlink():
+            if entry.name in CHROMIUM_RUNTIME_SYMLINKS:
+                continue
+            raise ValueError(
+                f"Refusing unsupported symlinked profile entry (symbolic links are not allowed): {entry}"
+            )
+        elif entry.is_dir() and any(
+            (entry / marker).is_symlink() or (entry / marker).exists()
+            for marker in ("Cookies", "Network")
+        ):
+            candidates.add(entry.name)
+
+    seen: set[bytes] = set()
+    for sub_name in sorted(candidates):
+        sub_dir = profile_dir / sub_name
+        if sub_dir.is_symlink():
+            raise ValueError(f"Refusing symlinked Cookies directory: {sub_dir}")
+        if not sub_dir.exists():
+            continue
+        if not sub_dir.is_dir():
+            raise ValueError(f"Unexpected non-directory profile subprofile: {sub_dir}")
+        net_dir = sub_dir / "Network"
+        if net_dir.is_symlink():
+            raise ValueError(f"Refusing symlinked Cookies directory: {net_dir}")
+        for db in (sub_dir / "Cookies", net_dir / "Cookies"):
+            if db.is_symlink():
+                raise ValueError(f"Refusing symlinked Cookies database: {db}")
+            seen.update(_inspect_cookies_db_prefixes(db))
+
+    unknown = seen - {b"v10", b"v11"}
+    if unknown:
+        raise ValueError(
+            f"Unsupported Chromium cookie encryption prefix {sorted(unknown)!r}; refusing launch"
+        )
+    if b"v10" in seen and b"v11" in seen:
+        raise ValueError(
+            "Profile Cookies database mixes v10 and v11 encrypted rows; "
+            "refusing launch to prevent cookie deletion"
+        )
+    return "v11" if b"v11" in seen else "v10"
+
+
+def _fury_display_profile(
+    persona: personas.Persona,
+) -> tuple[personas.AppleSiliconSlot, int, int, int, int, int, float]:
     aligned_seed = personas.align_seed_for_device_memory(persona.seed)
     slot = personas.apple_silicon_slot_for_seed(aligned_seed)
     fallback_display = slot.displays[0]
@@ -474,6 +631,24 @@ def build_fury_config(
         if persona.device_scale_factor is not None
         else fallback_display.dpr
     )
+    return slot, width, height, avail_top, avail_height, color_depth, dpr
+
+
+def build_fury_config(
+    persona: personas.Persona,
+    *,
+    webrtc_policy: str,
+    geo: ExitGeo | None = None,
+    chrome_version: str = FURY_158_VERSION,
+) -> dict[str, Any]:
+    """Serialize a RonCProfile `Persona` into Fury `schema_version: 1` JSON."""
+    if persona.platform != "macos":
+        raise ValueError("Fury 158 adapter supports macos personas only")
+    if webrtc_policy not in _VALID_WEBRTC_POLICIES:
+        raise ValueError(f"Unsupported Fury WebRTC policy: {webrtc_policy!r}")
+
+    aligned_seed = personas.align_seed_for_device_memory(persona.seed)
+    slot, width, height, avail_top, avail_height, color_depth, dpr = _fury_display_profile(persona)
 
     chrome_major = int(chrome_version.split(".", 1)[0])
     ua = (
@@ -631,28 +806,45 @@ def build_fury_args(
     headless: bool | str = False,
     extra_args: tuple[str, ...] | list[str] = (),
     extensions: tuple[str | Path, ...] | list[str | Path] = (),
+    *,
+    disable_keychain_udir_protection: bool = True,
 ) -> list[str]:
     """Build Chromium CLI switches for Fury 158 (persona traits flow via FD-5 JSON)."""
     args = [f"--lang={persona.locale}"] if persona.locale else []
-    disabled_features = list(_FURY_DISABLED_FEATURES)
+    disabled_features = [FURY_V10_KEYCHAIN_FEATURE] if disable_keychain_udir_protection else []
     filtered_extra: list[str] = []
     for arg in extra_args:
         if arg.startswith("--disable-features="):
             for feat in arg.split("=", 1)[1].split(","):
                 feat = feat.strip()
+                if not disable_keychain_udir_protection and feat == FURY_V10_KEYCHAIN_FEATURE:
+                    raise ValueError(
+                        "Refusing to disable KeychainKeyProviderUserDataDirProtection for a v11 cookie profile"
+                    )
                 if feat and feat not in disabled_features:
                     disabled_features.append(feat)
         else:
             filtered_extra.append(arg)
-    args += common_chromium_args(
+    _, width, height, avail_top, avail_height, color_depth, dpr = _fury_display_profile(persona)
+    resolved_persona = replace(
         persona,
+        screen_width=width,
+        screen_height=height,
+        avail_top=avail_top,
+        avail_height=avail_height,
+        color_depth=color_depth,
+        device_scale_factor=dpr,
+    )
+    args += common_chromium_args(
+        resolved_persona,
         proxy_url=proxy_url,
         headless=headless,
         extra_args=filtered_extra,
         extensions=extensions,
         include_display_profile=True,
     )
-    args.append(f"--disable-features={','.join(disabled_features)}")
+    if disabled_features:
+        args.append(f"--disable-features={','.join(disabled_features)}")
     return args
 
 

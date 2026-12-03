@@ -201,7 +201,12 @@ def test_geo_failure_behind_a_proxy_refuses_to_launch(tmp_path, monkeypatch):
     monkeypatch.setattr(engine_mod, "lookup", boom)
     exe = tmp_path / "chrome.exe"
     exe.write_bytes(b"")
-    eng = ChromeEngine(tmp_path / "p", executable=exe, proxy="http://u:p@127.0.0.1:9")
+    eng = ChromeEngine(
+        tmp_path / "p",
+        executable=exe,
+        version="148.0.7778.215",
+        proxy="http://u:p@127.0.0.1:9",
+    )
     with pytest.raises(EngineError, match="exit IP"):
         asyncio.run(eng.start())
     # start() cleaned up the bridge it had opened.
@@ -213,6 +218,7 @@ def test_geo_is_skipped_when_pinned(tmp_path, monkeypatch):
     eng = ChromeEngine(
         tmp_path / "p",
         executable=__file__,
+        version="148.0.7778.215",
         proxy="http://127.0.0.1:9",
         timezone="Europe/Paris",
         locale="fr-FR",
@@ -444,6 +450,7 @@ def test_start_aborts_without_writing_on_unreadable_preferences(tmp_path, monkey
         prof_fresh,
         platform="windows",
         executable=exe,
+        version="148.0.7778.215",
         proxy="http://127.0.0.1:8888",
         timezone="America/New_York",
         locale="en-US",
@@ -480,6 +487,7 @@ def test_start_aborts_without_writing_on_unreadable_preferences(tmp_path, monkey
         prof_saved,
         platform="windows",
         executable=exe,
+        version="148.0.7778.215",
         proxy="http://127.0.0.1:8888",
         timezone="America/New_York",
         locale="en-US",
@@ -515,6 +523,7 @@ def test_start_aborts_without_writing_on_unreadable_preferences(tmp_path, monkey
         prof_toctou,
         platform="windows",
         executable=exe,
+        version="148.0.7778.215",
         proxy="http://127.0.0.1:8888",
         timezone="America/New_York",
         locale="en-US",
@@ -598,7 +607,12 @@ def test_geo_locale_is_kept_across_launches(tmp_path, monkeypatch):
     )
     locales = []
     for _ in range(2):
-        eng = ChromeEngine(tmp_path / "p", executable=__file__, proxy="http://127.0.0.1:9")
+        eng = ChromeEngine(
+            tmp_path / "p",
+            executable=__file__,
+            version="148.0.7778.215",
+            proxy="http://127.0.0.1:9",
+        )
         _start_until_browser(eng, monkeypatch)
         locales.append(eng.persona.locale)
     assert locales == ["es-US", "es-US"]
@@ -643,7 +657,7 @@ def test_macos_026_capability_gate_respects_binary_and_preserves_identity(tmp_pa
     personas.save(prof, p026)
     saved_bytes_before = personas.persona_path(prof).read_bytes()
 
-    eng_refuse = ChromeEngine(prof, platform="macos", executable=exe)
+    eng_refuse = ChromeEngine(prof, platform="macos", executable=exe, version="148.0.7778.215")
     with pytest.raises(EngineError, match="requires a verified 026\\+"):
         asyncio.run(eng_refuse.start())
     # Persisted chrome_persona.json must NOT be silently overwritten on refusal.
@@ -651,7 +665,7 @@ def test_macos_026_capability_gate_respects_binary_and_preserves_identity(tmp_pa
 
     # Baseline profile on Run #19 stays on compatible pre-026 baseline without 026 display flags.
     prof_base = tmp_path / "prof_base"
-    eng_base = ChromeEngine(prof_base, platform="macos", executable=exe)
+    eng_base = ChromeEngine(prof_base, platform="macos", executable=exe, version="148.0.7778.215")
     _start_until_browser(eng_base, monkeypatch)
     assert eng_base.persona.device_model is None
     assert not eng_base.persona.requires_apple_silicon_026
@@ -660,7 +674,7 @@ def test_macos_026_capability_gate_respects_binary_and_preserves_identity(tmp_pa
     # Verified 026 bundle pinned + manifest cases -> accepted with 026 args.
     monkeypatch.setattr(engine_mod, "APPLE_SILICON_COHERENCE_BUNDLES", {b_sha})
     assert engine_mod._has_verified_apple_silicon_026(exe, p026) is True
-    eng_ok = ChromeEngine(prof, platform="macos", executable=exe)
+    eng_ok = ChromeEngine(prof, platform="macos", executable=exe, version="148.0.7778.215")
     _start_until_browser(eng_ok, monkeypatch)
     assert eng_ok.persona == p026
     assert any(a.startswith("--fingerprint-display-profile=") for a in eng_ok.args)
@@ -708,11 +722,11 @@ def test_chrome_engine_hashes_verified_bundle_once_per_launch(tmp_path, monkeypa
     prof = tmp_path / "prof_cached"
     personas.save(prof, personas.generate("macos", seed=3))
 
-    eng1 = ChromeEngine(prof, platform="macos", executable=exe)
+    eng1 = ChromeEngine(prof, platform="macos", executable=exe, version="148.0.7778.215")
     _start_until_browser(eng1, monkeypatch)
     assert hash_calls == 1
 
-    eng2 = ChromeEngine(prof, platform="macos", executable=exe)
+    eng2 = ChromeEngine(prof, platform="macos", executable=exe, version="148.0.7778.215")
     _start_until_browser(eng2, monkeypatch)
     assert hash_calls == 2
 
@@ -884,7 +898,9 @@ def test_runtime_cdp_locale_override_lifecycle_and_027_retirement(tmp_path, monk
     personas.save(prof, personas.generate("macos", seed=3, locale="de-DE"))
 
     async def run_pre_027():
-        eng = ChromeEngine(prof, platform="macos", executable=exe, geoip=False)
+        eng = ChromeEngine(
+            prof, platform="macos", executable=exe, version="148.0.7778.215", geoip=False
+        )
         await eng.start()
         assert cdp_calls == [("p1", "Emulation.setLocaleOverride", {"locale": "de-DE"})]
 
@@ -942,7 +958,9 @@ def test_runtime_cdp_locale_override_lifecycle_and_027_retirement(tmp_path, monk
     initial_page.closed = False
     geo_prof = tmp_path / "geo_prof"
     personas.save(geo_prof, personas.generate("macos", seed=7))
-    eng_geo = ChromeEngine(geo_prof, platform="macos", executable=exe, geoip=True)
+    eng_geo = ChromeEngine(
+        geo_prof, platform="macos", executable=exe, version="148.0.7778.215", geoip=True
+    )
 
     async def fake_lookup():
         return engine_mod.ExitGeo(
@@ -972,7 +990,9 @@ def test_runtime_cdp_locale_override_lifecycle_and_027_retirement(tmp_path, monk
     # Once a verified 027 bundle is pinned, CDP locale override automatically retires.
     cdp_calls.clear()
     monkeypatch.setattr(engine_mod, "LOCALE_SPEECH_FONT_027_BUNDLES", {b_sha})
-    eng_027 = ChromeEngine(prof, platform="macos", executable=exe, geoip=False)
+    eng_027 = ChromeEngine(
+        prof, platform="macos", executable=exe, version="148.0.7778.215", geoip=False
+    )
     asyncio.run(eng_027.start())
     assert eng_027._cdp_locale_override is None
     assert cdp_calls == []
@@ -1214,7 +1234,12 @@ def test_restore_default_downloads_sends_cdp_and_detaches(tmp_path, monkeypatch)
 
     make_env(NormalBrowser)
     eng1 = ChromeEngine(
-        setup_prof("p1"), platform="windows", executable=exe, geoip=False, stealth_js=False
+        setup_prof("p1"),
+        platform="windows",
+        executable=exe,
+        version="148.0.7778.215",
+        geoip=False,
+        stealth_js=False,
     )
     asyncio.run(eng1.start())
     assert events == [
@@ -1240,7 +1265,12 @@ def test_restore_default_downloads_sends_cdp_and_detaches(tmp_path, monkeypatch)
 
     make_env(FailingBrowser)
     eng2 = ChromeEngine(
-        setup_prof("p2"), platform="windows", executable=exe, geoip=False, stealth_js=False
+        setup_prof("p2"),
+        platform="windows",
+        executable=exe,
+        version="148.0.7778.215",
+        geoip=False,
+        stealth_js=False,
     )
     asyncio.run(eng2.start())
     assert events == [("detach",)]
@@ -1263,7 +1293,12 @@ def test_restore_default_downloads_sends_cdp_and_detaches(tmp_path, monkeypatch)
 
     make_env(CancelledBrowser)
     eng3 = ChromeEngine(
-        setup_prof("p3"), platform="windows", executable=exe, geoip=False, stealth_js=False
+        setup_prof("p3"),
+        platform="windows",
+        executable=exe,
+        version="148.0.7778.215",
+        geoip=False,
+        stealth_js=False,
     )
     with pytest.raises(asyncio.CancelledError):
         asyncio.run(eng3.start())
@@ -1272,7 +1307,12 @@ def test_restore_default_downloads_sends_cdp_and_detaches(tmp_path, monkeypatch)
     # 4. context.browser is None -> skips cleanly with no warnings.
     make_env(lambda: None)
     eng4 = ChromeEngine(
-        setup_prof("p4"), platform="windows", executable=exe, geoip=False, stealth_js=False
+        setup_prof("p4"),
+        platform="windows",
+        executable=exe,
+        version="148.0.7778.215",
+        geoip=False,
+        stealth_js=False,
     )
     asyncio.run(eng4.start())
     assert eng4.warnings == []

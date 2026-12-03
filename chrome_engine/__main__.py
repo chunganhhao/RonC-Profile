@@ -10,7 +10,7 @@ import sys
 from . import fetch, probe
 from .engine import ChromeEngine, EngineError
 from .persona import PLATFORMS
-from .release import DEFAULT_VERSION, host_os, host_platform
+from .release import default_version, host_os, host_platform
 
 
 def _progress(done: int, total: int) -> None:
@@ -31,7 +31,7 @@ def cmd_info(args: argparse.Namespace) -> int:
     print(
         json.dumps(
             {
-                "version": args.version or DEFAULT_VERSION,
+                "version": args.version or default_version(),
                 "home": str(fetch.engine_home()),
                 "host": host_platform(),
                 "host_os": host_os(),
@@ -99,7 +99,7 @@ async def _probe_and_check(args: argparse.Namespace) -> int:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m chrome_engine")
     parser.add_argument(
-        "--version", default=None, help=f"browser build (default {DEFAULT_VERSION})"
+        "--version", default=None, help=f"browser build (default {default_version()})"
     )
     sub = parser.add_subparsers(dest="command", required=True)
 

@@ -120,6 +120,7 @@ def open_profile_dialog(
     current_fp: dict[str, Any] = {}
     current_chrome_persona: dict[str, Any] = {}
     has_saved_fp = False
+    prof_dir: str | None = None
     if profile is not None:
         prof_dir = os.path.join(DATA_DIR, profile.name)
         saved = fp_service.load_saved_fingerprint(prof_dir)
@@ -589,7 +590,12 @@ def open_profile_dialog(
         os_val = os_dropdown.value or "windows"
         is_chrome_mode = engine_dropdown.value == "chrome"
         info = (
-            fp_service.extract_chrome_details(chrome_state["persona"], os_val)
+            fp_service.extract_chrome_details(
+                chrome_state["persona"],
+                os_val,
+                core_version=bound_core,
+                profile_dir=prof_dir,
+            )
             if is_chrome_mode
             else fp_service.extract_details(fp_state["fp"], os_val)
         )

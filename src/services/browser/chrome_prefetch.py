@@ -21,10 +21,11 @@ _thread: threading.Thread | None = None
 
 def unsupported_reason() -> str | None:
     """Why this machine cannot run the Chrome engine, or None when it can."""
-    from chrome_engine.release import UnsupportedPlatformError, host_platform
+    from chrome_engine.release import UnsupportedPlatformError, get_release, host_platform
 
     try:
-        host_platform()
+        host = host_platform()
+        get_release(host=host).asset_for(host)
     except UnsupportedPlatformError as e:
         return str(e)
     return None

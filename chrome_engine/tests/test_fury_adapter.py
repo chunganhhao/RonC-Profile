@@ -137,6 +137,7 @@ def test_tampered_fury_bundle_fails_closed(tmp_path, monkeypatch):
     exe, digest = _make_fake_fury_app(tmp_path)
     monkeypatch.setattr(engine_mod, "host_os", lambda: "macos")
     monkeypatch.setattr(fury_mod, "host_platform", lambda: "macos")
+    monkeypatch.setattr("chrome_engine.release.host_platform", lambda: "macos")
     monkeypatch.setattr(fury_mod, "FURY_BUNDLES", frozenset({"0" * 64}))
     profile = tmp_path / "prof"
     eng = ChromeEngine(
@@ -145,10 +146,20 @@ def test_tampered_fury_bundle_fails_closed(tmp_path, monkeypatch):
     with pytest.raises(EngineError, match="Bundle digest mismatch"):
         asyncio.run(eng.start())
 
-    # Even with a valid Fury digest, an unbound (default 148) launch must reject Fury.app.
+    # Even with a valid Fury digest, an explicit non-Fury 148 launch must reject Fury.app,
+    # and an unbound default (Fury 158) launch must reject non-Fury Chromium.app.
     monkeypatch.setattr(fury_mod, "FURY_BUNDLES", frozenset({digest}))
-    eng_default = ChromeEngine(profile, platform="macos", executable=exe, geoip=False)
+    eng_148 = ChromeEngine(
+        profile, platform="macos", version="148.0.7778.215", executable=exe, geoip=False
+    )
     with pytest.raises(EngineError, match="does not match non-Fury release"):
+        asyncio.run(eng_148.start())
+
+    non_fury = tmp_path / "Chromium.app" / "Contents" / "MacOS" / "Chromium"
+    non_fury.parent.mkdir(parents=True)
+    non_fury.write_bytes(b"INERT-NON-FURY")
+    eng_default = ChromeEngine(profile, platform="macos", executable=non_fury, geoip=False)
+    with pytest.raises(EngineError, match="does not match Fury.app/Contents/MacOS/Fury"):
         asyncio.run(eng_default.start())
 
 
@@ -156,6 +167,7 @@ def test_chrome_engine_fury_start_defense_in_depth_and_cleanup(tmp_path, monkeyp
     exe, digest = _make_fake_fury_app(tmp_path)
     monkeypatch.setattr(engine_mod, "host_os", lambda: "macos")
     monkeypatch.setattr(fury_mod, "host_platform", lambda: "macos")
+    monkeypatch.setattr("chrome_engine.release.host_platform", lambda: "macos")
     monkeypatch.setattr(fury_mod, "FURY_BUNDLES", frozenset({digest}))
     fake_rel = Release(
         FURY_158_VERSION,
@@ -445,6 +457,8 @@ def test_p1_2_pinned_release_rejects_wrong_layout_and_unverified_executable(tmp_
 
     # Resolver boundary: wrong layout must fail CoreError even when allow_unreleased=True.
     monkeypatch.setenv("FOXPROFILE_CORE_HOME", str(tmp_path / "staging"))
+    monkeypatch.setattr(engine_mod, "host_os", lambda: "macos")
+    monkeypatch.setattr(fury_mod, "host_platform", lambda: "macos")
     monkeypatch.setattr(cores, "_host_asset", lambda _e, rel: rel.assets["macos"])
     monkeypatch.setattr(cores, "_stack", lambda: dict(cores.PAIRED_STACK))
     monkeypatch.setattr(cores.fetch, "installed_release", lambda _rel, _home: inert)
@@ -452,8 +466,6 @@ def test_p1_2_pinned_release_rejects_wrong_layout_and_unverified_executable(tmp_
         cores.bound_executable("chrome", FURY_158_VERSION, allow_unreleased=True)
 
     # Engine boundary with explicit executable OR installed_executable must fail before touching profile files.
-    monkeypatch.setattr(engine_mod, "host_os", lambda: "macos")
-    monkeypatch.setattr(fury_mod, "host_platform", lambda: "macos")
     for use_installed in (False, True):
         prof = tmp_path / f"prof-bad-{use_installed}"
         if use_installed:
@@ -496,33 +508,56 @@ def _make_fake_chromium_148_app(root: Path) -> Path:
 def test_p1_2_default_unbound_managed_paths_and_core_manager_reject_mismatched_fury(
     tmp_path, monkeypatch
 ):
-    from chrome_engine.release import DEFAULT_VERSION
+    from chrome_engine.release import FURY_158_VERSION, default_version
     from src.core import config
     from src.models.profile import Profile
     from src.services.browser import cookie_tool
     from src.services.browser.launcher import BrowserLauncher
     from src.services.profile import manager
 
+    monkeypatch.setattr("chrome_engine.release.host_platform", lambda: "macos")
+    assert default_version() == FURY_158_VERSION
     fury_exe, digest = _make_fake_fury_app(tmp_path)
+    bad_148_exe = _make_fake_chromium_148_app(tmp_path / "mismatched-148")
+    fake_fury_rel = Release(
+        FURY_158_VERSION,
+        {
+            "macos": Asset(
+                url="https://example.invalid/fury.tar.xz",
+                sha256="0" * 64,
+                size=10,
+                kind="tar.xz",
+                executable="Fury.app/Contents/MacOS/Fury",
+                bundle_sha256=digest,
+            )
+        },
+    )
     monkeypatch.setattr(engine_mod, "host_os", lambda: "macos")
     monkeypatch.setattr(fury_mod, "host_platform", lambda: "macos")
+    monkeypatch.setattr("chrome_engine.release.host_platform", lambda: "macos")
     monkeypatch.setattr(fury_mod, "FURY_BUNDLES", frozenset({digest}))
+    monkeypatch.setitem(
+        __import__("chrome_engine.release", fromlist=["RELEASES"]).RELEASES,
+        FURY_158_VERSION,
+        fake_fury_rel,
+    )
+    monkeypatch.setitem(cores.RELEASES, FURY_158_VERSION, fake_fury_rel)
 
-    # 1. Unbound ChromeEngine (default 148) rejects verified Fury.app before profile writes/Playwright.
-    monkeypatch.setattr(engine_mod.fetch, "installed_executable", lambda _v=None: fury_exe)
+    # 1. Unbound ChromeEngine (default Fury 158) rejects non-Fury Chromium.app before profile writes/Playwright.
+    monkeypatch.setattr(engine_mod.fetch, "installed_executable", lambda _v=None: bad_148_exe)
     prof_eng = tmp_path / "prof-unbound-engine"
     eng = ChromeEngine(prof_eng, platform="macos", geoip=False)
-    with pytest.raises(EngineError, match="does not match non-Fury release"):
+    with pytest.raises(EngineError, match="does not match Fury.app/Contents/MacOS/Fury"):
         asyncio.run(eng.start())
     assert not (prof_eng / "Default" / "Preferences").exists()
     assert not (prof_eng / "chrome_persona.json").exists()
 
-    # 2. Unbound chrome_engine.runner fails closed on mismatched Fury.app before data_dir creation,
+    # 2. Unbound chrome_engine.runner fails closed on mismatched Chromium.app before data_dir creation,
     # import-journal retirement, or Playwright.
     missing_data_dir = tmp_path / "uncreated-data"
     monkeypatch.setattr(chrome_runner, "DATA_DIR", str(missing_data_dir))
     monkeypatch.setattr(chrome_runner, "_read_profile_extra", lambda _n: {})
-    monkeypatch.setattr(chrome_runner.fetch, "installed_executable", lambda _v=None: fury_exe)
+    monkeypatch.setattr(chrome_runner.fetch, "installed_executable", lambda _v=None: bad_148_exe)
     monkeypatch.setattr(
         chrome_runner.fetch,
         "install",
@@ -540,7 +575,7 @@ def test_p1_2_default_unbound_managed_paths_and_core_manager_reject_mismatched_f
     assert rc_missing == 1
     assert not missing_data_dir.exists()
     assert any(
-        "LAUNCH_FAILED:" in line and "does not match non-Fury release" in line
+        "LAUNCH_FAILED:" in line and "does not match Fury.app/Contents/MacOS/Fury" in line
         for line in runner_logs
     ), runner_logs
 
@@ -590,18 +625,18 @@ def test_p1_2_default_unbound_managed_paths_and_core_manager_reject_mismatched_f
     rc = asyncio.run(chrome_runner.run_browser(prof_name, "None", "macos"))
     assert rc == 1
     assert any(
-        "LAUNCH_FAILED:" in line and "does not match non-Fury release" in line
+        "LAUNCH_FAILED:" in line and "does not match Fury.app/Contents/MacOS/Fury" in line
         for line in runner_logs
     ), runner_logs
     assert journal_path.is_file(), "runner must verify executable before retiring import journals"
     assert not (prof_dir / "Default" / "Preferences").exists()
     assert not (prof_dir / "chrome_persona.json").exists()
 
-    # 3. Unbound cookie_tool._open / _run forwards DEFAULT_VERSION and fails closed before journal cleanup.
+    # 3. Unbound cookie_tool._open / _run forwards FURY_158_VERSION and fails closed before journal cleanup.
     opened = cookie_tool._open(str(prof_dir), "macos", "chrome")
-    assert opened._version == DEFAULT_VERSION
+    assert opened._version == FURY_158_VERSION
     monkeypatch.chdir(tmp_path)
-    with pytest.raises(EngineError, match="does not match non-Fury release"):
+    with pytest.raises(EngineError, match="does not match Fury.app/Contents/MacOS/Fury"):
         asyncio.run(cookie_tool._run("export", prof_name, "macos", [], "chrome"))
     assert journal_path.is_file(), "cookie_tool must verify executable before retiring journals"
     assert not (prof_dir / "Default" / "Preferences").exists()
@@ -615,45 +650,48 @@ def test_p1_2_default_unbound_managed_paths_and_core_manager_reject_mismatched_f
         pinned.clear_resolved_import_journals((prof_name,), strict=True)
     assert not journal_path.exists()
 
-    # 4. Non-Fury Core Manager bound_executable + backup_and_apply reject Fury.app before backup/save.
+    # 4. Fury Core Manager bound_executable + backup_and_apply reject non-Fury Chromium.app before backup/save.
     monkeypatch.setenv("FOXPROFILE_CORE_HOME", str(tmp_path / "staging"))
     monkeypatch.setenv("FOXPROFILE_CORE_BACKUP_HOME", str(tmp_path / "backups"))
     monkeypatch.setattr(cores, "_host_asset", lambda _e, rel: rel.assets["macos"])
     monkeypatch.setattr(cores, "_stack", lambda: dict(cores.PAIRED_STACK))
-    monkeypatch.setattr(cores.fetch, "installed_release", lambda _rel, _home: fury_exe)
-    with pytest.raises(cores.CoreError, match="does not match non-Fury release"):
-        cores.bound_executable("chrome", DEFAULT_VERSION)
+    monkeypatch.setattr(cores.fetch, "installed_release", lambda _rel, _home: bad_148_exe)
+    with pytest.raises(cores.CoreError, match="does not match Fury.app/Contents/MacOS/Fury"):
+        cores.bound_executable("chrome", FURY_158_VERSION)
 
     bl = BrowserLauncher()
-    with pytest.raises(cores.CoreError, match="does not match non-Fury release"):
+    with pytest.raises(cores.CoreError, match="does not match Fury.app/Contents/MacOS/Fury"):
         cores.backup_and_apply(
             pm,
             bl,
             prof_name,
             "chrome",
-            DEFAULT_VERSION,
+            FURY_158_VERSION,
             confirm_backup=True,
             confirm_apply=True,
         )
     assert pm.profiles[prof_name].core_version is None
     assert not list((tmp_path / "backups").glob("core-*"))
 
-    # 5. Clean staged 148 target + mismatched default recovery-source must STILL fail before backup/receipt.
-    staged_148_exe = _make_fake_chromium_148_app(tmp_path / "staging" / "chrome" / DEFAULT_VERSION)
+    # 5. Clean staged Fury target + mismatched default recovery-source must STILL fail before backup/receipt.
+    staged_fury_exe, staged_digest = _make_fake_fury_app(
+        tmp_path / "staging" / "chrome" / FURY_158_VERSION
+    )
+    assert staged_digest == digest
     monkeypatch.setattr(
         cores.fetch,
         "installed_release",
-        lambda rel, _home: staged_148_exe if rel.version == DEFAULT_VERSION else None,
+        lambda rel, _home: staged_fury_exe if rel.version == FURY_158_VERSION else None,
     )
-    monkeypatch.setattr(cores.fetch, "installed_executable", lambda _v=None: fury_exe)
+    monkeypatch.setattr(cores.fetch, "installed_executable", lambda _v=None: bad_148_exe)
     store_before = profiles_file.read_bytes()
-    with pytest.raises(cores.CoreError, match="does not match non-Fury release"):
+    with pytest.raises(cores.CoreError, match="does not match Fury.app/Contents/MacOS/Fury"):
         cores.backup_and_apply(
             pm,
             bl,
             prof_name,
             "chrome",
-            DEFAULT_VERSION,
+            FURY_158_VERSION,
             confirm_backup=True,
             confirm_apply=True,
         )
@@ -661,40 +699,59 @@ def test_p1_2_default_unbound_managed_paths_and_core_manager_reject_mismatched_f
     assert profiles_file.read_bytes() == store_before
     assert not list((tmp_path / "backups").glob("core-*"))
 
-    # 6. Positive controls: clean default 148 passes resolve_verified_executable & backup_and_apply.
-    clean_148_exe = _make_fake_chromium_148_app(tmp_path / "default-148")
-    monkeypatch.setattr(engine_mod.fetch, "installed_executable", lambda _v=None: clean_148_exe)
-    monkeypatch.setattr(cores.fetch, "installed_executable", lambda _v=None: clean_148_exe)
+    # 6. Positive controls: verified Fury 158 passes resolve_verified_executable & backup_and_apply.
+    monkeypatch.setattr(engine_mod.fetch, "installed_executable", lambda _v=None: fury_exe)
+    monkeypatch.setattr(cores.fetch, "installed_executable", lambda _v=None: fury_exe)
     resolved_exe, resolved_digest = ChromeEngine(
         prof_dir, platform="macos", geoip=False
     ).resolve_verified_executable()
-    assert resolved_exe == clean_148_exe
-    assert resolved_digest is None
+    assert resolved_exe == fury_exe
+    assert resolved_digest == digest
     ok_res = cores.backup_and_apply(
         pm,
         bl,
         prof_name,
         "chrome",
-        DEFAULT_VERSION,
+        FURY_158_VERSION,
         confirm_backup=True,
         confirm_apply=True,
     )
     assert ok_res["applied"] is True
-    assert pm.profiles[prof_name].core_version == DEFAULT_VERSION
+    assert pm.profiles[prof_name].core_version == FURY_158_VERSION
     assert Path(ok_res["backup_path"]).is_file()
 
 
 def test_p1_2_two_selection_changed_marker_leaves_import_journal_untouched(tmp_path, monkeypatch):
+    from chrome_engine.release import FURY_158_VERSION
     from src.core import config
     from src.models.profile import Profile
     from src.services.browser import cookie_tool
     from src.services.profile import manager
 
-    clean_148_exe = _make_fake_chromium_148_app(tmp_path / "clean-148")
+    bad_148_exe = _make_fake_chromium_148_app(tmp_path / "clean-148")
     fury_exe, digest = _make_fake_fury_app(tmp_path)
+    fake_fury_rel = Release(
+        FURY_158_VERSION,
+        {
+            "macos": Asset(
+                url="https://example.invalid/fury.tar.xz",
+                sha256="0" * 64,
+                size=10,
+                kind="tar.xz",
+                executable="Fury.app/Contents/MacOS/Fury",
+                bundle_sha256=digest,
+            )
+        },
+    )
     monkeypatch.setattr(engine_mod, "host_os", lambda: "macos")
     monkeypatch.setattr(fury_mod, "host_platform", lambda: "macos")
+    monkeypatch.setattr("chrome_engine.release.host_platform", lambda: "macos")
     monkeypatch.setattr(fury_mod, "FURY_BUNDLES", frozenset({digest}))
+    monkeypatch.setitem(
+        __import__("chrome_engine.release", fromlist=["RELEASES"]).RELEASES,
+        FURY_158_VERSION,
+        fake_fury_rel,
+    )
 
     data_dir = tmp_path / "data"
     prof_name = "two-select-mac"
@@ -747,40 +804,40 @@ def test_p1_2_two_selection_changed_marker_leaves_import_journal_untouched(tmp_p
         encoding="utf-8",
     )
 
-    # 1. Runner: first call (ensure_installed) sees clean 148, second call (_start) sees Fury.
+    # 1. Runner: first call (ensure_installed) sees verified Fury, second call (_start) sees non-Fury 148.
     # Storage prep / journal retirement must wait until final verification and NOT run on failure.
-    seq = iter([clean_148_exe, fury_exe])
+    seq = iter([fury_exe, bad_148_exe])
     monkeypatch.setattr(
-        engine_mod.fetch, "installed_executable", lambda _v=None: next(seq, fury_exe)
+        engine_mod.fetch, "installed_executable", lambda _v=None: next(seq, bad_148_exe)
     )
     runner_logs: list[str] = []
     monkeypatch.setattr(chrome_runner, "_say", runner_logs.append)
     rc = asyncio.run(chrome_runner.run_browser(prof_name, "None", "macos"))
     assert rc == 1
     assert any(
-        "LAUNCH_FAILED:" in line and "does not match non-Fury release" in line
+        "LAUNCH_FAILED:" in line and "does not match Fury.app/Contents/MacOS/Fury" in line
         for line in runner_logs
     ), runner_logs
     assert journal_path.is_file(), "two-selection runner mismatch must preserve import journal"
     assert not (prof_dir / "Default" / "Preferences").exists()
 
-    # 2. Cookie tool: single authoritative selection inside _start() sees changed marker -> Fury,
+    # 2. Cookie tool: single authoritative selection inside _start() sees changed marker -> non-Fury 148,
     # fails closed before retiring the journal.
     selections: list[Path] = []
 
     def _select_changed(_v=None) -> Path:
-        selections.append(fury_exe)
-        return fury_exe
+        selections.append(bad_148_exe)
+        return bad_148_exe
 
     monkeypatch.setattr(engine_mod.fetch, "installed_executable", _select_changed)
     monkeypatch.chdir(tmp_path)
-    with pytest.raises(EngineError, match="does not match non-Fury release"):
+    with pytest.raises(EngineError, match="does not match Fury.app/Contents/MacOS/Fury"):
         asyncio.run(cookie_tool._run("export", prof_name, "macos", [], "chrome"))
     assert len(selections) == 1
     assert journal_path.is_file(), "cookie_tool must preserve journal on changed selection"
 
-    # 3. Positive control: consistent clean 148 verifies first, THEN retires the resolved journal.
-    monkeypatch.setattr(engine_mod.fetch, "installed_executable", lambda _v=None: clean_148_exe)
+    # 3. Positive control: consistent verified Fury 158 verifies first, THEN retires the resolved journal.
+    monkeypatch.setattr(engine_mod.fetch, "installed_executable", lambda _v=None: fury_exe)
 
     def _stop_after_storage(self):
         assert not journal_path.exists(), "storage prep must run once verification passes"
@@ -1220,7 +1277,9 @@ def test_p2_3_immediate_spawn_error_drains_connection_task(
     )
 
     async def run_engine() -> None:
-        async with ChromeEngine(tmp_path / "prof-immediate", platform="macos", geoip=False):
+        async with ChromeEngine(
+            tmp_path / "prof-immediate", platform="macos", version="148.0.7778.215", geoip=False
+        ):
             pytest.fail("ChromeEngine should fail on immediate spawn error")
 
     asyncio.run(exercise(run_engine))
@@ -1229,18 +1288,674 @@ def test_p2_3_immediate_spawn_error_drains_connection_task(
 def test_build_fury_args_disables_macos_cookie_wipe_and_merges_extra_features():
     mac = Persona(seed=301, platform="macos", platform_version="15.6.1", hardware_concurrency=8)
 
-    default_args = fury_mod.build_fury_args(mac)
+    default_args = fury_mod.build_fury_args(mac, headless=True)
+    assert "--disable-features=KeychainKeyProviderUserDataDirProtection" in default_args
+    assert all("DeviceBoundSessions" not in a for a in default_args)
+
+    # Headless window width must fit inside Fury config's screen.width (no innerWidth > screen.width).
+    cfg = fury_mod.build_fury_config(mac, webrtc_policy=engine_mod.WEBRTC_POLICY_DIRECT)
+    win_arg = next(a for a in default_args if a.startswith("--window-size="))
+    win_w, win_h = (int(v) for v in win_arg.split("=", 1)[1].split(","))
+    assert win_w <= cfg["screen"]["width"]
+    assert win_h <= cfg["screen"]["height"]
     assert (
-        "--disable-features=KeychainKeyProviderUserDataDirProtection,DeviceBoundSessions"
-        in default_args
+        f"--screen-info={{0,0 {cfg['screen']['width']}x{cfg['screen']['height']}}}" in default_args
     )
 
     merged_args = fury_mod.build_fury_args(
         mac,
-        extra_args=("--disable-features=DeviceBoundSessions,CustomFlag", "--mute-audio"),
+        extra_args=(
+            "--disable-features=KeychainKeyProviderUserDataDirProtection,CustomFlag",
+            "--mute-audio",
+        ),
     )
     disable_flags = [a for a in merged_args if a.startswith("--disable-features=")]
     assert disable_flags == [
-        "--disable-features=KeychainKeyProviderUserDataDirProtection,DeviceBoundSessions,CustomFlag"
+        "--disable-features=KeychainKeyProviderUserDataDirProtection,CustomFlag"
     ]
     assert "--mute-audio" in merged_args
+
+    # v11 mode must not disable KeychainKeyProviderUserDataDirProtection.
+    v11_args = fury_mod.build_fury_args(mac, disable_keychain_udir_protection=False)
+    assert not any(a.startswith("--disable-features=") for a in v11_args)
+    v11_extra = fury_mod.build_fury_args(
+        mac,
+        extra_args=("--disable-features=CustomOnly",),
+        disable_keychain_udir_protection=False,
+    )
+    assert [a for a in v11_extra if a.startswith("--disable-features=")] == [
+        "--disable-features=CustomOnly"
+    ]
+    with pytest.raises(ValueError, match="v11 cookie profile"):
+        fury_mod.build_fury_args(
+            mac,
+            extra_args=("--disable-features=KeychainKeyProviderUserDataDirProtection",),
+            disable_keychain_udir_protection=False,
+        )
+
+
+def _write_cookies_db(db_path: Path, prefixes: list[bytes]) -> None:
+    import sqlite3
+
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    con = sqlite3.connect(db_path)
+    try:
+        con.execute("CREATE TABLE cookies (name TEXT, encrypted_value BLOB)")
+        for idx, pref in enumerate(prefixes):
+            con.execute("INSERT INTO cookies VALUES (?, ?)", (f"c{idx}", pref + b"payload"))
+        con.commit()
+    finally:
+        con.close()
+
+
+def test_detect_cookie_key_mode_and_engine_fail_closed(tmp_path, monkeypatch):
+    import sqlite3
+
+    # Empty / missing -> v10 default.
+    assert fury_mod.detect_cookie_key_mode(tmp_path / "empty") == "v10"
+
+    p_v10 = tmp_path / "v10"
+    _write_cookies_db(p_v10 / "Default" / "Cookies", [b"v10"])
+    assert fury_mod.detect_cookie_key_mode(p_v10) == "v10"
+
+    p_v11 = tmp_path / "v11"
+    _write_cookies_db(p_v11 / "Default" / "Cookies", [b"v11"])
+    assert fury_mod.detect_cookie_key_mode(p_v11) == "v11"
+
+    p_net_v11 = tmp_path / "net_v11"
+    _write_cookies_db(p_net_v11 / "Default" / "Network" / "Cookies", [b"v11"])
+    assert fury_mod.detect_cookie_key_mode(p_net_v11) == "v11"
+
+    p_mixed = tmp_path / "mixed"
+    _write_cookies_db(p_mixed / "Default" / "Cookies", [b"v10", b"v11"])
+    with pytest.raises(ValueError, match="mixes v10 and v11"):
+        fury_mod.detect_cookie_key_mode(p_mixed)
+
+    p_unknown = tmp_path / "unknown"
+    _write_cookies_db(p_unknown / "Default" / "Cookies", [b"v99"])
+    with pytest.raises(ValueError, match="Unsupported Chromium cookie encryption prefix"):
+        fury_mod.detect_cookie_key_mode(p_unknown)
+
+    p_corrupt = tmp_path / "corrupt"
+    (p_corrupt / "Default").mkdir(parents=True)
+    (p_corrupt / "Default" / "Cookies").write_bytes(b"NOT_A_SQLITE_DB")
+    with pytest.raises(ValueError, match="Cannot inspect Chromium cookie key mode"):
+        fury_mod.detect_cookie_key_mode(p_corrupt)
+
+    p_link = tmp_path / "symlink"
+    (p_link / "Default").mkdir(parents=True)
+    (p_link / "Default" / "Cookies").symlink_to(p_v10 / "Default" / "Cookies")
+    with pytest.raises(ValueError, match="symlinked Cookies"):
+        fury_mod.detect_cookie_key_mode(p_link)
+
+    p_dir_link = tmp_path / "symlink_dir"
+    p_dir_link.mkdir()
+    (p_dir_link / "Default").symlink_to(p_v10 / "Default")
+    with pytest.raises(ValueError, match="symlinked Cookies directory"):
+        fury_mod.detect_cookie_key_mode(p_dir_link)
+
+    # Engine must fail closed BEFORE Playwright on mixed Cookies DB.
+    fury_exe, digest = _make_fake_fury_app(tmp_path)
+    fake_fury_rel = Release(
+        FURY_158_VERSION,
+        {
+            "macos": Asset(
+                url="https://example.invalid/fury.tar.xz",
+                sha256="0" * 64,
+                size=10,
+                kind="tar.xz",
+                executable="Fury.app/Contents/MacOS/Fury",
+                bundle_sha256=digest,
+            )
+        },
+    )
+    monkeypatch.setattr(engine_mod, "host_os", lambda: "macos")
+    monkeypatch.setattr(fury_mod, "host_platform", lambda: "macos")
+    monkeypatch.setattr("chrome_engine.release.host_platform", lambda: "macos")
+    monkeypatch.setattr(fury_mod, "FURY_BUNDLES", frozenset({digest}))
+    monkeypatch.setitem(
+        __import__("chrome_engine.release", fromlist=["RELEASES"]).RELEASES,
+        FURY_158_VERSION,
+        fake_fury_rel,
+    )
+    monkeypatch.setattr(
+        "playwright.async_api.async_playwright",
+        lambda: pytest.fail("Playwright must not start when cookie key mode is ambiguous"),
+    )
+    eng = ChromeEngine(
+        p_mixed,
+        platform="macos",
+        version=FURY_158_VERSION,
+        executable=fury_exe,
+        geoip=False,
+    )
+    with pytest.raises(EngineError, match="mixes v10 and v11"):
+        asyncio.run(eng.start())
+    # Verify Cookies DB remained untouched.
+    con = sqlite3.connect(p_mixed / "Default" / "Cookies")
+    try:
+        assert len(con.execute("SELECT name FROM cookies").fetchall()) == 2
+    finally:
+        con.close()
+
+
+def test_unbound_legacy_148_provenance_preserved_across_runner_cookie_tool_and_backup(
+    tmp_path, monkeypatch
+):
+    from src.core import config
+    from src.models.profile import Profile
+    from src.services.browser import cookie_tool
+    from src.services.browser.launcher import BrowserLauncher
+    from src.services.profile import manager
+
+    fury_exe, digest = _make_fake_fury_app(tmp_path / "fury")
+    clean_148_exe = _make_fake_chromium_148_app(tmp_path / "c148")
+    fake_fury_rel = Release(
+        FURY_158_VERSION,
+        {
+            "macos": Asset(
+                url="https://example.invalid/fury.tar.xz",
+                sha256="0" * 64,
+                size=10,
+                kind="tar.xz",
+                executable="Fury.app/Contents/MacOS/Fury",
+                bundle_sha256=digest,
+            )
+        },
+    )
+    monkeypatch.setattr(engine_mod, "host_os", lambda: "macos")
+    monkeypatch.setattr(fury_mod, "host_platform", lambda: "macos")
+    monkeypatch.setattr("chrome_engine.release.host_platform", lambda: "macos")
+    monkeypatch.setattr(fury_mod, "FURY_BUNDLES", frozenset({digest}))
+    monkeypatch.setitem(
+        __import__("chrome_engine.release", fromlist=["RELEASES"]).RELEASES,
+        FURY_158_VERSION,
+        fake_fury_rel,
+    )
+    monkeypatch.setitem(cores.RELEASES, FURY_158_VERSION, fake_fury_rel)
+    monkeypatch.setattr("chrome_engine.release.host_platform", lambda: "macos")
+
+    data_dir = tmp_path / "data"
+    profiles_file = tmp_path / "profiles.json"
+    monkeypatch.setattr(manager, "DATA_DIR", str(data_dir))
+    monkeypatch.setattr(manager, "PROFILES_FILE", str(profiles_file))
+    monkeypatch.setattr(config, "DATA_DIR", str(data_dir))
+    monkeypatch.setattr(config, "PROFILES_FILE", str(profiles_file))
+    monkeypatch.setattr(chrome_runner, "DATA_DIR", str(data_dir))
+
+    pm = manager.ProfileManager()
+    pm.profiles["leg148"] = Profile("leg148", os_type="macos", engine="chrome", core_version=None)
+    pm.save_profiles(strict=True)
+    leg_dir = data_dir / "leg148"
+    (leg_dir / "Default").mkdir(parents=True)
+    (leg_dir / "Default" / "Preferences").write_text(
+        json.dumps({"extensions": {"last_chrome_version": "148.0.7778.215"}}), encoding="utf-8"
+    )
+    (leg_dir / "Default" / "Web Data").write_bytes(b"sqlite")
+
+    # 1. cookie_tool selects 148.0.7778.215 (NOT 158) for unbound legacy 148 profile.
+    opened = cookie_tool._open(str(leg_dir), "macos", "chrome")
+    assert opened._version == "148.0.7778.215"
+
+    # 2. chrome_engine.runner refuses silent fallback to 158 when 148 is missing.
+    monkeypatch.setattr(
+        chrome_runner.fetch,
+        "installed_executable",
+        lambda v=None: fury_exe if v == FURY_158_VERSION else None,
+    )
+    monkeypatch.setattr(
+        chrome_runner.fetch, "install", lambda *_a, **_kw: pytest.fail("must not download")
+    )
+    monkeypatch.setattr(chrome_runner, "_read_profile_extra", lambda _n: {})
+    monkeypatch.setattr(chrome_runner, "require_data_dir_mounted", lambda d: Path(d))
+    monkeypatch.setattr(chrome_runner, "require_no_pending_delete", lambda _p: None)
+    logs: list[str] = []
+    monkeypatch.setattr(chrome_runner, "_say", logs.append)
+    assert asyncio.run(chrome_runner.run_browser("leg148", "None", "macos")) == 1
+    assert any("Legacy unbound Chrome 148.0.7778.215" in line for line in logs), logs
+
+    # 3. backup_and_apply verifies 148 previous executable and records previous_core="148.0.7778.215".
+    monkeypatch.setenv("FOXPROFILE_CORE_HOME", str(tmp_path / "staging"))
+    monkeypatch.setenv("FOXPROFILE_CORE_BACKUP_HOME", str(tmp_path / "backups"))
+    monkeypatch.setattr(cores, "_host_asset", lambda _e, rel: rel.assets["macos"])
+    monkeypatch.setattr(cores, "_stack", lambda: dict(cores.PAIRED_STACK))
+    staged_fury, _ = _make_fake_fury_app(tmp_path / "staging" / "chrome" / FURY_158_VERSION)
+    monkeypatch.setattr(
+        cores.fetch,
+        "installed_release",
+        lambda rel, _home: staged_fury if rel.version == FURY_158_VERSION else None,
+    )
+    monkeypatch.setattr(
+        cores.fetch,
+        "installed_executable",
+        lambda v=None: clean_148_exe if v == "148.0.7778.215" else fury_exe,
+    )
+    res = cores.backup_and_apply(
+        pm,
+        BrowserLauncher(),
+        "leg148",
+        "chrome",
+        FURY_158_VERSION,
+        confirm_backup=True,
+        confirm_apply=True,
+    )
+    assert res["applied"] is True
+    recovery = json.loads((Path(res["backup_path"]).parent / "recovery.json").read_text("utf-8"))
+    assert recovery["previous_core"] == "148.0.7778.215"
+    assert recovery["target_core"] == FURY_158_VERSION
+    assert recovery["previous_binding"] is None
+    assert recovery["previous_executable"] == str(clean_148_exe)
+
+
+def test_detect_cookie_key_mode_subprofiles_wal_sidecars_and_malformed(tmp_path):
+    import sqlite3
+
+    # 1. Symlinked profile root, Local State, Profile 1 dir, and Cookies-wal sidecar all fail closed.
+    real_prof = tmp_path / "real_prof"
+    (real_prof / "Profile 1").mkdir(parents=True)
+    _write_cookies_db(real_prof / "Profile 1" / "Cookies", [b"v11"])
+    (real_prof / "Local State").write_text(
+        json.dumps({"profile": {"last_used": "Profile 1", "info_cache": {"Profile 1": {}}}}),
+        encoding="utf-8",
+    )
+    assert fury_mod.detect_cookie_key_mode(real_prof) == "v11"
+
+    root_link = tmp_path / "root_link"
+    root_link.symlink_to(real_prof)
+    with pytest.raises(ValueError, match="symlinked profile directory"):
+        fury_mod.detect_cookie_key_mode(root_link)
+
+    ls_link = tmp_path / "ls_link"
+    ls_link.mkdir()
+    (ls_link / "Local State").symlink_to(real_prof / "Local State")
+    with pytest.raises(ValueError, match="symlinked Local State"):
+        fury_mod.detect_cookie_key_mode(ls_link)
+
+    sub_link = tmp_path / "sub_link"
+    sub_link.mkdir()
+    (sub_link / "Profile 1").symlink_to(real_prof / "Profile 1")
+    with pytest.raises(ValueError, match="symlinked Cookies directory"):
+        fury_mod.detect_cookie_key_mode(sub_link)
+
+    # 2. Subprofile conflict across Default (v10) and Profile 1 (v11), and --profile-directory lookup.
+    p_conflict = tmp_path / "conflict"
+    _write_cookies_db(p_conflict / "Default" / "Cookies", [b"v10"])
+    _write_cookies_db(p_conflict / "Profile 1" / "Cookies", [b"v11"])
+    with pytest.raises(ValueError, match="mixes v10 and v11"):
+        fury_mod.detect_cookie_key_mode(p_conflict)
+
+    p_custom = tmp_path / "custom"
+    _write_cookies_db(p_custom / "CustomProf" / "Cookies", [b"v11"])
+    assert (
+        fury_mod.detect_cookie_key_mode(p_custom, extra_args=("--profile-directory=CustomProf",))
+        == "v11"
+    )
+
+    # 3. Malformed Cookies DBs: missing cookies table, short nonempty blob, nonempty TEXT.
+    p_no_table = tmp_path / "no_table"
+    (p_no_table / "Default").mkdir(parents=True)
+    con = sqlite3.connect(p_no_table / "Default" / "Cookies")
+    con.execute("CREATE TABLE other (x INTEGER)")
+    con.commit()
+    con.close()
+    with pytest.raises(ValueError, match="missing 'cookies' table"):
+        fury_mod.detect_cookie_key_mode(p_no_table)
+
+    p_short_blob = tmp_path / "short_blob"
+    (p_short_blob / "Default").mkdir(parents=True)
+    con = sqlite3.connect(p_short_blob / "Default" / "Cookies")
+    con.execute("CREATE TABLE cookies (name TEXT, encrypted_value BLOB)")
+    con.execute("INSERT INTO cookies (name, encrypted_value) VALUES ('a', ?)", (b"v1",))
+    con.commit()
+    con.close()
+    with pytest.raises(ValueError, match="Malformed Chromium encrypted_value"):
+        fury_mod.detect_cookie_key_mode(p_short_blob)
+
+    p_text_val = tmp_path / "text_val"
+    (p_text_val / "Default").mkdir(parents=True)
+    con = sqlite3.connect(p_text_val / "Default" / "Cookies")
+    con.execute("CREATE TABLE cookies (name TEXT, encrypted_value BLOB)")
+    con.execute("INSERT INTO cookies (name, encrypted_value) VALUES ('a', 'v11text')")
+    con.commit()
+    con.close()
+    with pytest.raises(ValueError, match="Malformed Chromium encrypted_value"):
+        fury_mod.detect_cookie_key_mode(p_text_val)
+
+    # 4. WAL-mode Cookies DB leaves zero sidecars (-wal/-shm) and still reads uncheckpointed WAL rows.
+    p_wal_clean = tmp_path / "wal_clean"
+    (p_wal_clean / "Default").mkdir(parents=True)
+    db_wal = p_wal_clean / "Default" / "Cookies"
+    con = sqlite3.connect(db_wal)
+    con.execute("PRAGMA journal_mode=WAL")
+    con.execute("CREATE TABLE cookies (name TEXT, encrypted_value BLOB)")
+    con.execute("INSERT INTO cookies (name, encrypted_value) VALUES ('c', ?)", (b"v11payload",))
+    con.commit()
+    con.close()
+    assert sorted(p.name for p in (p_wal_clean / "Default").iterdir()) == ["Cookies"]
+    assert fury_mod.detect_cookie_key_mode(p_wal_clean) == "v11"
+    assert sorted(p.name for p in (p_wal_clean / "Default").iterdir()) == ["Cookies"]
+
+    p_wal_uncheckpointed = tmp_path / "wal_uncheckpointed"
+    (p_wal_uncheckpointed / "Default").mkdir(parents=True)
+    db_unck = p_wal_uncheckpointed / "Default" / "Cookies"
+    con = sqlite3.connect(db_unck)
+    con.execute("PRAGMA journal_mode=WAL")
+    con.execute("PRAGMA wal_autocheckpoint=0")
+    con.execute("CREATE TABLE cookies (name TEXT, encrypted_value BLOB)")
+    con.commit()
+    con.execute("INSERT INTO cookies (name, encrypted_value) VALUES ('w', ?)", (b"v11wal",))
+    con.commit()
+    # Keep writer open (uncheckpointed WAL); detector reads snapshot without mutating source.
+    try:
+        assert (p_wal_uncheckpointed / "Default" / "Cookies-wal").stat().st_size > 0
+        assert fury_mod.detect_cookie_key_mode(p_wal_uncheckpointed) == "v11"
+    finally:
+        con.close()
+
+    # Symlinked -wal sidecar fails closed.
+    p_wal_link = tmp_path / "wal_link"
+    _write_cookies_db(p_wal_link / "Default" / "Cookies", [b"v10"])
+    (p_wal_link / "Default" / "Cookies-wal").symlink_to(db_wal)
+    with pytest.raises(ValueError, match="symlinked Cookies sidecar"):
+        fury_mod.detect_cookie_key_mode(p_wal_link)
+
+    # Unlisted inactive Custom symlink fails closed, while Singleton* lock symlinks stay tolerated.
+    sibling_custom = tmp_path / "sibling_custom_cookies"
+    _write_cookies_db(sibling_custom / "Cookies", [b"v11"])
+    p_custom_link = tmp_path / "custom_link"
+    _write_cookies_db(p_custom_link / "Default" / "Cookies", [b"v11"])
+    for lock_name, target in (
+        ("SingletonLock", "host-12345"),
+        ("SingletonCookie", "987654321"),
+        ("SingletonSocket", "/tmp/nonexistent-sock"),
+        ("RunningChromeVersion", "158.0.8127.89"),
+    ):
+        (p_custom_link / lock_name).symlink_to(target)
+    assert fury_mod.detect_cookie_key_mode(p_custom_link) == "v11"
+    for targeted in ("SingletonLock", "RunningChromeVersion"):
+        with pytest.raises(ValueError, match="symlinked Cookies directory"):
+            fury_mod.detect_cookie_key_mode(
+                p_custom_link, extra_args=(f"--profile-directory={targeted}",)
+            )
+    (p_custom_link / "Custom").symlink_to(sibling_custom)
+    with pytest.raises(ValueError, match="Refusing unsupported symlinked profile entry"):
+        fury_mod.detect_cookie_key_mode(p_custom_link)
+
+
+def test_staging_only_legacy_148_resolves_for_runner_cookie_tool_and_backup(tmp_path, monkeypatch):
+    from src.core import config
+    from src.models.profile import Profile
+    from src.services.browser import cookie_tool
+    from src.services.browser.launcher import BrowserLauncher
+    from src.services.profile import manager
+
+    monkeypatch.setattr(engine_mod, "host_os", lambda: "macos")
+    monkeypatch.setattr(fury_mod, "host_platform", lambda: "macos")
+    monkeypatch.setattr("chrome_engine.release.host_platform", lambda: "macos")
+
+    data_dir = tmp_path / "data"
+    profiles_file = tmp_path / "profiles.json"
+    monkeypatch.setattr(manager, "DATA_DIR", str(data_dir))
+    monkeypatch.setattr(manager, "PROFILES_FILE", str(profiles_file))
+    monkeypatch.setattr(config, "DATA_DIR", str(data_dir))
+    monkeypatch.setattr(config, "PROFILES_FILE", str(profiles_file))
+    monkeypatch.setattr(chrome_runner, "DATA_DIR", str(data_dir))
+    monkeypatch.setattr(cookie_tool, "DATA_DIR", str(data_dir))
+    monkeypatch.setattr(cores, "_host_asset", lambda _e, rel: rel.assets["macos"])
+    monkeypatch.setattr(cores, "_stack", lambda: dict(cores.PAIRED_STACK))
+    monkeypatch.setenv("FOXPROFILE_CORE_HOME", str(tmp_path / "staging"))
+    monkeypatch.setenv("FOXPROFILE_CORE_BACKUP_HOME", str(tmp_path / "backups"))
+
+    pm = manager.ProfileManager()
+    pm.profiles["leg148"] = Profile("leg148", os_type="macos", engine="chrome", core_version=None)
+    pm.save_profiles(strict=True)
+    leg_dir = data_dir / "leg148"
+    (leg_dir / "Default").mkdir(parents=True)
+    (leg_dir / "Default" / "Preferences").write_text(
+        json.dumps({"extensions": {"last_chrome_version": "148.0.7778.215"}}), encoding="utf-8"
+    )
+    (leg_dir / "Default" / "Web Data").write_bytes(b"sqlite")
+
+    staged_148_exe = _make_fake_chromium_148_app(tmp_path / "staging" / "chrome" / "148.0.7778.215")
+    staged_fury_exe, digest = _make_fake_fury_app(
+        tmp_path / "staging" / "chrome" / FURY_158_VERSION
+    )
+    fake_fury_rel = Release(
+        FURY_158_VERSION,
+        {
+            "macos": Asset(
+                url="https://example.invalid/fury.tar.xz",
+                sha256="0" * 64,
+                size=10,
+                kind="tar.xz",
+                executable="Fury.app/Contents/MacOS/Fury",
+                bundle_sha256=digest,
+            )
+        },
+    )
+    monkeypatch.setattr(fury_mod, "FURY_BUNDLES", frozenset({digest}))
+    monkeypatch.setitem(
+        __import__("chrome_engine.release", fromlist=["RELEASES"]).RELEASES,
+        FURY_158_VERSION,
+        fake_fury_rel,
+    )
+    monkeypatch.setitem(cores.RELEASES, FURY_158_VERSION, fake_fury_rel)
+    # Active cache only has Fury 158 (NO active 148); staging has 148 + Fury 158.
+    monkeypatch.setattr(
+        cores.fetch,
+        "installed_executable",
+        lambda v=None: staged_fury_exe if v == FURY_158_VERSION else None,
+    )
+    monkeypatch.setattr(
+        chrome_runner.fetch,
+        "installed_executable",
+        lambda v=None: staged_fury_exe if v == FURY_158_VERSION else None,
+    )
+    monkeypatch.setattr(
+        cores.fetch,
+        "installed_release",
+        lambda rel, _home: staged_148_exe if rel.version == "148.0.7778.215" else staged_fury_exe,
+    )
+
+    assert cores.resolve_legacy_unbound_chrome_executable("148.0.7778.215") == staged_148_exe
+    opened = cookie_tool._open(str(leg_dir), "macos", "chrome")
+    assert opened._version == "148.0.7778.215"
+    assert opened._executable == staged_148_exe
+
+    # Runner uses staged 148 executable for restored/unbound legacy 148 without failing install_check.
+    captured_exe: list[Path | None] = []
+
+    class _FakeEngine:
+        def __init__(self, _pdir, **kw):
+            captured_exe.append(kw.get("executable"))
+
+        async def start(self):
+            raise RuntimeError("stop-after-resolve")
+
+        async def stop(self):
+            return None
+
+    monkeypatch.setattr(chrome_runner, "ChromeEngine", _FakeEngine)
+    monkeypatch.setattr(chrome_runner, "_read_profile_extra", lambda _n: {})
+    monkeypatch.setattr(chrome_runner, "require_data_dir_mounted", lambda d: Path(d))
+    monkeypatch.setattr(chrome_runner, "require_no_pending_delete", lambda _p: None)
+    monkeypatch.setattr(chrome_runner, "ensure_data_dir", lambda d: Path(d))
+    assert asyncio.run(chrome_runner.run_browser("leg148", "None", "macos")) == 1
+    assert captured_exe == [staged_148_exe]
+
+    # backup_and_apply also resolves and records the same verified staged 148.
+    res = cores.backup_and_apply(
+        pm,
+        BrowserLauncher(),
+        "leg148",
+        "chrome",
+        FURY_158_VERSION,
+        confirm_backup=True,
+        confirm_apply=True,
+    )
+    assert res["applied"] is True
+    recovery = json.loads((Path(res["backup_path"]).parent / "recovery.json").read_text("utf-8"))
+    assert recovery["previous_executable"] == str(staged_148_exe)
+
+
+def test_unbound_ambiguous_or_corrupt_provenance_fails_closed_across_callers(
+    tmp_path, monkeypatch, capsys
+):
+    from src.core import config
+    from src.models.profile import Profile
+    from src.services.browser.launcher import BrowserLauncher
+    from src.services.profile import manager
+
+    monkeypatch.setattr(engine_mod, "host_os", lambda: "macos")
+    monkeypatch.setattr(fury_mod, "host_platform", lambda: "macos")
+    monkeypatch.setattr("chrome_engine.release.host_platform", lambda: "macos")
+
+    data_dir = tmp_path / "data"
+    profiles_file = tmp_path / "profiles.json"
+    monkeypatch.setattr(manager, "DATA_DIR", str(data_dir))
+    monkeypatch.setattr(manager, "PROFILES_FILE", str(profiles_file))
+    monkeypatch.setattr(config, "DATA_DIR", str(data_dir))
+    monkeypatch.setattr(config, "PROFILES_FILE", str(profiles_file))
+    monkeypatch.setattr(chrome_runner, "DATA_DIR", str(data_dir))
+    monkeypatch.setattr(cores, "_host_asset", lambda _e, rel: rel.assets["macos"])
+    monkeypatch.setattr(cores, "_stack", lambda: dict(cores.PAIRED_STACK))
+    monkeypatch.setenv("FOXPROFILE_CORE_HOME", str(tmp_path / "staging"))
+    monkeypatch.setenv("FOXPROFILE_CORE_BACKUP_HOME", str(tmp_path / "backups"))
+
+    pm = manager.ProfileManager()
+    pm.profiles["ambig"] = Profile("ambig", os_type="macos", engine="chrome", core_version=None)
+    pm.save_profiles(strict=True)
+    prof_dir = data_dir / "ambig"
+    (prof_dir / "Default").mkdir(parents=True)
+    (prof_dir / "Profile 1").mkdir()
+    (prof_dir / "Last Version").write_text("148.0.7778.215", encoding="utf-8")
+    (prof_dir / "Local State").write_text(
+        json.dumps({"profile": {"last_used": "Profile 1"}}), encoding="utf-8"
+    )
+    (prof_dir / "Default" / "Preferences").write_text(
+        json.dumps({"extensions": {"last_chrome_version": "148.0.7778.215"}}), encoding="utf-8"
+    )
+    (prof_dir / "Profile 1" / "Preferences").write_text(
+        json.dumps({"extensions": {"last_chrome_version": "158.0.8127.89"}}), encoding="utf-8"
+    )
+    before = {p: p.read_bytes() for p in prof_dir.rglob("*") if p.is_file()}
+
+    eng = engine_mod.ChromeEngine(prof_dir, platform="macos", headless=True, geoip=False)
+    with pytest.raises(engine_mod.EngineError, match="Conflicting Chromium version provenance"):
+        eng._target_version()
+    with pytest.raises(engine_mod.EngineError, match="Conflicting Chromium version provenance"):
+        asyncio.run(eng.start())
+
+    monkeypatch.setattr(chrome_runner, "_read_profile_extra", lambda _n: {})
+    monkeypatch.setattr(chrome_runner, "require_data_dir_mounted", lambda d: Path(d))
+    monkeypatch.setattr(chrome_runner, "require_no_pending_delete", lambda _p: None)
+    assert asyncio.run(chrome_runner.run_browser("ambig", "None", "macos")) == 1
+    assert "Conflicting Chromium version provenance" in capsys.readouterr().out
+
+    staged_fury_exe, digest = _make_fake_fury_app(
+        tmp_path / "staging" / "chrome" / FURY_158_VERSION
+    )
+    fake_fury_rel = Release(
+        FURY_158_VERSION,
+        {
+            "macos": Asset(
+                url="https://example.invalid/fury.tar.xz",
+                sha256="0" * 64,
+                size=10,
+                kind="tar.xz",
+                executable="Fury.app/Contents/MacOS/Fury",
+                bundle_sha256=digest,
+            )
+        },
+    )
+    monkeypatch.setattr(fury_mod, "FURY_BUNDLES", frozenset({digest}))
+    monkeypatch.setitem(
+        __import__("chrome_engine.release", fromlist=["RELEASES"]).RELEASES,
+        FURY_158_VERSION,
+        fake_fury_rel,
+    )
+    monkeypatch.setitem(cores.RELEASES, FURY_158_VERSION, fake_fury_rel)
+    monkeypatch.setattr(cores.fetch, "installed_release", lambda _rel, _home: staged_fury_exe)
+    with pytest.raises(cores.CoreError, match="Conflicting Chromium version provenance"):
+        cores.backup_and_apply(
+            pm,
+            BrowserLauncher(),
+            "ambig",
+            "chrome",
+            FURY_158_VERSION,
+            confirm_backup=True,
+            confirm_apply=True,
+        )
+    assert {p: p.read_bytes() for p in prof_dir.rglob("*") if p.is_file()} == before
+
+
+def test_corrupt_version_stamps_with_cookies_marker_fail_closed_before_launch(
+    tmp_path, monkeypatch, capsys
+):
+    from src.core import config
+    from src.models.profile import Profile
+    from src.services.browser import cookie_tool
+    from src.services.profile import manager
+
+    monkeypatch.setattr(engine_mod, "host_os", lambda: "macos")
+    monkeypatch.setattr(fury_mod, "host_platform", lambda: "macos")
+    monkeypatch.setattr("chrome_engine.release.host_platform", lambda: "macos")
+
+    data_dir = tmp_path / "data"
+    profiles_file = tmp_path / "profiles.json"
+    monkeypatch.setattr(manager, "DATA_DIR", str(data_dir))
+    monkeypatch.setattr(manager, "PROFILES_FILE", str(profiles_file))
+    monkeypatch.setattr(config, "DATA_DIR", str(data_dir))
+    monkeypatch.setattr(config, "PROFILES_FILE", str(profiles_file))
+    monkeypatch.setattr(chrome_runner, "DATA_DIR", str(data_dir))
+    monkeypatch.setattr(cookie_tool, "DATA_DIR", str(data_dir))
+    monkeypatch.setattr(chrome_runner, "_read_profile_extra", lambda _n: {})
+    monkeypatch.setattr(chrome_runner, "require_data_dir_mounted", lambda d: Path(d))
+    monkeypatch.setattr(chrome_runner, "require_no_pending_delete", lambda _p: None)
+    monkeypatch.setattr(cookie_tool, "require_data_dir_mounted", lambda d: Path(d))
+    monkeypatch.setattr(cookie_tool, "require_no_pending_delete", lambda _p: None)
+    monkeypatch.setattr(
+        "playwright.async_api.async_playwright",
+        lambda: pytest.fail("Playwright must not start on corrupt version provenance"),
+    )
+
+    pm = manager.ProfileManager()
+    fixtures = {
+        "corrupt_lv": {"last_version": "148.broken", "prefs": {}},
+        "corrupt_pref_int": {
+            "last_version": None,
+            "prefs": {"extensions": {"last_chrome_version": 158}},
+        },
+    }
+    for name, spec in fixtures.items():
+        pm.profiles[name] = Profile(name, os_type="macos", engine="chrome", core_version=None)
+        pdir = data_dir / name
+        (pdir / "Default").mkdir(parents=True)
+        if spec["last_version"] is not None:
+            (pdir / "Last Version").write_text(spec["last_version"], encoding="utf-8")
+        (pdir / "Default" / "Preferences").write_text(json.dumps(spec["prefs"]), encoding="utf-8")
+        _write_cookies_db(pdir / "Default" / "Cookies", [b"v11"])
+    pm.save_profiles(strict=True)
+
+    for name in fixtures:
+        pdir = data_dir / name
+        before = {p: p.read_bytes() for p in pdir.rglob("*") if p.is_file()}
+
+        eng = engine_mod.ChromeEngine(pdir, platform="macos", headless=True, geoip=False)
+        with pytest.raises(engine_mod.EngineError, match="Malformed Chromium version provenance"):
+            asyncio.run(eng.start())
+
+        assert asyncio.run(chrome_runner.run_browser(name, "None", "macos")) == 1
+        assert "Malformed Chromium version provenance" in capsys.readouterr().out
+
+        with pytest.raises(ValueError, match="Malformed Chromium version provenance"):
+            asyncio.run(cookie_tool._run("export", name, "macos", [], "chrome"))
+
+        monkeypatch.setattr(
+            cookie_tool.sys, "argv", ["cookie_tool.py", "export", name, "macos", "chrome"]
+        )
+        monkeypatch.chdir(tmp_path)
+        assert cookie_tool.main() == 1
+        out = capsys.readouterr().out
+        assert "Malformed Chromium version provenance" in out
+        assert {p: p.read_bytes() for p in pdir.rglob("*") if p.is_file()} == before

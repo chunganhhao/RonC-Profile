@@ -357,7 +357,10 @@ def test_p1_run19_post_and_legacy_auto_reset_stay_launchable(client, workdir, mo
     with pytest.raises(RuntimeError, match="stop-before-browser"):
         asyncio.run(
             ChromeEngine(
-                workdir / "camoufox_data/web-mac", platform="macos", executable=exe
+                workdir / "camoufox_data/web-mac",
+                platform="macos",
+                executable=exe,
+                version="148.0.7778.215",
             ).start()
         )
 
@@ -397,7 +400,11 @@ def test_p1_run19_post_and_legacy_auto_reset_stay_launchable(client, workdir, mo
         "macos", 45, coherence_026=False
     )
     with pytest.raises(RuntimeError, match="stop-before-browser"):
-        asyncio.run(ChromeEngine(legacy_dir, platform="macos", executable=exe).start())
+        asyncio.run(
+            ChromeEngine(
+                legacy_dir, platform="macos", executable=exe, version="148.0.7778.215"
+            ).start()
+        )
 
     # (c) Metadata-only edit keeps saved persona byte-identical; explicit 026 still fails closed on Run #19.
     assert (
@@ -420,7 +427,11 @@ def test_p1_run19_post_and_legacy_auto_reset_stay_launchable(client, workdir, mo
     )
     assert chrome_persona.persona_path(p026_dir).read_bytes() == bytes_before
     with pytest.raises(EngineError, match="requires a verified 026\\+"):
-        asyncio.run(ChromeEngine(p026_dir, platform="macos", executable=exe).start())
+        asyncio.run(
+            ChromeEngine(
+                p026_dir, platform="macos", executable=exe, version="148.0.7778.215"
+            ).start()
+        )
 
 
 def test_p2_seedless_cpu_edit_and_flet_metadata_edit_preserve_identity(
@@ -690,7 +701,11 @@ def test_mixed_core_flet_roll_respects_bound_core_both_directions(client, workdi
     assert saved1.device_model is None
     assert not saved1.requires_apple_silicon_026
     with pytest.raises(RuntimeError, match="stop-before-browser"):
-        asyncio.run(ChromeEngine(pdir1, platform="macos", executable=run19_exe).start())
+        asyncio.run(
+            ChromeEngine(
+                pdir1, platform="macos", executable=run19_exe, version="148.0.7778.215"
+            ).start()
+        )
 
     # Existing explicit 026 persona bytes still refuse cleanly on Run #19 without downgrade.
     assert pm.add_profile("explicit-026-bound", "", "macos", engine="chrome")
@@ -699,7 +714,11 @@ def test_mixed_core_flet_roll_respects_bound_core_both_directions(client, workdi
     chrome_persona.save(pdir_exp, p_exp)
     exp_bytes = chrome_persona.persona_path(pdir_exp).read_bytes()
     with pytest.raises(EngineError, match="requires a verified 026\\+"):
-        asyncio.run(ChromeEngine(pdir_exp, platform="macos", executable=run19_exe).start())
+        asyncio.run(
+            ChromeEngine(
+                pdir_exp, platform="macos", executable=run19_exe, version="148.0.7778.215"
+            ).start()
+        )
     assert chrome_persona.persona_path(pdir_exp).read_bytes() == exp_bytes
 
     # Direction 2 (inverse): default core is Run #19, profile is bound to 026.
@@ -749,7 +768,11 @@ def test_mixed_core_flet_roll_respects_bound_core_both_directions(client, workdi
     assert saved2.device_model is not None
     assert saved2.requires_apple_silicon_026
     with pytest.raises(RuntimeError, match="stop-before-browser"):
-        asyncio.run(ChromeEngine(pdir2, platform="macos", executable=c026_exe).start())
+        asyncio.run(
+            ChromeEngine(
+                pdir2, platform="macos", executable=c026_exe, version="148.0.7778.215"
+            ).start()
+        )
 
 
 def test_legacy_auto_cpu_preserves_identity_and_stale_web_seed(client, workdir, monkeypatch):
@@ -810,7 +833,11 @@ def test_legacy_auto_cpu_preserves_identity_and_stale_web_seed(client, workdir, 
             k: v for k, v in orig_json.items() if k != "hardware_concurrency"
         }
         with pytest.raises(RuntimeError, match="stop-before-browser"):
-            asyncio.run(ChromeEngine(pdir, platform="macos", executable=run19_exe).start())
+            asyncio.run(
+                ChromeEngine(
+                    pdir, platform="macos", executable=run19_exe, version="148.0.7778.215"
+                ).start()
+            )
 
     # Stale Web Editor A (`seed=3`) vs newer Roll by Editor B (`seed=45`) + CPU-only save from A.
     monkeypatch.setattr(fetch, "installed_executable", lambda *_: c026_exe)
@@ -1676,3 +1703,108 @@ def test_persistence_rollback_unbound_026_and_malformed_field_validation(workdir
         assert full_saved is not None
         assert (full_saved.screen_width, full_saved.screen_height) == (1440, 900)
         assert (full_saved.avail_top, full_saved.avail_height) == (25, 807)
+
+
+def test_unmocked_chrome_api_supports_macos_linux_and_windows_hosts(workdir, monkeypatch):
+    from chrome_engine import release as release_mod
+    from src.services.browser import chrome_prefetch
+
+    monkeypatch.setattr(chrome_prefetch, "start", lambda log=None: False)
+    test_client = TestClient(create_app(Container()), base_url="http://127.0.0.1")
+
+    for host_key, os_name, expected_ver in (
+        ("macos", "macos", release_mod.FURY_158_VERSION),
+        ("linux-x64", "linux", release_mod.LEGACY_148_VERSION),
+        ("windows-x64", "windows", release_mod.LEGACY_148_VERSION),
+    ):
+        monkeypatch.setattr(release_mod, "host_platform", lambda h=host_key: h)
+        monkeypatch.setattr("src.api.app.host_os", lambda o=os_name: o)
+        monkeypatch.setattr("src.api.schemas.profiles.host_os", lambda o=os_name: o)
+        info = test_client.get("/api/v1/info").json()
+        assert info["chrome_default_version"] == expected_ver
+        res = test_client.post(
+            "/api/v1/profiles",
+            json={"name": f"host-{host_key}", "engine": "chrome"},
+        )
+        assert res.status_code == 201, res.text
+        assert res.json()["os_type"] == os_name
+
+    # Unsupported architecture (Intel Mac) still fails closed with HTTP 400.
+    monkeypatch.setattr(
+        release_mod,
+        "host_platform",
+        lambda: (_ for _ in ()).throw(
+            release_mod.UnsupportedPlatformError("No fingerprint-chromium build for darwin/x86_64")
+        ),
+    )
+    bad = test_client.post("/api/v1/profiles", json={"name": "intel-mac", "engine": "chrome"})
+    assert bad.status_code == 400
+    assert "darwin/x86_64" in bad.json()["detail"]
+
+
+def test_api_and_extract_chrome_details_report_effective_version_for_unbound_legacy_148(
+    client, workdir, monkeypatch
+):
+    from chrome_engine import release as release_mod
+
+    monkeypatch.setattr(release_mod, "host_platform", lambda: "macos")
+    assert (
+        client.post(
+            "/api/v1/profiles",
+            json={"name": "fresh-mac", "os_type": "macos", "engine": "chrome"},
+        ).status_code
+        == 201
+    )
+    assert (
+        client.post(
+            "/api/v1/profiles",
+            json={"name": "leg-148", "os_type": "macos", "engine": "chrome"},
+        ).status_code
+        == 201
+    )
+    leg_dir = workdir / "camoufox_data" / "leg-148"
+    (leg_dir / "Default").mkdir(parents=True, exist_ok=True)
+    (leg_dir / "Default" / "Preferences").write_text(
+        json.dumps({"extensions": {"last_chrome_version": "148.0.7778.215"}}), encoding="utf-8"
+    )
+
+    fresh_dto = client.get("/api/v1/profiles/fresh-mac").json()
+    leg_dto = client.get("/api/v1/profiles/leg-148").json()
+    assert fresh_dto["core_version"] is None
+    assert fresh_dto["effective_core_version"] == release_mod.FURY_158_VERSION
+    assert leg_dto["core_version"] is None
+    assert leg_dto["effective_core_version"] == release_mod.LEGACY_148_VERSION
+
+    panel_rows = {
+        row["name"]: row for row in client.get("/api/v1/profiles?panel=true").json()["profiles"]
+    }
+    assert panel_rows["fresh-mac"]["effective_core_version"] == release_mod.FURY_158_VERSION
+    assert panel_rows["leg-148"]["effective_core_version"] == release_mod.LEGACY_148_VERSION
+
+    cp = fingerprint.generate_chrome_persona("macos", seed=123)
+    assert "Chrome/158.0.0.0" in fingerprint.extract_chrome_details(cp, "macos")["user_agent"]
+    assert (
+        "Chrome/148.0.0.0"
+        in fingerprint.extract_chrome_details(cp, "macos", profile_dir=leg_dir)["user_agent"]
+    )
+
+    assert (
+        client.post(
+            "/api/v1/profiles",
+            json={"name": "ambig-148", "os_type": "macos", "engine": "chrome"},
+        ).status_code
+        == 201
+    )
+    ambig_dir = workdir / "camoufox_data" / "ambig-148"
+    (ambig_dir / "Default").mkdir(parents=True, exist_ok=True)
+    (ambig_dir / "Default" / "Preferences").write_text("{corrupt", encoding="utf-8")
+    ambig_dto = client.get("/api/v1/profiles/ambig-148").json()
+    assert ambig_dto["effective_core_version"] is None
+    panel_rows_2 = {
+        row["name"]: row for row in client.get("/api/v1/profiles?panel=true").json()["profiles"]
+    }
+    assert panel_rows_2["ambig-148"]["effective_core_version"] is None
+    assert (
+        "Chrome (unknown)"
+        in fingerprint.extract_chrome_details(cp, "macos", profile_dir=ambig_dir)["user_agent"]
+    )

@@ -208,8 +208,13 @@ def test_chrome_engine_times_geo_and_actual_launch_separately(monkeypatch, tmp_p
         seen.append("search")
 
     monkeypatch.setattr(search, "initialize_search", initialize_search)
-    engine = chrome.ChromeEngine(tmp_path, proxy="http://fixture:1234", stealth_js=False)
-    monkeypatch.setattr(engine, "_resolve_executable", lambda: Path("fixture"))
+    engine = chrome.ChromeEngine(
+        tmp_path,
+        proxy="http://fixture:1234",
+        version="148.0.7778.215",
+        stealth_js=False,
+    )
+    monkeypatch.setattr(engine, "_resolve_executable", lambda *_a: Path("fixture"))
     monkeypatch.setattr(engine, "_resolve_persona", lambda: persona)
     monkeypatch.setattr(engine, "_lookup_geo", lookup.__get__(engine))
     monkeypatch.setattr(engine, "_ignored_default_args", lambda: [])

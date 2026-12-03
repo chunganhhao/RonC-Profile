@@ -1030,6 +1030,7 @@ let filter = "all";
 const busy = new Map();          // name -> "starting" | "stopping"
 const failed = new Map();        // name -> error message of the last failed launch
 let hostOS;
+let chromeDefaultMajor = "158";
 
 function localizeLaunchError(message) {
   const match = message.match(/A (windows|macos|linux) persona cannot be presented consistently on a (windows|macos|linux) host/);
@@ -1680,11 +1681,17 @@ function openEditor(p) {
         ? `#SEED-${Number(currentSeed >>> 0).toString(16).toUpperCase().padStart(8, "0")}`
         : "#SEED-SAVED";
       const coresLabel = coresSelect.value ? `${coresSelect.value} Cores` : "Auto Cores";
+      const effCore = p && (p.core_version || p.effective_core_version);
+      const chromeUaLabel = effCore
+        ? `Chrome/${String(effCore).split(".")[0]}.0.0.0`
+        : p
+          ? "Chrome (unknown)"
+          : `Chrome/${chromeDefaultMajor}.0.0.0`;
       fpSummaryBox.replaceChildren(
         icon("fingerprint", true),
         h("div", {},
           h("b", { class: "data" }, isChrome
-            ? `Chrome/148.0.0.0 · ${seedTag} · ${coresLabel}`
+            ? `${chromeUaLabel} · ${seedTag} · ${coresLabel}`
             : `Camoufox C++ Coherence · ${os.value.toUpperCase()} · ${coresLabel}`),
           h("div", { style: "font-size:12px;margin-top:2px" }, isChrome ? t("chrome_seed_note") : t("fp_title")))
       );
@@ -3247,6 +3254,7 @@ document.addEventListener("keydown", (e) => {
     if (!res.ok) throw new Error(`HTTP ${res.status} ${res.statusText}`);
     const info = await res.json();
     hostOS = info.host_os;
+    if (info.chrome_default_version) chromeDefaultMajor = String(info.chrome_default_version).split(".")[0];
     if (info.auth_required && !token) return showLogin();
     try { await showApp(info.auth_required); } catch { showLogin(); }
   } catch (e) {

@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import os
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 from fastapi import HTTPException
+
+from chrome_engine.release import infer_unbound_chrome_version
 
 from ..core.config import DATA_DIR
 from .schemas.profiles import ProfileResponse
@@ -33,7 +36,19 @@ def build_profile_response(
     return profile_response(require_profile(name, pm), bl)
 
 
+def effective_chrome_core_version(profile: Profile, data_dir: str) -> str | None:
+    if profile.engine != "chrome":
+        return None
+    if profile.core_version:
+        return profile.core_version
+    try:
+        return infer_unbound_chrome_version(Path(data_dir))
+    except ValueError:
+        return None
+
+
 def profile_response(profile: Profile, bl: IBrowserLauncher) -> ProfileResponse:
+    data_dir = os.path.join(os.getcwd(), DATA_DIR, profile.name)
     return ProfileResponse(
         name=profile.name,
         proxy=profile.proxy,
@@ -42,6 +57,7 @@ def profile_response(profile: Profile, bl: IBrowserLauncher) -> ProfileResponse:
         locale=profile.locale,
         engine=profile.engine,
         core_version=profile.core_version,
+        effective_core_version=effective_chrome_core_version(profile, data_dir),
         group=profile.group,
         tags=profile.effective_tags,
         extension_ids=list(profile.extension_ids),
@@ -55,6 +71,6 @@ def profile_response(profile: Profile, bl: IBrowserLauncher) -> ProfileResponse:
         has_password=bool(profile.account_password),
         has_2fa=bool(profile.two_fa_secret),
         has_backup_codes=bool(profile.backup_codes),
-        data_dir=os.path.join(os.getcwd(), DATA_DIR, profile.name),
+        data_dir=data_dir,
         is_running=bl.is_running(profile.name),
     )

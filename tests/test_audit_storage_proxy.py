@@ -419,7 +419,7 @@ def test_profile_manager_api_runners_and_cores_fail_closed_on_unmounted_volume(
     monkeypatch.setattr(
         cores,
         "inventory",
-        Mock(return_value={"cores": [{"engine": "chrome", "selected_version": "148.0.0.0"}]}),
+        Mock(return_value={"cores": [{"engine": "chrome", "selected_version": "148.0.7778.215"}]}),
     )
     with pytest.raises(cores.CoreError, match="not mounted"):
         cores.backup_and_apply(
@@ -690,7 +690,7 @@ def test_mid_operation_disconnect_hooks_delete_export_and_core_backup(tmp_path, 
     monkeypatch.setattr(
         cores,
         "inventory",
-        Mock(return_value={"cores": [{"engine": "chrome", "selected_version": "148.0.0.0"}]}),
+        Mock(return_value={"cores": [{"engine": "chrome", "selected_version": "148.0.7778.215"}]}),
     )
     from chrome_engine import fetch
 
@@ -1091,7 +1091,7 @@ def test_r2_1_pending_staged_delete_fences_ops_and_cleans_on_retry(tmp_path, mon
     monkeypatch.setattr(
         cores,
         "inventory",
-        Mock(return_value={"cores": [{"engine": "chrome", "selected_version": "1.0.0"}]}),
+        Mock(return_value={"cores": [{"engine": "chrome", "selected_version": "148.0.7778.215"}]}),
     )
     monkeypatch.setattr(fetch, "installed_executable", lambda: fake_bin)
     with pytest.raises(cores.CoreError, match=r"\.deleting_"):
@@ -1100,7 +1100,7 @@ def test_r2_1_pending_staged_delete_fences_ops_and_cleans_on_retry(tmp_path, mon
             BrowserLauncher(),
             "StagedProf",
             "chrome",
-            "1.0.1",
+            "148.0.7778.216",
             confirm_backup=True,
             confirm_apply=True,
         )
@@ -1172,7 +1172,7 @@ def test_r2_2_volume_root_identity_swap_aborts_core_backup_export_and_delete(tmp
     monkeypatch.setattr(
         cores,
         "inventory",
-        Mock(return_value={"cores": [{"engine": "chrome", "selected_version": "1.0.0"}]}),
+        Mock(return_value={"cores": [{"engine": "chrome", "selected_version": "148.0.7778.215"}]}),
     )
     monkeypatch.setattr(fetch, "installed_executable", lambda: fake_bin)
 

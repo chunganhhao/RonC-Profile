@@ -1296,3 +1296,28 @@ def test_extract_tar_macos_app_requires_data_filter_for_symlinks(
     with pytest.raises(FetchError, match="data_filter"):
         fetch.install(rel.version, home=home, host="macos")
     assert not (home / rel.version).exists()
+
+
+def test_install_validates_host_asset_before_warm_cache_hit(tmp_path, fake_release):
+    archive = tmp_path / "macos_only.tar.xz"
+    _tar_xz(archive, {"Fury.app/Contents/MacOS/Fury": b"MACH"})
+    rel = fake_release(
+        _release(
+            archive,
+            "tar.xz",
+            "Fury.app/Contents/MacOS/Fury",
+            version=release.FURY_158_VERSION,
+            host="macos",
+        )
+    )
+    cold_home = tmp_path / "cold"
+    for bad_host in ("linux-x64", "windows-x64"):
+        with pytest.raises(release.UnsupportedPlatformError, match=f"no build for {bad_host}"):
+            fetch.install(rel.version, home=cold_home, host=bad_host)
+
+    warm_home = tmp_path / "warm"
+    exe = fetch.install(rel.version, home=warm_home, host="macos")
+    assert exe.is_file()
+    for bad_host in ("linux-x64", "windows-x64"):
+        with pytest.raises(release.UnsupportedPlatformError, match=f"no build for {bad_host}"):
+            fetch.install(rel.version, home=warm_home, host=bad_host)

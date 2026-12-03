@@ -852,10 +852,15 @@ def save_chrome_persona(
 
 
 def extract_chrome_details(
-    persona_data: dict[str, Any], os_type: str = "windows"
+    persona_data: dict[str, Any],
+    os_type: str = "windows",
+    *,
+    core_version: str | None = None,
+    profile_dir: str | pathlib.Path | None = None,
 ) -> dict[str, Any]:
     """Extract display details from an in-memory ChromeEngine Persona dict."""
     from chrome_engine.persona import align_seed_for_device_memory
+    from chrome_engine.release import default_version, infer_unbound_chrome_version
     from chrome_engine.stealth import webgpu_profile_for
 
     target_os = str(persona_data.get("platform") or os_type or "windows")
@@ -889,7 +894,21 @@ def extract_chrome_details(
         "windows": "Windows NT 10.0; Win64; x64",
         "linux": "X11; Linux x86_64",
     }.get(target_os, "Windows NT 10.0; Win64; x64")
-    ua = f"Mozilla/5.0 ({ua_os_token}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/148.0.0.0 Safari/537.36"
+    resolved_version: str | None
+    if core_version:
+        resolved_version = core_version
+    elif profile_dir is not None:
+        try:
+            resolved_version = infer_unbound_chrome_version(pathlib.Path(profile_dir))
+        except ValueError:
+            resolved_version = None
+    else:
+        resolved_version = default_version()
+    if resolved_version:
+        chrome_major = resolved_version.split(".", 1)[0]
+        ua = f"Mozilla/5.0 ({ua_os_token}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{chrome_major}.0.0.0 Safari/537.36"
+    else:
+        ua = f"Mozilla/5.0 ({ua_os_token}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome (unknown) Safari/537.36"
     return {
         "os": target_os,
         "platform": f"{_NAVIGATOR_PLATFORM.get(target_os, 'Win32')} · v{plat_ver}",

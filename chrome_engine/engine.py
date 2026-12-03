@@ -41,6 +41,7 @@ from .fury import (
     build_fury_args,
     build_fury_config,
     common_chromium_args,
+    detect_cookie_key_mode,
     is_verified_fury_bundle,
     prepare_fury_launch,
     verify_release_executable,
@@ -48,7 +49,7 @@ from .fury import (
 from .geo import ExitGeo, lookup, remembered_locale
 from .native_bundle import bundle_sha256
 from .proxy_bridge import ProxyBridge, Upstream
-from .release import get_release, host_os
+from .release import get_release, host_os, infer_unbound_chrome_version
 from .stealth import build_anti_cdp_init_script
 
 # Playwright defaults a page can observe, or that make the browser behave
@@ -940,14 +941,18 @@ class ChromeEngine:
         )
         fury_cfg: dict[str, Any] | None = None
         if is_fury:
-            self.args = build_fury_args(
-                persona,
-                proxy_url=self.bridge.url if self.bridge else None,
-                headless=self.headless,
-                extra_args=self._extra_args,
-                extensions=self._extensions,
-            )
             try:
+                cookie_key_mode = detect_cookie_key_mode(
+                    self.profile_dir, extra_args=self._extra_args
+                )
+                self.args = build_fury_args(
+                    persona,
+                    proxy_url=self.bridge.url if self.bridge else None,
+                    headless=self.headless,
+                    extra_args=self._extra_args,
+                    extensions=self._extensions,
+                    disable_keychain_udir_protection=(cookie_key_mode == "v10"),
+                )
                 fury_cfg = build_fury_config(persona, webrtc_policy=webrtc_policy, geo=self.geo)
             except ValueError as exc:
                 raise EngineError(str(exc)) from exc
@@ -1049,12 +1054,21 @@ class ChromeEngine:
 
     # --- helpers ----------------------------------------------------------
 
+    def _target_version(self) -> str:
+        if self._version:
+            return self._version
+        try:
+            return infer_unbound_chrome_version(self.profile_dir, extra_args=self._extra_args)
+        except ValueError as exc:
+            raise EngineError(str(exc)) from exc
+
     def resolve_verified_executable(self) -> tuple[Path, str | None]:
         """Resolve the Chrome executable and verify it against the selected release."""
-        executable = self._resolve_executable()
+        target_version = self._target_version()
+        executable = self._resolve_executable(target_version)
         self._selected_executable = executable
         try:
-            selected_release = get_release(self._version)
+            selected_release = get_release(target_version)
             digest = verify_release_executable(
                 selected_release,
                 executable,
@@ -1064,13 +1078,14 @@ class ChromeEngine:
             raise EngineError(str(exc)) from exc
         return executable, digest
 
-    def _resolve_executable(self) -> Path:
+    def _resolve_executable(self, version: str | None = None) -> Path:
         if self._executable:
             path = Path(self._executable)
             if not path.is_file():
                 raise EngineNotInstalled(f"Browser executable not found: {path}")
             return path
-        installed = fetch.installed_executable(self._version)
+        target_version = version or self._target_version()
+        installed = fetch.installed_executable(target_version)
         if not installed:
             raise EngineNotInstalled(
                 "fingerprint-chromium is not installed; run: python -m chrome_engine fetch"

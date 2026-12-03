@@ -10,7 +10,7 @@ from fastapi import Depends, FastAPI, HTTPException
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 
 from chrome_engine.persona import MACOS_CPU_COUNTS_BY_SLOT, SEED_MAX
-from chrome_engine.release import host_os
+from chrome_engine.release import default_version, host_os
 
 from ..core.config import (
     API_PORT,
@@ -131,6 +131,7 @@ def create_app(container: Container, self_url: str | None = None) -> FastAPI:
             "auth_required": bool(API_TOKEN),
             "headless": HEADLESS,
             "host_os": host_os(),
+            "chrome_default_version": default_version(),
             "mcp_path": mcp_http.MCP_PATH,
         }
 

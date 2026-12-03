@@ -129,6 +129,7 @@ async def run(out: Path, hold: bool = False) -> dict:
             engine = ChromeEngine(
                 profile,
                 executable=executable,
+                version="148.0.7778.215",
                 headless=True,
                 geoip=False,
                 persona=Persona(seed=300, platform="macos", platform_version="15.6.1"),

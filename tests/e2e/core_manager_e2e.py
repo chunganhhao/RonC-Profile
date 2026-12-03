@@ -35,7 +35,13 @@ def fixture_service():
         "zip",
         "chrome",
     )
-    cores.RELEASES = {"999.0.0.1": Release("999.0.0.1", {"test": asset})}
+    cores.RELEASES = {
+        "999.0.0.1": Release("999.0.0.1", {"test": asset}),
+        "148.0.7778.215": Release("148.0.7778.215", {"test": asset}),
+    }
+    import chrome_engine.release as release_mod
+
+    release_mod.default_version = lambda host=None: "148.0.7778.215"
     cores._host_asset = lambda *_: asset
     cores._camoufox_inventory = lambda: {
         "engine": "camoufox",

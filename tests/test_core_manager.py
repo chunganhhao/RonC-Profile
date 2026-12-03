@@ -267,7 +267,11 @@ def apply_fixture(tmp_path, monkeypatch):
         "chrome",
     )
     release = Release("999.0.0.1", {"test": asset})
-    monkeypatch.setattr(cores, "RELEASES", {release.version: release})
+    default_rel = Release("148.0.7778.215", {"test": asset})
+    monkeypatch.setattr("chrome_engine.release.default_version", lambda host=None: "148.0.7778.215")
+    monkeypatch.setattr(
+        cores, "RELEASES", {release.version: release, default_rel.version: default_rel}
+    )
     monkeypatch.setattr(cores, "_host_asset", lambda *_: asset)
     cores.stage("chrome", release.version, confirm_download=True)
     return pm, BrowserLauncher(), source, release
@@ -1069,3 +1073,105 @@ def test_new_profile_import_rejects_prebound_core_version_and_preserves_overwrit
     assert ok_exp
     assert pm.import_profile(exp_zip) == (True, "unbound-rt")
     assert pm.profiles["unbound-rt"].core_version is None
+
+
+def test_prune_unused_protects_staged_legacy_148_for_unbound_profile_without_backup(
+    tmp_path, monkeypatch
+):
+    from chrome_engine import release as release_mod
+    from src.core import config
+    from src.models.profile import Profile
+    from src.services.browser.launcher import BrowserLauncher
+    from src.services.profile import manager
+
+    data = tmp_path / "data"
+    profiles_file = tmp_path / "profiles.json"
+    staging = tmp_path / "staging"
+    backups = tmp_path / "backups"
+    installed = tmp_path / "installed"
+    data.mkdir()
+    installed.mkdir()
+    monkeypatch.setattr(manager, "DATA_DIR", str(data))
+    monkeypatch.setattr(manager, "PROFILES_FILE", str(profiles_file))
+    monkeypatch.setattr(config, "DATA_DIR", str(data))
+    monkeypatch.setattr(config, "PROFILES_FILE", str(profiles_file))
+    monkeypatch.setenv("FOXPROFILE_CORE_HOME", str(staging))
+    monkeypatch.setenv("FOXPROFILE_CORE_BACKUP_HOME", str(backups))
+    monkeypatch.setenv("FOXPROFILE_CHROME_HOME", str(installed))
+    monkeypatch.setattr(cores, "_stack", lambda: dict(cores.PAIRED_STACK))
+    monkeypatch.setattr(release_mod, "host_platform", lambda: "macos")
+    monkeypatch.setattr(release_mod, "default_version", lambda host=None: "158.0.8127.89")
+
+    def _make_rel(ver: str, exe_rel: str) -> Release:
+        archive = tmp_path / f"rel-{ver}.zip"
+        with zipfile.ZipFile(archive, "w") as zf:
+            zf.writestr(exe_rel, f"bin-{ver}".encode())
+        asset = Asset(
+            archive.as_uri(),
+            hashlib.sha256(archive.read_bytes()).hexdigest(),
+            archive.stat().st_size,
+            "zip",
+            exe_rel,
+        )
+        return Release(ver, {"macos": asset})
+
+    rel_148 = _make_rel("148.0.7778.215", "Chromium.app/Contents/MacOS/Chromium")
+    rel_unused = _make_rel("999.0.0.4", "chrome")
+    monkeypatch.setattr(
+        cores, "RELEASES", {rel_148.version: rel_148, rel_unused.version: rel_unused}
+    )
+    monkeypatch.setattr(cores, "_host_asset", lambda _eng, rel: rel.assets["macos"])
+
+    cores.stage("chrome", rel_148.version, confirm_download=True)
+    cores.stage("chrome", rel_unused.version, confirm_download=True)
+    monkeypatch.setattr(fetch, "installed_executable", lambda ver=None: None)
+
+    pm = manager.ProfileManager()
+    pm.profiles["leg_unbound"] = Profile(
+        "leg_unbound", os_type="macos", engine="chrome", core_version=None
+    )
+    pm.save_profiles(strict=True)
+    leg_dir = data / "leg_unbound"
+    (leg_dir / "Default").mkdir(parents=True)
+    (leg_dir / "Default" / "Preferences").write_text(
+        json.dumps({"extensions": {"last_chrome_version": "148.0.7778.215"}}), encoding="utf-8"
+    )
+    (leg_dir / "Default" / "Cookies").write_bytes(b"sqlite")
+
+    # Case A: Staged-only 148 + stopped unbound 148 profile + no backup -> keeps 148, removes 999.0.0.4.
+    bl = BrowserLauncher()
+    res_a = cores.prune_unused(pm, bl, confirm_prune=True)
+    assert res_a["removed_cores"] == ["chrome:999.0.0.4"]
+    assert (staging / "chrome" / "148.0.7778.215").is_dir()
+
+    # Case B: Active 148 installed -> redundant staged 148 is pruned.
+    active_148_exe = (
+        installed / "148.0.7778.215" / "Chromium.app" / "Contents" / "MacOS" / "Chromium"
+    )
+    active_148_exe.parent.mkdir(parents=True)
+    active_148_exe.write_bytes(b"active-148")
+    monkeypatch.setattr(
+        fetch,
+        "installed_executable",
+        lambda ver=None: active_148_exe if ver == "148.0.7778.215" else None,
+    )
+    res_b = cores.prune_unused(pm, bl, confirm_prune=True)
+    assert res_b["removed_cores"] == ["chrome:148.0.7778.215"]
+    assert not (staging / "chrome" / "148.0.7778.215").exists()
+
+    # Case C: Re-stage 148, switch unbound profile to fresh/158 -> staged 148 is pruned.
+    cores.stage("chrome", rel_148.version, confirm_download=True)
+    monkeypatch.setattr(fetch, "installed_executable", lambda ver=None: None)
+    (leg_dir / "Default" / "Preferences").write_text(
+        json.dumps({"extensions": {"last_chrome_version": "158.0.8127.89"}}), encoding="utf-8"
+    )
+    res_c = cores.prune_unused(pm, bl, confirm_prune=True)
+    assert res_c["removed_cores"] == ["chrome:148.0.7778.215"]
+    assert not (staging / "chrome" / "148.0.7778.215").exists()
+
+    # Case D: Corrupt unbound profile provenance -> prune fails closed without deleting anything.
+    cores.stage("chrome", rel_148.version, confirm_download=True)
+    (leg_dir / "Default" / "Preferences").write_text("{corrupt", encoding="utf-8")
+    with pytest.raises(cores.CoreError, match="Cannot determine effective core"):
+        cores.prune_unused(pm, bl, confirm_prune=True)
+    assert (staging / "chrome" / "148.0.7778.215").is_dir()

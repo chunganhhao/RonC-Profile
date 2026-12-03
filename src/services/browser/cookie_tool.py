@@ -41,14 +41,25 @@ from src.utils.validation import validate_profile_name
 
 def _open(profile_dir: str, os_type: str, engine: str) -> Any:
     if engine == "chrome":
+        from pathlib import Path
+
         from chrome_engine import ChromeEngine
-        from chrome_engine.release import DEFAULT_VERSION
-        from src.services.browser.cores import bound_executable, launch_binding
+        from chrome_engine.release import default_version, infer_unbound_chrome_version
+        from src.services.browser.cores import (
+            bound_executable,
+            launch_binding,
+            resolve_legacy_unbound_chrome_executable,
+        )
 
         version = launch_binding(os.path.basename(profile_dir), "chrome")
-        kwargs: dict[str, Any] = {"version": version or DEFAULT_VERSION}
+        effective_version = version or infer_unbound_chrome_version(Path(profile_dir))
+        kwargs: dict[str, Any] = {"version": effective_version}
         if version:
             kwargs["executable"] = bound_executable("chrome", version)
+        elif effective_version != default_version():
+            legacy_exe = resolve_legacy_unbound_chrome_executable(effective_version)
+            if legacy_exe is not None:
+                kwargs["executable"] = legacy_exe
         # No proxy: cookies need no network, and no exit-IP lookup is made.
         return ChromeEngine(profile_dir, platform=os_type, headless=True, **kwargs)
     return AsyncCamoufox(

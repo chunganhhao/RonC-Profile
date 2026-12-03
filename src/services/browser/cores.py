@@ -177,12 +177,12 @@ def inventory() -> dict:
         rows.append(
             {"engine": "camoufox", "selected_version": None, "installed": False, "error": str(exc)}
         )
-    from chrome_engine.release import DEFAULT_VERSION
+    from chrome_engine.release import default_version
 
     rows.append(
         {
             "engine": "chrome",
-            "selected_version": DEFAULT_VERSION,
+            "selected_version": default_version(),
             "installed": fetch.installed_executable() is not None,
             "override": False,
             "source": "app pin; stock Chrome is not this engine",
@@ -304,6 +304,18 @@ def bound_executable(engine: str, version: str, *, allow_unreleased: bool = Fals
     return exe
 
 
+def resolve_legacy_unbound_chrome_executable(version: str) -> Path | None:
+    """Return an active or verified staged executable for an unbound legacy Chrome core."""
+    active = fetch.installed_executable(version)
+    if active is not None:
+        return active
+    if version not in RELEASES:
+        return None
+    if fetch.installed_release(RELEASES[version], staging_home() / "chrome") is None:
+        return None
+    return bound_executable("chrome", version)
+
+
 def backup_and_apply(
     pm,
     bl,
@@ -366,27 +378,51 @@ def backup_and_apply(
             raise CoreError("Cross-engine migration is not supported")
         if profile.core_version == version:
             return {"applied": False, "reason": "already bound to this core"}
+        source = Path(pm._data_path(name))
         current = profile.core_version
         previous_exe = _resolve_bound(current) if current else None
         if current is None:
             selected = next(c for c in inventory()["cores"] if c["engine"] == engine)
-            current = selected["selected_version"]
+            default_ver = selected["selected_version"]
             if engine == "chrome":
-                previous_exe = fetch.installed_executable()
-                if previous_exe is not None:
-                    from chrome_engine.fury import verify_release_executable
-                    from chrome_engine.release import get_release
+                from chrome_engine.fury import verify_release_executable
+                from chrome_engine.release import get_release, infer_unbound_chrome_version
 
+                try:
+                    current = infer_unbound_chrome_version(source, default=default_ver)
+                except ValueError as exc:
+                    raise CoreError(str(exc)) from exc
+                if current == default_ver:
+                    previous_exe = fetch.installed_executable()
+                    if previous_exe is not None:
+                        try:
+                            verify_release_executable(
+                                RELEASES.get(current) or get_release(current), previous_exe
+                            )
+                        except (OSError, ValueError, RuntimeError) as exc:
+                            raise CoreError(
+                                f"Previous default core binary failed verification: {exc}"
+                            ) from exc
+                else:
                     try:
-                        verify_release_executable(
-                            RELEASES.get(current) or get_release(None), previous_exe
-                        )
-                    except (OSError, ValueError, RuntimeError) as exc:
+                        previous_exe = resolve_legacy_unbound_chrome_executable(current)
+                    except CoreError as exc:
                         raise CoreError(
                             f"Previous default core binary failed verification: {exc}"
                         ) from exc
-            elif selected.get("executable"):
-                previous_exe = Path(selected["executable"])
+                    if previous_exe is not None:
+                        try:
+                            verify_release_executable(
+                                RELEASES.get(current) or get_release(current), previous_exe
+                            )
+                        except (OSError, ValueError, RuntimeError) as exc:
+                            raise CoreError(
+                                f"Previous default core binary failed verification: {exc}"
+                            ) from exc
+            else:
+                current = default_ver
+                if selected.get("executable"):
+                    previous_exe = Path(selected["executable"])
 
         def numbers(text):
             match = re.fullmatch(r"(\d+(?:\.\d+)+)(?:-(alpha|beta|rc)[.-]?(\d+))?", text or "")
@@ -405,7 +441,6 @@ def backup_and_apply(
             raise CoreError(
                 "Core downgrade is blocked; use a separately reviewed snapshot recovery"
             )
-        source = Path(pm._data_path(name))
         if source.is_symlink():
             raise CoreError("Cannot back up a symlinked profile directory")
         from ...core.config import (
@@ -656,6 +691,32 @@ def prune_unused(pm, bl, *, confirm_prune: bool = False) -> dict:
             protected_cores = {
                 (p.engine, p.core_version) for p in pm.profiles.values() if p.core_version
             }
+            unbound_chrome = [
+                p for p in pm.profiles.values() if p.engine == "chrome" and not p.core_version
+            ]
+            if unbound_chrome:
+                from chrome_engine.release import default_version, infer_unbound_chrome_version
+
+                from ...core.config import StorageVolumeUnmountedError, require_data_dir_mounted
+
+                try:
+                    require_data_dir_mounted(Path(pm._data_path(unbound_chrome[0].name)).parent)
+                except StorageVolumeUnmountedError as exc:
+                    raise CoreError(str(exc)) from exc
+                default_ver = default_version()
+                for p in unbound_chrome:
+                    try:
+                        eff_ver = infer_unbound_chrome_version(
+                            Path(pm._data_path(p.name)), default=default_ver
+                        )
+                    except ValueError as exc:
+                        raise CoreError(
+                            f"Cannot determine effective core for unbound profile {p.name!r}: {exc}; inspect before pruning"
+                        ) from exc
+                    if eff_ver != default_ver:
+                        exe = resolve_legacy_unbound_chrome_executable(eff_ver)
+                        if exe is not None and exe.resolve().is_relative_to(stage_resolved):
+                            protected_cores.add(("chrome", eff_ver))
             to_delete_backups: list[Path] = []
             if bkp_resolved.is_dir():
                 grouped: dict[str, list[tuple[str, int, str, Path, tuple[str, str] | None]]] = {}

@@ -17,7 +17,7 @@ from chrome_engine import probe
 from chrome_engine.engine import ChromeEngine
 from chrome_engine.geo import ExitGeo
 from chrome_engine.persona import Persona
-from chrome_engine.release import host_os
+from chrome_engine.release import DEFAULT_VERSION, host_os
 
 from .servers import HttpProxy, Origin, Socks5Proxy
 
@@ -61,7 +61,7 @@ def test_fingerprint_is_coherent(chrome_exe, tmp_path, headless):
     eng, fp = run(_probe(chrome_exe, tmp_path, persona=p, headless=headless))
     issues = probe.check(eng.persona, fp)
     assert issues == [], "\n".join(map(str, issues))
-    assert probe.chrome_major(fp) == 148
+    assert probe.chrome_major(fp) == int(DEFAULT_VERSION.split(".", 1)[0])
     assert eng.crashes == []
 
 
@@ -349,13 +349,29 @@ def test_automation_switches_are_gone(chrome_exe, tmp_path):
         finally:
             await eng.stop()
 
+    import shlex
+
+    from chrome_engine import fury as fury_mod
+
     cmdline = run(go())
     for switch in engine_mod.IGNORED_DEFAULT_ARGS:
         assert f"{switch} " not in cmdline + " ", switch
     assert "swiftshader" not in cmdline.lower()
+    tokens = shlex.split(cmdline)
+    disable_flags = [t for t in tokens if t.startswith("--disable-features=")]
     # Playwright's feature list (storage partitioning off, HTTPS upgrades off...) is gone.
-    assert "--disable-features=" not in cmdline
-    assert "ThirdPartyStoragePartitioning" not in cmdline
+    for unwanted in (
+        "ThirdPartyStoragePartitioning",
+        "AcceptCHFrame",
+        "PaintHolding",
+        "AutomationControlled",
+        "DeviceBoundSessions",
+    ):
+        assert unwanted not in cmdline
+    if fury_mod.is_verified_fury_bundle(chrome_exe):
+        assert disable_flags == [f"--disable-features={fury_mod.FURY_V10_KEYCHAIN_FEATURE}"]
+    else:
+        assert disable_flags == []
 
 
 def test_native_sharedworker_preserves_blob_url(chrome_exe, tmp_path):
