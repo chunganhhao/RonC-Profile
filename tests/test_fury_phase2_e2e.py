@@ -2010,17 +2010,36 @@ def test_fury_158_historical_148_default_plus_158_profile1_v11_unbound_reopen(
         default_prefs_bytes = (hist_split / "Default" / "Preferences").read_bytes()
         split_before = {p: p.read_bytes() for p in hist_split.rglob("*") if p.is_file()}
 
-        eng_split = ChromeEngine(
-            hist_split,
+        for bad_args in (
+            ("--profile-directory", "Profile 1"),
+            ("--profile-directory=Profile 1", "-profile-directory=Default"),
+        ):
+            eng_split = ChromeEngine(
+                hist_split,
+                platform="macos",
+                headless=True,
+                geoip=False,
+                extra_args=bad_args,
+            )
+            with pytest.raises(EngineError, match="--profile-directory=<name>"):
+                await eng_split.start()
+            assert (hist_split / "Default" / "Preferences").read_bytes() == default_prefs_bytes
+            assert {p: p.read_bytes() for p in hist_split.rglob("*") if p.is_file()} == split_before
+
+        # Codex §16.1: single-dash alone with last_used="Profile 1" also rejects before any writes.
+        hist_single = tmp_path / "hist_single_dash"
+        shutil.copytree(hist_src, hist_single)
+        single_before = {p: p.read_bytes() for p in hist_single.rglob("*") if p.is_file()}
+        eng_single = ChromeEngine(
+            hist_single,
             platform="macos",
             headless=True,
             geoip=False,
-            extra_args=("--profile-directory", "Profile 1"),
+            extra_args=("-profile-directory=Default",),
         )
         with pytest.raises(EngineError, match="--profile-directory=<name>"):
-            await eng_split.start()
-        assert (hist_split / "Default" / "Preferences").read_bytes() == default_prefs_bytes
-        assert {p: p.read_bytes() for p in hist_split.rglob("*") if p.is_file()} == split_before
+            await eng_single.start()
+        assert {p: p.read_bytes() for p in hist_single.rglob("*") if p.is_file()} == single_before
 
         eng_eq = ChromeEngine(
             hist_split,
@@ -2038,6 +2057,12 @@ def test_fury_158_historical_148_default_plus_158_profile1_v11_unbound_reopen(
             await pg.goto(f"{url}/get")
             assert "fury_tok=hist_v11" in await pg.locator("#c").inner_text()
         assert _rows(hist_split / "Profile 1" / "Cookies") == [("fury_tok", b"v11")]
+        assert (
+            json.loads((hist_split / "Default" / "Preferences").read_text("utf-8"))["extensions"][
+                "last_chrome_version"
+            ]
+            == PINNED_148_VERSION
+        )
 
         # 4. Unbound launch explicitly targeting stale Default fails closed BEFORE browser writes.
         hist_def = tmp_path / "hist_def"

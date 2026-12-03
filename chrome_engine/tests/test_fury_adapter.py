@@ -1306,14 +1306,18 @@ def test_build_fury_args_disables_macos_cookie_wipe_and_merges_extra_features():
         mac,
         extra_args=(
             "--disable-features=KeychainKeyProviderUserDataDirProtection,CustomFlag",
+            "-disable-features=SingleDashFlag",
             "--mute-audio",
         ),
     )
     disable_flags = [a for a in merged_args if a.startswith("--disable-features=")]
     assert disable_flags == [
-        "--disable-features=KeychainKeyProviderUserDataDirProtection,CustomFlag"
+        "--disable-features=KeychainKeyProviderUserDataDirProtection,CustomFlag,SingleDashFlag"
     ]
     assert "--mute-audio" in merged_args
+    for bare_disable in (("--disable-features",), ("-disable-features", "CustomFlag")):
+        with pytest.raises(ValueError, match="--disable-features=<features>"):
+            fury_mod.build_fury_args(mac, extra_args=bare_disable)
 
     # v11 mode must not disable KeychainKeyProviderUserDataDirProtection.
     v11_args = fury_mod.build_fury_args(mac, disable_keychain_udir_protection=False)
@@ -1326,12 +1330,19 @@ def test_build_fury_args_disables_macos_cookie_wipe_and_merges_extra_features():
     assert [a for a in v11_extra if a.startswith("--disable-features=")] == [
         "--disable-features=CustomOnly"
     ]
-    with pytest.raises(ValueError, match="v11 cookie profile"):
-        fury_mod.build_fury_args(
-            mac,
-            extra_args=("--disable-features=KeychainKeyProviderUserDataDirProtection",),
-            disable_keychain_udir_protection=False,
-        )
+    for bad_v11_flag in (
+        f"--disable-features={fury_mod.FURY_V10_KEYCHAIN_FEATURE}",
+        f"-disable-features={fury_mod.FURY_V10_KEYCHAIN_FEATURE}",
+        f"--Disable-Features={fury_mod.FURY_V10_KEYCHAIN_FEATURE}",
+        f"/disable-features={fury_mod.FURY_V10_KEYCHAIN_FEATURE}",
+        f"--disable-features={fury_mod.FURY_V10_KEYCHAIN_FEATURE}:param",
+    ):
+        with pytest.raises(ValueError, match="v11 cookie profile"):
+            fury_mod.build_fury_args(
+                mac,
+                extra_args=(bad_v11_flag,),
+                disable_keychain_udir_protection=False,
+            )
 
 
 def _write_cookies_db(db_path: Path, prefixes: list[bytes]) -> None:
@@ -1972,7 +1983,17 @@ def test_split_profile_directory_selector_rejected_before_preference_writes(tmp_
 
     p = Persona(seed=42, platform="macos", platform_version="15.6.1", hardware_concurrency=8)
     assert fury_mod.common_chromium_args(p, extra_args=("--profile-directory=Profile 1",))
-    for bad_selector in (("--profile-directory", "Profile 1"), ("--profile-directory",)):
+    bad_selectors = (
+        ("--profile-directory", "Profile 1"),
+        ("--profile-directory",),
+        ("-profile-directory=Default",),
+        ("-profile-directory", "Default"),
+        ("-profile-directory",),
+        ("--profile-directory=Profile 1", "-profile-directory=Default"),
+        ("--Profile-Directory=Default",),
+        ("/profile-directory=Default",),
+    )
+    for bad_selector in bad_selectors:
         with pytest.raises(ValueError, match="--profile-directory=<name>"):
             fury_mod.detect_cookie_key_mode(tmp_path / "nonexistent", extra_args=bad_selector)
         with pytest.raises(ValueError, match="--profile-directory=<name>"):
@@ -1982,38 +2003,39 @@ def test_split_profile_directory_selector_rejected_before_preference_writes(tmp_
         with pytest.raises(ValueError, match="--profile-directory=<name>"):
             engine_mod.build_args(p, extra_args=bad_selector)
 
-    mixed = tmp_path / "mixed_last_used_default"
-    (mixed / "Default").mkdir(parents=True)
-    (mixed / "Profile 1").mkdir(parents=True)
-    (mixed / "Last Version").write_text(FURY_158_VERSION, encoding="utf-8")
-    (mixed / "Local State").write_text(
-        json.dumps({"profile": {"last_used": "Default"}}), encoding="utf-8"
-    )
-    (mixed / "Default" / "Preferences").write_text(
-        json.dumps({"extensions": {"last_chrome_version": "148.0.7778.215"}}), encoding="utf-8"
-    )
-    (mixed / "Profile 1" / "Preferences").write_text(
-        json.dumps({"extensions": {"last_chrome_version": FURY_158_VERSION}}), encoding="utf-8"
-    )
-    _write_cookies_db(mixed / "Profile 1" / "Cookies", [b"v11"])
-    before = {path: path.read_bytes() for path in mixed.rglob("*") if path.is_file()}
+    for last_used in ("Default", "Profile 1"):
+        mixed = tmp_path / f"mixed_last_used_{last_used.replace(' ', '_')}"
+        (mixed / "Default").mkdir(parents=True)
+        (mixed / "Profile 1").mkdir(parents=True)
+        (mixed / "Last Version").write_text(FURY_158_VERSION, encoding="utf-8")
+        (mixed / "Local State").write_text(
+            json.dumps({"profile": {"last_used": last_used}}), encoding="utf-8"
+        )
+        (mixed / "Default" / "Preferences").write_text(
+            json.dumps({"extensions": {"last_chrome_version": "148.0.7778.215"}}), encoding="utf-8"
+        )
+        (mixed / "Profile 1" / "Preferences").write_text(
+            json.dumps({"extensions": {"last_chrome_version": FURY_158_VERSION}}), encoding="utf-8"
+        )
+        _write_cookies_db(mixed / "Profile 1" / "Cookies", [b"v11"])
+        before = {path: path.read_bytes() for path in mixed.rglob("*") if path.is_file()}
 
-    assert (
-        fury_mod.detect_cookie_key_mode(mixed, extra_args=("--profile-directory=Profile 1",))
-        == "v11"
-    )
-    for bad_selector in (("--profile-directory", "Profile 1"), ("--profile-directory",)):
-        for ver in (None, FURY_158_VERSION, "148.0.7778.215"):
-            eng = engine_mod.ChromeEngine(
-                mixed,
-                platform="macos",
-                version=ver,
-                headless=True,
-                geoip=False,
-                extra_args=bad_selector,
-            )
-            with pytest.raises(engine_mod.EngineError, match="--profile-directory=<name>"):
-                asyncio.run(eng.start())
-            assert {
-                path: path.read_bytes() for path in mixed.rglob("*") if path.is_file()
-            } == before
+        assert (
+            fury_mod.detect_cookie_key_mode(mixed, extra_args=("--profile-directory=Profile 1",))
+            == "v11"
+        )
+        for bad_selector in bad_selectors:
+            for ver in (None, FURY_158_VERSION, "148.0.7778.215"):
+                eng = engine_mod.ChromeEngine(
+                    mixed,
+                    platform="macos",
+                    version=ver,
+                    headless=True,
+                    geoip=False,
+                    extra_args=bad_selector,
+                )
+                with pytest.raises(engine_mod.EngineError, match="--profile-directory=<name>"):
+                    asyncio.run(eng.start())
+                assert {
+                    path: path.read_bytes() for path in mixed.rglob("*") if path.is_file()
+                } == before

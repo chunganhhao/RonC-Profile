@@ -143,15 +143,27 @@ def validate_subprofile_name(name: str) -> str:
     return name
 
 
+def parse_chromium_switch(arg: str) -> tuple[str, str, bool, str] | None:
+    """Parse a Chromium CLI switch (`--`, `-`, or `/` prefix) with lowercased switch name."""
+    for prefix in ("--", "-", "/"):
+        if arg.startswith(prefix) and len(arg) > len(prefix):
+            name, has_eq, value = arg[len(prefix) :].partition("=")
+            return prefix, name.lower(), has_eq, value
+    return None
+
+
 def requested_subprofiles(extra_args: tuple[str, ...] | list[str]) -> list[str]:
     """Extract and validate --profile-directory subprofile names from Chromium CLI args."""
     names: list[str] = []
     for arg in extra_args:
+        parsed = parse_chromium_switch(arg)
+        if parsed is None or parsed[1] != "profile-directory":
+            continue
         if arg.startswith("--profile-directory="):
-            names.append(validate_subprofile_name(arg.split("=", 1)[1]))
-        elif arg == "--profile-directory":
+            names.append(validate_subprofile_name(parsed[3]))
+        else:
             raise ValueError(
-                "Unsupported split '--profile-directory' argument; "
+                "Unsupported '--profile-directory' argument spelling; "
                 "pass '--profile-directory=<name>' instead"
             )
     if len(set(names)) > 1:

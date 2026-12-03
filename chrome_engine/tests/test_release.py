@@ -393,12 +393,29 @@ def test_infer_unbound_chrome_version_rejects_corrupt_stamps_and_unlisted_symlin
         )
         == release.FURY_158_VERSION
     )
-    for bad_selector in (("--profile-directory", "Profile 1"), ("--profile-directory",)):
+    bad_selectors = (
+        ("--profile-directory", "Profile 1"),
+        ("--profile-directory",),
+        ("-profile-directory=Default",),
+        ("-profile-directory", "Default"),
+        ("-profile-directory",),
+        ("--profile-directory=Profile 1", "-profile-directory=Default"),
+        ("--Profile-Directory=Default",),
+        ("/profile-directory=Default",),
+        ("/profile-directory",),
+    )
+    for idx, bad_selector in enumerate(bad_selectors):
         with pytest.raises(ValueError, match="--profile-directory=<name>"):
             release.requested_subprofiles(bad_selector)
         with pytest.raises(ValueError, match="--profile-directory=<name>"):
             release.infer_unbound_chrome_version(p_mixed_split, extra_args=bad_selector)
         with pytest.raises(ValueError, match="--profile-directory=<name>"):
             release.infer_unbound_chrome_version(
-                tmp_path / f"fresh_{len(bad_selector)}", extra_args=bad_selector
+                tmp_path / f"fresh_bad_{idx}", extra_args=bad_selector
             )
+    (p_mixed_split / "Local State").write_text(
+        json.dumps({"profile": {"last_used": "Profile 1"}}), encoding="utf-8"
+    )
+    for bad_selector in (("-profile-directory=Default",), ("--Profile-Directory=Default",)):
+        with pytest.raises(ValueError, match="--profile-directory=<name>"):
+            release.infer_unbound_chrome_version(p_mixed_split, extra_args=bad_selector)

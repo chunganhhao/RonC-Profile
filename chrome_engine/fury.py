@@ -26,6 +26,7 @@ from .release import (
     host_platform,
     is_standard_subprofile_name,
     local_state_subprofiles,
+    parse_chromium_switch,
     requested_subprofiles,
 )
 
@@ -815,10 +816,17 @@ def build_fury_args(
     disabled_features = [FURY_V10_KEYCHAIN_FEATURE] if disable_keychain_udir_protection else []
     filtered_extra: list[str] = []
     for arg in extra_args:
-        if arg.startswith("--disable-features="):
-            for feat in arg.split("=", 1)[1].split(","):
+        parsed = parse_chromium_switch(arg)
+        if parsed is not None and parsed[1] == "disable-features":
+            if not parsed[2]:
+                raise ValueError(
+                    "Unsupported '--disable-features' argument spelling; "
+                    "pass '--disable-features=<features>' instead"
+                )
+            for feat in parsed[3].split(","):
                 feat = feat.strip()
-                if not disable_keychain_udir_protection and feat == FURY_V10_KEYCHAIN_FEATURE:
+                feat_name = feat.split(":", 1)[0].split("<", 1)[0]
+                if not disable_keychain_udir_protection and feat_name == FURY_V10_KEYCHAIN_FEATURE:
                     raise ValueError(
                         "Refusing to disable KeychainKeyProviderUserDataDirProtection for a v11 cookie profile"
                     )
