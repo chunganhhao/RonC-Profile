@@ -802,17 +802,16 @@ def common_chromium_args(
     return args
 
 
-def build_fury_args(
-    persona: personas.Persona,
-    proxy_url: str | None = None,
-    headless: bool | str = False,
+def resolve_fury_disable_features(
     extra_args: tuple[str, ...] | list[str] = (),
-    extensions: tuple[str | Path, ...] | list[str | Path] = (),
     *,
     disable_keychain_udir_protection: bool = True,
-) -> list[str]:
-    """Build Chromium CLI switches for Fury 158 (persona traits flow via FD-5 JSON)."""
-    args = [f"--lang={persona.locale}"] if persona.locale else []
+) -> tuple[list[str], list[str]]:
+    """Validate and normalize --disable-features switches for Fury 158.
+
+    Returns `(disabled_features, filtered_extra_args)`.
+    """
+    requested_subprofiles(extra_args)
     disabled_features = [FURY_V10_KEYCHAIN_FEATURE] if disable_keychain_udir_protection else []
     filtered_extra: list[str] = []
     for arg in extra_args:
@@ -828,12 +827,38 @@ def build_fury_args(
                 feat_name = feat.split(":", 1)[0].split("<", 1)[0]
                 if not disable_keychain_udir_protection and feat_name == FURY_V10_KEYCHAIN_FEATURE:
                     raise ValueError(
-                        "Refusing to disable KeychainKeyProviderUserDataDirProtection for a v11 cookie profile"
+                        "Refusing to disable KeychainKeyProviderUserDataDirProtection "
+                        "for a v11 cookie profile"
                     )
                 if feat and feat not in disabled_features:
                     disabled_features.append(feat)
         else:
             filtered_extra.append(arg)
+    return disabled_features, filtered_extra
+
+
+def build_fury_args(
+    persona: personas.Persona,
+    proxy_url: str | None = None,
+    headless: bool | str = False,
+    extra_args: tuple[str, ...] | list[str] = (),
+    extensions: tuple[str | Path, ...] | list[str | Path] = (),
+    *,
+    disable_keychain_udir_protection: bool = True,
+    prevalidated_features: tuple[bool, list[str], list[str]] | None = None,
+) -> list[str]:
+    """Build Chromium CLI switches for Fury 158 (persona traits flow via FD-5 JSON)."""
+    args = [f"--lang={persona.locale}"] if persona.locale else []
+    if (
+        prevalidated_features is not None
+        and prevalidated_features[0] == disable_keychain_udir_protection
+    ):
+        _, disabled_features, filtered_extra = prevalidated_features
+    else:
+        disabled_features, filtered_extra = resolve_fury_disable_features(
+            extra_args,
+            disable_keychain_udir_protection=disable_keychain_udir_protection,
+        )
     _, width, height, avail_top, avail_height, color_depth, dpr = _fury_display_profile(persona)
     resolved_persona = replace(
         persona,

@@ -1338,11 +1338,42 @@ def test_build_fury_args_disables_macos_cookie_wipe_and_merges_extra_features():
         f"--disable-features={fury_mod.FURY_V10_KEYCHAIN_FEATURE}:param",
     ):
         with pytest.raises(ValueError, match="v11 cookie profile"):
+            fury_mod.resolve_fury_disable_features(
+                (bad_v11_flag,),
+                disable_keychain_udir_protection=False,
+            )
+        with pytest.raises(ValueError, match="v11 cookie profile"):
             fury_mod.build_fury_args(
                 mac,
                 extra_args=(bad_v11_flag,),
                 disable_keychain_udir_protection=False,
             )
+
+    # Prevalidated features are reused when disable_keychain_udir_protection matches,
+    # and recomputed when an explicit override flips the flag.
+    prevalidated = fury_mod.resolve_fury_disable_features(
+        ("--disable-features=CustomOnly", "--mute-audio"),
+        disable_keychain_udir_protection=False,
+    )
+    reused = fury_mod.build_fury_args(
+        mac,
+        extra_args=("--disable-features=CustomOnly", "--mute-audio"),
+        disable_keychain_udir_protection=False,
+        prevalidated_features=(False, *prevalidated),
+    )
+    assert [a for a in reused if a.startswith("--disable-features=")] == [
+        "--disable-features=CustomOnly"
+    ]
+    assert "--mute-audio" in reused
+    overridden = fury_mod.build_fury_args(
+        mac,
+        extra_args=("--disable-features=CustomOnly",),
+        disable_keychain_udir_protection=True,
+        prevalidated_features=(False, *prevalidated),
+    )
+    assert [a for a in overridden if a.startswith("--disable-features=")] == [
+        "--disable-features=KeychainKeyProviderUserDataDirProtection,CustomOnly"
+    ]
 
 
 def _write_cookies_db(db_path: Path, prefixes: list[bytes]) -> None:
@@ -1442,6 +1473,7 @@ def test_detect_cookie_key_mode_and_engine_fail_closed(tmp_path, monkeypatch):
     )
     with pytest.raises(EngineError, match="mixes v10 and v11"):
         asyncio.run(eng.start())
+    assert not (p_mixed / "chrome_persona.json").exists()
     # Verify Cookies DB remained untouched.
     con = sqlite3.connect(p_mixed / "Default" / "Cookies")
     try:
@@ -2039,3 +2071,151 @@ def test_split_profile_directory_selector_rejected_before_preference_writes(tmp_
                 assert {
                     path: path.read_bytes() for path in mixed.rglob("*") if path.is_file()
                 } == before
+
+
+def test_end_of_options_marker_and_v11_feature_rejection_leave_persona_and_files_untouched(
+    tmp_path, monkeypatch
+):
+    from chrome_engine import persona as personas_mod
+
+    monkeypatch.setattr(engine_mod, "host_os", lambda: "macos")
+    monkeypatch.setattr(fury_mod, "host_platform", lambda: "macos")
+    monkeypatch.setattr("chrome_engine.release.host_platform", lambda: "macos")
+    monkeypatch.setattr(
+        "playwright.async_api.async_playwright",
+        lambda: pytest.fail("Playwright must not start when '--' or v11 feature check fails"),
+    )
+
+    fury_exe, digest = _make_fake_fury_app(tmp_path)
+    fake_fury_rel = Release(
+        FURY_158_VERSION,
+        {
+            "macos": Asset(
+                url="https://example.invalid/fury.tar.xz",
+                sha256="0" * 64,
+                size=10,
+                kind="tar.xz",
+                executable="Fury.app/Contents/MacOS/Fury",
+                bundle_sha256=digest,
+            )
+        },
+    )
+    monkeypatch.setattr(fury_mod, "FURY_BUNDLES", frozenset({digest}))
+    monkeypatch.setitem(
+        __import__("chrome_engine.release", fromlist=["RELEASES"]).RELEASES,
+        FURY_158_VERSION,
+        fake_fury_rel,
+    )
+
+    async def _fail_proxy(*_a, **_kw):
+        raise AssertionError("ProxyBridge must not start on preflight rejection")
+
+    monkeypatch.setattr(engine_mod.ProxyBridge, "start", _fail_proxy)
+
+    p = Persona(seed=42, platform="macos", platform_version="15.6.1", hardware_concurrency=8)
+    for term_args in (
+        ("--",),
+        ("--", "--profile-directory=Profile 1"),
+        ("--profile-directory=Profile 1", "--"),
+    ):
+        with pytest.raises(ValueError, match="argument terminator"):
+            fury_mod.detect_cookie_key_mode(tmp_path / "nonexistent", extra_args=term_args)
+        with pytest.raises(ValueError, match="argument terminator"):
+            fury_mod.resolve_fury_disable_features(term_args)
+        with pytest.raises(ValueError, match="argument terminator"):
+            fury_mod.common_chromium_args(p, extra_args=term_args)
+        with pytest.raises(ValueError, match="argument terminator"):
+            fury_mod.build_fury_args(p, extra_args=term_args)
+        with pytest.raises(ValueError, match="argument terminator"):
+            engine_mod.build_args(p, extra_args=term_args)
+
+    # Codex §18.1 #1: '--' rejected before preference/persona writes or driver startup.
+    mixed = tmp_path / "mixed_term"
+    (mixed / "Default").mkdir(parents=True)
+    (mixed / "Profile 1").mkdir(parents=True)
+    (mixed / "Last Version").write_text(FURY_158_VERSION, encoding="utf-8")
+    (mixed / "Local State").write_text(
+        json.dumps({"profile": {"last_used": "Default"}}), encoding="utf-8"
+    )
+    (mixed / "Default" / "Preferences").write_text(
+        json.dumps({"extensions": {"last_chrome_version": "148.0.7778.215"}}), encoding="utf-8"
+    )
+    (mixed / "Profile 1" / "Preferences").write_text(
+        json.dumps({"extensions": {"last_chrome_version": FURY_158_VERSION}}), encoding="utf-8"
+    )
+    _write_cookies_db(mixed / "Profile 1" / "Cookies", [b"v11"])
+    mixed_before = {path: path.read_bytes() for path in mixed.rglob("*") if path.is_file()}
+
+    for term_args in (("--",), ("--", "--profile-directory=Profile 1")):
+        for ver in (None, FURY_158_VERSION, "148.0.7778.215"):
+            eng = engine_mod.ChromeEngine(
+                mixed,
+                platform="macos",
+                version=ver,
+                executable=fury_exe if ver == FURY_158_VERSION else None,
+                locale="vi-VN",
+                headless=True,
+                geoip=False,
+                extra_args=term_args,
+            )
+            with pytest.raises(engine_mod.EngineError, match="argument terminator"):
+                asyncio.run(eng.start())
+            assert not (mixed / "chrome_persona.json").exists()
+            assert {path: path.read_bytes() for path in mixed.rglob("*") if path.is_file()} == (
+                mixed_before
+            )
+
+    # Codex §18.1 #2: forbidden v11 feature switch rejected before saving persona or starting proxy.
+    v11_saved = tmp_path / "v11_saved_persona"
+    (v11_saved / "Default").mkdir(parents=True)
+    (v11_saved / "Last Version").write_text(FURY_158_VERSION, encoding="utf-8")
+    (v11_saved / "Default" / "Preferences").write_text(
+        json.dumps({"extensions": {"last_chrome_version": FURY_158_VERSION}}), encoding="utf-8"
+    )
+    _write_cookies_db(v11_saved / "Default" / "Cookies", [b"v11"])
+    personas_mod.save(
+        v11_saved,
+        Persona(
+            seed=77,
+            platform="macos",
+            platform_version="15.6.1",
+            hardware_concurrency=8,
+            locale="en-US",
+        ),
+    )
+    saved_before = {path: path.read_bytes() for path in v11_saved.rglob("*") if path.is_file()}
+
+    v11_fresh = tmp_path / "v11_no_persona"
+    (v11_fresh / "Default").mkdir(parents=True)
+    (v11_fresh / "Last Version").write_text(FURY_158_VERSION, encoding="utf-8")
+    (v11_fresh / "Default" / "Preferences").write_text(
+        json.dumps({"extensions": {"last_chrome_version": FURY_158_VERSION}}), encoding="utf-8"
+    )
+    _write_cookies_db(v11_fresh / "Default" / "Cookies", [b"v11"])
+    fresh_before = {path: path.read_bytes() for path in v11_fresh.rglob("*") if path.is_file()}
+
+    for bad_feature_arg, expected_msg in (
+        (f"-disable-features={fury_mod.FURY_V10_KEYCHAIN_FEATURE}", "v11 cookie profile"),
+        (f"--disable-features={fury_mod.FURY_V10_KEYCHAIN_FEATURE}", "v11 cookie profile"),
+        (f"/disable-features={fury_mod.FURY_V10_KEYCHAIN_FEATURE}", "v11 cookie profile"),
+        ("--disable-features", "--disable-features=<features>"),
+    ):
+        for pdir, before_map in ((v11_saved, saved_before), (v11_fresh, fresh_before)):
+            eng = engine_mod.ChromeEngine(
+                pdir,
+                platform="macos",
+                version=FURY_158_VERSION,
+                executable=fury_exe,
+                proxy="http://127.0.0.1:18080",
+                locale="vi-VN",
+                headless=True,
+                geoip=False,
+                extra_args=(bad_feature_arg,),
+            )
+            with pytest.raises(engine_mod.EngineError, match=expected_msg):
+                asyncio.run(eng.start())
+            assert {path: path.read_bytes() for path in pdir.rglob("*") if path.is_file()} == (
+                before_map
+            )
+    assert not (v11_fresh / "chrome_persona.json").exists()
+    assert json.loads((v11_saved / "chrome_persona.json").read_text("utf-8"))["locale"] == "en-US"

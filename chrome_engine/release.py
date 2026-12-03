@@ -145,6 +145,8 @@ def validate_subprofile_name(name: str) -> str:
 
 def parse_chromium_switch(arg: str) -> tuple[str, str, bool, str] | None:
     """Parse a Chromium CLI switch (`--`, `-`, or `/` prefix) with lowercased switch name."""
+    if arg == "--":
+        return None
     for prefix in ("--", "-", "/"):
         if arg.startswith(prefix) and len(arg) > len(prefix):
             name, has_eq, value = arg[len(prefix) :].partition("=")
@@ -156,6 +158,11 @@ def requested_subprofiles(extra_args: tuple[str, ...] | list[str]) -> list[str]:
     """Extract and validate --profile-directory subprofile names from Chromium CLI args."""
     names: list[str] = []
     for arg in extra_args:
+        if arg == "--":
+            raise ValueError(
+                "Unsupported '--' argument terminator in Chromium arguments; "
+                "pass explicit switches only"
+            )
         parsed = parse_chromium_switch(arg)
         if parsed is None or parsed[1] != "profile-directory":
             continue

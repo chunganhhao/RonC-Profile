@@ -419,3 +419,30 @@ def test_infer_unbound_chrome_version_rejects_corrupt_stamps_and_unlisted_symlin
     for bad_selector in (("-profile-directory=Default",), ("--Profile-Directory=Default",)):
         with pytest.raises(ValueError, match="--profile-directory=<name>"):
             release.infer_unbound_chrome_version(p_mixed_split, extra_args=bad_selector)
+
+    # Codex §18.1 #1: end-of-options '--' terminator must fail closed in shared parser & preflight.
+    assert release.parse_chromium_switch("--") is None
+    for term_args in (
+        ("--",),
+        ("--", "--profile-directory=Profile 1"),
+        ("--profile-directory=Profile 1", "--"),
+    ):
+        with pytest.raises(ValueError, match="argument terminator"):
+            release.requested_subprofiles(term_args)
+        with pytest.raises(ValueError, match="argument terminator"):
+            release.infer_unbound_chrome_version(p_mixed_split, extra_args=term_args)
+        with pytest.raises(ValueError, match="argument terminator"):
+            release.infer_unbound_chrome_version(tmp_path / "fresh_term", extra_args=term_args)
+    (p_mixed_split / "Local State").write_text(
+        json.dumps({"profile": {"last_used": "Default"}}), encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match="argument terminator"):
+        release.infer_unbound_chrome_version(
+            p_mixed_split, extra_args=("--", "--profile-directory=Profile 1")
+        )
+    assert (
+        release.infer_unbound_chrome_version(
+            p_mixed_split, extra_args=("--profile-directory=Profile 1",)
+        )
+        == release.FURY_158_VERSION
+    )

@@ -44,6 +44,7 @@ from .fury import (
     detect_cookie_key_mode,
     is_verified_fury_bundle,
     prepare_fury_launch,
+    resolve_fury_disable_features,
     verify_release_executable,
 )
 from .geo import ExitGeo, lookup, remembered_locale
@@ -870,6 +871,20 @@ class ChromeEngine:
             is_fury = digest is not None
         if self._before_profile_access is not None:
             self._before_profile_access()
+        fury_preflight: tuple[bool, list[str], list[str]] | None = None
+        if is_fury:
+            try:
+                cookie_key_mode = detect_cookie_key_mode(
+                    self.profile_dir, extra_args=self._extra_args
+                )
+                disable_keychain = cookie_key_mode == "v10"
+                disabled_features, filtered_extra = resolve_fury_disable_features(
+                    self._extra_args,
+                    disable_keychain_udir_protection=disable_keychain,
+                )
+                fury_preflight = (disable_keychain, disabled_features, filtered_extra)
+            except ValueError as exc:
+                raise EngineError(str(exc)) from exc
         search_pending = self.profile_dir / ".search-bootstrap-pending"
         initialize_profile_search = (
             search_pending.exists() or not (self.profile_dir / "Default" / "Web Data").exists()
@@ -941,17 +956,16 @@ class ChromeEngine:
         )
         fury_cfg: dict[str, Any] | None = None
         if is_fury:
+            assert fury_preflight is not None
             try:
-                cookie_key_mode = detect_cookie_key_mode(
-                    self.profile_dir, extra_args=self._extra_args
-                )
                 self.args = build_fury_args(
                     persona,
                     proxy_url=self.bridge.url if self.bridge else None,
                     headless=self.headless,
                     extra_args=self._extra_args,
                     extensions=self._extensions,
-                    disable_keychain_udir_protection=(cookie_key_mode == "v10"),
+                    disable_keychain_udir_protection=fury_preflight[0],
+                    prevalidated_features=fury_preflight,
                 )
                 fury_cfg = build_fury_config(persona, webrtc_policy=webrtc_policy, geo=self.geo)
             except ValueError as exc:

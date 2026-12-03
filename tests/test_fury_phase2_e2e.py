@@ -2041,6 +2041,71 @@ def test_fury_158_historical_148_default_plus_158_profile1_v11_unbound_reopen(
             await eng_single.start()
         assert {p: p.read_bytes() for p in hist_single.rglob("*") if p.is_file()} == single_before
 
+        # Codex §18.1 #1: end-of-options '--' terminator rejects before any profile/persona writes.
+        for term_args in (("--",), ("--", "--profile-directory=Profile 1")):
+            eng_term = ChromeEngine(
+                hist_split,
+                platform="macos",
+                headless=True,
+                geoip=False,
+                locale="vi-VN",
+                extra_args=term_args,
+            )
+            with pytest.raises(EngineError, match="argument terminator"):
+                await eng_term.start()
+            assert (hist_split / "Default" / "Preferences").read_bytes() == default_prefs_bytes
+            assert {p: p.read_bytes() for p in hist_split.rglob("*") if p.is_file()} == split_before
+
+        # Codex §18.1 #2: forbidden v11 feature switch rejects before persisting persona locale/file.
+        from chrome_engine import persona as personas_mod
+
+        hist_v11_saved = tmp_path / "hist_v11_saved_persona"
+        shutil.copytree(hist_src, hist_v11_saved)
+        personas_mod.load_or_create(hist_v11_saved, "macos", locale="en-US")
+        v11_saved_before = {p: p.read_bytes() for p in hist_v11_saved.rglob("*") if p.is_file()}
+        eng_v11_saved = ChromeEngine(
+            hist_v11_saved,
+            platform="macos",
+            version=FURY_158_VERSION,
+            executable=fury_exe,
+            headless=True,
+            geoip=False,
+            locale="vi-VN",
+            extra_args=(f"-disable-features={fury_mod.FURY_V10_KEYCHAIN_FEATURE}",),
+        )
+        with pytest.raises(EngineError, match="v11 cookie profile"):
+            await eng_v11_saved.start()
+        assert {p: p.read_bytes() for p in hist_v11_saved.rglob("*") if p.is_file()} == (
+            v11_saved_before
+        )
+        assert (
+            json.loads((hist_v11_saved / "chrome_persona.json").read_text("utf-8"))["locale"]
+            == "en-US"
+        )
+
+        hist_v11_no_persona = tmp_path / "hist_v11_no_persona"
+        shutil.copytree(hist_src, hist_v11_no_persona)
+        (hist_v11_no_persona / "chrome_persona.json").unlink(missing_ok=True)
+        v11_no_persona_before = {
+            p: p.read_bytes() for p in hist_v11_no_persona.rglob("*") if p.is_file()
+        }
+        eng_v11_no_persona = ChromeEngine(
+            hist_v11_no_persona,
+            platform="macos",
+            version=FURY_158_VERSION,
+            executable=fury_exe,
+            headless=True,
+            geoip=False,
+            locale="vi-VN",
+            extra_args=(f"-disable-features={fury_mod.FURY_V10_KEYCHAIN_FEATURE}",),
+        )
+        with pytest.raises(EngineError, match="v11 cookie profile"):
+            await eng_v11_no_persona.start()
+        assert not (hist_v11_no_persona / "chrome_persona.json").exists()
+        assert {p: p.read_bytes() for p in hist_v11_no_persona.rglob("*") if p.is_file()} == (
+            v11_no_persona_before
+        )
+
         eng_eq = ChromeEngine(
             hist_split,
             platform="macos",
