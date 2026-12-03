@@ -1,6 +1,37 @@
 import { test } from '@e2e-dev/web';
 import { expect } from 'e2e';
 
+test('pager keeps keyboard focus on the page size and Next controls', async ({ app, browser }) => {
+  await app.open('/');
+  await browser.evaluate(() => {
+    const realFetch = window.fetch;
+    window.fetch = async (url, options) => {
+      const response = await realFetch(url, options);
+      if (url !== '/api/v1/profiles?panel=true' || !response.ok) return response;
+      const data = await response.json();
+      return Response.json({ ...data, profiles: Array.from({ length: 12 }, (_, i) => ({
+        ...data.profiles[0], name: 'Pager fixture ' + i,
+      })) });
+    };
+  });
+  await browser.locator('#token').fill('fixture-token-' + 't'.repeat(32));
+  await browser.locator('#login-form button').click();
+  await expect(browser.locator('#page-size-select')).toBeVisible();
+  await browser.evaluate(() => {
+    const size = document.querySelector<HTMLSelectElement>('#page-size-select')!;
+    size.focus();
+    size.value = '5';
+    size.dispatchEvent(new Event('change', { bubbles: true }));
+  });
+  await expect(browser.locator('#page-size-select:focus')).toHaveCount(1);
+  await browser.evaluate(() => document.querySelector<HTMLButtonElement>('#page-next')!.focus());
+  await browser.keyboard.press('Enter');
+  await expect(browser.locator('#page-label')).toHaveText('Page 2 of 3');
+  await expect(browser.locator('#page-next:focus')).toHaveCount(1);
+  await browser.keyboard.press('Enter');
+  await expect(browser.locator('#page-label')).toHaveText('Page 3 of 3');
+});
+
 test('full editor preserves a peer recovery email update and permits clearing it', async ({ app, browser }) => {
   const token = 'fixture-token-' + 't'.repeat(32);
   await browser.setViewport({ width: 1450, height: 850 });

@@ -617,7 +617,7 @@ input.ext-switch:checked::after { transform: translateX(16px); background: var(-
   </main>
 </div>
 
-<div id="viewer" class="viewer hidden">
+<div id="viewer" class="viewer hidden" aria-modal="true" aria-labelledby="v-name">
   <div class="viewer-bar">
     <button class="icon-btn" id="v-close" data-title="close"><svg class="i" aria-hidden="true"><use href="#i-x"/></svg></button>
     <b id="v-name"></b>
@@ -1207,7 +1207,9 @@ function render() {
   const sheet = $("sheet");
   const focused = document.activeElement;
   const focusedProfile = focused?.dataset.selectProfile;
+  const focusedViewer = focused?.dataset.viewProfile;
   const focusedSelectAll = focused?.id === "select-page";
+  const focusedPager = focused?.closest(".sheet-foot") ? focused.id : null;
   const scrollLeft = $("sheet-scroll")?.scrollLeft ?? 0;
   sheet.replaceChildren();
   if (!profiles.length) return sheet.append(emptyState(false));
@@ -1224,6 +1226,11 @@ function render() {
     $("select-page").focus({ preventScroll: true });
   } else if (focusedProfile !== undefined) {
     inner.querySelector(`[data-select-profile="${CSS.escape(focusedProfile)}"]`)?.focus({ preventScroll: true });
+  } else if (focusedViewer !== undefined) {
+    inner.querySelector(`[data-view-profile="${CSS.escape(focusedViewer)}"]:not(:disabled)`)?.focus({ preventScroll: true });
+  } else if (focusedPager) {
+    const control = $(focusedPager);
+    (control?.disabled ? $("page-size-select") : control)?.focus({ preventScroll: true });
   }
   justLanded.clear();
 }
@@ -1368,7 +1375,8 @@ function row(p) {
     ? h("button", { class: "btn btn-ink main", disabled: isBusy, onclick: () => toggle(p) }, icon("stop", true), t("stop"))
     : h("button", { class: "btn btn-line main", disabled: isBusy, onclick: () => toggle(p) }, icon("globe", true), t("launch"));
   const iconBtn = (name, label, fn, cls = "", disabled = false) =>
-    h("button", { class: "icon-btn " + cls, title: label, "aria-label": `${label}: ${p.name}`, disabled, onclick: fn }, icon(name));
+    h("button", { class: "icon-btn " + cls, title: label, "aria-label": `${label}: ${p.name}`, disabled, onclick: fn,
+      "data-view-profile": name === "monitor" ? p.name : null }, icon(name));
   const userCopied = copyFeedback.has(p.name + ":copy_user");
   const recCopied = copyFeedback.has(p.name + ":copy_recovery");
   const bkpSaved = copyFeedback.has(p.name + ":edit_backup_codes") || copyFeedback.has(p.name + ":copy_backup_codes");
@@ -1778,18 +1786,40 @@ function openEditor(p) {
           backupErr,
           h("div", { class: "hint" }, t("backup_codes_hint")))
       : field(t("backup_codes"), backupInput, t("backup_codes_hint"));
-    const initialExts = new Set(p?.extension_ids || []);
-    const selectedExts = new Set(initialExts);
-    const extChecks = h("div", { class: "ext-prof-list" },
-      extensions.length
+    let initialExts = new Set(p?.extension_ids || []);
+    let selectedExts = new Set(initialExts);
+    const extensionEdits = () => ({
+      added: [...selectedExts].filter((id) => !initialExts.has(id)),
+      removed: [...initialExts].filter((id) => !selectedExts.has(id)),
+    });
+    const applyExtensionEdits = (ids, { added, removed }) => {
+      const merged = new Set(ids);
+      for (const id of added) merged.add(id);
+      for (const id of removed) merged.delete(id);
+      return merged;
+    };
+    const extChecks = h("div", { class: "ext-prof-list" });
+    const renderExtChecks = () => extChecks.replaceChildren(
+      ...(extensions.length
         ? extensions.map((ext) => {
             const isGlobal = Boolean(ext.apply_to_all_chrome);
             const cb = h("input", { type: "checkbox", checked: isGlobal || selectedExts.has(ext.id), disabled: isGlobal,
               onchange: (ev) => { ev.target.checked ? selectedExts.add(ext.id) : selectedExts.delete(ext.id); } });
             return h("label", { class: "check", style: "margin-top:2px" }, cb, h("span", {}, `${ext.name} (v${ext.version})${isGlobal ? " · " + t("ext_apply_all_chrome") : ""}`));
           })
-        : h("span", { class: "muted", style: "font-size:12px" }, t("ext_empty_hint"))
+        : [h("span", { class: "muted", style: "font-size:12px" }, t("ext_empty_hint"))])
     );
+    const syncExtChecks = () => {
+      if (!extChecks.isConnected) return;
+      const latest = p && profiles.find((item) => item.name === p.name);
+      if (latest) {
+        const edits = extensionEdits();
+        initialExts = new Set(latest.extension_ids || []);
+        selectedExts = applyExtensionEdits(initialExts, edits);
+      }
+      renderExtChecks();
+    };
+    renderExtChecks();
     const msg = h("div", { class: "msg", role: "status" });
     const geo = h("div");
     const say = (cls, text) => { msg.className = "msg " + cls; msg.textContent = text; };
@@ -1834,7 +1864,6 @@ function openEditor(p) {
       }
       const rawBackup = normalizeBackupText(backupInput.value);
       const notes = notesInput.value.trim();
-      const extensionsChanged = selectedExts.size !== initialExts.size || [...selectedExts].some((id) => !initialExts.has(id));
       const body = {
         name: name.value.trim(),
         os_type: os.value,
@@ -1846,7 +1875,6 @@ function openEditor(p) {
         backup_codes: p ? (backupLoaded && rawBackup !== initialBackupCodes ? rawBackup : undefined) : (rawBackup || undefined),
         notes: p && notes === initialNotes ? undefined : notes,
         webrtc_mode: webrtcSelect.value,
-        extension_ids: !p || extensionsChanged ? [...selectedExts] : undefined,
         initial_fingerprint: (isChrome && (!p || hwChanged)) ? fpPayload : undefined,
       };
       if (p) {
@@ -1865,9 +1893,20 @@ function openEditor(p) {
         }
       } else {
         body.engine = engine.value;
+        body.extension_ids = [...selectedExts];
       }
       try {
-        if (p) { await api("PATCH", `/profiles/${enc(p.name)}`, body); flashFeedback(body.name ?? p.name, "edit_profile"); toast(t("saved")); }
+        if (p) {
+          const path = `/profiles/${enc(p.name)}`;
+          const edits = extensionEdits();
+          if (edits.added.length || edits.removed.length) {
+            const latest = await api("GET", path);
+            body.extension_ids = [...applyExtensionEdits(latest.extension_ids || [], edits)];
+          }
+          await api("PATCH", path, body);
+          flashFeedback(body.name ?? p.name, "edit_profile");
+          toast(t("saved"));
+        }
         else { await api("POST", "/profiles", body); toast(t("created", { name: body.name })); }
         close(); refresh();
       } catch (ex) { say("err", ex.message); }
@@ -1892,7 +1931,7 @@ function openEditor(p) {
         fpSummaryBox,
         h("div", { class: "where-row", style: "margin-top:16px" },
           h("b", {}, t("ext_section_title")),
-          h("button", { type: "button", class: "btn btn-line", style: "height:30px;padding:0 10px;font-size:12px", onclick: () => { close(); openExtensionsModal(); } }, icon("ext", true), t("ext_manage_btn"))),
+          h("button", { type: "button", class: "btn btn-line", style: "height:30px;padding:0 10px;font-size:12px", onclick: () => openExtensionsModal(syncExtChecks) }, icon("ext", true), t("ext_manage_btn"))),
         extChecks),
       h("div", { class: "modal-foot" },
         h("button", { type: "button", class: "btn btn-line", onclick: close }, t("cancel")),
@@ -2004,12 +2043,17 @@ function openCookies(p) {
       download(`${p.name}_cookies.${format === "json" ? "json" : "txt"}`, text, format === "json" ? "application/json" : "text/plain");
       toast(t("exported", { n }));
     });
-    const file = h("input", { type: "file", accept: ".json,.txt", class: "hidden", onchange: () => run(async () => {
-      const content = await file.files[0].text();
-      const r = await api("POST", `/profiles/${enc(p.name)}/cookies`, { content });
-      if (!r.success) throw new Error(r.error);
-      toast(t("imported", { n: r.imported }));
-    }) });
+    const file = h("input", { type: "file", accept: ".json,.txt", class: "hidden", onchange: () => {
+      const picked = file.files[0];
+      file.value = "";
+      if (!picked) return;
+      return run(async () => {
+        const content = await picked.text();
+        const r = await api("POST", `/profiles/${enc(p.name)}/cookies`, { content });
+        if (!r.success) throw new Error(r.error);
+        toast(t("imported", { n: r.imported }));
+      });
+    } });
     const choice = (iconName, title, sub, fn) => {
       const b = h("button", { type: "button", onclick: fn }, icon(iconName), h("div", {}, h("b", {}, title), h("span", {}, sub)));
       actions.push(b);
@@ -2096,13 +2140,18 @@ async function openMcpGuide() {
 
 // --- Remote viewer -----------------------------------------------------------
 let viewing = null, viewTimer = null, shotUrl = null, shotInFlight = null, viewGeneration = 0;
+let tabsRefreshPending = false;
+let addressRevision = 0, addressDraft = false, activeTabIndex = null;
 function page(path) { return `/browser/${enc(viewing)}/page/${path}`; }
 async function openViewer(name) {
   resetViewer();
   viewing = name;
   const generation = viewGeneration;
   $("v-name").textContent = name;
+  $("viewer").setAttribute("role", "dialog");
   $("viewer").classList.remove("hidden");
+  $("app").inert = true;
+  $("v-close").focus();
   await updateScreen(true, generation);
   if (generation === viewGeneration) {
     viewTimer = setInterval(() => updateScreen(false, generation), 2000);
@@ -2110,19 +2159,28 @@ async function openViewer(name) {
 }
 function resetViewer() {
   viewGeneration += 1;
+  tabsRefreshPending = false;
   clearInterval(viewTimer); viewTimer = null; viewing = null;
   if (shotUrl) { URL.revokeObjectURL(shotUrl); shotUrl = null; }
   const img = $("v-screen"); if (img) img.src = "";
   $("v-tabs").textContent = "";
+  $("viewer").removeAttribute("role");
   $("v-url").value = "";
+  addressDraft = false;
+  activeTabIndex = null;
+  $("app").inert = false;
 }
 function closeViewer() {
+  const name = viewing;
   resetViewer();
   $("viewer").classList.add("hidden");
+  if (name !== null) document.querySelector(`[data-view-profile="${CSS.escape(name)}"]:not(:disabled)`)?.focus({ preventScroll: true });
   refresh();
 }
 async function updateScreen(withTabs, generation) {
-  if (generation !== viewGeneration || !viewing || shotInFlight === generation || document.hidden) return;
+  if (generation !== viewGeneration || !viewing) return;
+  if (withTabs) tabsRefreshPending = true;
+  if (shotInFlight === generation || document.hidden) return;
   shotInFlight = generation;
   try {
     const res = await api("GET", page("screenshot"), undefined, { raw: true });
@@ -2132,7 +2190,14 @@ async function updateScreen(withTabs, generation) {
     $("v-screen").src = url;
     if (shotUrl) URL.revokeObjectURL(shotUrl);
     shotUrl = url;
-    if (withTabs) await updateTabs(generation);
+    while (generation === viewGeneration && tabsRefreshPending) {
+      tabsRefreshPending = false;
+      try { await updateTabs(generation); }
+      catch (e) {
+        if (generation === viewGeneration) tabsRefreshPending = true;
+        throw e;
+      }
+    }
   } catch (e) {
     // 503: still starting, the next tick retries. 409: the browser is gone.
     if (generation === viewGeneration && e.status === 409) { toast(t("stopped", { name: viewing }), true); closeViewer(); }
@@ -2142,7 +2207,13 @@ async function updateTabs(generation) {
   const { tabs } = await api("GET", page("tabs"));
   if (generation !== viewGeneration) return;
   const active = tabs.find((x) => x.active);
-  if (active && document.activeElement !== $("v-url")) $("v-url").value = active.url;
+  const tabChanged = activeTabIndex !== null && active && active.index !== activeTabIndex;
+  activeTabIndex = active?.index ?? null;
+  if (tabChanged) {
+    addressDraft = false;
+    addressRevision += 1;
+  }
+  if (active && (tabChanged || (!addressDraft && document.activeElement !== $("v-url")))) $("v-url").value = active.url;
   $("v-tabs").replaceChildren(...tabs.map((x) => h("button", { class: x.active ? "active" : "", title: x.url,
     onclick: () => act("POST", page(`tabs/${x.index}/select`)) }, x.title || x.url)));
 }
@@ -2156,7 +2227,28 @@ $("v-close").onclick = closeViewer;
 $("v-back").onclick = () => act("POST", page("back"));
 $("v-reload").onclick = () => act("POST", page("press"), { key: "F5" });
 $("v-newtab").onclick = () => act("POST", page("tabs"), { url: null });
-$("v-nav").onsubmit = (e) => { e.preventDefault(); act("POST", page("navigate"), { url: $("v-url").value.trim() }); };
+$("v-url").oninput = () => { addressRevision += 1; addressDraft = true; };
+$("v-nav").onsubmit = async (e) => {
+  e.preventDefault();
+  const generation = viewGeneration;
+  const revision = ++addressRevision;
+  const input = $("v-url");
+  addressDraft = false;
+  try {
+    const { url } = await api("POST", page("navigate"), { url: input.value.trim() });
+    if (generation === viewGeneration && revision === addressRevision) input.value = url;
+  } catch (e) {
+    if (generation === viewGeneration) toast(e.message, true);
+  }
+  await updateScreen(true, generation);
+};
+$("viewer").onkeydown = (e) => {
+  if (e.key !== "Tab") return;
+  const controls = [...$("viewer").querySelectorAll("button:not(:disabled), input:not(:disabled)")].filter(el => el.getClientRects().length);
+  const first = controls[0], last = controls.at(-1);
+  if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
+  else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
+};
 $("v-screen").onclick = (e) => {
   const img = e.currentTarget, rect = img.getBoundingClientRect();
   const x = (e.clientX - rect.left) * (img.naturalWidth / rect.width);
@@ -2355,8 +2447,11 @@ function openExtensionSettingsModal(extEntry, onSaved) {
   });
 }
 
-async function openExtensionsModal() {
+async function openExtensionsModal(onChanged) {
+  const parent = $("modal-root").lastElementChild;
+  const epoch = authEpoch;
   await refresh();
+  if (epoch !== authEpoch || parent !== $("modal-root").lastElementChild) return;
   modal((close) => {
     const sub = h("p", { style: "margin:4px 0 0;color:var(--ink-2);font-size:13.5px" });
     const grid = h("div", { class: "ext-grid" });
@@ -2380,6 +2475,7 @@ async function openExtensionsModal() {
     } });
 
     const drawCards = () => {
+      onChanged?.();
       sub.textContent = t("ext_dialog_subtitle", { n: extensions.length });
       if (!extensions.length) {
         grid.replaceChildren(h("div", { class: "note calm", style: "grid-column:1/-1" }, icon("ext", true), h("span", {}, t("ext_empty_hint"))));
@@ -3197,7 +3293,7 @@ function openWarmingModal() {
   }, { wide: true, onDismiss: closeDialog });
 }
 $("warming-btn").onclick = openWarmingModal;
-$("ext-btn").onclick = openExtensionsModal;
+$("ext-btn").onclick = () => openExtensionsModal();
 $("cores-btn").onclick = openCores;
 $("new-btn").onclick = () => openEditor(null);
 $("mcp-btn").onclick = openMcpGuide;

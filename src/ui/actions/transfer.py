@@ -7,6 +7,7 @@ from ...core.strings import get_string
 from ...interfaces.protocols import IProfileManager
 from ...services.profile.manager import (
     ProfileExportUnavailable,
+    ProfileImportBusy,
     ProfileImportConflict,
     ProfileStoreChangedError,
 )
@@ -18,16 +19,15 @@ async def import_profile(
     pm: IProfileManager,
     log: Callable[[str], None],
     refresh: Callable[[], None],
-) -> None:
+) -> list[str]:
     files = await file_picker.pick_files(
         allow_multiple=True,
         allowed_extensions=["zip"],
         dialog_title=get_string("import_profile"),
     )
-    if not files:
-        return
     ok_count = 0
-    for f in files:
+    errors = []
+    for f in files or ():
         if f.path:
             try:
                 success, result = await asyncio.to_thread(pm.import_profile, f.path)
@@ -37,11 +37,16 @@ async def import_profile(
                 ok_count += 1
                 log(get_string("import_success") + f": {result}")
             else:
+                if isinstance(result, ProfileImportBusy):
+                    errors.append(get_string("import_profile_busy", name=result.name))
+                    continue
                 if isinstance(result, ProfileImportConflict):
                     result = get_string("import_profile_exists", name=result.name)
+                    errors.append(result)
                 log(get_string("import_error", error=result))
     if ok_count:
         refresh()
+    return errors
 
 
 def export_profile(

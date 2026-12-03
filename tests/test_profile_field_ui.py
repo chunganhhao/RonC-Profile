@@ -1,5 +1,6 @@
 """Field-specific native editors use local drafts and the existing commit callback."""
 
+import unicodedata
 from types import SimpleNamespace
 from weakref import ref
 
@@ -67,6 +68,48 @@ def test_rename_warming_save_error_is_localized(monkeypatch, field_editor):
         profile_actions.edit_profile(Page(), profile.name, pm, bl, None, None, None)
         error = callbacks[0]("After", "", "linux", "", "", "chrome")
     assert error == get_string("warming_rename_save_error")
+
+
+@pytest.mark.parametrize("editor", ["create", "full", "inline"])
+def test_unicode_name_conflict_keeps_desktop_editor_open(tmp_path, monkeypatch, editor):
+    from src.core.strings import get_string
+    from src.services.profile import manager
+    from src.ui.actions import profile as profile_actions
+    from src.ui.app import App
+    from src.ui.dialogs import profile_field
+
+    monkeypatch.setattr(manager, "PROFILES_FILE", str(tmp_path / "profiles.json"))
+    monkeypatch.setattr(manager, "DATA_DIR", str(tmp_path / "data"))
+    pm = manager.ProfileManager()
+    assert pm.add_profile("Mẫu", "", "macos", engine="chrome")
+    if editor != "create":
+        assert pm.add_profile("Other", "", "macos", engine="chrome")
+    alias = unicodedata.normalize("NFD", "Mẫu")
+    before = list(pm.profiles)
+    bl = SimpleNamespace(is_running=lambda _: False)
+    errors = []
+    page = Page()
+
+    def capture(_page, _ps, save, *_args, **_kwargs):
+        errors.append(save(alias, "", "macos", "", "", "chrome"))
+
+    def capture_inline(_page, _profile, _field, save, **_kwargs):
+        errors.append(save(alias))
+
+    monkeypatch.setattr(profile_actions, "open_profile_dialog", capture)
+    monkeypatch.setattr(profile_actions.chrome_prefetch, "unsupported_reason", lambda: None)
+    monkeypatch.setattr(profile_actions.chrome_prefetch, "start", lambda *_: None)
+    monkeypatch.setattr(profile_field, "open_profile_field_dialog", capture_inline)
+    if editor == "create":
+        profile_actions.add_profile(page, pm, None, lambda _: None, lambda: None)
+    elif editor == "full":
+        profile_actions.edit_profile(page, "Other", pm, bl, None, lambda _: None, lambda: None)
+    else:
+        stub = SimpleNamespace(pm=pm, bl=bl, page=page)
+        App._on_edit_field(stub, "Other", "name")
+
+    assert errors == [get_string("profile_exists" if editor == "create" else "update_failed")]
+    assert list(pm.profiles) == before
 
 
 def walk(control):

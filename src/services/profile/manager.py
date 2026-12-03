@@ -9,6 +9,7 @@ import pathlib
 import shutil
 import threading
 import time
+import unicodedata
 import uuid
 from copy import deepcopy
 from dataclasses import replace
@@ -74,8 +75,21 @@ class ProfileImportConflict(str):
         return result
 
 
+class ProfileImportBusy(str):
+    def __new__(cls, name: str):
+        result = super().__new__(
+            cls, f"Stop the browser for '{name}' before importing this profile."
+        )
+        result.name = name
+        return result
+
+
 class ProfileExportUnavailable(str):
     pass
+
+
+def _profile_name_key(name: str) -> str:
+    return unicodedata.normalize("NFC", unicodedata.normalize("NFC", name).casefold())
 
 
 class ProfileStoreChangedError(RuntimeError):
@@ -154,15 +168,16 @@ class ProfileManager:
     def profiles_file(self) -> str:
         return PROFILES_FILE
 
-    def _find_by_casefold(self, name: str) -> str | None:
-        """Return the existing profile key that case-folds to *name*, or None.
-
-        Used to enforce case-insensitive uniqueness across all platforms so that
-        a profiles.json exported on Linux (case-sensitive FS) can be imported on
-        Windows/macOS (case-insensitive FS) without data-dir collisions.
-        """
-        lower = name.casefold()
-        return next((k for k in self.profiles if k.casefold() == lower), None)
+    def _find_name_conflict(self, name: str, *, exclude: str | None = None) -> str | None:
+        key = _profile_name_key(name)
+        return next(
+            (
+                existing
+                for existing in self.profiles
+                if existing != exclude and _profile_name_key(existing) == key
+            ),
+            None,
+        )
 
     def _data_path(self, name: str) -> str:
         return os.path.join(DATA_DIR, name)
@@ -325,9 +340,10 @@ class ProfileManager:
     ) -> bool:
         with self._lock, store_lease(PROFILES_FILE):
             self._check_store_current()
-            if is_reserved_profile_name(name):
-                raise ValueError(get_string("validation_reserved_name", name=name))
-            if self._find_by_casefold(name) is not None:
+            valid, message = validate_profile_name(name)
+            if not valid:
+                raise ValueError(message)
+            if self._find_name_conflict(name) is not None:
                 return False
             try:
                 clean_tags = normalize_tags(tags) if tags is not None else None
@@ -372,25 +388,21 @@ class ProfileManager:
                 add_pinned.clear_resolved_import_journals(
                     (name,), profiles_file=PROFILES_FILE, strict=True
                 )
-                dir_existed = add_pinned.exists(name)
-                built_chrome: tuple[Any, dict[str, Any] | None] | None = None
-                prev_persona_bytes: bytes | None = None
-                if isinstance(initial_fingerprint, dict) and engine == "chrome":
-                    built_chrome = fp_service._build_chrome_persona(
-                        data_dir, initial_fingerprint, os_type=os_type
-                    )
-                    prev_persona_bytes = add_pinned.read_file_bytes(
-                        (name,), fp_service.CHROME_PERSONA_FILE
-                    )
                 try:
-                    add_pinned.ensure_subdir((name,))
+                    add_pinned.mkdir_child(name, mode=0o755)
                 except StorageVolumeUnmountedError:
                     raise
+                except FileExistsError:
+                    return False
                 except OSError as e:
                     logger.warning("Could not create data dir for %s: %s", name, e)
                     return False
+                built_chrome: tuple[Any, dict[str, Any] | None] | None = None
                 try:
-                    if built_chrome is not None:
+                    if isinstance(initial_fingerprint, dict) and engine == "chrome":
+                        built_chrome = fp_service._build_chrome_persona(
+                            data_dir, initial_fingerprint, os_type=os_type
+                        )
                         fp_service._write_chrome_persona(
                             data_dir, *built_chrome, pinned=add_pinned, rel_dir=(name,)
                         )
@@ -436,12 +448,12 @@ class ProfileManager:
                             if built_chrome is not None:
                                 _restore_chrome_persona_file(
                                     data_path,
-                                    prev_persona_bytes,
-                                    dir_existed,
+                                    None,
+                                    False,
                                     pinned=add_pinned,
                                     rel_dir=(name,),
                                 )
-                            elif not dir_existed:
+                            else:
                                 add_pinned.rmdir_if_empty((name,))
                     raise
                 if isinstance(initial_fingerprint, dict) and engine == "camoufox":
@@ -557,10 +569,7 @@ class ProfileManager:
             if new_name != original_name:
                 if is_reserved_profile_name(new_name):
                     raise ValueError(get_string("validation_reserved_name", name=new_name))
-                # Case-insensitive uniqueness: a case-only rename of the profile
-                # itself is allowed; renaming to another profile's casefold is not.
-                conflicting = self._find_by_casefold(new_name)
-                if conflicting is not None and conflicting != original_name:
+                if self._find_name_conflict(new_name, exclude=original_name) is not None:
                     return False
 
             touches_data = (
@@ -634,30 +643,29 @@ class ProfileManager:
                     has_old = (
                         pinned.exists(original_name) if pinned is not None else old_dir.exists()
                     )
-                    if has_old:
-                        has_new = (
-                            pinned.exists(new_name) if pinned is not None else new_dir.exists()
-                        )
-                        if has_new:
-                            # On case-insensitive filesystems (Windows/macOS) a
-                            # case-only rename sees the target as existing because
-                            # both paths point to the same directory entry.  Allow
-                            # the rename only in that situation.
+                    has_new = (
+                        pinned.exists_or_symlink(new_name)
+                        if pinned is not None
+                        else os.path.lexists(new_dir)
+                    )
+                    if has_new:
+                        # Case-only or normalization-only renames may resolve to the
+                        # same entry; never take over an unrelated data directory.
+                        same = False
+                        if has_old:
                             if pinned is not None:
                                 same = pinned.same_entry(original_name, new_name)
                             else:
-                                try:
+                                with contextlib.suppress(OSError):
                                     same = old_dir.samefile(new_dir)
-                                except OSError:
-                                    same = False
-                            if not same:
-                                # Refuse: do NOT delete potential user data.
-                                logger.warning(
-                                    "Cannot rename %s -> %s: target data dir already exists",
-                                    original_name,
-                                    new_name,
-                                )
-                                return False
+                        if not same:
+                            logger.warning(
+                                "Cannot rename %s -> %s: target data dir already exists",
+                                original_name,
+                                new_name,
+                            )
+                            return False
+                    if has_old:
                         try:
                             if pinned is not None:
                                 rename_journal = pinned.record_pending_rename(
@@ -1072,15 +1080,25 @@ class ProfileManager:
         with (
             self._lock,
             store_lease(PROFILES_FILE),
-            profile_lease(self._data_path(self._find_by_casefold(name) or name)),
+            contextlib.ExitStack() as lease,
         ):
+            target = self._find_name_conflict(name) or name
+            try:
+                lease.enter_context(profile_lease(self._data_path(target)))
+            except OSError as exc:
+                if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK) or (
+                    os.name == "nt" and exc.errno == errno.EACCES
+                ):
+                    return False, ProfileImportBusy(target)
+                raise
             self._check_store_current()
-            # Case-insensitive collision check: find any existing profile whose
-            # name casefolds to the imported name so the check is consistent on
-            # all platforms (Windows/macOS case-insensitive FS, Linux sensitive).
-            existing_key = self._find_by_casefold(name) if name else None
+            existing_key = self._find_name_conflict(name)
             if existing_key is not None:
-                if not overwrite:
+                if (
+                    not overwrite
+                    or existing_key.casefold() != name.casefold()
+                    or self._find_name_conflict(name, exclude=existing_key) is not None
+                ):
                     return False, ProfileImportConflict(name)
                 if meta.get("core_version") != self.profiles[existing_key].core_version:
                     return (
@@ -1166,7 +1184,7 @@ class ProfileManager:
                     if existing_key is None and profile.core_version:
                         return False, "Profile core binding changed during import"
                     pinned.ensure_subdir((temp_name, "incoming", profile.name))
-                    if pinned.exists(profile.name) and not (
+                    if pinned.exists_or_symlink(profile.name) and not (
                         existing_key is not None
                         and pinned.exists(existing_key)
                         and pinned.same_entry(profile.name, existing_key)

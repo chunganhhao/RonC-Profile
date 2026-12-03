@@ -15,6 +15,12 @@ def test_normalize_start_url_rejects_invalid_port_before_backslash():
     assert normalize_start_url(r"https://example.test:65536\path") == ""
 
 
+@pytest.mark.parametrize("suffix", ["?q=1", "#top", "/?q=1", "/path", ""])
+def test_normalize_start_url_with_bare_host_port(suffix):
+    url = f"example.test:8443{suffix}"
+    assert normalize_start_url(url) == f"https://{url}"
+
+
 @pytest.mark.parametrize("name", ["shop-01", "TikTok US 2", "ads_agency.3", "tài-khoản-1"])
 def test_valid_profile_names(name):
     assert validate_profile_name(name) == (True, "")
