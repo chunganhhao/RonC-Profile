@@ -13,6 +13,7 @@ from fastapi.testclient import TestClient
 from src.api.app import create_app
 from src.models.profile import Profile
 from src.services.browser.launcher import BrowserLauncher, ProfileBusyError, _LaunchResult
+from src.services.browser.lease import profile_lease
 from src.services.profile import manager
 from src.services.profile.transfer import export_to_zip, import_from_zip
 
@@ -205,6 +206,24 @@ def import_api(tmp_path, monkeypatch):
         event_bus=EventBus(),
     )
     return TestClient(app, raise_server_exceptions=False), app
+
+
+def test_import_api_returns_conflict_for_busy_profile(tmp_path, monkeypatch, import_api):
+    _, app = import_api
+    monkeypatch.setattr("src.api.app.API_TOKEN", "")
+    monkeypatch.setattr("src.api.auth.API_TOKEN", "")
+    pm = app.state.container.profile_manager
+    assert pm.add_profile("alice", "", "linux", engine="chrome")
+    path = _archive(tmp_path / "busy.zip", "alice", {})
+    client = TestClient(create_app(app.state.container), base_url="http://127.0.0.1")
+
+    with profile_lease(tmp_path / "camoufox_data" / "alice"):
+        response = client.post("/api/v1/profiles/import", json={"zip_path": path})
+
+    assert response.status_code == 409
+    assert response.json() == {
+        "detail": "Profile/store is busy; retry after the current operation finishes"
+    }
 
 
 @pytest.mark.parametrize(

@@ -12,9 +12,11 @@ import pytest
 
 from src.core.strings import current_language, get_string, set_language
 from src.models.profile import Profile
+from src.services.browser.lease import profile_lease
 from src.services.profile import manager
 from src.ui.actions import transfer
 from src.ui.handlers import AppHandlers
+from src.ui.theme.colors import COLORS
 
 
 def test_import_shows_unicode_name_conflict_in_a_dialog(tmp_path, monkeypatch):
@@ -48,6 +50,53 @@ def test_import_shows_unicode_name_conflict_in_a_dialog(tmp_path, monkeypatch):
     assert dialog.content.value == get_string("import_profile_exists", name=alias)
     assert list(pm.profiles) == ["Mẫu"]
     refresh.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("language", "message"),
+    [
+        ("en", "Stop the browser for “Scout” before importing this profile."),
+        ("vi", "Hãy dừng trình duyệt của profile “Scout” trước khi nhập."),
+    ],
+)
+def test_import_busy_profile_shows_localized_error(tmp_path, monkeypatch, language, message):
+    monkeypatch.setattr(manager, "PROFILES_FILE", str(tmp_path / "profiles.json"))
+    monkeypatch.setattr(manager, "DATA_DIR", str(tmp_path / "data"))
+    pm = manager.ProfileManager()
+    assert pm.add_profile("Scout", "", "macos", engine="chrome")
+    incoming = tmp_path / "incoming.zip"
+    with zipfile.ZipFile(incoming, "w") as archive:
+        archive.writestr("profile.json", json.dumps({"name": "Scout", "engine": "chrome"}))
+    picker = SimpleNamespace(
+        pick_files=AsyncMock(return_value=[SimpleNamespace(path=str(incoming))])
+    )
+    page = SimpleNamespace(show_dialog=Mock(), update=Mock())
+    log, refresh = Mock(), Mock()
+    handler = AppHandlers(
+        pm,
+        None,
+        None,
+        None,
+        lambda: page,
+        lambda: SimpleNamespace(file_picker=picker),
+        log,
+        refresh,
+        lambda: (),
+    )
+    old_language = current_language()
+    try:
+        set_language(language)
+        with profile_lease(tmp_path / "data" / "Scout"):
+            asyncio.run(handler.on_import())
+    finally:
+        set_language(old_language)
+    assert page.show_dialog.called, log.call_args
+    dialog = page.show_dialog.call_args.args[0]
+    assert dialog.content.value == message
+    assert dialog.content.color == COLORS["error"]
+    log.assert_not_called()
+    refresh.assert_not_called()
+    assert list(pm.profiles) == ["Scout"]
 
 
 @pytest.mark.parametrize("outcome", ["success", "failure", "error", "cancel"])

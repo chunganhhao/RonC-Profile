@@ -14,6 +14,10 @@
 
 ### Sửa
 
+- Khi mở trình xem từ web panel, giữ tiêu điểm bàn phím bên trong và trả về nút Xem màn hình khi đóng.
+- Chấp nhận URL khởi động dạng `host:cổng?truy_vấn` hoặc `host:cổng#đoạn` mà không cần thêm dấu gạch chéo.
+- Sau khi nhấn Enter để điều hướng trong trình xem, hiển thị URL đích sau chuyển hướng mà không ghi đè nội dung đang nhập.
+- Khi nhập ZIP của profile đang chạy, app desktop hiện thông báo lỗi yêu cầu dừng trình duyệt thay vì mã lỗi hệ thống.
 - Web panel giữ bản nháp khi mở Quản lý Tiện ích từ trình sửa profile và cho phép chọn lại cùng một tệp để nhập cookie.
 - Khi tạo, đổi tên hoặc nhập profile, chặn tên Unicode tương đương trỏ vào cùng thư mục; app desktop báo trùng tên ngay trong hộp thoại.
 - Màn hình xem trên web panel cập nhật tab đang mở và URL ngay cả khi thao tác trùng lúc đang lấy ảnh màn hình.
