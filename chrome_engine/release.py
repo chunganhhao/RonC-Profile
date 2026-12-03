@@ -146,12 +146,16 @@ def validate_subprofile_name(name: str) -> str:
 def requested_subprofiles(extra_args: tuple[str, ...] | list[str]) -> list[str]:
     """Extract and validate --profile-directory subprofile names from Chromium CLI args."""
     names: list[str] = []
-    it = iter(extra_args)
-    for arg in it:
+    for arg in extra_args:
         if arg.startswith("--profile-directory="):
             names.append(validate_subprofile_name(arg.split("=", 1)[1]))
         elif arg == "--profile-directory":
-            names.append(validate_subprofile_name(next(it, "")))
+            raise ValueError(
+                "Unsupported split '--profile-directory' argument; "
+                "pass '--profile-directory=<name>' instead"
+            )
+    if len(set(names)) > 1:
+        raise ValueError(f"Ambiguous --profile-directory arguments {names!r}; refusing launch")
     return names
 
 
@@ -250,6 +254,7 @@ def infer_unbound_chrome_version(
 ) -> str:
     """Resolve the core an unbound profile already belongs to; fail closed on conflict or corruption."""
     target = default or default_version()
+    req_list = requested_subprofiles(extra_args)
     if profile_dir.is_symlink():
         raise ValueError(f"Refusing symlinked profile directory: {profile_dir}")
     if not profile_dir.exists():
@@ -273,11 +278,6 @@ def infer_unbound_chrome_version(
         root_version = ver_txt
 
     last_used, local_names = _inspect_local_state(profile_dir)
-    req_list = requested_subprofiles(extra_args)
-    if len(set(req_list)) > 1:
-        raise ValueError(
-            f"Ambiguous --profile-directory arguments {req_list!r}; refusing unbound launch"
-        )
     active_subprofile = req_list[0] if req_list else (last_used or "Default")
 
     candidates = {"Default", active_subprofile} | local_names

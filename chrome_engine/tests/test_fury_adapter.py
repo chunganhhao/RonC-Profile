@@ -1959,3 +1959,61 @@ def test_corrupt_version_stamps_with_cookies_marker_fail_closed_before_launch(
         out = capsys.readouterr().out
         assert "Malformed Chromium version provenance" in out
         assert {p: p.read_bytes() for p in pdir.rglob("*") if p.is_file()} == before
+
+
+def test_split_profile_directory_selector_rejected_before_preference_writes(tmp_path, monkeypatch):
+    monkeypatch.setattr(engine_mod, "host_os", lambda: "macos")
+    monkeypatch.setattr(fury_mod, "host_platform", lambda: "macos")
+    monkeypatch.setattr("chrome_engine.release.host_platform", lambda: "macos")
+    monkeypatch.setattr(
+        "playwright.async_api.async_playwright",
+        lambda: pytest.fail("Playwright must not start on split --profile-directory"),
+    )
+
+    p = Persona(seed=42, platform="macos", platform_version="15.6.1", hardware_concurrency=8)
+    assert fury_mod.common_chromium_args(p, extra_args=("--profile-directory=Profile 1",))
+    for bad_selector in (("--profile-directory", "Profile 1"), ("--profile-directory",)):
+        with pytest.raises(ValueError, match="--profile-directory=<name>"):
+            fury_mod.detect_cookie_key_mode(tmp_path / "nonexistent", extra_args=bad_selector)
+        with pytest.raises(ValueError, match="--profile-directory=<name>"):
+            fury_mod.common_chromium_args(p, extra_args=bad_selector)
+        with pytest.raises(ValueError, match="--profile-directory=<name>"):
+            fury_mod.build_fury_args(p, extra_args=bad_selector)
+        with pytest.raises(ValueError, match="--profile-directory=<name>"):
+            engine_mod.build_args(p, extra_args=bad_selector)
+
+    mixed = tmp_path / "mixed_last_used_default"
+    (mixed / "Default").mkdir(parents=True)
+    (mixed / "Profile 1").mkdir(parents=True)
+    (mixed / "Last Version").write_text(FURY_158_VERSION, encoding="utf-8")
+    (mixed / "Local State").write_text(
+        json.dumps({"profile": {"last_used": "Default"}}), encoding="utf-8"
+    )
+    (mixed / "Default" / "Preferences").write_text(
+        json.dumps({"extensions": {"last_chrome_version": "148.0.7778.215"}}), encoding="utf-8"
+    )
+    (mixed / "Profile 1" / "Preferences").write_text(
+        json.dumps({"extensions": {"last_chrome_version": FURY_158_VERSION}}), encoding="utf-8"
+    )
+    _write_cookies_db(mixed / "Profile 1" / "Cookies", [b"v11"])
+    before = {path: path.read_bytes() for path in mixed.rglob("*") if path.is_file()}
+
+    assert (
+        fury_mod.detect_cookie_key_mode(mixed, extra_args=("--profile-directory=Profile 1",))
+        == "v11"
+    )
+    for bad_selector in (("--profile-directory", "Profile 1"), ("--profile-directory",)):
+        for ver in (None, FURY_158_VERSION, "148.0.7778.215"):
+            eng = engine_mod.ChromeEngine(
+                mixed,
+                platform="macos",
+                version=ver,
+                headless=True,
+                geoip=False,
+                extra_args=bad_selector,
+            )
+            with pytest.raises(engine_mod.EngineError, match="--profile-directory=<name>"):
+                asyncio.run(eng.start())
+            assert {
+                path: path.read_bytes() for path in mixed.rglob("*") if path.is_file()
+            } == before

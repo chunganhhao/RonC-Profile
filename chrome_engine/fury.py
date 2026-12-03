@@ -549,6 +549,7 @@ def detect_cookie_key_mode(
     profile_dir: Path, *, extra_args: tuple[str, ...] | list[str] = ()
 ) -> str:
     """Inspect all reachable Cookies DBs read-only and return `'v10'` or `'v11'`; fail closed on ambiguity."""
+    requested = _requested_subprofiles(extra_args)
     if profile_dir.is_symlink():
         raise ValueError(f"Refusing symlinked profile directory: {profile_dir}")
     if not profile_dir.exists():
@@ -556,9 +557,7 @@ def detect_cookie_key_mode(
     if not profile_dir.is_dir():
         raise ValueError(f"Unexpected non-directory profile path: {profile_dir}")
 
-    candidates = (
-        {"Default"} | local_state_subprofiles(profile_dir) | _requested_subprofiles(extra_args)
-    )
+    candidates = {"Default"} | local_state_subprofiles(profile_dir) | requested
     try:
         entries = sorted(profile_dir.iterdir(), key=lambda p: p.name)
     except OSError as exc:
@@ -796,6 +795,8 @@ def common_chromium_args(
             f"--disable-extensions-except={joined}",
             f"--load-extension={joined}",
         ]
+    if extra_args:
+        requested_subprofiles(extra_args)
     args += list(extra_args)
     return args
 

@@ -49,7 +49,7 @@ from .fury import (
 from .geo import ExitGeo, lookup, remembered_locale
 from .native_bundle import bundle_sha256
 from .proxy_bridge import ProxyBridge, Upstream
-from .release import get_release, host_os, infer_unbound_chrome_version
+from .release import get_release, host_os, infer_unbound_chrome_version, requested_subprofiles
 from .stealth import build_anti_cdp_init_script
 
 # Playwright defaults a page can observe, or that make the browser behave
@@ -1064,6 +1064,10 @@ class ChromeEngine:
 
     def resolve_verified_executable(self) -> tuple[Path, str | None]:
         """Resolve the Chrome executable and verify it against the selected release."""
+        try:
+            requested_subprofiles(self._extra_args)
+        except ValueError as exc:
+            raise EngineError(str(exc)) from exc
         target_version = self._target_version()
         executable = self._resolve_executable(target_version)
         self._selected_executable = executable

@@ -1998,6 +1998,47 @@ def test_fury_158_historical_148_default_plus_158_profile1_v11_unbound_reopen(
             assert "fury_tok=hist_v11" in await pg.locator("#c").inner_text()
         assert _rows(hist_reopen / "Profile 1" / "Cookies") == [("fury_tok", b"v11")]
 
+        # 3b. Codex §14.1: on mixed root=158, Default=148 (last_used), Profile 1=158 (v11),
+        # split '--profile-directory' fails before any preference writes, while '--profile-directory=Profile 1'
+        # opens real Fury 158 on Profile 1 and preserves its v11 cookie.
+        hist_split = tmp_path / "hist_split"
+        shutil.copytree(hist_src, hist_split)
+        ls_path = hist_split / "Local State"
+        ls_data = json.loads(ls_path.read_text("utf-8"))
+        ls_data["profile"]["last_used"] = "Default"
+        ls_path.write_text(json.dumps(ls_data), encoding="utf-8")
+        default_prefs_bytes = (hist_split / "Default" / "Preferences").read_bytes()
+        split_before = {p: p.read_bytes() for p in hist_split.rglob("*") if p.is_file()}
+
+        eng_split = ChromeEngine(
+            hist_split,
+            platform="macos",
+            headless=True,
+            geoip=False,
+            extra_args=("--profile-directory", "Profile 1"),
+        )
+        with pytest.raises(EngineError, match="--profile-directory=<name>"):
+            await eng_split.start()
+        assert (hist_split / "Default" / "Preferences").read_bytes() == default_prefs_bytes
+        assert {p: p.read_bytes() for p in hist_split.rglob("*") if p.is_file()} == split_before
+
+        eng_eq = ChromeEngine(
+            hist_split,
+            platform="macos",
+            headless=True,
+            geoip=False,
+            extra_args=("--profile-directory=Profile 1",),
+        )
+        async with eng_eq as ctx:
+            assert eng_eq._target_version() == FURY_158_VERSION
+            pg = ctx.pages[0] if ctx.pages else await ctx.new_page()
+            await pg.goto("chrome://version")
+            profile_path_text = await pg.locator("#profile_path").inner_text()
+            assert profile_path_text.strip().endswith("/Profile 1")
+            await pg.goto(f"{url}/get")
+            assert "fury_tok=hist_v11" in await pg.locator("#c").inner_text()
+        assert _rows(hist_split / "Profile 1" / "Cookies") == [("fury_tok", b"v11")]
+
         # 4. Unbound launch explicitly targeting stale Default fails closed BEFORE browser writes.
         hist_def = tmp_path / "hist_def"
         shutil.copytree(hist_src, hist_def)

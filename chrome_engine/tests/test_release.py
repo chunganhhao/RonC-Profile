@@ -371,3 +371,34 @@ def test_infer_unbound_chrome_version_rejects_corrupt_stamps_and_unlisted_symlin
     (p_unlisted_link / "Custom").symlink_to(sibling_custom)
     with pytest.raises(ValueError, match="Refusing unsupported symlinked profile entry"):
         release.infer_unbound_chrome_version(p_unlisted_link)
+
+    # Codex §14.1: split '--profile-directory' token must fail closed in shared parser & preflight.
+    assert release.requested_subprofiles(("--profile-directory=Profile 1",)) == ["Profile 1"]
+    p_mixed_split = tmp_path / "mixed_split"
+    (p_mixed_split / "Default").mkdir(parents=True)
+    (p_mixed_split / "Profile 1").mkdir(parents=True)
+    (p_mixed_split / "Last Version").write_text("158.0.8127.89", encoding="utf-8")
+    (p_mixed_split / "Local State").write_text(
+        json.dumps({"profile": {"last_used": "Default"}}), encoding="utf-8"
+    )
+    (p_mixed_split / "Default" / "Preferences").write_text(
+        json.dumps({"extensions": {"last_chrome_version": "148.0.7778.215"}}), encoding="utf-8"
+    )
+    (p_mixed_split / "Profile 1" / "Preferences").write_text(
+        json.dumps({"extensions": {"last_chrome_version": "158.0.8127.89"}}), encoding="utf-8"
+    )
+    assert (
+        release.infer_unbound_chrome_version(
+            p_mixed_split, extra_args=("--profile-directory=Profile 1",)
+        )
+        == release.FURY_158_VERSION
+    )
+    for bad_selector in (("--profile-directory", "Profile 1"), ("--profile-directory",)):
+        with pytest.raises(ValueError, match="--profile-directory=<name>"):
+            release.requested_subprofiles(bad_selector)
+        with pytest.raises(ValueError, match="--profile-directory=<name>"):
+            release.infer_unbound_chrome_version(p_mixed_split, extra_args=bad_selector)
+        with pytest.raises(ValueError, match="--profile-directory=<name>"):
+            release.infer_unbound_chrome_version(
+                tmp_path / f"fresh_{len(bad_selector)}", extra_args=bad_selector
+            )
