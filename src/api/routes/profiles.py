@@ -29,6 +29,7 @@ from ...models.profile import (
 )
 from ...services.browser import chrome_prefetch, cookies, fingerprint
 from ...services.browser.launcher import ProfileBusyError
+from ...services.profile.manager import ProfileImportBusy
 from ...services.proxy.geo_check import check_geo
 from ...services.warming.scheduler import WarmingTargetSaveError
 from ...utils.proxy_parser import mask_proxy
@@ -467,7 +468,7 @@ def export_profile(
 @router.post(
     "/import",
     response_model=ImportResponse,
-    responses={400: {"model": ErrorResponse}},
+    responses={400: {"model": ErrorResponse}, 409: {"model": ErrorResponse}},
 )
 def import_profile(
     body: ImportRequest,
@@ -478,6 +479,11 @@ def import_profile(
         raise HTTPException(status_code=400, detail="zip_path is not a file")
 
     success, result = pm.import_profile(body.zip_path, body.overwrite)
+    if isinstance(result, ProfileImportBusy):
+        raise HTTPException(
+            status_code=409,
+            detail="Profile/store is busy; retry after the current operation finishes",
+        )
     if success:
         logger.info("API imported profile: %s", result)
         bus.emit()
