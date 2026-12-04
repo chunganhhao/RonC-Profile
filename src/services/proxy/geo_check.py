@@ -8,6 +8,7 @@ where they disagree with the timezone / locale the profile will present.
 
 from __future__ import annotations
 
+import ipaddress
 import re
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -23,6 +24,7 @@ from ...utils.proxy_parser import require_proxy
 _TIMEOUT = (5, 8)
 _DEADLINE = 20
 _CREDENTIALS = re.compile(r"//[^/@\s]+@")
+_IP_AFTER_LABEL = re.compile(r"\bIP\s*:\s*(.+)$", re.IGNORECASE)
 _ROOT_CAUSE = re.compile(
     r"(\[Errno -?\d+\][^'\")]*|Tunnel connection failed: [^'\")]*|(?:Read|Connect) timed out|Name or service not known|nodename nor servname provided)"
 )
@@ -106,20 +108,71 @@ def _exit_ip(proxy: str | None) -> str:
     return lookup(requests_proxy_url(proxy))
 
 
-def _camoufox_geo(ip: str) -> tuple[str, str, str]:
-    """(country, timezone, most likely locale) from Camoufox's database."""
-    from camoufox.geolocation import get_geolocation
+def _locale_for_country(country: str, fallback: str = "") -> str:
     from camoufox.locales import SELECTOR, normalize_locale
 
-    geo = get_geolocation(ip)
-    country = geo.locale.region or ""
+    if not country:
+        return fallback
     try:
         # Private API: the language shares Camoufox draws the automatic locale from.
         languages, probabilities = SELECTOR._load_territory_data(country)
+        language = str(languages[int(probabilities.argmax())]).replace("_", "-")
+        return normalize_locale(f"{language}-{country}").as_string
     except Exception:
-        return country, geo.timezone, geo.locale.as_string
-    language = str(languages[int(probabilities.argmax())]).replace("_", "-")
-    return country, geo.timezone, normalize_locale(f"{language}-{country}").as_string
+        return fallback or SELECTOR.from_region(country).as_string
+
+
+def _camoufox_geo(ip: str) -> tuple[str, str, str]:
+    """(country, timezone, most likely locale) from Camoufox's database."""
+    from camoufox.geolocation import get_geolocation
+
+    geo = get_geolocation(ip)
+    country = geo.locale.region or ""
+    return country, geo.timezone, _locale_for_country(country, geo.locale.as_string)
+
+
+def _extract_city(resp: dict[str, Any], paths: dict[str, Any]) -> str:
+    from camoufox.geolocation import _find_in
+
+    city_path = paths.get("city")
+    raw = _find_in(resp, city_path) if isinstance(city_path, str) and city_path else None
+    if not isinstance(raw, str) or not raw.strip():
+        city_block = resp.get("city")
+        if isinstance(city_block, dict):
+            names = city_block.get("names")
+            if isinstance(names, dict):
+                raw = names.get("en") or next(
+                    (v for v in names.values() if isinstance(v, str) and v.strip()), None
+                )
+        elif isinstance(city_block, str):
+            raw = city_block
+    return raw.strip() if isinstance(raw, str) and raw.strip() else ""
+
+
+def _camoufox_geo_cached(ip: str) -> tuple[str, str, str, str] | None:
+    """Read (country, timezone, locale, city) from local MMDB only; never downloads."""
+    import maxminddb
+    from camoufox.geolocation import _find_in, get_mmdb_path, load_geoip_config
+
+    config = load_geoip_config()
+    ip_version = "ipv6" if ":" in ip else "ipv4"
+    mmdb_path = get_mmdb_path(ip_version, config)
+    if not mmdb_path.is_file():
+        return None
+    paths = config.get("paths") or {}
+    with maxminddb.open_database(str(mmdb_path)) as reader:
+        resp = reader.get(ip)
+    if not isinstance(resp, dict):
+        return None
+    raw_country = _find_in(resp, paths["iso_code"]) if "iso_code" in paths else None
+    country = str(raw_country).upper() if raw_country else ""
+    raw_tz = _find_in(resp, paths["timezone"]) if "timezone" in paths else None
+    timezone = str(raw_tz) if raw_tz else ""
+    locale = _locale_for_country(country) if country else ""
+    city = _extract_city(resp, paths)
+    if not country and not locale:
+        return None
+    return country, timezone, locale, city
 
 
 def _opt_str(value: Any) -> str | None:
@@ -302,3 +355,66 @@ def check_geo(
         warnings=warnings,
         error=error,
     )
+
+
+def _valid_ip(token: str) -> str | None:
+    cleaned = token.strip().strip("[](),;.")
+    if not cleaned:
+        return None
+    try:
+        return str(ipaddress.ip_address(cleaned))
+    except ValueError:
+        return None
+
+
+def extract_ip_from_proxy_message(message: str | None) -> str | None:
+    """Extract the exit IP from a proxy-check message (supports single IP or XFF list)."""
+    if not isinstance(message, str) or not message.strip():
+        return None
+    match = _IP_AFTER_LABEL.search(message)
+    if match:
+        tail = match.group(1)
+        for part in tail.replace(",", " ").split():
+            ip = _valid_ip(part)
+            if ip is not None:
+                return ip
+    for token in message.replace(",", " ").split():
+        ip = _valid_ip(token)
+        if ip is not None:
+            return ip
+    return None
+
+
+def lookup_proxy_geo_hint(message_or_ip: str | None) -> tuple[str, str, str, str, str] | None:
+    """Resolve (exit_ip, country, timezone, locale, city) from local MMDB cache, else None."""
+    ip = extract_ip_from_proxy_message(message_or_ip)
+    if ip is None or not ipaddress.ip_address(ip).is_global:
+        return None
+    try:
+        cached = _camoufox_geo_cached(ip)
+    except Exception:
+        return None
+    if cached is None:
+        return None
+    country, timezone, locale, city = cached
+    return ip, country, timezone, locale, city
+
+
+def format_proxy_geo_hint(
+    ip: str, country: str, timezone: str, locale: str, city: str = ""
+) -> tuple[str, str]:
+    """Return compact (label, localized_tooltip) for the row Proxy cell."""
+    city_clean = city.strip()
+    if country and city_clean and city_clean.casefold() != country.casefold():
+        location = f"{country} · {city_clean}"
+    else:
+        location = country or city_clean
+    label = f"{location} · {locale}" if location and locale else (location or locale)
+    tooltip = get_string(
+        "proxy_geo_tooltip",
+        ip=ip,
+        location=location or country or "—",
+        tz=timezone or "—",
+        locale=locale or "—",
+    )
+    return label, tooltip

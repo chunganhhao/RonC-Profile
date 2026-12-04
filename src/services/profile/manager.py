@@ -55,15 +55,24 @@ from ...utils.validation import (
     validate_timezone,
 )
 from ..browser import fingerprint as fp_service
-from ..browser.lease import StoreLeaseTimeout, native_profile_guard, profile_lease, store_lease
+from ..browser.lease import (
+    StoreLeaseTimeout,
+    native_profile_guard,
+    next_store_generation,
+    profile_lease,
+    read_lease_owner,
+    store_lease,
+)
 from .transfer import export_to_zip, import_from_zip, read_profile_meta
 
 _ORIG_IMPORT_FROM_ZIP = import_from_zip
+_UNSET = object()
 
 if TYPE_CHECKING:
     from ..warming.scheduler import WarmingSchedulerService
 
 logger = get_logger("profile.manager")
+_TIMESTAMP_LOCK_TIMEOUT = 2.0
 
 
 class ProfileImportConflict(str):
@@ -157,6 +166,20 @@ def _restore_chrome_persona_file(
 class ProfileManager:
     def __init__(self, warming_scheduler: WarmingSchedulerService | None = None) -> None:
         self._lock = threading.RLock()
+        self._session_lock = threading.Lock()
+        self._latest_session: dict[str, int] = {}
+        self._stopped_session: dict[str, int] = {}
+        self._latest_source_seq: dict[tuple[str, str], int] = {}
+        self._claimed_source_seq: dict[tuple[str, str], int] = {}
+        self._source_lease_owner: dict[tuple[str, str, int], tuple[str, str | None]] = {}
+        self._source_instance_id: dict[tuple[str, str, int], str | None] = {}
+        self._session_lease_owner: dict[str, tuple[int, str, str | None]] = {}
+        self._session_instance_id: dict[str, tuple[int, str | None]] = {}
+        self._profile_instance_id: dict[str, str] = {}
+        self._persisted_session_gen: dict[str, int] = {}
+        self._persisted_session_stopped: set[str] = set()
+        self._max_persisted_gen = 0
+        self._timestamp_deadline = threading.local()
         self._warming_scheduler = warming_scheduler
         self.profiles: dict[str, Profile] = {}
         self._import_tx: dict[str, str] = {}
@@ -190,8 +213,16 @@ class ProfileManager:
 
     def _load_profiles(self) -> None:
         self._import_tx.clear()
+        with self._session_lock:
+            self._persisted_session_gen.clear()
+            self._persisted_session_stopped.clear()
+            self._profile_instance_id.clear()
+            self._max_persisted_gen = 0
         if pathlib.Path(PROFILES_FILE).exists():
             try:
+                loaded_gen: dict[str, int] = {}
+                loaded_stopped: set[str] = set()
+                loaded_instance: dict[str, str] = {}
                 with pathlib.Path(PROFILES_FILE).open("rb") as f:
                     raw = f.read()
                     self._store_digest = hashlib.sha256(raw).hexdigest()
@@ -256,11 +287,25 @@ class ProfileManager:
                             "webrtc_mode": _webrtc_or_default(p_data.get("webrtc_mode")),
                             "canvas_mode": _canvas_or_default(p_data.get("canvas_mode")),
                             "last_launched_at": valid_timestamp(p_data.get("last_launched_at")),
+                            "last_stopped_at": valid_timestamp(p_data.get("last_stopped_at")),
                         }
                         self.profiles[name] = Profile(**clean_data)
                         tx_token = p_data.get("_import_tx")
                         if is_valid_import_tx(tx_token):
                             self._import_tx[name] = tx_token
+                        inst_id = p_data.get("_instance_id")
+                        if isinstance(inst_id, str) and inst_id.strip():
+                            loaded_instance[name] = inst_id.strip()
+                        gen = p_data.get("_session_gen")
+                        if type(gen) is int and gen > 0:
+                            loaded_gen[name] = gen
+                            if p_data.get("_session_stopped") is True:
+                                loaded_stopped.add(name)
+                with self._session_lock:
+                    self._persisted_session_gen.update(loaded_gen)
+                    self._persisted_session_stopped.update(loaded_stopped)
+                    self._profile_instance_id.update(loaded_instance)
+                    self._max_persisted_gen = max(loaded_gen.values(), default=0)
                 logger.info("Loaded %d profiles", len(self.profiles))
             except Exception as e:
                 logger.exception("Error loading profiles: %s", e)
@@ -279,11 +324,23 @@ class ProfileManager:
 
     def _serialized_store_rows(self) -> dict[str, dict[str, Any]]:
         rows: dict[str, dict[str, Any]] = {}
+        with self._session_lock:
+            gens = dict(self._persisted_session_gen)
+            stopped = set(self._persisted_session_stopped)
+            instance_ids = dict(self._profile_instance_id)
         for name, profile in self.profiles.items():
             row = profile.to_dict()
             tx_token = self._import_tx.get(name)
             if tx_token:
                 row["_import_tx"] = tx_token
+            inst_id = instance_ids.get(name)
+            if inst_id:
+                row["_instance_id"] = inst_id
+            session_gen = gens.get(name)
+            if session_gen:
+                row["_session_gen"] = session_gen
+                if name in stopped:
+                    row["_session_stopped"] = True
             rows[name] = row
         return rows
 
@@ -380,6 +437,8 @@ class ProfileManager:
             )
             originals = dict(self.profiles)
             previous = {k: replace(p) for k, p in originals.items()}
+            with self._session_lock:
+                previous_instance_id = dict(self._profile_instance_id)
             with PinnedStorageRoot(
                 DATA_DIR,
                 mount_check=require_data_dir_mounted,
@@ -428,6 +487,8 @@ class ProfileManager:
                         webrtc_mode=_webrtc_or_default(webrtc_mode),
                         canvas_mode=_canvas_or_default(canvas_mode),
                     )
+                    with self._session_lock:
+                        self._profile_instance_id[name] = uuid.uuid4().hex
                     if display_order is not None:
                         self._move_profile(name, display_order)
                     add_pinned.verify()
@@ -438,6 +499,9 @@ class ProfileManager:
                             original.__dict__.update(vars(previous[prof_name]))
                         self.profiles.clear()
                         self.profiles.update(originals)
+                        with self._session_lock:
+                            self._profile_instance_id.clear()
+                            self._profile_instance_id.update(previous_instance_id)
                     if not isinstance(exc, StorageVolumeUnmountedError):
                         can_cleanup = True
                         try:
@@ -468,24 +532,363 @@ class ProfileManager:
             logger.info("Created profile: %s", name)
             return True
 
-    def record_launch(self, name: str, timestamp: float | None = None) -> bool:
+    @property
+    def timestamp_lock_timeout(self) -> float:
+        return _TIMESTAMP_LOCK_TIMEOUT
+
+    @contextlib.contextmanager
+    def timestamp_deadline(self, deadline: float):
+        previous = getattr(self._timestamp_deadline, "value", None)
+        self._timestamp_deadline.value = deadline
+        try:
+            yield
+        finally:
+            self._timestamp_deadline.value = previous
+
+    def _resolve_wait_timeout(self, timeout: float | None) -> float:
+        if timeout is not None:
+            return max(0.0, timeout)
+        active = getattr(self._timestamp_deadline, "value", None)
+        if active is not None:
+            return max(0.0, active - time.monotonic())
+        return _TIMESTAMP_LOCK_TIMEOUT
+
+    def current_lease_owner(self, name: str) -> str | None:
+        return read_lease_owner(self._data_path(name))
+
+    def _lease_owner_current(
+        self,
+        name: str,
+        lease_owner: str | None,
+        prior_lease_owner: str | None,
+    ) -> bool:
+        if lease_owner is None:
+            return True
+        current = read_lease_owner(self._data_path(name))
+        return current in (lease_owner, prior_lease_owner)
+
+    def _read_committed_profile_instance(self, name: str) -> tuple[bool, str | None]:
+        path = pathlib.Path(PROFILES_FILE)
+        if not path.exists():
+            with self._session_lock:
+                return name in self.profiles, self._profile_instance_id.get(name)
+        raw: bytes | None = None
+        for attempt in range(5):
+            try:
+                raw = path.read_bytes()
+                break
+            except FileNotFoundError:
+                with self._session_lock:
+                    return name in self.profiles, self._profile_instance_id.get(name)
+            except PermissionError:
+                if os.name != "nt" or attempt == 4:
+                    raise
+                time.sleep(0.002)
+        assert raw is not None
+        data = json.loads(raw)
+        if not isinstance(data, dict) or name not in data or not isinstance(data[name], dict):
+            return False, None
+        inst = data[name].get("_instance_id")
+        return True, inst.strip() if isinstance(inst, str) and inst.strip() else None
+
+    def current_profile_instance_id(self, name: str) -> str | None:
+        exists, inst = self._read_committed_profile_instance(name)
+        if not exists:
+            return f"missing:{uuid.uuid4().hex}"
+        return inst
+
+    def _profile_instance_current(self, name: str, expected: str | None) -> bool:
+        exists, current = self._read_committed_profile_instance(name)
+        return exists and current == expected
+
+    def _clear_released_session_state(
+        self,
+        name: str,
+        *,
+        previous_persisted_gen: int = 0,
+    ) -> None:
+        """Invalidate stale in-process session callbacks for a released profile name."""
+        with self._session_lock:
+            prev_latest = max(
+                self._latest_session.get(name, 0),
+                previous_persisted_gen,
+                self._stopped_session.get(name, 0),
+            )
+            if prev_latest > 0:
+                self._latest_session[name] = prev_latest + 1
+            self._stopped_session.pop(name, None)
+            self._session_lease_owner.pop(name, None)
+            self._session_instance_id.pop(name, None)
+            for key, seq in list(self._latest_source_seq.items()):
+                if key[0] == name and seq > self._claimed_source_seq.get(key, 0):
+                    self._claimed_source_seq[key] = seq
+            for owner_key in [k for k in self._source_lease_owner if k[0] == name]:
+                del self._source_lease_owner[owner_key]
+            for inst_key in [k for k in self._source_instance_id if k[0] == name]:
+                del self._source_instance_id[inst_key]
+
+    def note_launcher_session(
+        self,
+        name: str,
+        *,
+        source_id: str,
+        source_seq: int,
+        lease_owner: str | None = None,
+        prior_lease_owner: str | None = None,
+        profile_instance_id: Any = _UNSET,
+    ) -> None:
+        """Record latest launcher session order in RAM without any file I/O."""
+        with self._session_lock:
+            key = (name, source_id)
+            if source_seq > self._latest_source_seq.get(key, 0):
+                self._latest_source_seq[key] = source_seq
+            if lease_owner is not None:
+                stale = [
+                    k
+                    for k in self._source_lease_owner
+                    if k[0] == name and k[1] == source_id and k[2] < source_seq
+                ]
+                for k in stale:
+                    del self._source_lease_owner[k]
+                self._source_lease_owner[(name, source_id, source_seq)] = (
+                    lease_owner,
+                    prior_lease_owner,
+                )
+            if profile_instance_id is not _UNSET:
+                stale_inst = [
+                    k
+                    for k in self._source_instance_id
+                    if k[0] == name and k[1] == source_id and k[2] < source_seq
+                ]
+                for k in stale_inst:
+                    del self._source_instance_id[k]
+                self._source_instance_id[(name, source_id, source_seq)] = profile_instance_id
+
+    def claim_timestamp_session(
+        self,
+        name: str,
+        *,
+        source_id: str | None = None,
+        source_seq: int | None = None,
+    ) -> int:
+        """Allocate a strictly increasing per-run token for launch/stop store writes."""
+        owner_binding: tuple[str, str | None] | None = None
+        instance_binding: Any = _UNSET
+        with self._session_lock:
+            if source_id is not None and source_seq is not None:
+                key = (name, source_id)
+                if source_seq < self._latest_source_seq.get(key, 0):
+                    return 0
+                if source_seq <= self._claimed_source_seq.get(key, 0):
+                    return 0
+                owner_binding = self._source_lease_owner.get((name, source_id, source_seq))
+                instance_binding = self._source_instance_id.get(
+                    (name, source_id, source_seq), _UNSET
+                )
+            floor = max(
+                self._latest_session.get(name, 0),
+                self._persisted_session_gen.get(name, 0),
+                self._max_persisted_gen,
+            )
+
+        if owner_binding is not None and not self._lease_owner_current(name, *owner_binding):
+            return 0
+        if instance_binding is not _UNSET and not self._profile_instance_current(
+            name, instance_binding
+        ):
+            return 0
+        wait_timeout = self._resolve_wait_timeout(None)
+        token = next_store_generation(PROFILES_FILE, minimum=floor, timeout=wait_timeout)
+        if owner_binding is not None and not self._lease_owner_current(name, *owner_binding):
+            return 0
+        if instance_binding is not _UNSET and not self._profile_instance_current(
+            name, instance_binding
+        ):
+            return 0
+
+        with self._session_lock:
+            if source_id is not None and source_seq is not None:
+                key = (name, source_id)
+                if source_seq < self._latest_source_seq.get(key, 0):
+                    return 0
+                if source_seq <= self._claimed_source_seq.get(key, 0):
+                    return 0
+                if source_seq > self._latest_source_seq.get(key, 0):
+                    self._latest_source_seq[key] = source_seq
+                self._claimed_source_seq[key] = source_seq
+                self._source_lease_owner.pop((name, source_id, source_seq), None)
+                self._source_instance_id.pop((name, source_id, source_seq), None)
+            if token > self._latest_session.get(name, 0):
+                self._latest_session[name] = token
+            if owner_binding is not None:
+                self._session_lease_owner[name] = (token, owner_binding[0], owner_binding[1])
+            else:
+                self._session_lease_owner.pop(name, None)
+            if instance_binding is not _UNSET:
+                self._session_instance_id[name] = (token, instance_binding)
+            else:
+                self._session_instance_id.pop(name, None)
+            return token
+
+    def record_launch(
+        self,
+        name: str,
+        timestamp: float | None = None,
+        *,
+        session_id: int | None = None,
+    ) -> bool:
         """Persist the latest launch timestamp without disturbing other profile fields."""
+        return self._record_timestamp(name, "last_launched_at", timestamp, session_id=session_id)
+
+    def record_stop(
+        self,
+        name: str,
+        timestamp: float | None = None,
+        *,
+        launched_at: float | None = None,
+        session_id: int | None = None,
+    ) -> bool:
+        """Persist the latest stop timestamp without disturbing other profile fields."""
+        return self._record_timestamp(
+            name,
+            "last_stopped_at",
+            timestamp,
+            min_launch_at=launched_at,
+            session_id=session_id,
+        )
+
+    def _record_timestamp(
+        self,
+        name: str,
+        field: str,
+        timestamp: float | None = None,
+        *,
+        min_launch_at: float | None = None,
+        session_id: int | None = None,
+        timeout: float | None = None,
+    ) -> bool:
         ts = time.time() if timestamp is None else valid_timestamp(timestamp)
         if ts is None:
             return False
+        bound_launch = valid_timestamp(min_launch_at)
+        owner_binding: tuple[int, str, str | None] | None = None
+        expected_instance_id: Any = _UNSET
+        if session_id is not None:
+            if session_id <= 0:
+                return False
+            with self._session_lock:
+                latest = max(
+                    self._latest_session.get(name, 0),
+                    self._persisted_session_gen.get(name, 0),
+                )
+                if session_id < latest:
+                    return False
+                entry = self._session_lease_owner.get(name)
+                if entry is not None and entry[0] == session_id:
+                    owner_binding = entry
+                inst_entry = self._session_instance_id.get(name)
+                if inst_entry is not None and inst_entry[0] == session_id:
+                    expected_instance_id = inst_entry[1]
+            if owner_binding is not None and not self._lease_owner_current(
+                name, owner_binding[1], owner_binding[2]
+            ):
+                return False
+        wait_timeout = self._resolve_wait_timeout(timeout)
+        deadline = time.monotonic() + max(0.0, wait_timeout)
         for attempt in range(2):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not self._lock.acquire(timeout=remaining):
+                raise StoreLeaseTimeout(f"Timed out waiting for profile manager lock for {name}")
             try:
-                with self._lock, store_lease(PROFILES_FILE):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise StoreLeaseTimeout(f"Timed out waiting for profile store lease for {name}")
+                with store_lease(PROFILES_FILE, timeout=remaining):
                     self._check_store_current()
+                    if (
+                        session_id is not None
+                        and owner_binding is not None
+                        and not self._lease_owner_current(name, owner_binding[1], owner_binding[2])
+                    ):
+                        return False
                     profile = self.profiles.get(name)
                     if profile is None:
                         return False
-                    profile.last_launched_at = ts
-                    self.save_profiles(strict=True)
+                    if expected_instance_id is not _UNSET:
+                        with self._session_lock:
+                            current_inst = self._profile_instance_id.get(name)
+                        if current_inst != expected_instance_id:
+                            return False
+                    cur_launched = valid_timestamp(profile.last_launched_at)
+                    cur_stopped = valid_timestamp(profile.last_stopped_at)
+                    prev_launched = profile.last_launched_at
+                    prev_stopped = profile.last_stopped_at
+                    with self._session_lock:
+                        prev_gen = self._persisted_session_gen.get(name)
+                        prev_stopped_flag = name in self._persisted_session_stopped
+                    if session_id is not None:
+                        with self._session_lock:
+                            persisted_gen = self._persisted_session_gen.get(name, 0)
+                            latest = max(self._latest_session.get(name, 0), persisted_gen)
+                            if session_id < latest:
+                                return False
+                            already_stopped = self._stopped_session.get(name) == session_id or (
+                                persisted_gen == session_id
+                                and name in self._persisted_session_stopped
+                            )
+                            if field == "last_launched_at" and already_stopped:
+                                return False
+                            if field == "last_stopped_at" and already_stopped:
+                                return False
+                            if session_id > self._latest_session.get(name, 0):
+                                self._latest_session[name] = session_id
+                            self._persisted_session_gen[name] = session_id
+                            if session_id > self._max_persisted_gen:
+                                self._max_persisted_gen = session_id
+                            if field == "last_stopped_at":
+                                self._persisted_session_stopped.add(name)
+                            elif persisted_gen != session_id:
+                                self._persisted_session_stopped.discard(name)
+                        if field == "last_launched_at":
+                            if cur_stopped is not None and cur_stopped >= ts:
+                                profile.last_stopped_at = None
+                        elif field == "last_stopped_at" and bound_launch is not None:
+                            profile.last_launched_at = bound_launch
+                    else:
+                        if field == "last_launched_at":
+                            if cur_launched is not None and ts <= cur_launched:
+                                return False
+                        elif field == "last_stopped_at" and bound_launch is not None:
+                            if cur_launched is not None and cur_launched > bound_launch:
+                                return False
+                            if cur_launched is None or cur_launched < bound_launch:
+                                profile.last_launched_at = bound_launch
+                    setattr(profile, field, ts)
+                    try:
+                        self.save_profiles(strict=True)
+                    except Exception as exc:
+                        if not isinstance(exc, ProfileStoreChangedError):
+                            profile.last_launched_at = prev_launched
+                            profile.last_stopped_at = prev_stopped
+                            with self._session_lock:
+                                if prev_gen is None:
+                                    self._persisted_session_gen.pop(name, None)
+                                else:
+                                    self._persisted_session_gen[name] = prev_gen
+                                if prev_stopped_flag:
+                                    self._persisted_session_stopped.add(name)
+                                else:
+                                    self._persisted_session_stopped.discard(name)
+                        raise
+                    if session_id is not None and field == "last_stopped_at":
+                        with self._session_lock:
+                            self._stopped_session[name] = session_id
                     return True
             except ProfileStoreChangedError:
                 if attempt == 1:
                     raise
+            finally:
+                self._lock.release()
         return False
 
     def patch_profile(self, original_name: str, **changes: Any) -> bool:
@@ -633,6 +1036,10 @@ class ProfileManager:
                 originals = dict(self.profiles)
                 previous = {name: replace(p) for name, p in originals.items()}
                 previous_tx = dict(self._import_tx)
+                with self._session_lock:
+                    previous_gen = dict(self._persisted_session_gen)
+                    previous_stopped = set(self._persisted_session_stopped)
+                    previous_instance_id = dict(self._profile_instance_id)
                 renamed_dir = False
                 rename_journal: str | None = None
                 # Record durable rename journal before moving data so an offline
@@ -735,6 +1142,16 @@ class ProfileManager:
                     self.profiles.update(renamed)
                     if original_name in self._import_tx:
                         self._import_tx[new_name] = self._import_tx.pop(original_name)
+                    with self._session_lock:
+                        self._profile_instance_id.pop(original_name, None)
+                        self._profile_instance_id[new_name] = uuid.uuid4().hex
+                        if original_name in self._persisted_session_gen:
+                            self._persisted_session_gen[new_name] = self._persisted_session_gen.pop(
+                                original_name
+                            )
+                        if original_name in self._persisted_session_stopped:
+                            self._persisted_session_stopped.discard(original_name)
+                            self._persisted_session_stopped.add(new_name)
 
                 if display_order is not None:
                     self._move_profile(new_name, display_order)
@@ -753,6 +1170,8 @@ class ProfileManager:
                         fp_service._write_chrome_persona(
                             target_dir, *built_chrome, pinned=pinned, rel_dir=(new_name,)
                         )
+                    if pinned is not None:
+                        pinned.verify()
                     with (
                         self._warming_scheduler.retarget_profile(original_name, new_name)
                         if self._warming_scheduler is not None and new_name != original_name
@@ -769,6 +1188,13 @@ class ProfileManager:
                         self.profiles.update(originals)
                         self._import_tx.clear()
                         self._import_tx.update(previous_tx)
+                        with self._session_lock:
+                            self._persisted_session_gen.clear()
+                            self._persisted_session_gen.update(previous_gen)
+                            self._persisted_session_stopped.clear()
+                            self._persisted_session_stopped.update(previous_stopped)
+                            self._profile_instance_id.clear()
+                            self._profile_instance_id.update(previous_instance_id)
                     if renamed_dir:
                         try:
                             if pinned is not None:
@@ -808,6 +1234,11 @@ class ProfileManager:
                     raise
                 if pinned is not None and rename_journal is not None:
                     pinned.clear_pending_rename(rename_journal)
+                if new_name != original_name:
+                    self._clear_released_session_state(
+                        original_name,
+                        previous_persisted_gen=previous_gen.get(original_name, 0),
+                    )
 
                 # A failed metadata commit must not reset or replace browser identity.
                 if isinstance(initial_fingerprint, dict) and profile.engine == "camoufox":
@@ -881,9 +1312,17 @@ class ProfileManager:
                         staged_entry = pending[0]
                 previous = self.profiles.copy()
                 previous_tx = dict(self._import_tx)
+                with self._session_lock:
+                    previous_gen = dict(self._persisted_session_gen)
+                    previous_stopped = set(self._persisted_session_stopped)
+                    previous_instance_id = dict(self._profile_instance_id)
                 previous_orders: list[tuple[Profile, int | None]] = []
                 del self.profiles[name]
                 self._import_tx.pop(name, None)
+                with self._session_lock:
+                    self._persisted_session_gen.pop(name, None)
+                    self._persisted_session_stopped.discard(name)
+                    self._profile_instance_id.pop(name, None)
                 try:
                     if any(p.display_order is not None for p in self.profiles.values()):
                         for index, profile in enumerate(self._ordered_profiles(), 1):
@@ -899,6 +1338,13 @@ class ProfileManager:
                         self.profiles.update(previous)
                         self._import_tx.clear()
                         self._import_tx.update(previous_tx)
+                        with self._session_lock:
+                            self._persisted_session_gen.clear()
+                            self._persisted_session_gen.update(previous_gen)
+                            self._persisted_session_stopped.clear()
+                            self._persisted_session_stopped.update(previous_stopped)
+                            self._profile_instance_id.clear()
+                            self._profile_instance_id.update(previous_instance_id)
                     if staged_entry is not None and staged_by_this_call:
                         try:
                             pinned.restore_staged_delete(staged_entry, name)
@@ -931,6 +1377,10 @@ class ProfileManager:
                                 rollback.errno or errno.EIO, msg, str(staged_entry.path)
                             ) from rollback
                     raise
+                self._clear_released_session_state(
+                    name,
+                    previous_persisted_gen=previous_gen.get(name, 0),
+                )
                 # Inside the lock: a profile re-created under the same (or, on a
                 # case-insensitive file system, a case-variant) name must not have
                 # its fresh data dir removed by this delete.
@@ -1192,6 +1642,11 @@ class ProfileManager:
                         return False, "Target profile data directory already exists"
                     previous = dict(self.profiles)
                     previous_tx = dict(self._import_tx)
+                    with self._session_lock:
+                        previous_gen = dict(self._persisted_session_gen)
+                        previous_stopped = set(self._persisted_session_stopped)
+                        previous_instance_id = dict(self._profile_instance_id)
+                        previous_max_gen = self._max_persisted_gen
                     backup = temporary / "previous"
                     published = False
                     moved_old = False
@@ -1219,6 +1674,38 @@ class ProfileManager:
                             self._import_tx.pop(existing_key, None)
                         self.profiles[profile.name] = profile
                         self._import_tx[profile.name] = import_tx
+                        with self._session_lock:
+                            existing_gen = (
+                                self._persisted_session_gen.pop(existing_key, 0)
+                                if existing_key is not None
+                                else 0
+                            )
+                            if existing_key is not None:
+                                self._persisted_session_stopped.discard(existing_key)
+                            floor = max(
+                                existing_gen,
+                                self._max_persisted_gen,
+                                self._latest_session.get(existing_key, 0)
+                                if existing_key is not None
+                                else 0,
+                                self._latest_session.get(profile.name, 0),
+                            )
+                        fenced_gen = (
+                            next_store_generation(PROFILES_FILE, minimum=floor)
+                            if existing_gen > 0
+                            else 0
+                        )
+                        with self._session_lock:
+                            if existing_key is not None:
+                                self._profile_instance_id.pop(existing_key, None)
+                            self._profile_instance_id[profile.name] = uuid.uuid4().hex
+                            if fenced_gen > 0:
+                                self._persisted_session_gen[profile.name] = fenced_gen
+                                self._persisted_session_stopped.add(profile.name)
+                                self._max_persisted_gen = max(self._max_persisted_gen, fenced_gen)
+                            else:
+                                self._persisted_session_gen.pop(profile.name, None)
+                                self._persisted_session_stopped.discard(profile.name)
                         pinned.verify()
                         self.save_profiles(strict=True)
                         saved_store = True
@@ -1232,6 +1719,14 @@ class ProfileManager:
                             self.profiles.update(previous)
                             self._import_tx.clear()
                             self._import_tx.update(previous_tx)
+                            with self._session_lock:
+                                self._persisted_session_gen.clear()
+                                self._persisted_session_gen.update(previous_gen)
+                                self._persisted_session_stopped.clear()
+                                self._persisted_session_stopped.update(previous_stopped)
+                                self._profile_instance_id.clear()
+                                self._profile_instance_id.update(previous_instance_id)
+                                self._max_persisted_gen = previous_max_gen
                             if saved_store:
                                 try:
                                     self.save_profiles(strict=True)
@@ -1261,5 +1756,15 @@ class ProfileManager:
                             raise OSError(f"Import recovery failed{retained}") from rollback
                         rollback_cleanup.close()
                         raise
+                    if existing_key is not None:
+                        self._clear_released_session_state(
+                            profile.name,
+                            previous_persisted_gen=previous_gen.get(existing_key, 0),
+                        )
+                        if existing_key != profile.name:
+                            self._clear_released_session_state(
+                                existing_key,
+                                previous_persisted_gen=previous_gen.get(existing_key, 0),
+                            )
                     logger.info("Registered imported profile: %s", profile.name)
                     return True, profile.name

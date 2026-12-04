@@ -274,6 +274,7 @@ def import_from_zip(
                 if profile_data.get("canvas_mode") in CANVAS_MODES
                 else "auto",
                 last_launched_at=valid_timestamp(profile_data.get("last_launched_at")),
+                last_stopped_at=valid_timestamp(profile_data.get("last_stopped_at")),
             )
 
             data_files = [f for f in zipf.namelist() if f.startswith("data/")]

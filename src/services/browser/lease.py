@@ -8,6 +8,53 @@ import time
 from contextlib import ExitStack, contextmanager, suppress
 from pathlib import Path
 
+LEASE_OWNER_ENV = "RONC_LEASE_OWNER"
+
+
+def _lease_owner_file(profile_dir) -> Path:
+    return _lease_file(profile_dir).with_suffix(".owner")
+
+
+def write_lease_owner(profile_dir, owner: str) -> None:
+    owner_path = _lease_owner_file(profile_dir)
+    tmp_path = owner_path.with_name(f"{owner_path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    data = f"{owner}\n".encode("ascii")
+    fd = os.open(
+        tmp_path,
+        os.O_CREAT | os.O_WRONLY | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0),
+        0o600,
+    )
+    try:
+        try:
+            os.write(fd, data)
+        finally:
+            os.close(fd)
+        for attempt in range(5):
+            try:
+                os.replace(tmp_path, owner_path)
+                return
+            except PermissionError:
+                if os.name != "nt" or attempt == 4:
+                    raise
+                time.sleep(0.002)
+    except Exception:
+        with suppress(OSError):
+            os.unlink(tmp_path)
+        raise
+
+
+def read_lease_owner(profile_dir) -> str | None:
+    owner_path = _lease_owner_file(profile_dir)
+    try:
+        fd = os.open(owner_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    except FileNotFoundError:
+        return None
+    try:
+        raw = os.read(fd, 128).decode("ascii", errors="ignore").strip()
+    finally:
+        os.close(fd)
+    return raw or None
+
 
 def _lease_file(profile_dir) -> Path:
     root = Path(tempfile.gettempdir()) / f"ronc-core-leases-{getattr(os, 'getuid', lambda: 0)()}"
@@ -22,7 +69,7 @@ def _lease_file(profile_dir) -> Path:
 
 
 @contextmanager
-def profile_lease(profile_dir):
+def profile_lease(profile_dir, *, session_owner: str | None = None):
     fd = os.open(
         _lease_file(profile_dir), os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600
     )
@@ -40,6 +87,9 @@ def profile_lease(profile_dir):
 
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         locked = True
+        owner = session_owner if session_owner is not None else os.environ.get(LEASE_OWNER_ENV)
+        if owner:
+            write_lease_owner(profile_dir, owner)
         yield
     finally:
         if locked:
@@ -193,3 +243,41 @@ def store_lease(path, *, timeout: float = 0):
         else _store_lease_once(path)
     ):
         yield
+
+
+_SEQ_MUTEX = threading.Lock()
+
+
+def next_store_generation(store_path, *, minimum: int = 0, timeout: float = 2.0) -> int:
+    """Allocate a strictly increasing generation across processes for `store_path`."""
+    seq_path = _lease_file(store_path).with_suffix(".seq")
+    deadline = time.monotonic() + max(0.0, timeout)
+    remaining = deadline - time.monotonic()
+    if remaining <= 0 or not _SEQ_MUTEX.acquire(timeout=remaining):
+        raise StoreLeaseTimeout(f"Timed out waiting for sequence mutex for {store_path}")
+    try:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise StoreLeaseTimeout(f"Timed out waiting for sequence lease for {store_path}")
+        with _retry_lease(lambda _: profile_lease(seq_path), remaining, StoreLeaseTimeout):
+            fd = os.open(
+                seq_path,
+                os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0),
+                0o600,
+            )
+            try:
+                raw = os.read(fd, 64).decode("ascii", errors="ignore").strip()
+                try:
+                    current = max(0, int(raw)) if raw else 0
+                except ValueError:
+                    current = 0
+                nxt = max(current, minimum, 0) + 1
+                data = f"{nxt}\n".encode("ascii")
+                os.lseek(fd, 0, os.SEEK_SET)
+                os.write(fd, data)
+                os.ftruncate(fd, len(data))
+                return nxt
+            finally:
+                os.close(fd)
+    finally:
+        _SEQ_MUTEX.release()

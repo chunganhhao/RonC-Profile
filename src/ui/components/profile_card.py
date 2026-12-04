@@ -6,7 +6,7 @@ import flet as ft
 from ...core.strings import get_string, localize_launch_error
 from ...models.profile import Profile, extract_backup_code_tokens, valid_timestamp
 from ...utils.proxy_parser import mask_proxy
-from ..theme.colors import COLORS, FONT_DATA, FONT_SEMIBOLD, current_theme_mode
+from ..theme.colors import COLORS, FONT_DATA, FONT_MEDIUM, FONT_SEMIBOLD, current_theme_mode
 from ..theme.styles import DANGER_ICON_STYLE, ICON_STYLE, StableIconButton
 from .launch_button import build_launch_button
 
@@ -44,7 +44,7 @@ COLUMNS = {
     "proxy": (6, None),
     "recovery": (7, None),
     "notes": (10, None),
-    "status": (None, 108),
+    "status": (None, 124),
     "actions": (None, 276),
 }
 ROW_HEIGHT = 72
@@ -216,7 +216,21 @@ def build_header_row(
     return container
 
 
-def format_last_launched(ts: float | None, *, now: float | None = None) -> tuple[str, str]:
+def effective_idle_timestamp(profile: Profile) -> tuple[float | None, str]:
+    """Return (timestamp, tooltip_key) preferring the latest stop time over launch time."""
+    stopped_ts = valid_timestamp(getattr(profile, "last_stopped_at", None))
+    launched_ts = valid_timestamp(getattr(profile, "last_launched_at", None))
+    if stopped_ts is not None and (launched_ts is None or stopped_ts >= launched_ts):
+        return stopped_ts, "last_stopped_tooltip"
+    return launched_ts, "last_launched_tooltip"
+
+
+def format_last_launched(
+    ts: float | None,
+    *,
+    now: float | None = None,
+    tooltip_key: str = "last_launched_tooltip",
+) -> tuple[str, str]:
     """Return (short_relative_label, full_tooltip) in the active UI language."""
     clean_ts = valid_timestamp(ts)
     if clean_ts is None:
@@ -246,7 +260,7 @@ def format_last_launched(ts: float | None, *, now: float | None = None) -> tuple
     else:
         n = delta // (365 * 86400)
         short = get_string("last_launched_year_one" if n == 1 else "last_launched_year_many", n=n)
-    return short, get_string("last_launched_tooltip", at=at, ago=short)
+    return short, get_string(tooltip_key, at=at, ago=short)
 
 
 def build_profile_card(
@@ -274,6 +288,7 @@ def build_profile_card(
     is_stopping: bool = False,
     on_check_proxy: Callable[[str], None] | None = None,
     proxy_check_state: tuple[str, str] | None = None,
+    proxy_geo: tuple[str, str] | None = None,
     last_launched_text: str | None = None,
     last_launched_tooltip: str | None = None,
 ) -> ProfileRow:
@@ -337,8 +352,10 @@ def build_profile_card(
         if on_edit_field is not None
         else None
     )
-    if last_launched_text is None or last_launched_tooltip is None:
-        calc_text, calc_tip = format_last_launched(profile.last_launched_at)
+    show_idle_timer = not (is_running or is_stopping)
+    if show_idle_timer and (last_launched_text is None or last_launched_tooltip is None):
+        idle_ts, tip_key = effective_idle_timestamp(profile)
+        calc_text, calc_tip = format_last_launched(idle_ts, tooltip_key=tip_key)
         if last_launched_text is None:
             last_launched_text = calc_text
         if last_launched_tooltip is None:
@@ -392,6 +409,7 @@ def build_profile_card(
                             profile,
                             on_check_proxy=on_check_proxy,
                             proxy_check_state=proxy_check_state,
+                            proxy_geo=proxy_geo,
                         ),
                     ),
                 ),
@@ -409,20 +427,43 @@ def build_profile_card(
                 _cell(
                     "status",
                     ft.Column(
-                        spacing=2,
+                        spacing=4,
                         tight=True,
                         alignment=ft.MainAxisAlignment.CENTER,
                         horizontal_alignment=ft.CrossAxisAlignment.START,
                         controls=[
                             _stamp(is_loading, is_running, since, failed, is_stopping=is_stopping),
-                            ft.Text(
-                                last_launched_text,
-                                key=f"status_last_launched_{profile.name}",
-                                size=10,
-                                color=COLORS["text_dim"],
-                                no_wrap=True,
-                                overflow=ft.TextOverflow.ELLIPSIS,
-                                tooltip=last_launched_tooltip,
+                            *(
+                                [
+                                    ft.Container(
+                                        padding=ft.Padding.only(left=2),
+                                        content=ft.Row(
+                                            spacing=4,
+                                            tight=True,
+                                            vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                                            controls=[
+                                                ft.Icon(
+                                                    ft.Icons.SCHEDULE_ROUNDED,
+                                                    size=11,
+                                                    color=COLORS["text_sub"],
+                                                ),
+                                                ft.Text(
+                                                    last_launched_text or "",
+                                                    key=f"status_last_launched_{profile.name}",
+                                                    size=10.5,
+                                                    font_family=FONT_MEDIUM,
+                                                    color=COLORS["text_sub"],
+                                                    no_wrap=True,
+                                                    overflow=ft.TextOverflow.ELLIPSIS,
+                                                    tooltip=last_launched_tooltip,
+                                                    expand=True,
+                                                ),
+                                            ],
+                                        ),
+                                    )
+                                ]
+                                if show_idle_timer
+                                else []
                             ),
                         ],
                     ),
@@ -611,6 +652,7 @@ def _proxy_badge(
     *,
     on_check_proxy: Callable[[str], None] | None = None,
     proxy_check_state: tuple[str, str] | None = None,
+    proxy_geo: tuple[str, str] | None = None,
 ) -> ft.Control:
     server = mask_proxy(profile.proxy)
     if not server:
@@ -647,6 +689,7 @@ def _proxy_badge(
             ),
         )
     ]
+    state_kind = ""
     if on_check_proxy is not None:
         state_kind, state_msg = proxy_check_state or ("", "")
         if state_kind == "checking":
@@ -683,11 +726,50 @@ def _proxy_badge(
                 on_click=lambda _, n=profile.name: on_check_proxy(n),
             )
         )
-    return ft.Row(
+    top_row = ft.Row(
         spacing=4,
         vertical_alignment=ft.CrossAxisAlignment.CENTER,
         controls=controls,
     )
+    if state_kind == "ok" and proxy_geo and proxy_geo[0]:
+        geo_label, geo_tooltip = proxy_geo
+        return ft.Column(
+            spacing=3,
+            tight=True,
+            alignment=ft.MainAxisAlignment.CENTER,
+            horizontal_alignment=ft.CrossAxisAlignment.START,
+            controls=[
+                top_row,
+                ft.Container(
+                    key=f"proxy_geo_hint_{profile.name}",
+                    padding=ft.Padding.only(left=2),
+                    tooltip=geo_tooltip or geo_label,
+                    content=ft.Row(
+                        spacing=4,
+                        tight=True,
+                        vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                        controls=[
+                            ft.Icon(
+                                ft.Icons.PUBLIC_ROUNDED,
+                                size=11,
+                                color=COLORS["live_ink"],
+                            ),
+                            ft.Text(
+                                geo_label,
+                                expand=True,
+                                size=10.5,
+                                font_family=FONT_MEDIUM,
+                                color=COLORS["text_sub"],
+                                no_wrap=True,
+                                overflow=ft.TextOverflow.ELLIPSIS,
+                                tooltip=geo_tooltip or geo_label,
+                            ),
+                        ],
+                    ),
+                ),
+            ],
+        )
+    return top_row
 
 
 def _recovery_cell(
@@ -822,8 +904,8 @@ def _stamp(
 ) -> ft.Control:
     if failed and not (is_loading or is_stopping or is_running):
         return ft.Container(
-            padding=ft.Padding.symmetric(horizontal=8, vertical=3),
-            border_radius=5,
+            padding=ft.Padding.symmetric(horizontal=9, vertical=4),
+            border_radius=6,
             bgcolor=COLORS["error_tint"],
             border=ft.Border.all(1, COLORS["error_border"]),
             tooltip=localize_launch_error(failed),
@@ -844,8 +926,8 @@ def _stamp(
         )
     if is_loading or is_stopping:
         return ft.Container(
-            padding=ft.Padding.symmetric(horizontal=8, vertical=3),
-            border_radius=5,
+            padding=ft.Padding.symmetric(horizontal=9, vertical=4),
+            border_radius=6,
             bgcolor=COLORS["paper_sunk"],
             border=ft.Border.all(1, COLORS["rule_strong"]),
             content=ft.Row(
@@ -857,7 +939,7 @@ def _stamp(
                     ft.Text(
                         get_string("stamp_stopping" if is_stopping else "stamp_starting"),
                         size=11,
-                        font_family=FONT_DATA,
+                        font_family=FONT_MEDIUM,
                         color=COLORS["text_sub"],
                     ),
                 ],
@@ -865,8 +947,8 @@ def _stamp(
         )
     if not is_running:
         return ft.Container(
-            padding=ft.Padding.symmetric(horizontal=8, vertical=3),
-            border_radius=5,
+            padding=ft.Padding.symmetric(horizontal=9, vertical=4),
+            border_radius=6,
             bgcolor=COLORS["paper_sunk"],
             border=ft.Border.all(1, COLORS["card_border"]),
             content=ft.Row(
@@ -887,12 +969,12 @@ def _stamp(
 
     label = get_string("stamp_live")
     return ft.Container(
-        padding=ft.Padding.symmetric(horizontal=8, vertical=3),
-        border_radius=5,
+        padding=ft.Padding.symmetric(horizontal=9, vertical=4),
+        border_radius=6,
         bgcolor=COLORS["live_tint"],
         border=ft.Border.all(1, COLORS["live_border"]),
         content=ft.Column(
-            spacing=0,
+            spacing=2,
             tight=True,
             controls=[
                 ft.Row(
@@ -910,7 +992,17 @@ def _stamp(
                     ],
                 ),
                 *(
-                    [ft.Text(since, size=10, font_family=FONT_DATA, color=COLORS["text_sub"])]
+                    [
+                        ft.Container(
+                            padding=ft.Padding.only(left=11),
+                            content=ft.Text(
+                                since,
+                                size=10.5,
+                                font_family=FONT_DATA,
+                                color=COLORS["live_ink"],
+                            ),
+                        )
+                    ]
                     if since
                     else []
                 ),

@@ -352,3 +352,211 @@ def test_launch_button_wcag_aa_contrast_all_presets_and_states():
         set_theme_mode(orig_mode)
         set_accent_color(orig_accent)
         refresh_styles()
+
+
+def test_header_toast_banner_is_compact_animated_and_semantic(tmp_path, monkeypatch):
+    from src.core import config as app_config
+    from src.core.container import Container
+    from src.services.profile import manager as pm_mod
+    from src.ui.app import App, _infer_toast_level
+    from src.ui.theme.colors import (
+        COLORS,
+        current_theme_mode,
+        set_theme_mode,
+    )
+    from src.ui.theme.styles import refresh_styles
+
+    monkeypatch.setattr(pm_mod, "PROFILES_FILE", str(tmp_path / "profiles.json"))
+    monkeypatch.setattr(pm_mod, "DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setattr(app_config, "PROXY_POOL_FILE", str(tmp_path / "proxies.json"))
+    monkeypatch.setattr(app_config, "WARMING_FILE", str(tmp_path / "warming.json"))
+    monkeypatch.setattr(app_config, "EXTENSIONS_FILE", str(tmp_path / "extensions.json"))
+    monkeypatch.setattr(app_config, "EXTENSIONS_DIR", str(tmp_path / "extensions"))
+    monkeypatch.setattr(app_config, "PREFERENCES_FILE", str(tmp_path / "preferences.json"))
+
+    def _rel_luminance(hex_color: str) -> float:
+        h = hex_color.lstrip("#")
+        channels = [int(h[i : i + 2], 16) / 255.0 for i in (0, 2, 4)]
+        linear = [c / 12.92 if c <= 0.03928 else ((c + 0.055) / 1.055) ** 2.4 for c in channels]
+        return 0.2126 * linear[0] + 0.7152 * linear[1] + 0.0722 * linear[2]
+
+    def _contrast(fg: str, bg: str) -> float:
+        l1, l2 = sorted((_rel_luminance(fg), _rel_luminance(bg)), reverse=True)
+        return (l1 + 0.05) / (l2 + 0.05)
+
+    orig_mode = current_theme_mode()
+    try:
+        for mode in ("dark", "light"):
+            set_theme_mode(mode)
+            refresh_styles()
+            assert _contrast(COLORS["error_ink"], COLORS["error_tint"]) >= 4.5
+            assert _contrast(COLORS["live_ink"], COLORS["live_tint"]) >= 4.5
+            assert _contrast(COLORS["warn_text"], COLORS["warn_tint"]) >= 4.5
+            assert _contrast(COLORS["text_sub"], COLORS["card_bg"]) >= 4.5
+
+        set_theme_mode("dark")
+        refresh_styles()
+        app = App(Container())
+        app.preferences_file = str(tmp_path / "preferences.json")
+        page = SimpleNamespace(
+            controls=[],
+            services=[],
+            window=SimpleNamespace(full_screen=False, maximized=False, minimized=False),
+            update=lambda: None,
+            run_task=lambda *a, **kw: None,
+        )
+        page.add = page.controls.append
+        app.page = page
+        app._file_picker = None
+        app._build_ui()
+
+        stack = next(
+            c
+            for c in walk(page.controls[0])
+            if isinstance(c, ft.Stack) and app._toast_banner in walk(c)
+        )
+        positioned = stack.controls[1]
+        assert positioned.left == positioned.right == 0
+        assert positioned.alignment == ft.Alignment.CENTER_LEFT
+        assert app._toast_text.expand is True
+        assert app._toast_text.expand_loose is True
+        assert app._toast_text.max_lines == 1
+        assert app._toast_banner.animate_opacity is not None
+        assert app._toast_banner.animate_offset is not None
+        assert app._toast_banner.animate_scale is not None
+
+        assert (
+            _infer_toast_level(
+                "[Notion] Proxy authentication failed (407) for http://1.2.3.4:50100"
+            )
+            == "error"
+        )
+        assert _infer_toast_level("[chunganhao] Proxy working. IP: 199.7.142.171") == "success"
+        assert (
+            _infer_toast_level("Skipped 2 running profile(s); stop them before deleting")
+            == "warning"
+        )
+        assert _infer_toast_level("Launching Demo...") == "info"
+        assert _infer_toast_level("Launching ErrorProfile...") == "info"
+        assert _infer_toast_level("Stopping ErrorProfile...") == "info"
+        assert _infer_toast_level("Session ended: ErrorProfile") == "info"
+        assert _infer_toast_level("[warming] failed to start") == "error"
+        assert _infer_toast_level("[ErrorProfile] LAUNCH_FAILED: boom") == "error"
+        assert _infer_toast_level("Created: ErrorProfile") == "success"
+
+        app._log("[Notion] Proxy authentication failed (407) for http://66.93.164.242:50100")
+        assert app._toast_banner.visible is True
+        assert app.refs.content_subtitle.visible is False
+        assert app._toast_banner.bgcolor == COLORS["error_tint"]
+        assert app._toast_text.color == COLORS["error_ink"]
+        assert app._toast_icon.name == ft.Icons.ERROR_ROUNDED
+        assert app._toast_icon.color == COLORS["error"]
+
+        dismiss_btn = next(
+            c
+            for c in walk(app._toast_banner)
+            if getattr(c, "key", None) == "action_toast_dismiss_btn"
+        )
+        dismiss_btn.on_click(None)
+        assert app._toast_banner.visible is False
+        assert app.refs.content_subtitle.visible is True
+    finally:
+        set_theme_mode(orig_mode)
+        refresh_styles()
+
+
+def test_status_cell_hides_ago_while_running_and_shows_aligned_stopped_timer():
+    import time
+
+    from src.ui.theme.colors import COLORS, FONT_MEDIUM
+
+    prof = Profile("TimerProf", engine="chrome", last_launched_at=time.time() - 3600)
+    running_card = build_profile_card(
+        prof,
+        False,
+        True,
+        lambda _: None,
+        lambda _: None,
+        lambda _: None,
+        since="20:16",
+    )
+    assert not any(
+        getattr(c, "key", None) == "status_last_launched_TimerProf" for c in walk(running_card)
+    )
+    since_text = next(
+        c for c in walk(running_card) if isinstance(c, ft.Text) and c.value == "20:16"
+    )
+    assert since_text.color == COLORS["live_ink"]
+
+    stopping_card = build_profile_card(
+        prof,
+        False,
+        True,
+        lambda _: None,
+        lambda _: None,
+        lambda _: None,
+        is_stopping=True,
+    )
+    assert not any(
+        getattr(c, "key", None) == "status_last_launched_TimerProf" for c in walk(stopping_card)
+    )
+
+    stopped_prof = Profile(
+        "TimerProf",
+        engine="chrome",
+        last_launched_at=time.time() - 7200,
+        last_stopped_at=time.time() - 20,
+    )
+    stopped_card = build_profile_card(
+        stopped_prof,
+        False,
+        False,
+        lambda _: None,
+        lambda _: None,
+        lambda _: None,
+    )
+    sub = next(
+        c for c in walk(stopped_card) if getattr(c, "key", None) == "status_last_launched_TimerProf"
+    )
+    assert sub.font_family == FONT_MEDIUM
+    assert sub.color == COLORS["text_sub"]
+    assert (
+        "last_stopped" in (sub.tooltip or "").lower()
+        or "20" in (sub.tooltip or "")
+        or ":" in (sub.tooltip or "")
+    )
+
+
+def test_proxy_badge_shows_geo_hint_only_when_live_ok():
+    prof = Profile("GeoProf", proxy="http://user:pass@199.7.142.171:8080", engine="chrome")
+    ok_card = build_profile_card(
+        prof,
+        False,
+        False,
+        lambda _: None,
+        lambda _: None,
+        lambda _: None,
+        on_check_proxy=lambda _: None,
+        proxy_check_state=("ok", "Proxy working. IP: 199.7.142.171"),
+        proxy_geo=(
+            "US · en-US",
+            "Exit IP: 199.7.142.171 · Location: US · Timezone: America/Los_Angeles · Language: en-US",
+        ),
+    )
+    geo_hint = next(c for c in walk(ok_card) if getattr(c, "key", None) == "proxy_geo_hint_GeoProf")
+    geo_text = next(c for c in walk(geo_hint) if isinstance(c, ft.Text))
+    assert geo_text.value == "US · en-US"
+    assert "user" not in geo_text.value and "pass" not in geo_text.value
+
+    fail_card = build_profile_card(
+        prof,
+        False,
+        False,
+        lambda _: None,
+        lambda _: None,
+        lambda _: None,
+        on_check_proxy=lambda _: None,
+        proxy_check_state=("fail", "Proxy authentication failed (407)"),
+        proxy_geo=("US · en-US", "ignored"),
+    )
+    assert not any(getattr(c, "key", None) == "proxy_geo_hint_GeoProf" for c in walk(fail_card))

@@ -1,11 +1,13 @@
-import contextlib
 import threading
 from collections.abc import Callable
 
+from ...core.logging import get_logger
 from ...core.strings import ProfileStoreBusyMessage, get_string
 from ...interfaces.protocols import IBrowserLauncher, IProfileManager
-from ...services.browser.launcher import ProfileBusyError
+from ...services.browser.launcher import ProfileBusyError, create_session_timestamp_hooks
 from ..state import AppState
+
+logger = get_logger("ui.actions.browser")
 
 
 def launch_or_stop(
@@ -41,6 +43,17 @@ def launch_or_stop(
             raise
         return
 
+    try:
+        on_session_ready, record_launch_ready, record_session_stop = create_session_timestamp_hooks(
+            pm, bl, name, log=logger
+        )
+    except Exception as exc:
+        logger.warning("Failed to prepare launch hooks for %s: %s", name, exc)
+        state.failed[name] = str(exc) or get_string("stamp_failed")
+        log(get_string("error_starting", error=exc))
+        state.schedule_refresh()
+        return
+
     state.set_loading(name, True)
     state.failed.pop(name, None)
     log(get_string("launching_profile", name=name))
@@ -51,10 +64,7 @@ def launch_or_stop(
         ready.set()
         state.failed.pop(name, None)
         state.set_loading(name, False)
-        rec = getattr(pm, "record_launch", None)
-        if callable(rec):
-            with contextlib.suppress(Exception):
-                rec(name)
+        record_launch_ready()
         state.schedule_refresh()
 
     def _on_stop() -> None:
@@ -80,6 +90,8 @@ def launch_or_stop(
             None,
             on_ready=_on_ready,
             on_stop=_on_stop,
+            on_session_ready=on_session_ready,
+            on_session_stop=record_session_stop,
         )
     except ProfileBusyError:
         state.set_loading(name, False)

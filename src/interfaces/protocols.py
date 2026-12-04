@@ -92,6 +92,8 @@ class IBrowserLauncher(Protocol):
         on_stop: Callable[[], None] | None = None,
         *,
         headless: bool | None = None,
+        on_session_ready: Callable[..., None] | None = None,
+        on_session_stop: Callable[[float], None] | None = None,
     ) -> bool: ...
 
     def stop_profile(self, profile_name: str, timeout: int = 8) -> bool: ...

@@ -4,12 +4,14 @@ import pathlib
 import subprocess
 import sys
 import threading
+import uuid
 from collections.abc import Callable
 from contextlib import suppress
 
 from ...core.logging import get_logger
 from ...models.profile import Profile
 from . import display
+from .lease import LEASE_OWNER_ENV
 
 logger = get_logger("browser.process")
 
@@ -56,9 +58,11 @@ def spawn_browser(profile: Profile, *, headless: bool | None = None) -> subproce
         os.pathsep + existing_pythonpath if existing_pythonpath else ""
     )
     env[_LAUNCHER_PIPE] = "1"
+    lease_owner = uuid.uuid4().hex
+    env[LEASE_OWNER_ENV] = lease_owner
     if headless is not None:
         env["FOXPROFILE_HEADLESS"] = "true" if headless else "false"
-    return subprocess.Popen(
+    proc = subprocess.Popen(
         runner_command(profile),
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
@@ -70,6 +74,10 @@ def spawn_browser(profile: Profile, *, headless: bool | None = None) -> subproce
         errors="replace",
         bufsize=1,
     )
+    if proc is not None:
+        with suppress(AttributeError):
+            proc._ronc_lease_owner = lease_owner  # type: ignore[attr-defined]
+    return proc
 
 
 def watch_launcher(shutdown: asyncio.Event) -> bool:

@@ -174,6 +174,7 @@ class Profile:
     extension_ids: list[str] = field(default_factory=list)
     display_order: int | None = None
     last_launched_at: float | None = None
+    last_stopped_at: float | None = None
 
     def __post_init__(self) -> None:
         if self.os_type is None:
