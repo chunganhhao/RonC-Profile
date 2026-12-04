@@ -2254,12 +2254,15 @@ $("v-nav").onsubmit = async (e) => {
   const generation = viewGeneration;
   const revision = ++addressRevision;
   const input = $("v-url");
-  addressDraft = false;
+  addressDraft = true;
   try {
     const { url } = await api("POST", page("navigate"), { url: input.value.trim() });
     if (generation === viewGeneration) {
       addressLanding = url;
-      if (revision === addressRevision) input.value = url;
+      if (revision === addressRevision) {
+        addressDraft = false;
+        input.value = url;
+      }
     }
   } catch (e) {
     if (generation === viewGeneration) toast(e.message, true);

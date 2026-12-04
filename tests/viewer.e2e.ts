@@ -189,6 +189,29 @@ async function openViewerWithTabs(browser: Browser) {
   await expect(browser.locator('#v-tabs .active')).toHaveText('First');
 }
 
+test('viewer Go retries the submitted URL after Enter navigation fails', async ({ app, browser }) => {
+  await app.open('/');
+  await openViewerWithTabs(browser);
+  await browser.evaluate(() => {
+    const fetchReal = window.fetch;
+    const urls: string[] = [];
+    Object.assign(window, { navigationURLs: urls });
+    window.fetch = (url, options) => {
+      if (!String(url).endsWith('/page/navigate')) return fetchReal(url, options);
+      urls.push(JSON.parse(String(options?.body)).url);
+      if (urls.length === 1) return Promise.resolve(Response.json({ detail: 'Navigation failed' }, { status: 502 }));
+      return Promise.resolve(Response.json({ url: urls.at(-1) }));
+    };
+  });
+  const target = 'https://example.test/retry';
+  const address = browser.locator('#v-url');
+  await address.fill(target);
+  await address.press('Enter');
+  await expect(browser.locator('#toast')).toHaveText('Navigation failed');
+  await browser.locator('#v-nav button').click();
+  expect(await browser.evaluate(() => (window as Window & { navigationURLs: string[] }).navigationURLs)).toEqual([target, target]);
+});
+
 test('viewer clears an abandoned draft after same-tab navigation', async ({ app, browser }) => {
   await app.open('/');
   await openViewerWithTabs(browser);
