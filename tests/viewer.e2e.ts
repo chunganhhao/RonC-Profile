@@ -1,4 +1,4 @@
-import { test } from '@e2e-dev/web';
+import { test, type Browser } from '@e2e-dev/web';
 import { expect } from 'e2e';
 
 test('viewer traps keyboard focus and returns it to View screen on Escape', async ({ app, browser }) => {
@@ -133,6 +133,130 @@ for (const draft of [false, true]) {
     await expect(browser.locator('#v-url')).toHaveValue('https://example.test/second');
   });
 }
+
+function viewerTabChanges() {
+  const fetchReal = window.fetch;
+  const set = window.setInterval;
+  let tick: () => void;
+  let active = 0;
+  let revision = 0;
+  let tabsRequests = 0;
+  const tabs = [
+    { index: 0, url: 'https://example.test/first', title: 'First' },
+    { index: 1, url: 'https://example.test/second', title: 'Second' },
+  ];
+  Object.assign(window, {
+    setInterval(cb: () => void, ms: number) {
+      if (ms === 2000) { tick = cb; return 90002; }
+      return set(cb, ms);
+    },
+    fetch(url: string, options?: RequestInit) {
+      if (url === '/api/v1/browser') return Promise.resolve(Response.json({ running: ['Studio Gmail'] }));
+      if (url.endsWith('/page/screenshot')) return Promise.resolve(new Response('screenshot', {
+        headers: { 'X-Viewer-Tabs-Revision': String(revision) },
+      }));
+      if (url.endsWith('/page/tabs')) {
+        tabsRequests += 1;
+        return Promise.resolve(Response.json({ tabs: tabs.map(t => ({ ...t, active: t.index === active })) }));
+      }
+      if (url.endsWith('/page/click-at')) {
+        tabs[active] = { index: active, url: 'https://example.test/landed', title: 'Landed' };
+        revision += 1;
+        return Promise.resolve(Response.json({ success: true }));
+      }
+      if (/\/page\/tabs\/\d+\/select$/.test(url)) {
+        active = Number(url.split('/').at(-2));
+        revision += 1;
+        return Promise.resolve(Response.json({ success: true }));
+      }
+      return fetchReal(url, options);
+    },
+    viewerTabs: {
+      poll() { tick(); },
+      selectPeer() { active = 1; revision += 1; tick(); },
+      countRequests() { return tabsRequests; },
+    },
+  });
+}
+
+async function openViewerWithTabs(browser: Browser) {
+  await browser.locator('#token').fill('fixture-token-' + 't'.repeat(32));
+  await browser.locator('#login-form button').click();
+  await expect(browser.locator('[data-select-profile]')).toHaveCount(2);
+  await browser.evaluate(viewerTabChanges);
+  await browser.locator('#sync-btn').click();
+  await browser.locator('button[aria-label="View screen: Studio Gmail"]').click();
+  await expect(browser.locator('#v-tabs .active')).toHaveText('First');
+}
+
+test('viewer Go retries the submitted URL after Enter navigation fails', async ({ app, browser }) => {
+  await app.open('/');
+  await openViewerWithTabs(browser);
+  await browser.evaluate(() => {
+    const fetchReal = window.fetch;
+    const urls: string[] = [];
+    Object.assign(window, { navigationURLs: urls });
+    window.fetch = (url, options) => {
+      if (!String(url).endsWith('/page/navigate')) return fetchReal(url, options);
+      urls.push(JSON.parse(String(options?.body)).url);
+      if (urls.length === 1) return Promise.resolve(Response.json({ detail: 'Navigation failed' }, { status: 502 }));
+      return Promise.resolve(Response.json({ url: urls.at(-1) }));
+    };
+  });
+  const target = 'https://example.test/retry';
+  const address = browser.locator('#v-url');
+  await address.fill(target);
+  await address.press('Enter');
+  await expect(browser.locator('#toast')).toHaveText('Navigation failed');
+  await browser.locator('#v-nav button').click();
+  expect(await browser.evaluate(() => (window as Window & { navigationURLs: string[] }).navigationURLs)).toEqual([target, target]);
+});
+
+test('viewer clears an abandoned draft after same-tab navigation', async ({ app, browser }) => {
+  await app.open('/');
+  await openViewerWithTabs(browser);
+  const address = browser.locator('#v-url');
+  const draft = 'https://example.test/unsent';
+  await address.fill(draft);
+  await browser.evaluate(() => document.getElementById('v-screen')!.click());
+  await expect(browser.locator('#v-tabs .active')).toHaveText('Landed');
+  await expect(address).toHaveValue(draft);
+  await browser.keyboard.press('Tab');
+  await expect(address).toHaveValue('https://example.test/landed');
+});
+
+test('viewer peer poll syncs tabs only when screenshot metadata changes', async ({ app, browser }) => {
+  await app.open('/');
+  await openViewerWithTabs(browser);
+  await browser.evaluate(async () => {
+    const state = (window as Window & { viewerTabs: { poll(): void; selectPeer(): void; countRequests(): number } }).viewerTabs;
+    const img = document.querySelector<HTMLImageElement>('#v-screen')!;
+    const count = state.countRequests();
+    const changed = new Promise<void>(resolve => {
+      const observer = new MutationObserver(() => { observer.disconnect(); resolve(); });
+      observer.observe(img, { attributes: true, attributeFilter: ['src'] });
+    });
+    state.poll();
+    await changed;
+    if (state.countRequests() !== count) throw new Error('unchanged screen refetched tabs');
+    state.selectPeer();
+  });
+  await expect(browser.locator('#v-tabs .active')).toHaveText('Second');
+  await expect(browser.locator('#v-url')).toHaveValue('https://example.test/second');
+});
+
+test('viewer keeps focus on the selected tab after Enter and click', async ({ app, browser }) => {
+  await app.open('/');
+  await openViewerWithTabs(browser);
+  const tabs = browser.locator('#v-tabs button');
+  await browser.evaluate(() => document.querySelectorAll<HTMLButtonElement>('#v-tabs button')[1].focus());
+  await browser.keyboard.press('Enter');
+  await expect(browser.locator('#v-tabs .active')).toHaveText('Second');
+  expect(await browser.evaluate(() => document.activeElement?.matches('#v-tabs .active'))).toBe(true);
+  await tabs.first().click();
+  await expect(browser.locator('#v-tabs .active')).toHaveText('First');
+  expect(await browser.evaluate(() => document.activeElement?.matches('#v-tabs .active'))).toBe(true);
+});
 
 for (const reopen of [false, true]) {
   test(`viewer ignores a screenshot from a closed session (reopen=${reopen})`, async ({ app, browser }) => {

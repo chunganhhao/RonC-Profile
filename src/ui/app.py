@@ -29,7 +29,6 @@ from ..interfaces.protocols import IBrowserLauncher, IProfileManager, IProxyServ
 from ..models.profile import Profile
 from ..services.browser import fingerprint
 from ..services.proxy.geo_check import (
-    _short_error,
     format_proxy_geo_hint,
     lookup_proxy_geo_hint,
 )
@@ -657,8 +656,8 @@ class App:
                 if ok:
                     with contextlib.suppress(Exception):
                         geo = lookup_proxy_geo_hint(msg)
-            except Exception as exc:
-                ok, msg = False, _short_error(exc)
+            except Exception:
+                ok, msg = False, get_string("proxy_check_unexpected")
 
             toast_text = f"[{name}] {msg}"
             if ok and geo is not None:

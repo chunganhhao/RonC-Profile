@@ -23,7 +23,7 @@ def _check_socks_proxy_sync(proxy_config: dict, timeout: int, url: str) -> tuple
         import requests
         import socks  # noqa: F401
     except ImportError:
-        return False, f"SOCKS proxy check unavailable (missing PySocks/requests) for {endpoint}"
+        return False, get_string("proxy_check_socks_unavailable", endpoint=endpoint)
 
     if "username" in proxy_config:
         user = quote(proxy_config["username"], safe="")
@@ -41,31 +41,29 @@ def _check_socks_proxy_sync(proxy_config: dict, timeout: int, url: str) -> tuple
         if resp.status_code == 200:
             data = resp.json()
             return True, get_string("proxy_check_success", ip=data.get("origin", "unknown"))
-        return False, f"Proxy returned status {resp.status_code} ({endpoint})"
+        return False, get_string("proxy_check_status", endpoint=endpoint, status=resp.status_code)
     except requests.exceptions.Timeout:
-        return False, "Proxy connection timed out"
+        return False, get_string("proxy_check_timeout")
     except requests.exceptions.ProxyError as e:
         low = str(e).lower()
         if "auth" in low or "username" in low or "0x05" in low:
-            return False, f"Proxy authentication failed for {endpoint}"
-        return False, f"Failed to connect to proxy {endpoint}"
-    except requests.exceptions.RequestException as e:
-        return False, f"Proxy error ({type(e).__name__}) for {endpoint}"
-    except Exception as e:
-        return False, f"Proxy check failed ({type(e).__name__}) for {endpoint}"
+            return False, get_string("proxy_check_auth", endpoint=endpoint)
+        return False, get_string("proxy_check_connect", endpoint=endpoint)
+    except Exception:
+        return False, get_string("proxy_check_endpoint_error", endpoint=endpoint)
 
 
 async def check_proxy(proxy_str: str, timeout: int = 10) -> tuple[bool, str]:
     proxy_config = parse_proxy(proxy_str)
     if not proxy_config:
-        return False, "Invalid proxy format"
+        return False, get_string("validation_invalid_proxy")
 
     endpoint = proxy_config["server"]
     scheme = endpoint.split("://", 1)[0].lower()
     if scheme in _REMOTE_DNS_SCHEMES:
         return await asyncio.to_thread(_check_socks_proxy_sync, proxy_config, timeout, _CHECK_URL)
     if scheme not in ("http", "https"):
-        return False, f"Unsupported proxy scheme: {scheme}"
+        return False, get_string("proxy_check_scheme", scheme=scheme)
 
     if not AIOHTTP_AVAILABLE:
         return True, get_string("proxy_check_skipped")
@@ -93,19 +91,19 @@ async def check_proxy(proxy_str: str, timeout: int = 10) -> tuple[bool, str]:
             if response.status == 200:
                 data = await response.json()
                 return True, get_string("proxy_check_success", ip=data.get("origin", "unknown"))
-            return False, f"Proxy returned status {response.status} ({endpoint})"
+            return False, get_string(
+                "proxy_check_status", endpoint=endpoint, status=response.status
+            )
     except asyncio.TimeoutError:
-        return False, "Proxy connection timed out"
+        return False, get_string("proxy_check_timeout")
     except aiohttp.ClientHttpProxyError as e:
         if e.status == 407:
-            return False, f"Proxy authentication failed (407) for {endpoint}"
-        return False, f"Proxy error ({e.status}) for {endpoint}"
+            return False, get_string("proxy_check_auth_http", endpoint=endpoint)
+        return False, get_string("proxy_check_status", endpoint=endpoint, status=e.status)
     except (aiohttp.ClientProxyConnectionError, aiohttp.ClientConnectorError, OSError):
-        return False, f"Failed to connect to proxy {endpoint}"
-    except aiohttp.ClientError as e:
-        return False, f"Proxy error ({type(e).__name__}) for {endpoint}"
-    except Exception as e:
-        return False, f"Proxy check failed ({type(e).__name__}) for {endpoint}"
+        return False, get_string("proxy_check_connect", endpoint=endpoint)
+    except Exception:
+        return False, get_string("proxy_check_endpoint_error", endpoint=endpoint)
 
 
 def check_proxy_sync(proxy_str: str, timeout: int = 10) -> tuple[bool, str]:
@@ -116,5 +114,5 @@ def check_proxy_sync(proxy_str: str, timeout: int = 10) -> tuple[bool, str]:
             return loop.run_until_complete(check_proxy(proxy_str, timeout))
         finally:
             loop.close()
-    except Exception as e:
-        return False, f"Error checking proxy ({type(e).__name__})"
+    except Exception:
+        return False, get_string("proxy_check_unexpected")

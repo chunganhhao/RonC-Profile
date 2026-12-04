@@ -1080,6 +1080,72 @@ def test_proxy_field_dialog_delta_save_concurrency_and_validation(tmp_path, monk
     assert pm.profiles["Delta"].locale == "en-GB"
 
 
+def test_dashboard_row_proxy_timeout_is_localized_in_tooltip_and_log(monkeypatch):
+    import threading
+
+    from src.core.strings import current_language, set_language
+    from src.services.proxy.service import ProxyService
+    from src.ui import app as app_mod
+    from src.utils import proxy_checker
+
+    class TimeoutSession:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_):
+            return False
+
+        def get(self, *_args, **_kwargs):
+            raise TimeoutError
+
+    monkeypatch.setattr(proxy_checker.aiohttp, "ClientSession", lambda **_: TimeoutSession())
+    profile = Profile(name="Proxy Test", proxy="http://user:pass@192.0.2.10:8080")
+    gui = app_mod.App(
+        SimpleNamespace(
+            profile_manager=SimpleNamespace(profiles={profile.name: profile}),
+            browser_launcher=SimpleNamespace(),
+            proxy_service=ProxyService(),
+            proxy_pool=None,
+            extension_service=None,
+            warming_scheduler=None,
+            event_bus=SimpleNamespace(subscribe=lambda *_: None),
+        )
+    )
+    gui.page = Page()
+    done = threading.Event()
+    logged = []
+    monkeypatch.setattr(gui, "_refresh_profiles", lambda: None)
+
+    def log(message, *, level=None):
+        logged.append((message, level))
+        done.set()
+
+    monkeypatch.setattr(gui, "_log", log)
+    monkeypatch.setattr(app_mod, "_schedule_on_ui", lambda _, callback: callback() or True)
+    old_language = current_language()
+    try:
+        set_language("vi")
+        gui._on_check_profile_proxy(profile.name)
+        assert done.wait(3)
+        expected = "Đã hết thời gian chờ kết nối proxy."
+        card = build_profile_card(
+            profile,
+            False,
+            False,
+            lambda _: None,
+            lambda _: None,
+            lambda _: None,
+            on_check_proxy=gui._on_check_profile_proxy,
+            proxy_check_state=gui._proxy_check_state_for(profile),
+        )
+        button = next(
+            c for c in walk(card) if getattr(c, "key", "") == "row_check_proxy_btn_Proxy Test"
+        )
+        assert (button.tooltip, logged) == (expected, [(f"[{profile.name}] {expected}", "error")])
+    finally:
+        set_language(old_language)
+
+
 def test_proxy_checker_masks_credentials_on_http_407_and_connect_errors(monkeypatch):
     import socket
     import threading

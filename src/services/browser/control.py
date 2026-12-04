@@ -11,6 +11,7 @@ import asyncio
 import base64
 import contextlib
 import contextvars
+import hashlib
 import math
 import random
 import re
@@ -369,7 +370,9 @@ class PageController:
         await page.locator(selector).first.wait_for(timeout=timeout)
         return await self._describe(page)
 
-    async def screenshot(self, full_page: bool = False) -> dict[str, Any]:
+    async def screenshot(
+        self, full_page: bool = False, include_tabs_revision: bool = False
+    ) -> dict[str, Any]:
         page = await self._page()
         if full_page:
             height = await page.evaluate("() => document.documentElement.scrollHeight")
@@ -379,7 +382,15 @@ class PageController:
                     f"{MAX_FULL_PAGE_HEIGHT}px. Scroll and take viewport screenshots instead.",
                 )
         png = await page.screenshot(full_page=full_page, type="png")
-        return {**await self._describe(page), "png_base64": base64.b64encode(png).decode()}
+        result = {**await self._describe(page), "png_base64": base64.b64encode(png).decode()}
+        if include_tabs_revision:
+            # Inspect other tabs without requesting a title from each renderer on every frame.
+            state = [(self._page_id(tab), tab.url) for tab in self._open_pages()]
+            state.append((self._page_id(page), result["title"]))
+            result["tabs_revision"] = hashlib.blake2s(
+                repr(state).encode(), digest_size=8
+            ).hexdigest()
+        return result
 
     async def evaluate(self, script: str) -> dict[str, Any]:
         page = await self._page()

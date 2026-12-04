@@ -2140,8 +2140,8 @@ async function openMcpGuide() {
 
 // --- Remote viewer -----------------------------------------------------------
 let viewing = null, viewTimer = null, shotUrl = null, shotInFlight = null, viewGeneration = 0;
-let tabsRefreshPending = false;
-let addressRevision = 0, addressDraft = false, activeTabIndex = null;
+let tabsRefreshPending = false, tabsRevision = null;
+let addressRevision = 0, addressDraft = false, activeTab = null, addressLanding = null;
 function page(path) { return `/browser/${enc(viewing)}/page/${path}`; }
 async function openViewer(name) {
   resetViewer();
@@ -2160,6 +2160,7 @@ async function openViewer(name) {
 function resetViewer() {
   viewGeneration += 1;
   tabsRefreshPending = false;
+  tabsRevision = null;
   clearInterval(viewTimer); viewTimer = null; viewing = null;
   if (shotUrl) { URL.revokeObjectURL(shotUrl); shotUrl = null; }
   const img = $("v-screen"); if (img) img.src = "";
@@ -2167,7 +2168,8 @@ function resetViewer() {
   $("viewer").removeAttribute("role");
   $("v-url").value = "";
   addressDraft = false;
-  activeTabIndex = null;
+  activeTab = null;
+  addressLanding = null;
   $("app").inert = false;
 }
 function closeViewer() {
@@ -2184,15 +2186,20 @@ async function updateScreen(withTabs, generation) {
   shotInFlight = generation;
   try {
     const res = await api("GET", page("screenshot"), undefined, { raw: true });
+    const revision = res.headers.get("X-Viewer-Tabs-Revision");
     const blob = await res.blob();
     if (generation !== viewGeneration) return;
     const url = URL.createObjectURL(blob);
     $("v-screen").src = url;
     if (shotUrl) URL.revokeObjectURL(shotUrl);
     shotUrl = url;
+    if (revision !== null && revision !== tabsRevision) tabsRefreshPending = true;
     while (generation === viewGeneration && tabsRefreshPending) {
       tabsRefreshPending = false;
-      try { await updateTabs(generation); }
+      try {
+        await updateTabs(generation);
+        if (generation === viewGeneration) tabsRevision = revision;
+      }
       catch (e) {
         if (generation === viewGeneration) tabsRefreshPending = true;
         throw e;
@@ -2206,16 +2213,29 @@ async function updateScreen(withTabs, generation) {
 async function updateTabs(generation) {
   const { tabs } = await api("GET", page("tabs"));
   if (generation !== viewGeneration) return;
-  const active = tabs.find((x) => x.active);
-  const tabChanged = activeTabIndex !== null && active && active.index !== activeTabIndex;
-  activeTabIndex = active?.index ?? null;
-  if (tabChanged) {
+  const active = tabs.find((x) => x.active) || null;
+  const address = $("v-url");
+  if (activeTab && active && (active.index !== activeTab.index ||
+      (active.url !== activeTab.url && active.url !== addressLanding))) {
     addressDraft = false;
     addressRevision += 1;
   }
-  if (active && (tabChanged || (!addressDraft && document.activeElement !== $("v-url")))) $("v-url").value = active.url;
-  $("v-tabs").replaceChildren(...tabs.map((x) => h("button", { class: x.active ? "active" : "", title: x.url,
-    onclick: () => act("POST", page(`tabs/${x.index}/select`)) }, x.title || x.url)));
+  addressLanding = null;
+  activeTab = active;
+  if (active && !addressDraft && document.activeElement !== address) address.value = active.url;
+  const focusedIndex = document.activeElement?.dataset.viewerTab;
+  const buttons = tabs.map((x) => h("button", {
+    class: x.active ? "active" : "", title: x.url, "data-viewer-tab": x.index,
+    onclick: (e) => {
+      e.currentTarget.focus({ preventScroll: true });
+      act("POST", page(`tabs/${x.index}/select`));
+    },
+  }, x.title || x.url));
+  $("v-tabs").replaceChildren(...buttons);
+  if (focusedIndex !== undefined) {
+    (buttons.find((b) => b.dataset.viewerTab === focusedIndex) ||
+      buttons.find((b) => b.classList.contains("active")))?.focus({ preventScroll: true });
+  }
 }
 async function act(method, path, body) {
   const generation = viewGeneration;
@@ -2228,15 +2248,22 @@ $("v-back").onclick = () => act("POST", page("back"));
 $("v-reload").onclick = () => act("POST", page("press"), { key: "F5" });
 $("v-newtab").onclick = () => act("POST", page("tabs"), { url: null });
 $("v-url").oninput = () => { addressRevision += 1; addressDraft = true; };
+$("v-url").onblur = () => { if (!addressDraft && activeTab) $("v-url").value = activeTab.url; };
 $("v-nav").onsubmit = async (e) => {
   e.preventDefault();
   const generation = viewGeneration;
   const revision = ++addressRevision;
   const input = $("v-url");
-  addressDraft = false;
+  addressDraft = true;
   try {
     const { url } = await api("POST", page("navigate"), { url: input.value.trim() });
-    if (generation === viewGeneration && revision === addressRevision) input.value = url;
+    if (generation === viewGeneration) {
+      addressLanding = url;
+      if (revision === addressRevision) {
+        addressDraft = false;
+        input.value = url;
+      }
+    }
   } catch (e) {
     if (generation === viewGeneration) toast(e.message, true);
   }
