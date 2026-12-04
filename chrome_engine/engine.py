@@ -1003,6 +1003,11 @@ class ChromeEngine:
                 assert fury_cfg is not None
                 self._fury_launch = prepare_fury_launch(executable, fury_cfg)
                 launch_exe = self._fury_launch.script_path
+            launch_color_scheme = (
+                persona.color_scheme
+                if is_fury and persona.color_scheme in ("light", "dark")
+                else "null"
+            )
             try:
                 self.context = await self._playwright.chromium.launch_persistent_context(
                     str(self.profile_dir),
@@ -1011,7 +1016,7 @@ class ChromeEngine:
                     args=self.args,
                     ignore_default_args=self._ignored_default_args(),
                     no_viewport=True,
-                    color_scheme="null",
+                    color_scheme=launch_color_scheme,
                     chromium_sandbox=self.sandbox,
                     accept_downloads=True,
                 )

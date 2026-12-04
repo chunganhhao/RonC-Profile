@@ -291,6 +291,115 @@ def test_chrome_engine_fury_start_defense_in_depth_and_cleanup(tmp_path, monkeyp
         assert not seen_wrapper_dirs[-1].exists()
 
 
+def test_fury_launch_color_scheme_matches_persona_and_preserves_legacy_null(tmp_path, monkeypatch):
+    fury_exe, digest = _make_fake_fury_app(tmp_path)
+    legacy_exe = tmp_path / "Chromium.app" / "Contents" / "MacOS" / "Chromium"
+    legacy_exe.parent.mkdir(parents=True)
+    legacy_exe.write_bytes(b"FAKE-148")
+    legacy_exe.chmod(0o755)
+
+    monkeypatch.setattr(engine_mod, "host_os", lambda: "macos")
+    monkeypatch.setattr(fury_mod, "host_platform", lambda: "macos")
+    monkeypatch.setattr("chrome_engine.release.host_platform", lambda: "macos")
+    monkeypatch.setattr(fury_mod, "FURY_BUNDLES", frozenset({digest}))
+
+    fury_rel = Release(
+        FURY_158_VERSION,
+        {
+            "macos": Asset(
+                url="https://example.invalid/fury.tar.xz",
+                sha256="0" * 64,
+                size=10,
+                kind="tar.xz",
+                executable="Fury.app/Contents/MacOS/Fury",
+                bundle_sha256=digest,
+            )
+        },
+    )
+    legacy_rel = Release(
+        "148.0.7778.215",
+        {
+            "macos": Asset(
+                url="https://example.invalid/148.dmg",
+                sha256="0" * 64,
+                size=10,
+                kind="dmg",
+                executable="Chromium.app/Contents/MacOS/Chromium",
+            )
+        },
+    )
+    monkeypatch.setattr(
+        engine_mod,
+        "get_release",
+        lambda v=None: legacy_rel if v == "148.0.7778.215" else fury_rel,
+    )
+
+    calls: list[dict] = []
+
+    class FakeContext:
+        pages: list = []
+
+        async def add_init_script(self, _script):
+            return None
+
+        def on(self, *_args):
+            return None
+
+        async def close(self):
+            return None
+
+    class FakePW:
+        def __init__(self):
+            self.chromium = SimpleNamespace(launch_persistent_context=self._launch)
+
+        async def _launch(self, user_data_dir, **kwargs):
+            calls.append({"user_data_dir": user_data_dir, **kwargs})
+            return FakeContext()
+
+        async def start(self):
+            return self
+
+        async def stop(self):
+            return None
+
+    import playwright.async_api as pw_api
+
+    monkeypatch.setattr(pw_api, "async_playwright", lambda: FakePW())
+
+    cases = [
+        ("fury-light", FURY_158_VERSION, fury_exe, "light", "light"),
+        ("fury-dark", FURY_158_VERSION, fury_exe, "dark", "dark"),
+        ("fury-unset", FURY_158_VERSION, fury_exe, None, "null"),
+        ("legacy-dark", "148.0.7778.215", legacy_exe, "dark", "null"),
+    ]
+    for name, version, exe, scheme, expected in cases:
+        calls.clear()
+        prof = tmp_path / name
+        (prof / "Default").mkdir(parents=True)
+        (prof / "Default" / "Web Data").write_bytes(b"sqlite")
+        p = Persona(
+            seed=15,
+            platform="macos",
+            platform_version="15.6.1",
+            locale="en-US",
+            color_scheme=scheme,
+        )
+        eng = ChromeEngine(
+            prof,
+            platform="macos",
+            persona=p,
+            version=version,
+            executable=exe,
+            geoip=False,
+            allow_unsupported=(version != FURY_158_VERSION),
+        )
+        asyncio.run(eng.start())
+        try:
+            assert calls[0]["color_scheme"] == expected
+        finally:
+            asyncio.run(eng.stop())
+
+
 def test_p1_1_activation_and_runner_gate_block_unreleased_fury(tmp_path, monkeypatch):
     from src.api import app, auth
     from src.core import config

@@ -1084,3 +1084,115 @@ def test_download_prompt_override_is_preserved(chrome_exe, tmp_path):
     run(go())
     prefs = json.loads(prefs_path.read_text("utf-8"))
     assert prefs["download"]["prompt_for_download"] is True
+
+
+def test_fury_color_scheme_matches_persona_across_realms(chrome_exe, tmp_path):
+    """Fury 158 JS and CSS prefers-color-scheme must match persona across all window realms."""
+    from chrome_engine import persona as persona_mod
+    from chrome_engine.fury import is_verified_fury_bundle
+
+    if HOST != "macos" or not is_verified_fury_bundle(chrome_exe):
+        pytest.skip("Fury 158 macOS color-scheme regression requires verified Fury.app on macOS")
+
+    import http.server
+    import threading
+
+    def _scheme_html(extra_body: str = "") -> bytes:
+        return (
+            "<!doctype html><html><head><meta charset='utf-8'><style>"
+            ":root{color:rgb(1,2,3);}"
+            "@media (prefers-color-scheme: light){:root{color:rgb(250,250,250);}}"
+            "@media (prefers-color-scheme: dark){:root{color:rgb(10,10,10);}}"
+            "</style><script>"
+            "window.__EARLY_SCHEME__ = {"
+            "jsDark: window.matchMedia('(prefers-color-scheme: dark)').matches,"
+            "jsLight: window.matchMedia('(prefers-color-scheme: light)').matches,"
+            "cssColor: getComputedStyle(document.documentElement).color"
+            "};"
+            "</script></head><body>"
+            + extra_body
+            + "</body></html>"
+        ).encode("utf-8")
+
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        cross_origin: str = ""
+
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.end_headers()
+            if self.path == "/main":
+                body = (
+                    "<button id='open-pop' onclick=\"window.__pop = window.open('/popup', '_blank', 'width=400,height=300')\">open</button>"
+                    "<iframe id='same' src='/child'></iframe>"
+                    f"<iframe id='cross' src='{self.cross_origin}/child'></iframe>"
+                )
+                self.wfile.write(_scheme_html(body))
+            else:
+                self.wfile.write(_scheme_html())
+
+        def log_message(self, *_args):
+            pass
+
+    srv_main = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    srv_cross = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    _Handler.cross_origin = f"http://localhost:{srv_cross.server_address[1]}"
+    t1 = threading.Thread(target=srv_main.serve_forever, daemon=True)
+    t2 = threading.Thread(target=srv_cross.serve_forever, daemon=True)
+    t1.start()
+    t2.start()
+
+    expected_css = {"light": "rgb(250, 250, 250)", "dark": "rgb(10, 10, 10)"}
+
+    async def _check_seed(seed: int, expected_scheme: str):
+        p = persona_mod.generate("macos", seed=seed, timezone="America/New_York", locale="en-US")
+        assert p.color_scheme == expected_scheme
+        eng = ChromeEngine(tmp_path / f"seed-{seed}", executable=chrome_exe, persona=p, headless=False)
+        context = await eng.start()
+        try:
+            page = context.pages[0] if context.pages else await context.new_page()
+            await page.goto(f"http://127.0.0.1:{srv_main.server_address[1]}/main", wait_until="load")
+            same_frame = next(f for f in page.frames if f.url.startswith("http://127.0.0.1:") and f.url.endswith("/child"))
+            cross_frame = next(f for f in page.frames if f.url.startswith("http://localhost:") and f.url.endswith("/child"))
+            async with page.expect_popup() as pop_info:
+                await page.click("#open-pop")
+            popup = await pop_info.value
+            await popup.wait_for_load_state("load")
+
+            realms = {
+                "main": await page.evaluate("() => window.__EARLY_SCHEME__"),
+                "same_iframe": await same_frame.evaluate("() => window.__EARLY_SCHEME__"),
+                "cross_iframe": await cross_frame.evaluate("() => window.__EARLY_SCHEME__"),
+                "popup": await popup.evaluate("() => window.__EARLY_SCHEME__"),
+            }
+            for realm_name, data in realms.items():
+                assert data["jsDark"] is (expected_scheme == "dark"), f"{seed}/{realm_name}: {data}"
+                assert data["jsLight"] is (expected_scheme == "light"), f"{seed}/{realm_name}: {data}"
+                assert data["cssColor"] == expected_css[expected_scheme], f"{seed}/{realm_name}: {data}"
+            assert eng.crashes == []
+        finally:
+            await eng.stop()
+
+    async def _check_fallback():
+        p = Persona(seed=5, platform="macos", platform_version="15.6.1", color_scheme=None)
+        eng = ChromeEngine(tmp_path / "fallback-none", executable=chrome_exe, persona=p, headless=False)
+        context = await eng.start()
+        try:
+            page = context.pages[0] if context.pages else await context.new_page()
+            await page.goto(f"http://127.0.0.1:{srv_main.server_address[1]}/child", wait_until="load")
+            data = await page.evaluate("() => window.__EARLY_SCHEME__")
+            assert data["jsDark"] != data["jsLight"]
+            assert data["cssColor"] in expected_css.values()
+            assert eng.crashes == []
+        finally:
+            await eng.stop()
+
+    try:
+        run(_check_seed(15, "light"))
+        run(_check_seed(33, "dark"))
+        run(_check_fallback())
+    finally:
+        srv_main.shutdown()
+        srv_main.server_close()
+        srv_cross.shutdown()
+        srv_cross.server_close()
