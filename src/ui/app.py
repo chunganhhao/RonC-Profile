@@ -22,7 +22,6 @@ from ..core.strings import current_language, get_string, localize_launch_error, 
 from ..interfaces.protocols import IBrowserLauncher, IProfileManager, IProxyService
 from ..models.profile import Profile
 from ..services.browser import fingerprint
-from ..services.proxy.geo_check import _short_error
 from ..utils.totp import generate_totp
 from . import preferences
 from .components import (
@@ -461,8 +460,8 @@ class App:
         def _worker() -> None:
             try:
                 ok, msg = proxy_service.check_proxy_sync(proxy)
-            except Exception as exc:
-                ok, msg = False, _short_error(exc)
+            except Exception:
+                ok, msg = False, get_string("proxy_check_unexpected")
 
             def _finish() -> None:
                 outcome = _commit_result(ok, msg)

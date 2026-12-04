@@ -123,13 +123,22 @@ def screenshot(
     bl=_BL,
 ) -> Any:
     """PNG of the active tab; `format=json` returns it base64-encoded with url and title."""
-    result = _run(name, pm, bl, "screenshot", {"full_page": full_page})
+    result = _run(
+        name,
+        pm,
+        bl,
+        "screenshot",
+        {"full_page": full_page, "include_tabs_revision": format == "png"},
+    )
     if format == "json":
         return result
+    headers = {"Cache-Control": "no-store"}
+    if "tabs_revision" in result:
+        headers["X-Viewer-Tabs-Revision"] = result["tabs_revision"]
     return Response(
         base64.b64decode(result["png_base64"]),
         media_type="image/png",
-        headers={"Cache-Control": "no-store"},
+        headers=headers,
     )
 
 

@@ -14,6 +14,7 @@
 
 ### Sửa
 
+- Trình xem giữ tiêu điểm khi chọn tab và đồng bộ URL, tab với trang đang hiển thị; thông báo lỗi khi kiểm tra proxy từ danh sách profile dùng ngôn ngữ đã chọn.
 - Khi mở trình xem từ web panel, giữ tiêu điểm bàn phím bên trong và trả về nút Xem màn hình khi đóng.
 - Chấp nhận URL khởi động dạng `host:cổng?truy_vấn` hoặc `host:cổng#đoạn` mà không cần thêm dấu gạch chéo.
 - Sau khi nhấn Enter để điều hướng trong trình xem, hiển thị URL đích sau chuyển hướng mà không ghi đè nội dung đang nhập.
