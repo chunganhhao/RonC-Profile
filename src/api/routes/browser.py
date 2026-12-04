@@ -1,13 +1,12 @@
 from __future__ import annotations
 
-import contextlib
 from typing import TYPE_CHECKING
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
 
 from ...core.config import LAUNCH_WAIT_TIMEOUT
 from ...core.logging import get_logger
-from ...services.browser.launcher import ProfileBusyError
+from ...services.browser.launcher import ProfileBusyError, create_session_timestamp_hooks
 from ..dependencies import get_browser_launcher, get_event_bus, get_profile_manager
 from ..helpers import require_profile
 from ..schemas.browser import (
@@ -80,18 +79,26 @@ def launch_browser(
     if bl.is_running(name):
         raise HTTPException(status_code=409, detail="Browser already running")
 
+    on_session_ready, record_launch_ready, record_session_stop = create_session_timestamp_hooks(
+        pm, bl, name, log=logger
+    )
+
     def _on_ready() -> None:
-        rec = getattr(pm, "record_launch", None)
-        if callable(rec):
-            with contextlib.suppress(Exception):
-                rec(name)
+        record_launch_ready()
         bus.emit()
 
     def _on_stop() -> None:
         bus.emit()
 
     try:
-        started = bl.start_thread(profile, _api_log, on_ready=_on_ready, on_stop=_on_stop)
+        started = bl.start_thread(
+            profile,
+            _api_log,
+            on_ready=_on_ready,
+            on_stop=_on_stop,
+            on_session_ready=on_session_ready,
+            on_session_stop=record_session_stop,
+        )
     except ProfileBusyError as e:
         raise HTTPException(status_code=409, detail="Profile is busy") from e
     if not started:

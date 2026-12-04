@@ -396,3 +396,83 @@ def test_geo_source_parsers_ignore_non_string_fields_and_non_dict_json(monkeypat
 
     assert geo_check._ipinfo(None).error == "unexpected response"
     assert geo_check._ipapi(None).error == "unexpected response"
+
+
+def test_lookup_proxy_geo_hint_is_cache_only_and_skips_non_global_ips(tmp_path, monkeypatch):
+    import maxminddb
+    from camoufox import geolocation as cam_geo
+
+    from src.core.strings import current_language, set_language
+
+    mmdb_file = tmp_path / "missing.mmdb"
+    monkeypatch.setattr(
+        cam_geo,
+        "load_geoip_config",
+        lambda: {
+            "name": "test",
+            "paths": {
+                "iso_code": "country.iso_code",
+                "timezone": "location.time_zone",
+            },
+        },
+    )
+    monkeypatch.setattr(cam_geo, "get_mmdb_path", lambda _ver, _cfg=None: mmdb_file)
+
+    def fail_download(*_a, **_kw):
+        raise AssertionError("Check Proxy must never trigger download_mmdb")
+
+    monkeypatch.setattr(cam_geo, "download_mmdb", fail_download)
+    monkeypatch.setattr(cam_geo, "get_geolocation", fail_download)
+
+    # 1. Cold cache (missing MMDB): returns None immediately without calling download_mmdb.
+    assert geo_check.lookup_proxy_geo_hint("Proxy working. IP: 8.8.8.8") is None
+
+    # 2. Non-global / TEST-NET IPs: skipped before even inspecting MMDB.
+    for private_ip in ("127.0.0.1", "10.0.0.1", "192.0.2.1", "198.51.100.10", "203.0.113.5"):
+        assert geo_check.lookup_proxy_geo_hint(f"Proxy working. IP: {private_ip}") is None
+
+    # 3. Expired local MMDB cache: reads local MMDB directly without download_mmdb.
+    real_mmdb = tmp_path / "cached.mmdb"
+    real_mmdb.write_bytes(b"placeholder")
+    monkeypatch.setattr(cam_geo, "get_mmdb_path", lambda _ver, _cfg=None: real_mmdb)
+    monkeypatch.setattr(cam_geo, "needs_update", lambda _cfg=None: True)
+
+    class _FakeReader:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            return False
+
+        def get(self, ip):
+            assert ip == "8.8.8.8"
+            return {
+                "country": {"iso_code": "US"},
+                "location": {"time_zone": "America/Los_Angeles"},
+            }
+
+    monkeypatch.setattr(maxminddb, "open_database", lambda _p: _FakeReader())
+    res = geo_check.lookup_proxy_geo_hint("Proxy working. IP: 8.8.8.8")
+    assert res == ("8.8.8.8", "US", "America/Los_Angeles", "en-US", "")
+
+    # 4. Formatter never turns TZID suffix into a city; puts TZID under Timezone / Múi giờ.
+    prev_lang = current_language()
+    try:
+        set_language("en")
+        label, tip = geo_check.format_proxy_geo_hint(*res)
+        assert label == "US · en-US"
+        assert "Los Angeles" not in label
+        assert "Location: US · Timezone: America/Los_Angeles · Language: en-US" in tip
+
+        set_language("vi")
+        label_vi, tip_vi = geo_check.format_proxy_geo_hint(*res)
+        assert label_vi == "US · en-US"
+        assert "Khu vực: US · Múi giờ: America/Los_Angeles · Ngôn ngữ: en-US" in tip_vi
+
+        # Only displays city when a real city field exists.
+        label_city, _ = geo_check.format_proxy_geo_hint(
+            "8.8.8.8", "US", "America/Los_Angeles", "en-US", "Mountain View"
+        )
+        assert label_city == "US · Mountain View · en-US"
+    finally:
+        set_language(prev_lang)

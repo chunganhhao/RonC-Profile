@@ -301,7 +301,14 @@ def build_content_area(
         controls=[
             subtitle,
             *(
-                [ft.Container(left=0, right=0, content=toast_banner)]
+                [
+                    ft.Container(
+                        left=0,
+                        right=0,
+                        alignment=ft.Alignment.CENTER_LEFT,
+                        content=toast_banner,
+                    )
+                ]
                 if toast_banner is not None
                 else []
             ),

@@ -3,8 +3,10 @@ import contextlib
 import json
 import subprocess
 import threading
+import time
 import urllib.error
 import urllib.request
+import uuid
 from collections.abc import Callable, Iterator
 from typing import Any
 
@@ -17,9 +19,176 @@ from ...core.strings import (
 )
 from ...models.profile import Profile
 from .control import TOKEN_HEADER
+from .lease import StoreLeaseTimeout
 from .process import STOP_TIMEOUT_SECONDS, spawn_browser, terminate, wait_for_exit
 
 logger = get_logger("browser.launcher")
+
+
+def _timestamp_timeout(pm: Any) -> float:
+    raw = getattr(pm, "timestamp_lock_timeout", 2.0)
+    return max(0.0, float(raw)) if isinstance(raw, (int, float)) else 2.0
+
+
+def create_session_timestamp_hooks(
+    pm: Any,
+    bl: Any,
+    name: str,
+    *,
+    log: Any = logger,
+) -> tuple[Callable[..., None], Callable[[], None], Callable[[float], None]]:
+    """Build non-blocking ready/stop timestamp callbacks for one launch."""
+    get_owner = getattr(pm, "current_lease_owner", None)
+    prior_lease_owner = get_owner(name) if callable(get_owner) else None
+    get_instance = getattr(pm, "current_profile_instance_id", None)
+    has_instance_id = callable(get_instance)
+    profile_instance_id = get_instance(name) if has_instance_id else None
+    source_id = getattr(bl, "_launcher_id", None) or str(id(bl))
+
+    launch_lock = threading.Lock()
+    launch_ts: float | None = None
+    launch_seq: int | None = None
+    session_token: int | None = None
+    active_attempt: list[Any] | None = None
+    fatal_error: BaseException | None = None
+
+    def _on_session_ready(
+        started_at: float,
+        launcher_session_id: int | None = None,
+        owner_token: str | None = None,
+    ) -> None:
+        nonlocal launch_ts, launch_seq
+        with launch_lock:
+            launch_ts = started_at
+            launch_seq = launcher_session_id
+        note = getattr(pm, "note_launcher_session", None)
+        if callable(note) and launcher_session_id is not None:
+            note_kwargs: dict[str, Any] = {
+                "source_id": source_id,
+                "source_seq": launcher_session_id,
+                "lease_owner": owner_token,
+                "prior_lease_owner": prior_lease_owner,
+            }
+            if has_instance_id:
+                note_kwargs["profile_instance_id"] = profile_instance_id
+            note(name, **note_kwargs)
+
+    def _deadline_ctx(deadline: float):
+        ctx = getattr(pm, "timestamp_deadline", None)
+        return ctx(deadline) if callable(ctx) else contextlib.nullcontext()
+
+    def _run_claim(attempt: list[Any], claim_seq: int | None, claim_deadline: float) -> None:
+        nonlocal session_token, active_attempt, fatal_error
+        claim = getattr(pm, "claim_timestamp_session", None)
+        try:
+            with _deadline_ctx(claim_deadline):
+                tok = (
+                    claim(name, source_id=source_id, source_seq=claim_seq)
+                    if claim_seq is not None
+                    else claim(name)
+                )
+            with launch_lock:
+                if session_token is None:
+                    session_token = tok
+        except BaseException as exc:
+            with launch_lock:
+                attempt[1] = exc
+                if not isinstance(exc, StoreLeaseTimeout):
+                    fatal_error = exc
+        finally:
+            with launch_lock:
+                if active_attempt is attempt:
+                    active_attempt = None
+            attempt[0].set()
+
+    def _ensure_session_token(deadline: float, *, allow_inline: bool) -> int | None:
+        nonlocal active_attempt
+        claim = getattr(pm, "claim_timestamp_session", None)
+        if not callable(claim):
+            return None
+        for _ in range(2):
+            start_now = False
+            seq: int | None = None
+            with launch_lock:
+                if session_token is not None:
+                    return session_token
+                if fatal_error is not None:
+                    raise fatal_error
+                if active_attempt is None:
+                    attempt = [threading.Event(), None]
+                    active_attempt = attempt
+                    seq = launch_seq
+                    start_now = True
+                else:
+                    attempt = active_attempt
+            if start_now:
+                if allow_inline:
+                    _run_claim(attempt, seq, deadline)
+                else:
+                    threading.Thread(
+                        target=_run_claim,
+                        args=(attempt, seq, deadline),
+                        name=f"ronc-claim-{name}",
+                        daemon=True,
+                    ).start()
+            done_event = attempt[0]
+            if not done_event.is_set():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or not done_event.wait(timeout=remaining):
+                    raise StoreLeaseTimeout(
+                        f"Timed out waiting to claim timestamp session for {name}"
+                    )
+            with launch_lock:
+                if session_token is not None:
+                    return session_token
+                err = attempt[1]
+            if err is None:
+                return None
+            if not start_now and isinstance(err, StoreLeaseTimeout) and time.monotonic() < deadline:
+                continue
+            raise err
+        raise StoreLeaseTimeout(f"Timed out waiting to claim timestamp session for {name}")
+
+    def record_launch_ready() -> None:
+        nonlocal launch_ts
+        with launch_lock:
+            ts = launch_ts if launch_ts is not None else time.time()
+            launch_ts = ts
+        rec = getattr(pm, "record_launch", None)
+        if not callable(rec):
+            return
+        deadline = time.monotonic() + _timestamp_timeout(pm)
+        try:
+            with _deadline_ctx(deadline):
+                tok = _ensure_session_token(deadline, allow_inline=True)
+                if tok is not None:
+                    rec(name, timestamp=ts, session_id=tok)
+                else:
+                    rec(name, timestamp=ts)
+        except Exception as exc:
+            log.warning("Failed to record launch timestamp for %s: %s", name, exc)
+
+    def record_session_stop(stopped_at: float) -> None:
+        with launch_lock:
+            started_at = launch_ts
+        if started_at is None:
+            return
+        rec_stop = getattr(pm, "record_stop", None)
+        if not callable(rec_stop):
+            return
+        deadline = time.monotonic() + _timestamp_timeout(pm)
+        try:
+            with _deadline_ctx(deadline):
+                tok = _ensure_session_token(deadline, allow_inline=False)
+                if tok is not None:
+                    rec_stop(name, timestamp=stopped_at, launched_at=started_at, session_id=tok)
+                else:
+                    rec_stop(name, timestamp=stopped_at, launched_at=started_at)
+        except Exception as exc:
+            log.warning("Failed to record stop timestamp for %s: %s", name, exc)
+
+    return _on_session_ready, record_launch_ready, record_session_stop
+
 
 _NOISY_PREFIXES = (
     "- [pid=",
@@ -83,6 +252,10 @@ class BrowserLauncher:
         self._launch_results: dict[str, _LaunchResult] = {}
         self._busy: set[str] = set()
         self._controls: dict[str, tuple[int, str]] = {}
+        self._session_seq = 0
+        self._launcher_id = uuid.uuid4().hex
+        self._latest_ready_session_id: dict[str, int] = {}
+        self._stop_finalizers: dict[str, Callable[..., None]] = {}
         atexit.register(self.shutdown_all)
 
     @contextlib.contextmanager
@@ -120,12 +293,24 @@ class BrowserLauncher:
 
     def shutdown_all(self) -> None:
         with self._lock:
-            for name, proc in list(self._active_sessions.items()):
-                notifier = self._stop_notifiers.pop(name, None)
-                if notifier:
-                    notifier.set()
-                terminate(proc, name)
+            sessions = [
+                (
+                    name,
+                    proc,
+                    self._stop_notifiers.pop(name, None),
+                    self._stop_finalizers.pop(name, None),
+                )
+                for name, proc in self._active_sessions.items()
+            ]
             self._active_sessions.clear()
+            self._controls.clear()
+        for name, proc, notifier, finalizer in sessions:
+            if notifier:
+                notifier.set()
+            terminate(proc, name)
+            stopped_at = time.time()
+            if finalizer:
+                finalizer(stopped_at)
         logger.info("All browser sessions terminated")
 
     def start_thread(
@@ -137,6 +322,8 @@ class BrowserLauncher:
         on_stop: Callable[[], None] | None = None,
         *,
         headless: bool | None = None,
+        on_session_ready: Callable[..., None] | None = None,
+        on_session_stop: Callable[[float], None] | None = None,
     ) -> bool:
         """Launch a profile's browser in the background.
 
@@ -153,12 +340,66 @@ class BrowserLauncher:
             # Reserve the profile until the process is registered, so two
             # concurrent launches cannot both spawn a browser.
             self._busy.add(profile.name)
+            self._session_seq += 1
+            session_id = self._session_seq
 
         stop_event = threading.Event()
         notify_lock = threading.Lock()
+        session_started_at: float | None = None
+        lease_owner: str | None = None
+        stop_recorded = False
         result = _LaunchResult()
 
+        def on_browser_started() -> bool:
+            nonlocal session_started_at
+            with notify_lock:
+                if stop_event.is_set():
+                    result.settle(False, "Browser exited before it was ready")
+                    return False
+                with self._lock:
+                    if session_id <= self._latest_ready_session_id.get(profile.name, 0):
+                        return False
+                    started_at = time.time()
+                    self._latest_ready_session_id[profile.name] = session_id
+                    session_started_at = started_at
+                if on_session_ready is not None:
+                    try:
+                        on_session_ready(started_at, session_id, lease_owner)
+                    except TypeError:
+                        try:
+                            on_session_ready(started_at, session_id)
+                        except Exception as exc:
+                            logger.warning(
+                                "Failed to bind launch timestamp for %s: %s", profile.name, exc
+                            )
+                    except Exception as exc:
+                        logger.warning(
+                            "Failed to bind launch timestamp for %s: %s", profile.name, exc
+                        )
+                result.settle(True)
+            if on_ready:
+                on_ready()
+            return True
+
+        def record_stop_once(stopped_at: float) -> None:
+            nonlocal stop_recorded
+            if on_session_stop is None:
+                return
+            with notify_lock:
+                if stop_recorded or session_started_at is None:
+                    return
+                with self._lock:
+                    if self._latest_ready_session_id.get(profile.name) != session_id:
+                        return
+                stop_recorded = True
+                started_at = session_started_at
+            try:
+                on_session_stop(max(stopped_at, started_at))
+            except Exception as exc:
+                logger.warning("Failed to record stop timestamp for %s: %s", profile.name, exc)
+
         def notify_stopped() -> None:
+            stopped_at = time.time()
             with notify_lock:
                 if stop_event.is_set():
                     return
@@ -170,10 +411,12 @@ class BrowserLauncher:
                         self._controls.pop(profile.name, None)
                         self._active_sessions.pop(profile.name, None)
                         self._stop_notifiers.pop(profile.name, None)
-                log_callback(get_string("session_ended", name=profile.name))
-                logger.info(f"Session ended for profile: {profile.name}")
-                if on_stop:
-                    on_stop()
+                        self._stop_finalizers.pop(profile.name, None)
+            record_stop_once(stopped_at)
+            log_callback(get_string("session_ended", name=profile.name))
+            logger.info(f"Session ended for profile: {profile.name}")
+            if on_stop:
+                on_stop()
 
         registered = False
         try:
@@ -190,15 +433,25 @@ class BrowserLauncher:
                     if headless is not None
                     else spawn_browser(profile)
                 )
+                lease_owner = getattr(proc, "_ronc_lease_owner", None)
                 with self._lock:
                     self._active_sessions[profile.name] = proc
                     self._stop_notifiers[profile.name] = stop_event
+                    self._stop_finalizers[profile.name] = record_stop_once
                     self._busy.discard(profile.name)
                     registered = True
 
                 threading.Thread(
                     target=self._monitor_process,
-                    args=(proc, profile.name, log_callback, on_ready, notify_stopped, result),
+                    args=(
+                        proc,
+                        profile.name,
+                        log_callback,
+                        on_ready,
+                        notify_stopped,
+                        result,
+                        on_browser_started,
+                    ),
                     daemon=True,
                 ).start()
                 threading.Thread(
@@ -228,10 +481,14 @@ class BrowserLauncher:
                 return False
             proc = self._active_sessions.pop(profile_name)
             notifier = self._stop_notifiers.pop(profile_name, None)
+            finalizer = self._stop_finalizers.pop(profile_name, None)
             self._controls.pop(profile_name, None)
         if notifier:
             notifier.set()
         terminate(proc, profile_name, timeout)
+        stopped_at = time.time()
+        if finalizer:
+            finalizer(stopped_at)
         logger.info("Stopped browser for profile: %s", profile_name)
         return True
 
@@ -304,6 +561,7 @@ class BrowserLauncher:
             for n in stale:
                 self._active_sessions.pop(n, None)
                 self._stop_notifiers.pop(n, None)
+                self._stop_finalizers.pop(n, None)
                 self._controls.pop(n, None)
             return set(self._active_sessions.keys())
 
@@ -318,6 +576,7 @@ class BrowserLauncher:
                 return True
             del self._active_sessions[profile_name]
             self._stop_notifiers.pop(profile_name, None)
+            self._stop_finalizers.pop(profile_name, None)
             self._controls.pop(profile_name, None)
             return False
 
@@ -329,6 +588,7 @@ class BrowserLauncher:
         on_ready: Callable[[], None] | None,
         notify_stopped: Callable[[], None],
         result: _LaunchResult,
+        on_browser_started: Callable[[], bool] | None = None,
     ) -> None:
         ready_notified = False
         try:
@@ -345,11 +605,18 @@ class BrowserLauncher:
                         self._controls[name] = (int(port), token)
                     continue
                 if msg == "BROWSER_STARTED":
-                    result.settle(True)
                     if not ready_notified:
-                        ready_notified = True
-                        if on_ready:
-                            on_ready()
+                        if on_browser_started is not None:
+                            if not on_browser_started():
+                                continue
+                            ready_notified = True
+                        else:
+                            ready_notified = True
+                            result.settle(True)
+                            if on_ready:
+                                on_ready()
+                    else:
+                        result.settle(True)
                     log_callback(get_string("browser_started"))
                     logger.info("Browser started for profile: %s", name)
                     continue

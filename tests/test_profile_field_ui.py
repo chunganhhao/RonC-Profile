@@ -1116,8 +1116,8 @@ def test_dashboard_row_proxy_timeout_is_localized_in_tooltip_and_log(monkeypatch
     logged = []
     monkeypatch.setattr(gui, "_refresh_profiles", lambda: None)
 
-    def log(message):
-        logged.append(message)
+    def log(message, *, level=None):
+        logged.append((message, level))
         done.set()
 
     monkeypatch.setattr(gui, "_log", log)
@@ -1141,7 +1141,7 @@ def test_dashboard_row_proxy_timeout_is_localized_in_tooltip_and_log(monkeypatch
         button = next(
             c for c in walk(card) if getattr(c, "key", "") == "row_check_proxy_btn_Proxy Test"
         )
-        assert (button.tooltip, logged) == (expected, [f"[{profile.name}] {expected}"])
+        assert (button.tooltip, logged) == (expected, [(f"[{profile.name}] {expected}", "error")])
     finally:
         set_language(old_language)
 
@@ -3890,3 +3890,611 @@ def test_app_web_reconnect_schedules_post_hydrate_nudge_only_when_flushed(tmp_pa
     finally:
         ev_loop.call_soon_threadsafe(ev_loop.stop)
         loop_thread.join(timeout=3)
+
+
+def test_proxy_check_error_toast_red_and_live_geo_subline_with_reconcile_cleanup(
+    tmp_path, monkeypatch
+):
+    import threading
+
+    from src.core.strings import current_language, set_language
+    from src.services.profile import manager as pm_mod
+    from src.services.proxy import geo_check
+    from src.ui import app as app_mod
+    from src.ui.theme.colors import COLORS
+
+    monkeypatch.setattr(pm_mod, "PROFILES_FILE", str(tmp_path / "profiles.json"))
+    monkeypatch.setattr(pm_mod, "DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setattr(app_mod, "_schedule_on_ui", lambda _page, fn: (fn(), True)[1])
+    monkeypatch.setattr(
+        geo_check,
+        "_camoufox_geo_cached",
+        lambda ip: ("US", "America/Los_Angeles", "en-US", ""),
+    )
+
+    pm = pm_mod.ProfileManager()
+    proxy_a = "http://user:pass@66.93.164.242:50100"
+    proxy_b = "http://user:pass@199.7.142.171:50100"
+    assert pm.add_profile("GeoRowProf", proxy_a, "macos")
+
+    workers: list[threading.Thread] = []
+    orig_thread = threading.Thread
+
+    def _tracked_thread(*, target, daemon=True):
+        t = orig_thread(target=target, daemon=daemon)
+        workers.append(t)
+        return t
+
+    monkeypatch.setattr(app_mod.threading, "Thread", _tracked_thread)
+
+    responses = [
+        (False, "Proxy authentication failed (407) for http://66.93.164.242:50100"),
+        (True, "Proxy working. IP: 199.7.142.171"),
+    ]
+
+    container = SimpleNamespace(
+        profile_manager=pm,
+        browser_launcher=SimpleNamespace(
+            is_running=lambda _: False,
+            running_profile_names=lambda: set(),
+            running_count=lambda: 0,
+        ),
+        proxy_service=SimpleNamespace(check_proxy_sync=lambda _p: responses.pop(0)),
+        proxy_pool=SimpleNamespace(list_entries=lambda: []),
+        extension_service=SimpleNamespace(list_entries=lambda: []),
+        warming_scheduler=SimpleNamespace(list_tasks=lambda: []),
+        event_bus=SimpleNamespace(subscribe=lambda *_: None),
+    )
+    prev_lang = current_language()
+    set_language("vi")
+    try:
+        gui = app_mod.App(container)
+        gui.page = SimpleNamespace(
+            title="",
+            window=SimpleNamespace(width=1200, height=800, min_width=0, min_height=0),
+            padding=0,
+            spacing=0,
+            fonts={},
+            theme_mode=None,
+            bgcolor="",
+            theme=None,
+            services=[],
+            controls=[],
+            add=lambda ctrl: gui.page.controls.append(ctrl),
+            update=lambda: None,
+            run_task=lambda *a, **kw: None,
+        )
+        gui._file_picker = None
+        gui._build_ui()
+
+        # 1. Failed proxy check -> red error toast and no geo subline.
+        gui._on_check_profile_proxy("GeoRowProf")
+        workers[0].join(timeout=3)
+        assert gui._toast_banner.visible is True
+        assert gui._toast_level == "error"
+        assert gui._toast_banner.bgcolor == COLORS["error_tint"]
+        assert gui._toast_text.color == COLORS["error_ink"]
+        row_fail = gui._row_cache["GeoRowProf"][1]
+        assert not any(
+            getattr(c, "key", None) == "proxy_geo_hint_GeoRowProf" for c in walk(row_fail)
+        )
+
+        # 2. Switch proxy -> live proxy check -> green success toast + Location & Language subline.
+        assert pm.patch_profile("GeoRowProf", proxy=proxy_b)
+        gui._refresh_profiles()
+        gui._on_check_profile_proxy("GeoRowProf")
+        workers[1].join(timeout=3)
+        assert gui._toast_level == "success"
+        assert gui._toast_banner.bgcolor == COLORS["live_tint"]
+        assert "US · en-US" in gui._toast_text.value
+        row_ok = gui._row_cache["GeoRowProf"][1]
+        geo_box = next(
+            c for c in walk(row_ok) if getattr(c, "key", None) == "proxy_geo_hint_GeoRowProf"
+        )
+        geo_txt = next(c for c in walk(geo_box) if isinstance(c, ft.Text))
+        assert geo_txt.value == "US · en-US"
+        assert "Los Angeles" not in geo_txt.value
+        assert "Khu vực: US · Múi giờ: America/Los_Angeles" in (geo_txt.tooltip or "")
+        assert "Ngôn ngữ: en-US" in (geo_txt.tooltip or "")
+
+        # 3. Changing proxy clears geo cache cleanly.
+        assert pm.patch_profile("GeoRowProf", proxy="")
+        gui._refresh_profiles()
+        assert "GeoRowProf" not in gui._proxy_check_geo
+    finally:
+        set_language(prev_lang)
+
+
+def test_last_stopped_at_lifecycle_ui_api_transfer_and_reconcile(tmp_path, monkeypatch):
+    import asyncio
+    import json
+    import threading
+    import time
+    import zipfile
+
+    from src.api.routes import browser as browser_routes
+    from src.core.strings import current_language, set_language
+    from src.services.profile import manager as pm_mod
+    from src.services.profile.transfer import export_to_zip, import_from_zip
+    from src.ui import app as app_mod
+    from src.ui.actions.browser import launch_or_stop
+    from src.ui.components.factory import build_ui_refs
+    from src.ui.components.profile_card import effective_idle_timestamp, format_last_launched
+    from src.ui.state import AppState
+
+    monkeypatch.setattr(pm_mod, "PROFILES_FILE", str(tmp_path / "profiles.json"))
+    monkeypatch.setattr(pm_mod, "DATA_DIR", str(tmp_path / "data"))
+    pm = pm_mod.ProfileManager()
+    assert pm.add_profile("StopMeta", "", "macos", engine="chrome")
+
+    # 1. Persistence + ZIP export/import + out-of-range sanitization.
+    now = time.time()
+    assert pm.record_launch("StopMeta", timestamp=now - 3600)
+    assert pm.record_stop("StopMeta", timestamp=now - 300)
+    reloaded = pm_mod.ProfileManager()
+    assert reloaded.profiles["StopMeta"].last_stopped_at == now - 300
+
+    export_dir = tmp_path / "export"
+    export_dir.mkdir()
+    exp_ok, zip_path = export_to_zip(
+        reloaded.profiles["StopMeta"], str(tmp_path / "data"), str(export_dir)
+    )
+    assert exp_ok
+    imp_ok, imported = import_from_zip(zip_path, str(tmp_path / "import_data"))
+    assert imp_ok and imported.last_stopped_at == now - 300
+
+    bad_zip = tmp_path / "bad_stop_ts.zip"
+    with zipfile.ZipFile(bad_zip, "w") as zf:
+        zf.writestr(
+            "profile.json",
+            json.dumps(
+                {
+                    "name": "BadStopTs",
+                    "os_type": "macos",
+                    "engine": "chrome",
+                    "last_stopped_at": 1_800_000_000_000_000_000,
+                }
+            ),
+        )
+    bad_ok, bad_prof = import_from_zip(str(bad_zip), str(tmp_path / "import_bad"))
+    assert bad_ok and bad_prof.last_stopped_at is None
+
+    # Legacy profile with only last_launched_at falls back cleanly; stale stop < newer launch prefers launch.
+    legacy = SimpleNamespace(last_stopped_at=None, last_launched_at=now - 600)
+    assert effective_idle_timestamp(legacy) == (now - 600, "last_launched_tooltip")
+    stale_stop = SimpleNamespace(last_stopped_at=now - 900, last_launched_at=now - 120)
+    assert effective_idle_timestamp(stale_stop) == (now - 120, "last_launched_tooltip")
+    stop_ts, stop_tip_key = effective_idle_timestamp(reloaded.profiles["StopMeta"])
+    assert (stop_ts, stop_tip_key) == (now - 300, "last_stopped_tooltip")
+    prev_lang_fmt = current_language()
+    set_language("en")
+    try:
+        stop_label, stop_tip = format_last_launched(stop_ts, now=now, tooltip_key=stop_tip_key)
+        assert stop_label == "5 minutes ago"
+        assert stop_tip.startswith("Last stopped:")
+    finally:
+        set_language(prev_lang_fmt)
+
+    # Stale record_stop with older launched_at must not overwrite a newer launch.
+    assert pm.record_launch("StopMeta", timestamp=now - 100)
+    assert pm.record_stop("StopMeta", timestamp=now - 50, launched_at=now - 3600) is False
+    assert pm.profiles["StopMeta"].last_stopped_at == now - 300
+
+    # 2. UI launch_or_stop records stop on Stop click and natural exit after ready, NOT on early launch fail.
+    state = AppState()
+    stop_calls: list[str] = []
+    launch_calls: list[str] = []
+    pm.record_launch = lambda name, timestamp=None, session_id=None: (
+        launch_calls.append(name),
+        True,
+    )[1]
+    pm.record_stop = lambda name, timestamp=None, launched_at=None, session_id=None: (
+        stop_calls.append(name),
+        True,
+    )[1]
+
+    captured_callbacks: dict[str, object] = {}
+    running_set: set[str] = set()
+
+    class _FakeBL:
+        def is_running(self, name):
+            return name in running_set
+
+        def running_profile_names(self):
+            return set(running_set)
+
+        def running_count(self):
+            return len(running_set)
+
+        def start_thread(
+            self,
+            profile,
+            log_cb,
+            on_start=None,
+            on_ready=None,
+            on_stop=None,
+            *,
+            on_session_ready=None,
+            on_session_stop=None,
+        ):
+            captured_callbacks["on_ready"] = on_ready
+            captured_callbacks["on_stop"] = on_stop
+            captured_callbacks["on_session_ready"] = on_session_ready
+            captured_callbacks["on_session_stop"] = on_session_stop
+            return True
+
+        def stop_profile(self, name):
+            running_set.discard(name)
+            cb = captured_callbacks.get("on_session_stop")
+            if callable(cb):
+                cb(time.time())
+            return True
+
+    bl = _FakeBL()
+    workers: list[threading.Thread] = []
+    orig_thread = threading.Thread
+
+    def _track_thread(*, target, daemon=True):
+        t = orig_thread(target=target, daemon=daemon)
+        workers.append(t)
+        return t
+
+    monkeypatch.setattr("src.ui.actions.browser.threading.Thread", _track_thread)
+
+    # Early launch fail before ready -> does NOT record stop.
+    launch_or_stop("StopMeta", pm, bl, state, lambda _: None)
+    captured_callbacks["on_stop"]()
+    captured_callbacks["on_session_stop"](time.time())
+    assert stop_calls == []
+
+    # Ready then manual exit -> records stop.
+    launch_or_stop("StopMeta", pm, bl, state, lambda _: None)
+    running_set.add("StopMeta")
+    captured_callbacks["on_ready"]()
+    running_set.discard("StopMeta")
+    captured_callbacks["on_session_stop"](time.time())
+    captured_callbacks["on_stop"]()
+    assert launch_calls == ["StopMeta"]
+    assert stop_calls == ["StopMeta"]
+
+    # Explicit Stop button -> records stop.
+    running_set.add("StopMeta")
+    launch_or_stop("StopMeta", pm, bl, state, lambda _: None)
+    workers[-1].join(timeout=3)
+    assert stop_calls == ["StopMeta", "StopMeta"]
+
+    # 3. API stop_browser and launch_browser natural exit record stop.
+    bus = SimpleNamespace(emit=lambda: None)
+    running_set.add("StopMeta")
+    browser_routes.stop_browser("StopMeta", pm=pm, bl=bl, bus=bus)
+    assert stop_calls == ["StopMeta", "StopMeta", "StopMeta"]
+
+    api_bl = SimpleNamespace(
+        is_running=lambda _n: False,
+        start_thread=lambda profile, log_cb, on_ready=None, on_stop=None, on_session_ready=None, on_session_stop=None: (
+            (
+                captured_callbacks.update(
+                    {
+                        "api_ready": on_ready,
+                        "api_stop": on_stop,
+                        "api_session_ready": on_session_ready,
+                        "api_session_stop": on_session_stop,
+                    }
+                ),
+                True,
+            )[1]
+        ),
+        wait_for_launch=lambda _n, _t: (True, None),
+    )
+    browser_routes.launch_browser(
+        "StopMeta",
+        SimpleNamespace(status_code=200),
+        wait=False,
+        pm=pm,
+        bl=api_bl,
+        bus=bus,
+    )
+    captured_callbacks["api_ready"]()
+    captured_callbacks["api_session_stop"](time.time())
+    captured_callbacks["api_stop"]()
+    assert stop_calls == ["StopMeta", "StopMeta", "StopMeta", "StopMeta"]
+
+    # 4. Dashboard hides ago while running and skips reltime refresh when all launched profiles are running.
+    prev_lang = current_language()
+    set_language("en")
+    try:
+        monkeypatch.setattr(pm_mod, "PROFILES_FILE", str(tmp_path / "profiles2.json"))
+        pm2 = pm_mod.ProfileManager()
+        assert pm2.add_profile("LiveOnly", "", "macos")
+        assert pm2.profiles["LiveOnly"].last_stopped_at is None
+        pm2.profiles["LiveOnly"].last_launched_at = time.time() - 3600
+
+        running_live = {"LiveOnly"}
+        gui = app_mod.App(
+            SimpleNamespace(
+                profile_manager=pm2,
+                browser_launcher=SimpleNamespace(
+                    is_running=lambda n: n in running_live,
+                    running_profile_names=lambda: set(running_live),
+                    running_count=lambda: len(running_live),
+                ),
+                proxy_service=SimpleNamespace(),
+                proxy_pool=SimpleNamespace(list_entries=lambda: []),
+                extension_service=SimpleNamespace(list_entries=lambda: []),
+                warming_scheduler=SimpleNamespace(list_tasks=lambda: []),
+                event_bus=SimpleNamespace(subscribe=lambda *_: None),
+            )
+        )
+        gui.page = Page()
+        gui._sidebar_proxy_badge = ft.Text("0")
+        gui._sidebar_warming_badge = ft.Text("0")
+        gui.refs = build_ui_refs(
+            pm=pm2,
+            on_change_page=lambda _: None,
+            file_picker=None,
+            on_search=lambda _: None,
+        )
+        gui._refresh_profiles()
+        live_row = gui._row_cache["LiveOnly"][1]
+        assert not any(
+            getattr(c, "key", None) == "status_last_launched_LiveOnly" for c in walk(live_row)
+        )
+
+        # While LiveOnly is running, elapsed 60s tick must NOT trigger _refresh_profiles for reltime.
+        gui.state._last_running_snapshot = {"LiveOnly"}
+        gui._last_reltime_tick = time.monotonic() - 120.0
+        refresh_calls: list[bool] = []
+        monkeypatch.setattr(gui, "_refresh_profiles", lambda: refresh_calls.append(True))
+
+        async def stop_after_one(_):
+            gui.page = None
+
+        monkeypatch.setattr("src.ui.app.asyncio.sleep", stop_after_one)
+        asyncio.run(gui._ui_reconcile_loop())
+        assert refresh_calls == []
+    finally:
+        set_language(prev_lang)
+
+
+def test_proxy_check_toast_animation_survives_table_refresh_on_real_page(tmp_path, monkeypatch):
+    import asyncio
+    import threading
+
+    from src.services.profile import manager as pm_mod
+    from src.services.proxy import geo_check
+    from src.ui import app as app_mod
+
+    monkeypatch.setattr(pm_mod, "PROFILES_FILE", str(tmp_path / "profiles.json"))
+    monkeypatch.setattr(pm_mod, "DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setattr(
+        geo_check, "_camoufox_geo_cached", lambda ip: ("US", "America/Los_Angeles", "en-US", "")
+    )
+    pm = pm_mod.ProfileManager()
+    assert pm.add_profile("AnimProf", "http://127.0.0.1:8080", "macos")
+
+    ev_loop = asyncio.new_event_loop()
+    loop_thread = threading.Thread(target=ev_loop.run_forever, daemon=True)
+    loop_thread.start()
+
+    class _DummySess:
+        def __init__(self, loop):
+            self.connection = SimpleNamespace(loop=loop)
+
+    class _AnimPage(ft.Page):
+        def __init__(self):
+            self._sess_ref = _DummySess(ev_loop)
+            super().__init__(sess=self._sess_ref, web=False)
+            self.updates = 0
+
+        def run_task(self, handler, *args, **kwargs):
+            return asyncio.run_coroutine_threadsafe(handler(*args, **kwargs), ev_loop)
+
+        def update(self):
+            self.updates += 1
+
+    monkeypatch.setattr(app_mod, "_schedule_on_ui", lambda _page, fn: (fn(), True)[1])
+    workers: list[threading.Thread] = []
+    orig_thread = threading.Thread
+
+    def _tracked_thread(*, target, daemon=True):
+        t = orig_thread(target=target, daemon=daemon)
+        workers.append(t)
+        return t
+
+    monkeypatch.setattr(app_mod.threading, "Thread", _tracked_thread)
+
+    def _drain_loop() -> None:
+        async def _gather() -> None:
+            current = asyncio.current_task()
+            pending = [t for t in asyncio.all_tasks() if t is not current and not t.done()]
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+
+        asyncio.run_coroutine_threadsafe(_gather(), ev_loop).result(timeout=3)
+
+    try:
+        gui = app_mod.App(
+            SimpleNamespace(
+                profile_manager=pm,
+                browser_launcher=SimpleNamespace(
+                    is_running=lambda _: False,
+                    running_profile_names=lambda: set(),
+                    running_count=lambda: 0,
+                ),
+                proxy_service=SimpleNamespace(
+                    check_proxy_sync=lambda _p: (True, "Proxy working. IP: 8.8.8.8")
+                ),
+                proxy_pool=SimpleNamespace(list_entries=lambda: []),
+                extension_service=SimpleNamespace(list_entries=lambda: []),
+                warming_scheduler=SimpleNamespace(list_tasks=lambda: []),
+                event_bus=SimpleNamespace(subscribe=lambda *_: None),
+            )
+        )
+        entered = threading.Event()
+        exited = threading.Event()
+        cancelled_seen: list[bool] = []
+        orig_animate = gui._animate_toast_in
+
+        async def tracked_animate(owner_page, seq):
+            entered.set()
+            was_cancelled = False
+            try:
+                await orig_animate(owner_page, seq)
+            except asyncio.CancelledError:
+                was_cancelled = True
+                raise
+            finally:
+                cancelled_seen.append(was_cancelled)
+                exited.set()
+
+        monkeypatch.setattr(gui, "_animate_toast_in", tracked_animate)
+
+        page = _AnimPage()
+        gui.page = page
+        gui._file_picker = None
+        gui._build_ui()
+        assert gui._toast_banner.visible is False
+
+        # Trigger proxy check -> _finish calls _log(animate_in=True) and _refresh_profiles().
+        gui._on_check_profile_proxy("AnimProf")
+        workers[0].join(timeout=3)
+        task = gui._toast_anim_task
+        assert task is not None
+        assert gui._toast_banner.visible is True
+        assert gui._toast_banner.opacity == 0.0
+
+        assert entered.wait(timeout=3)
+        assert exited.wait(timeout=3)
+        _drain_loop()
+        assert task.done() and not task.cancelled()
+        assert cancelled_seen == [False]
+        assert gui._toast_banner.opacity == 1.0
+        assert gui._toast_banner.offset == ft.Offset(0, 0)
+        assert gui._toast_banner.scale == 1.0
+        assert gui._toast_anim_task is None
+
+        # Dismiss while animating enters loop, unwinds CancelledError, and cleans up.
+        gui._dismiss_toast()
+        entered.clear()
+        exited.clear()
+        gui._log("First toast")
+        inflight = gui._toast_anim_task
+        assert inflight is not None and not inflight.done()
+        assert entered.wait(timeout=3)
+        asyncio.run_coroutine_threadsafe(asyncio.sleep(0), ev_loop).result(timeout=3)
+        gui._dismiss_toast()
+        assert exited.wait(timeout=3)
+        _drain_loop()
+        assert inflight.done() and inflight.cancelled()
+        assert cancelled_seen[-1] is True
+        assert gui._toast_anim_task is None
+        assert gui._toast_banner.visible is False
+        assert gui._toast_banner.opacity == 0.0
+
+        # Page close cancels an in-flight animation cleanly after entering loop.
+        entered.clear()
+        exited.clear()
+        gui._log("Second toast")
+        inflight2 = gui._toast_anim_task
+        assert inflight2 is not None and not inflight2.done()
+        assert entered.wait(timeout=3)
+        asyncio.run_coroutine_threadsafe(asyncio.sleep(0), ev_loop).result(timeout=3)
+        gui._on_page_close(SimpleNamespace(page=page))
+        assert exited.wait(timeout=3)
+        _drain_loop()
+        assert inflight2.done() and inflight2.cancelled()
+        assert cancelled_seen[-1] is True
+        assert gui._toast_anim_task is None
+    finally:
+        _drain_loop()
+        ev_loop.call_soon_threadsafe(ev_loop.stop)
+        loop_thread.join(timeout=3)
+        ev_loop.close()
+
+
+def test_launch_action_does_not_stick_loading_when_store_unreadable_and_recovers(
+    tmp_path, monkeypatch
+):
+    import os
+    import time
+
+    from src.services.profile import manager as pm_mod
+    from src.ui.actions.browser import launch_or_stop
+    from src.ui.state import AppState
+
+    profiles_file = tmp_path / "profiles.json"
+    data_dir = tmp_path / "data"
+    monkeypatch.setattr(pm_mod, "PROFILES_FILE", str(profiles_file))
+    monkeypatch.setattr(pm_mod, "DATA_DIR", str(data_dir))
+
+    pm = pm_mod.ProfileManager()
+    assert pm.add_profile("P3Launch", "", "macos", engine="chrome")
+
+    class _StubLauncher:
+        def __init__(self) -> None:
+            self.start_calls = 0
+
+        def is_running(self, _name: str) -> bool:
+            return False
+
+        def start_thread(
+            self,
+            _profile,
+            _log_cb,
+            _on_start=None,
+            on_ready=None,
+            on_stop=None,
+            *,
+            on_session_ready=None,
+            on_session_stop=None,
+            **_kwargs,
+        ) -> bool:
+            self.start_calls += 1
+            started = time.time()
+            if on_session_ready is not None:
+                on_session_ready(started, self.start_calls, None)
+            if on_ready is not None:
+                on_ready()
+            if on_session_stop is not None:
+                on_session_stop(started + 0.05)
+            if on_stop is not None:
+                on_stop()
+            return True
+
+    bl = _StubLauncher()
+    state = AppState()
+    logs: list[str] = []
+
+    use_chmod = os.name != "nt" and getattr(os, "geteuid", lambda: 1)() != 0
+    if use_chmod:
+        try:
+            profiles_file.chmod(0o000)
+            launch_or_stop("P3Launch", pm, bl, state, logs.append)
+            assert state.is_loading("P3Launch") is False
+            assert "P3Launch" in state.failed
+            assert bl.start_calls == 0
+        finally:
+            profiles_file.chmod(0o600)
+    else:
+
+        def _deny_read(_name: str):
+            raise PermissionError(13, "Permission denied")
+
+        with monkeypatch.context() as deny_mp:
+            deny_mp.setattr(pm, "current_profile_instance_id", _deny_read)
+            launch_or_stop("P3Launch", pm, bl, state, logs.append)
+            assert state.is_loading("P3Launch") is False
+            assert "P3Launch" in state.failed
+            assert bl.start_calls == 0
+
+    # Simulate Refresh + retry launch after store read permission is restored.
+    assert pm.get_profile("P3Launch") is not None
+    launch_or_stop("P3Launch", pm, bl, state, logs.append)
+
+    assert bl.start_calls == 1
+    assert state.is_loading("P3Launch") is False
+    assert "P3Launch" not in state.failed
+    reloaded = pm_mod.ProfileManager().profiles["P3Launch"]
+    assert reloaded.last_launched_at is not None
+    assert reloaded.last_stopped_at is not None
+    assert reloaded.last_stopped_at >= reloaded.last_launched_at

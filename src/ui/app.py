@@ -18,10 +18,20 @@ from ..core.config import (
 )
 from ..core.container import Container
 from ..core.logging import get_logger
-from ..core.strings import current_language, get_string, localize_launch_error, set_language
+from ..core.strings import (
+    ProfileStoreBusyMessage,
+    current_language,
+    get_string,
+    localize_launch_error,
+    set_language,
+)
 from ..interfaces.protocols import IBrowserLauncher, IProfileManager, IProxyService
 from ..models.profile import Profile
 from ..services.browser import fingerprint
+from ..services.proxy.geo_check import (
+    format_proxy_geo_hint,
+    lookup_proxy_geo_hint,
+)
 from ..utils.totp import generate_totp
 from . import preferences
 from .components import (
@@ -33,7 +43,12 @@ from .components import (
     rebuild_bulk_bar,
 )
 from .components.bulk_bar import layout_bulk_bar
-from .components.profile_card import ProfileRow, build_header_row, format_last_launched
+from .components.profile_card import (
+    ProfileRow,
+    build_header_row,
+    effective_idle_timestamp,
+    format_last_launched,
+)
 from .components.sidebar import build_filter_buttons
 from .dialogs.appearance import open_appearance_dialog
 from .dialogs.cores import open_core_manager
@@ -65,6 +80,99 @@ from .theme.page import ASSETS_DIR
 
 logger = get_logger("app")
 
+_ERROR_TOAST_TERMS = (
+    "error",
+    "lỗi",
+    "failed",
+    "thất bại",
+    "timed out",
+    "hết thời gian",
+    "cannot ",
+    "không thể",
+    "could not",
+    "không lưu",
+    "not saved",
+    "is busy",
+    "đang bận",
+    "unsupported",
+    "không hỗ trợ",
+    "invalid",
+    "sai định dạng",
+    "proxy returned status",
+    "authentication failed",
+    "not found",
+    "already exists",
+    "đã tồn tại",
+    "không cập nhật được",
+    "không còn trong danh sách",
+    "offline",
+    "ngoại tuyến",
+)
+_WARNING_TOAST_TERMS = (
+    "skipped",
+    "bỏ qua",
+    "stop the browser",
+    "hãy dừng",
+    "stop '",
+    "warning",
+    "cảnh báo",
+)
+_INFO_TOAST_PREFIXES = (
+    "launching ",
+    "đang mở ",
+    "stopping ",
+    "đang dừng ",
+    "starting ",
+    "khởi động ",
+    "checking ",
+    "đang kiểm tra",
+    "downloading ",
+    "đang tải",
+    "reading ",
+    "đang đọc",
+    "session ended:",
+    "đã đóng:",
+    "pruning",
+    "scanning",
+    "backing up",
+)
+_SUCCESS_TOAST_PREFIXES = (
+    "created:",
+    "đã tạo:",
+    "deleted:",
+    "đã xóa:",
+    "updated:",
+    "đã cập nhật:",
+    "saved ",
+    "đã lưu ",
+    "copied ",
+    "đã sao chép ",
+    "exported ",
+    "đã xuất ",
+    "imported ",
+    "đã nhập ",
+)
+
+
+def _infer_toast_level(message: str) -> str:
+    if isinstance(message, ProfileStoreBusyMessage) or "LAUNCH_FAILED:" in message:
+        return "error"
+    body = message
+    if body.startswith("[") and "] " in body:
+        _, _, body = body[1:].partition("] ")
+    low = body.casefold().strip()
+    if low.startswith(_SUCCESS_TOAST_PREFIXES):
+        return "success"
+    if low.startswith(_INFO_TOAST_PREFIXES):
+        return "info"
+    if any(term in low for term in _ERROR_TOAST_TERMS):
+        return "error"
+    if any(term in low for term in _WARNING_TOAST_TERMS):
+        return "warning"
+    if "[warming]" in message.casefold():
+        return "info"
+    return "success"
+
 
 class App:
     _SEARCH_DEBOUNCE_S = 0.15
@@ -93,11 +201,21 @@ class App:
         self._feedback_until: dict[tuple[str, str], float] = {}
         self._proxy_check_lock = threading.Lock()
         self._proxy_checks: dict[str, tuple[int, str, str, str]] = {}
+        self._proxy_check_geo: dict[str, tuple[int, str, str, str, str, str, str]] = {}
         self._proxy_check_seq: dict[str, int] = {}
         self._last_reltime_tick: float = time.monotonic()
         self._toast_until: float = 0.0
         self._toast_message = ""
+        self._toast_level: str = "success"
+        self._toast_seq: int = 0
+        self._toast_anim_task: object | None = None
+        self._toast_icon = ft.Icon(ft.Icons.CHECK_CIRCLE_ROUNDED, size=14, color=COLORS["live"])
+        self._toast_icon_wrap = ft.Container(content=self._toast_icon)
         self._toast_text = ft.Text("", size=12, font_family=FONT_SEMIBOLD)
+        self._toast_dismiss_icon = ft.Icon(
+            ft.Icons.CLOSE_ROUNDED, size=13, color=COLORS["live_ink"]
+        )
+        self._toast_dismiss_btn = ft.Container(content=self._toast_dismiss_icon)
         self._toast_banner = ft.Container(visible=False)
         self._filter_column = ft.Column(spacing=2)
         self._header_slot = ft.Container()
@@ -145,12 +263,20 @@ class App:
             with contextlib.suppress(Exception):
                 task.cancel()
 
+    def _stop_toast_anim_task(self) -> None:
+        task = getattr(self, "_toast_anim_task", None)
+        self._toast_anim_task = None
+        if task is not None and callable(getattr(task, "cancel", None)):
+            with contextlib.suppress(Exception):
+                task.cancel()
+
     def _on_page_close(self, e: object = None) -> None:
         closed_page = getattr(e, "page", None) or getattr(e, "control", None)
         if closed_page is not None and self.page is not closed_page:
             return
         self._stop_reconcile_task()
         self._stop_reconnect_nudge()
+        self._stop_toast_anim_task()
         self.page = None
         self._refresh_warming_dialog = None
         self._row_cache = {}
@@ -161,6 +287,7 @@ class App:
     def _main(self, page: ft.Page) -> None:
         self._stop_reconcile_task()
         self._stop_reconnect_nudge()
+        self._stop_toast_anim_task()
         self._refresh_warming_dialog = None
         self._row_cache = {}
         self._header_cache_key = None
@@ -235,32 +362,59 @@ class App:
             color=COLORS["text_sub"],
         )
         toast = self._display_toast()
+        self._toast_icon = ft.Icon(ft.Icons.CHECK_CIRCLE_ROUNDED, size=14, color=COLORS["live"])
+        self._toast_icon_wrap = ft.Container(
+            width=22,
+            height=22,
+            border_radius=6,
+            alignment=ft.Alignment(0, 0),
+            content=self._toast_icon,
+        )
         self._toast_text = ft.Text(
             toast,
             expand=True,
+            expand_loose=True,
             size=12,
             font_family=FONT_SEMIBOLD,
             color=COLORS["live_ink"],
-            max_lines=2,
+            max_lines=1,
             overflow=ft.TextOverflow.ELLIPSIS,
             tooltip=toast or None,
         )
+        self._toast_dismiss_icon = ft.Icon(
+            ft.Icons.CLOSE_ROUNDED, size=13, color=COLORS["live_ink"]
+        )
+        self._toast_dismiss_btn = ft.Container(
+            key="action_toast_dismiss_btn",
+            width=22,
+            height=22,
+            border_radius=6,
+            alignment=ft.Alignment(0, 0),
+            ink=True,
+            tooltip=get_string("dismiss_notification"),
+            on_click=lambda _: self._dismiss_toast(),
+            content=self._toast_dismiss_icon,
+        )
         self._toast_banner = ft.Container(
             key="action_toast_banner",
-            padding=ft.Padding.symmetric(horizontal=12, vertical=6),
-            border_radius=8,
-            bgcolor=COLORS["live_tint"],
-            border=ft.Border.all(1, COLORS["live"]),
+            padding=ft.Padding.only(left=8, right=6, top=4, bottom=4),
+            border_radius=10,
+            animate=ft.Animation(200, ft.AnimationCurve.EASE_OUT),
+            animate_opacity=ft.Animation(220, ft.AnimationCurve.EASE_OUT_CUBIC),
+            animate_offset=ft.Animation(240, ft.AnimationCurve.EASE_OUT_CUBIC),
+            animate_scale=ft.Animation(220, ft.AnimationCurve.EASE_OUT_CUBIC),
             content=ft.Row(
                 tight=True,
-                spacing=6,
+                spacing=8,
                 vertical_alignment=ft.CrossAxisAlignment.CENTER,
                 controls=[
-                    ft.Icon(ft.Icons.CHECK_CIRCLE_ROUNDED, size=15, color=COLORS["live"]),
+                    self._toast_icon_wrap,
                     self._toast_text,
+                    self._toast_dismiss_btn,
                 ],
             ),
         )
+        self._apply_toast_style(getattr(self, "_toast_level", "success"))
         self._set_toast_visible(
             time.monotonic() < self._toast_until and bool(self._toast_text.value)
         )
@@ -409,7 +563,11 @@ class App:
                 _, cached_proxy, _, _ = self._proxy_checks[name]
                 if current_proxies.get(name, "") != cached_proxy:
                     self._proxy_checks.pop(name, None)
+                    self._proxy_check_geo.pop(name, None)
                     self._proxy_check_seq[name] = self._proxy_check_seq.get(name, 0) + 1
+            for name in list(self._proxy_check_geo):
+                if current_proxies.get(name, "") != self._proxy_check_geo[name][1]:
+                    self._proxy_check_geo.pop(name, None)
 
     def _proxy_check_state_for(self, profile: Profile) -> tuple[str, str] | None:
         proxy = (profile.proxy or "").strip()
@@ -421,6 +579,28 @@ class App:
                 return None
             return entry[2], entry[3]
 
+    def _proxy_check_geo_for(self, profile: Profile) -> tuple[str, str] | None:
+        proxy = (profile.proxy or "").strip()
+        if not proxy:
+            return None
+        geo_cache = getattr(self, "_proxy_check_geo", None)
+        if not isinstance(geo_cache, dict):
+            return None
+        with self._proxy_check_lock:
+            entry = self._proxy_checks.get(profile.name)
+            geo = geo_cache.get(profile.name)
+            if (
+                entry is None
+                or entry[1] != proxy
+                or entry[2] != "ok"
+                or geo is None
+                or geo[0] != entry[0]
+                or geo[1] != proxy
+            ):
+                return None
+            _, _, ip, country, timezone, locale, city = geo
+        return format_proxy_geo_hint(ip, country, timezone, locale, city)
+
     def _on_check_profile_proxy(self, name: str) -> None:
         page = self.page
         proxy_service = getattr(self, "ps", None)
@@ -430,6 +610,7 @@ class App:
         proxy = (profile.proxy or "").strip() if profile else ""
         if not proxy:
             return
+        geo_cache = getattr(self, "_proxy_check_geo", None)
         with self._proxy_check_lock:
             existing = self._proxy_checks.get(name)
             if existing is not None and existing[1] == proxy and existing[2] == "checking":
@@ -437,9 +618,13 @@ class App:
             seq = self._proxy_check_seq.get(name, 0) + 1
             self._proxy_check_seq[name] = seq
             self._proxy_checks[name] = (seq, proxy, "checking", get_string("proxy_checking"))
+            if isinstance(geo_cache, dict):
+                geo_cache.pop(name, None)
         self._refresh_profiles()
 
-        def _commit_result(ok: bool, msg: str) -> str:
+        def _commit_result(
+            ok: bool, msg: str, geo: tuple[str, str, str, str, str] | None = None
+        ) -> str:
             with self._proxy_check_lock:
                 existing = self._proxy_checks.get(name)
                 if (
@@ -452,29 +637,46 @@ class App:
                 cur = self.pm.profiles.get(name)
                 if cur is None or (cur.proxy or "").strip() != proxy:
                     self._proxy_checks.pop(name, None)
+                    if isinstance(geo_cache, dict):
+                        geo_cache.pop(name, None)
                     self._proxy_check_seq[name] = seq + 1
                     return "cleared"
                 self._proxy_checks[name] = (seq, proxy, "ok" if ok else "fail", msg)
+                if isinstance(geo_cache, dict):
+                    if ok and geo is not None:
+                        geo_cache[name] = (seq, proxy, *geo)
+                    else:
+                        geo_cache.pop(name, None)
                 return "updated"
 
         def _worker() -> None:
+            geo: tuple[str, str, str, str, str] | None = None
             try:
                 ok, msg = proxy_service.check_proxy_sync(proxy)
+                if ok:
+                    with contextlib.suppress(Exception):
+                        geo = lookup_proxy_geo_hint(msg)
             except Exception:
                 ok, msg = False, get_string("proxy_check_unexpected")
 
+            toast_text = f"[{name}] {msg}"
+            if ok and geo is not None:
+                geo_label, _ = format_proxy_geo_hint(*geo)
+                if geo_label:
+                    toast_text = f"{toast_text} · {geo_label}"
+
             def _finish() -> None:
-                outcome = _commit_result(ok, msg)
+                outcome = _commit_result(ok, msg, geo)
                 if outcome == "stale":
                     return
                 if outcome == "updated":
-                    self._log(f"[{name}] {msg}")
+                    self._log(toast_text, level="success" if ok else "error")
                 self._refresh_profiles()
 
             if not _schedule_on_ui(page, _finish):
-                outcome = _commit_result(ok, msg)
+                outcome = _commit_result(ok, msg, geo)
                 if outcome == "updated":
-                    self.state.add_log(f"[{name}] {msg}")
+                    self.state.add_log(toast_text)
                     self.state.schedule_refresh()
                 elif outcome == "cleared":
                     self.state.schedule_refresh()
@@ -922,7 +1124,14 @@ class App:
                 row_index = global_positions[p.name]
                 active_fb = self._active_feedback_for(p.name, now)
                 proxy_check_state = self._proxy_check_state_for(p)
-                last_launched_text, last_launched_tooltip = format_last_launched(p.last_launched_at)
+                proxy_geo = self._proxy_check_geo_for(p)
+                if is_running or is_stopping:
+                    last_launched_text, last_launched_tooltip = "", ""
+                else:
+                    idle_ts, tip_key = effective_idle_timestamp(p)
+                    last_launched_text, last_launched_tooltip = format_last_launched(
+                        idle_ts, tooltip_key=tip_key
+                    )
                 row_key = (
                     p.name,
                     p.proxy,
@@ -948,6 +1157,7 @@ class App:
                     frozenset(active_fb),
                     is_stopping,
                     proxy_check_state,
+                    proxy_geo,
                     last_launched_text,
                     last_launched_tooltip,
                 )
@@ -983,6 +1193,7 @@ class App:
                         is_stopping=is_stopping,
                         on_check_proxy=self._on_check_profile_proxy,
                         proxy_check_state=proxy_check_state,
+                        proxy_geo=proxy_geo,
                         last_launched_text=last_launched_text,
                         last_launched_tooltip=last_launched_tooltip,
                     )
@@ -1190,25 +1401,140 @@ class App:
                 else get_string("no_active_sessions")
             )
 
-    def _set_toast_visible(self, visible: bool) -> None:
+    def _apply_toast_style(self, level: str) -> None:
+        is_dark = current_theme_mode() == "dark"
+        if level == "error":
+            bg = COLORS["error_tint"]
+            border = COLORS["error_border"]
+            fg = COLORS["error_ink"]
+            icon = ft.Icons.ERROR_ROUNDED
+            icon_color = COLORS["error"]
+        elif level == "warning":
+            bg = COLORS["warn_tint"]
+            border = COLORS["warn_border"]
+            fg = COLORS["warn_text"]
+            icon = ft.Icons.WARNING_AMBER_ROUNDED
+            icon_color = COLORS["warning"]
+        elif level == "info":
+            bg = COLORS["accent_soft"]
+            border = COLORS["card_border"]
+            fg = COLORS["text_main"]
+            icon = ft.Icons.INFO_ROUNDED
+            icon_color = COLORS["accent"]
+        else:
+            bg = COLORS["live_tint"]
+            border = COLORS["live_border"]
+            fg = COLORS["live_ink"]
+            icon = ft.Icons.CHECK_CIRCLE_ROUNDED
+            icon_color = COLORS["live"]
+
+        banner = self._toast_banner
+        banner.bgcolor = bg
+        banner.border = ft.Border.all(1, border)
+        banner.shadow = [
+            ft.BoxShadow(
+                blur_radius=12,
+                spread_radius=0,
+                color=ft.Colors.with_opacity(0.22 if is_dark else 0.14, icon_color),
+                offset=ft.Offset(0, 3),
+            )
+        ]
+        if hasattr(self, "_toast_icon"):
+            self._toast_icon.name = icon
+            self._toast_icon.color = icon_color
+        if hasattr(self, "_toast_icon_wrap"):
+            self._toast_icon_wrap.bgcolor = ft.Colors.with_opacity(
+                0.16 if is_dark else 0.12, icon_color
+            )
+        if hasattr(self, "_toast_text"):
+            self._toast_text.color = fg
+        if hasattr(self, "_toast_dismiss_icon"):
+            self._toast_dismiss_icon.color = fg
+
+    async def _animate_toast_in(self, owner_page: ft.Page, seq: int) -> None:
+        try:
+            await asyncio.sleep(0.02)
+            if (
+                self.page is not owner_page
+                or not _session_alive(owner_page)
+                or seq != getattr(self, "_toast_seq", 0)
+                or not self._toast_banner.visible
+            ):
+                return
+            self._toast_banner.opacity = 1.0
+            self._toast_banner.offset = ft.Offset(0, 0)
+            self._toast_banner.scale = 1.0
+            self._update_toast_only()
+        finally:
+            if getattr(self, "_toast_seq", 0) == seq:
+                self._toast_anim_task = None
+
+    def _set_toast_visible(self, visible: bool, *, animate_in: bool = False) -> None:
+        if (
+            visible
+            and not animate_in
+            and bool(self._toast_banner.visible)
+            and (task := getattr(self, "_toast_anim_task", None)) is not None
+            and not (callable(getattr(task, "done", None)) and task.done())
+        ):
+            if self.refs is not None:
+                self.refs.content_subtitle.visible = False
+            return
+        if hasattr(self, "_toast_anim_task"):
+            self._stop_toast_anim_task()
         self._toast_banner.visible = visible
         if self.refs is not None:
             self.refs.content_subtitle.visible = not visible
+        if not visible:
+            self._toast_banner.opacity = 0.0
+            self._toast_banner.offset = ft.Offset(-0.03, 0)
+            self._toast_banner.scale = 0.98
+            return
+        page = getattr(self, "page", None)
+        if (
+            animate_in
+            and isinstance(page, ft.Page)
+            and _session_alive(page)
+            and callable(getattr(page, "run_task", None))
+        ):
+            seq = getattr(self, "_toast_seq", 0) + 1
+            self._toast_seq = seq
+            self._toast_banner.opacity = 0.0
+            self._toast_banner.offset = ft.Offset(-0.04, 0)
+            self._toast_banner.scale = 0.97
+            with contextlib.suppress(Exception):
+                self._toast_anim_task = page.run_task(self._animate_toast_in, page, seq)
+            return
+        self._toast_banner.opacity = 1.0
+        self._toast_banner.offset = ft.Offset(0, 0)
+        self._toast_banner.scale = 1.0
+
+    def _dismiss_toast(self) -> None:
+        self._toast_until = 0.0
+        self._set_toast_visible(False)
+        self._update_toast_only()
 
     def _display_toast(self) -> str:
         message = self._toast_message
         return localize_launch_error(message) if "LAUNCH_FAILED:" in message else message
 
-    def _log(self, message: str) -> None:
+    def _log(self, message: str, *, level: str | None = None) -> None:
         logger.info(message)
         if self.refs is not None:
+            was_visible = bool(self._toast_banner.visible)
+            resolved_level = (
+                level
+                if level in ("success", "error", "warning", "info")
+                else _infer_toast_level(message)
+            )
+            self._toast_level = resolved_level
             self._toast_message = message
             visible_message = self._display_toast()
-            self._toast_until = time.monotonic() + 2.4
+            self._toast_until = time.monotonic() + (5.0 if resolved_level == "error" else 3.5)
             self._toast_text.value = visible_message
             self._toast_text.tooltip = visible_message
-            self._toast_text.color = COLORS["live_ink"]
-            self._set_toast_visible(True)
+            self._apply_toast_style(resolved_level)
+            self._set_toast_visible(True, animate_in=not was_visible)
             for prefix in ("Updated:", "Đã cập nhật:", "Updated profile:", "Đã cập nhật hồ sơ:"):
                 if message.startswith(prefix):
                     if "->" in message:
@@ -1281,7 +1607,9 @@ class App:
                 refresh_requested = self.state.consume_refresh()
                 last_rel_tick = getattr(self, "_last_reltime_tick", now)
                 reltime_due = now - last_rel_tick >= 60.0 and any(
-                    p.last_launched_at is not None for p in self.pm.profiles.values()
+                    (p.last_stopped_at is not None or p.last_launched_at is not None)
+                    and p.name not in running_now
+                    for p in self.pm.profiles.values()
                 )
                 if refresh_requested:
                     self._last_reltime_tick = now
