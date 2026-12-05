@@ -645,6 +645,92 @@ def test_failed_relaunch_does_not_cancel_valid_stop_of_previous_session(tmp_path
         bl.shutdown_all()
 
 
+@pytest.mark.parametrize("engine", ["chrome", "camoufox"])
+def test_relaunch_failing_inside_runner_lease_keeps_previous_stop(tmp_path, monkeypatch, engine):
+    from fastapi.testclient import TestClient
+
+    from src.api.app import create_app
+    from src.core.container import Container
+    from src.services.browser import process
+    from src.services.browser.lease import read_lease_owner
+    from src.services.profile import manager as pm_mod
+
+    profile = "FailedRelaunch"
+    data_dir = tmp_path / "data"
+    monkeypatch.setattr(pm_mod, "PROFILES_FILE", str(tmp_path / "profiles.json"))
+    monkeypatch.setattr(pm_mod, "DATA_DIR", str(data_dir))
+    monkeypatch.setenv("FOXPROFILE_DATA_DIR", str(data_dir))
+    monkeypatch.setenv("FOXPROFILE_IGNORE_DOTENV", "1")
+    container = Container()
+    pm = container.profile_manager
+    bl = container.browser_launcher
+    assert pm.add_profile(profile, "", "macos", engine=engine)
+
+    ready_child = (
+        "import sys, time\n"
+        "from src.services.browser.lease import profile_lease\n"
+        "with profile_lease(sys.argv[1]):\n"
+        "    print('BROWSER_STARTED', flush=True)\n"
+        "    while True:\n"
+        "        time.sleep(0.05)\n"
+    )
+    module = "chrome_engine.runner" if engine == "chrome" else "src.services.browser.runner"
+    failed_child = (
+        "import runpy, sys\n"
+        "from src.services.browser import cores\n"
+        "def fail_binding(*args):\n"
+        "    raise ValueError('intentional launch binding failure')\n"
+        "cores.launch_binding = fail_binding\n"
+        "module = sys.argv.pop(1)\n"
+        "runpy.run_module(module, run_name='__main__')\n"
+    )
+    monkeypatch.setattr(
+        process,
+        "runner_command",
+        lambda _: [sys.executable, "-c", ready_child, str(data_dir / profile)],
+    )
+
+    stop_entered = threading.Event()
+    release_stop = threading.Event()
+    stopped: list[float] = []
+    record_stop = pm.record_stop
+
+    def gated_record_stop(name, timestamp=None, **kwargs):
+        stopped.append(timestamp)
+        stop_entered.set()
+        assert release_stop.wait(15)
+        return record_stop(name, timestamp=timestamp, **kwargs)
+
+    monkeypatch.setattr(pm, "record_stop", gated_record_stop)
+    client = TestClient(create_app(container), base_url="http://127.0.0.1")
+    route = f"/api/v1/browser/{profile}"
+    try:
+        assert client.post(f"{route}/launch").status_code == 200
+        owner_a = read_lease_owner(data_dir / profile)
+        assert owner_a is not None
+        stop_thread = threading.Thread(target=client.post, args=(f"{route}/stop",), daemon=True)
+        stop_thread.start()
+        assert stop_entered.wait(5)
+
+        monkeypatch.setattr(
+            process,
+            "runner_command",
+            lambda _: [sys.executable, "-c", failed_child, module, profile, "None", "macos"],
+        )
+        response = client.post(f"{route}/launch")
+        assert response.status_code == 502
+        assert "intentional launch binding failure" in response.json()["message"]
+
+        release_stop.set()
+        stop_thread.join(5)
+        assert not stop_thread.is_alive()
+        assert pm_mod.ProfileManager().profiles[profile].last_stopped_at == stopped[0]
+        assert read_lease_owner(data_dir / profile) == owner_a
+    finally:
+        release_stop.set()
+        bl.shutdown_all()
+
+
 def test_late_ready_from_dead_session_cannot_reclaim_ownership_from_newer_session(
     tmp_path, monkeypatch
 ):
