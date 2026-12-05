@@ -42,6 +42,7 @@ from src.core.config import (
 from src.core.logging import get_logger, setup_logging
 from src.core.strings import LAUNCH_STORE_BUSY_CODE
 from src.services.browser import control, session
+from src.services.browser.lease import profile_lease, publish_ready_lease_owner
 from src.services.browser.process import watch_launcher
 from src.services.browser.runner import _read_profile_extra, restore_tabs, snapshot_tabs
 from src.services.browser.runner import _safe_print as _say
@@ -239,6 +240,12 @@ async def run_browser(
 
         with launch_stage("control_ready"):
             control_runner, port, token = await control.serve(context)
+        try:
+            publish_ready_lease_owner(profile_dir)
+        except OSError as exc:
+            await control_runner.cleanup()
+            _say(f"LAUNCH_FAILED: {_compact(exc, 220)}")
+            return 1
         # CONTROL must precede BROWSER_STARTED (see the Camoufox runner).
         _say(f"CONTROL:{port}:{token}")
         report_timing("launch_ready_total", launch_started)
@@ -278,9 +285,8 @@ async def _async_main(argv: list[str]) -> int:
         pass
     managed = watch_launcher(_shutdown)
     from src.services.browser.cores import ProfileStoreBusyError, launch_binding
-    from src.services.browser.lease import profile_lease
 
-    with profile_lease(os.path.join(os.getcwd(), DATA_DIR, argv[0])):
+    with profile_lease(os.path.join(os.getcwd(), DATA_DIR, argv[0]), session_owner=""):
         args = argv[:5]
         args += [""] * (5 - len(args))
         try:

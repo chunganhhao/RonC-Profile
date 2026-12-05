@@ -5,6 +5,7 @@ from types import SimpleNamespace
 import pytest
 
 from src.services.browser import gpu_probe, runner, timing
+from src.services.browser.lease import LEASE_OWNER_ENV, read_lease_owner, write_lease_owner
 
 
 def test_stage_reports_monotonic_elapsed_without_payload(monkeypatch, capsys):
@@ -28,6 +29,10 @@ def test_stage_reports_failure_without_suppressing_or_logging_error(monkeypatch,
 
 def test_runner_times_startup_only_and_preserves_ready_protocol(monkeypatch, tmp_path, capsys):
     monkeypatch.chdir(tmp_path)
+    profile_dir = tmp_path / "fixture"
+    monkeypatch.setattr(runner, "DATA_DIR", str(tmp_path))
+    monkeypatch.setenv(LEASE_OWNER_ENV, "ready")
+    write_lease_owner(profile_dir, "previous")
     monkeypatch.setattr(runner, "_read_profile_extra", lambda _: {})
     monkeypatch.setattr(runner, "load_or_create", lambda *_: {})
     monkeypatch.setattr(runner, "exit_ip", lambda *_: "198.51.100.1")
@@ -52,12 +57,14 @@ def test_runner_times_startup_only_and_preserves_ready_protocol(monkeypatch, tmp
         pass
 
     async def serve(_):
+        assert read_lease_owner(profile_dir) == "previous"
         runner._shutdown.set()
         return SimpleNamespace(cleanup=cleanup), 1234, "fixture-token"
 
     monkeypatch.setattr(runner.control, "serve", serve)
     monkeypatch.setattr(runner, "_shutdown", asyncio.Event())
     assert asyncio.run(runner.run_browser("fixture", "None", "windows", locale="en-US")) == 0
+    assert read_lease_owner(profile_dir) == "ready"
     lines = capsys.readouterr().out.splitlines()
     stages = [line.split()[1] for line in lines if line.startswith("LAUNCH_TIMING ")]
     assert stages == [
@@ -103,6 +110,10 @@ def test_chrome_runner_timing_and_protocol(monkeypatch, tmp_path, capsys, failed
     from chrome_engine.engine import EngineError
 
     monkeypatch.chdir(tmp_path)
+    profile_dir = tmp_path / "fixture"
+    monkeypatch.setattr(chrome, "DATA_DIR", str(tmp_path))
+    monkeypatch.setenv(LEASE_OWNER_ENV, "ready")
+    write_lease_owner(profile_dir, "previous")
     monkeypatch.setattr(chrome, "_read_profile_extra", lambda _: {})
     monkeypatch.setattr(chrome, "RESTORE_TABS", False)
     monkeypatch.setattr(chrome, "_shutdown", asyncio.Event())
@@ -132,6 +143,7 @@ def test_chrome_runner_timing_and_protocol(monkeypatch, tmp_path, capsys, failed
         pass
 
     async def serve(_):
+        assert read_lease_owner(profile_dir) == "previous"
         chrome._shutdown.set()
         return SimpleNamespace(cleanup=noop), 1234, "fixture-token"
 
@@ -139,6 +151,7 @@ def test_chrome_runner_timing_and_protocol(monkeypatch, tmp_path, capsys, failed
     monkeypatch.setattr(chrome, "ensure_installed", noop)
     monkeypatch.setattr(chrome.control, "serve", serve)
     assert asyncio.run(chrome.run_browser("fixture", "None", "macos")) == int(bool(failed))
+    assert read_lease_owner(profile_dir) == ("previous" if failed else "ready")
     lines = capsys.readouterr().out.splitlines()
     markers = [line.split()[1] for line in lines if line.startswith("LAUNCH_TIMING ")]
     assert markers[:3] == ["profile_metadata", "install_check", "browser_start"]

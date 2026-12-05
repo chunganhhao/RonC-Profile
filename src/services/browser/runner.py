@@ -40,6 +40,7 @@ from src.core.strings import LAUNCH_STORE_BUSY_CODE
 from src.services.browser import control, session
 from src.services.browser import display as xvfb
 from src.services.browser.fingerprint import available_gpus, load_or_create
+from src.services.browser.lease import profile_lease, publish_ready_lease_owner
 from src.services.browser.process import DOWNLOAD_DRAIN_SECONDS, watch_launcher
 from src.services.browser.search import ensure_google_search
 from src.services.browser.timing import launch_stage, report_timing
@@ -659,6 +660,7 @@ async def run_browser(
 
                 with launch_stage("control_ready"):
                     control_runner, port, token = await control.serve(context)
+                publish_ready_lease_owner(profile_dir)
                 # CONTROL must precede BROWSER_STARTED: the launcher reports the
                 # profile ready on BROWSER_STARTED and callers may control it at once.
                 _safe_print(f"CONTROL:{port}:{token}")
@@ -725,9 +727,8 @@ async def _async_main() -> int:
     managed = watch_launcher(_shutdown)
     from src.services.browser.cores import ProfileStoreBusyError, launch_binding
     from src.services.browser.gpu_probe import install_headless_gpu_probe
-    from src.services.browser.lease import profile_lease
 
-    with profile_lease(os.path.join(os.getcwd(), DATA_DIR, sys.argv[1])):
+    with profile_lease(os.path.join(os.getcwd(), DATA_DIR, sys.argv[1]), session_owner=""):
         args = sys.argv[1:6]
         args += [""] * (5 - len(args))
         try:
