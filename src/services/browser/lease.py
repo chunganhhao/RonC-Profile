@@ -5,6 +5,7 @@ import os
 import tempfile
 import threading
 import time
+import unicodedata
 from contextlib import ExitStack, contextmanager, suppress
 from pathlib import Path
 
@@ -56,6 +57,10 @@ def read_lease_owner(profile_dir) -> str | None:
     return raw or None
 
 
+def _lease_key(path) -> str:
+    return unicodedata.normalize("NFC", str(Path(path).resolve()))
+
+
 def _lease_file(profile_dir) -> Path:
     root = Path(tempfile.gettempdir()) / f"ronc-core-leases-{getattr(os, 'getuid', lambda: 0)()}"
     if not root.exists():
@@ -64,12 +69,13 @@ def _lease_file(profile_dir) -> Path:
     # contain no secrets; POSIX mode enforcement must not disable Windows CRUD.
     if root.is_symlink() or (os.name != "nt" and root.stat().st_mode & 0o077):
         raise RuntimeError("Unsafe core lease directory")
-    key = hashlib.sha256(str(Path(profile_dir).resolve()).encode()).hexdigest()
+    key = hashlib.sha256(_lease_key(profile_dir).encode()).hexdigest()
     return root / (key + ".lock")
 
 
 @contextmanager
 def profile_lease(profile_dir, *, session_owner: str | None = None):
+    """Take the profile lock; an empty session owner defers marker publication."""
     fd = os.open(
         _lease_file(profile_dir), os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600
     )
@@ -99,6 +105,12 @@ def profile_lease(profile_dir, *, session_owner: str | None = None):
             else:
                 fcntl.flock(fd, fcntl.LOCK_UN)
         os.close(fd)
+
+
+def publish_ready_lease_owner(profile_dir) -> None:
+    """Publish a ready runner's owner before announcing readiness, with its lease held."""
+    if owner := os.environ.get(LEASE_OWNER_ENV):
+        write_lease_owner(profile_dir, owner)
 
 
 @contextmanager
@@ -215,7 +227,7 @@ def _retry_lease(acquire, timeout: float, timeout_error: type[TimeoutError] | No
 
 @contextmanager
 def _store_lease_once(path, deadline: float | None = None):
-    key = str(Path(path).resolve())
+    key = _lease_key(path)
     if deadline is None:
         _STORE_MUTEX.acquire()
     elif not _STORE_MUTEX.acquire(timeout=max(0, deadline - time.monotonic())):
