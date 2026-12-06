@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
+import math
 import os
 import shlex
 import shutil
@@ -24,6 +25,7 @@ from .release import (
     FURY_158_VERSION,
     Release,
     host_platform,
+    is_guest_launch,
     is_standard_subprofile_name,
     local_state_subprofiles,
     parse_chromium_switch,
@@ -34,6 +36,56 @@ FURY_BUNDLES: frozenset[str] = frozenset({FURY_158_MACOS_BUNDLE_SHA256})
 _FURY_EXEC_SUFFIX = ("Fury.app", "Contents", "MacOS", "Fury")
 _VALID_WEBRTC_POLICIES = frozenset({"disable_non_proxied_udp", "default_public_interface_only"})
 _HEADLESS_SCREEN = (1920, 1080)
+DEFAULT_HEADED_WINDOW_SCALE = 0.60
+_MIN_HEADED_WINDOW_SCALE = 0.45
+_MIN_HEADED_WINDOW_WIDTH = 860
+_MIN_HEADED_WINDOW_HEIGHT = 600
+
+
+def headed_window_scale() -> float:
+    """Return the linear window scale factor for visible browsers (0.60 -> ~36% screen area)."""
+    raw = os.getenv("FOXPROFILE_WINDOW_SCALE", "").strip()
+    if not raw:
+        return DEFAULT_HEADED_WINDOW_SCALE
+    try:
+        val = float(raw)
+    except ValueError:
+        return DEFAULT_HEADED_WINDOW_SCALE
+    if not math.isfinite(val):
+        return DEFAULT_HEADED_WINDOW_SCALE
+    return max(_MIN_HEADED_WINDOW_SCALE, min(1.0, val))
+
+
+def headed_window_size(
+    screen_w: int,
+    screen_h: int,
+    avail_h: int,
+    *,
+    seed: int = 0,
+    scale: float | None = None,
+) -> tuple[int, int]:
+    """Compute compact desktop-safe window dimensions within screen/avail caps."""
+    max_w = min(screen_w, max(800, screen_w - 4)) if screen_w >= 800 else max(1, screen_w)
+    max_h = (
+        min(avail_h, max(600, min(avail_h - 90, screen_h - 90)))
+        if avail_h >= 600
+        else max(1, avail_h)
+    )
+    eff_scale = (
+        headed_window_scale()
+        if scale is None
+        else max(_MIN_HEADED_WINDOW_SCALE, min(1.0, scale))
+    )
+    if eff_scale >= 0.99:
+        return (max_w, max_h)
+
+    jitter_w = ((seed * 31) % 37) - 18
+    jitter_h = (seed * 17) % 25
+    min_w = min(_MIN_HEADED_WINDOW_WIDTH, max_w)
+    min_h = min(_MIN_HEADED_WINDOW_HEIGHT, max_h)
+    win_w = min(max_w, max(min_w, round(screen_w * eff_scale) + jitter_w))
+    win_h = min(max_h, max(min_h, round(screen_h * eff_scale) + jitter_h))
+    return (win_w, win_h)
 # Chromium 158 macOS turns on KeychainKeyProviderUserDataDirProtection, wiping v10
 # mock-keychain cookies under custom --user-data-dir; pre-fix Fury profiles hold v11 rows.
 FURY_V10_KEYCHAIN_FEATURE = "KeychainKeyProviderUserDataDirProtection"
@@ -779,16 +831,29 @@ def common_chromium_args(
     avail_h = (persona.avail_height if use_preset_screen else None) or screen_h
     win_w = max(800, min(screen_w, screen_w - 4)) if use_preset_screen else screen_w
     win_h = max(600, min(avail_h - 90, screen_h - 90)) if use_preset_screen else screen_h
+    if extra_args:
+        requested_subprofiles(extra_args)
+        is_guest_launch(extra_args)
     if headless is True:
         # Headless otherwise reports an 800x600 screen.
         args += [f"--window-size={win_w},{win_h}", f"--screen-info={{0,0 {screen_w}x{screen_h}}}"]
     elif headless == "offscreen":
         ow, oh = (win_w, win_h) if use_preset_screen else (1600, 900)
         args += ["--window-position=-32000,-32000", f"--window-size={ow},{oh}"]
-    elif use_preset_screen:
-        args.append(f"--window-size={win_w},{win_h}")
     else:
-        args.append("--start-maximized")
+        has_explicit_window = any(
+            (parsed := parse_chromium_switch(a)) is not None
+            and parsed[1] in ("window-size", "start-maximized")
+            for a in extra_args
+        )
+        if not has_explicit_window:
+            if headed_window_scale() >= 0.99 and not use_preset_screen:
+                args.append("--start-maximized")
+            else:
+                hw, hh = headed_window_size(
+                    screen_w, screen_h, avail_h, seed=persona.seed
+                )
+                args.append(f"--window-size={hw},{hh}")
     ext_paths = [str(Path(p).resolve()) for p in extensions if p]
     if ext_paths:
         joined = ",".join(ext_paths)
@@ -796,8 +861,6 @@ def common_chromium_args(
             f"--disable-extensions-except={joined}",
             f"--load-extension={joined}",
         ]
-    if extra_args:
-        requested_subprofiles(extra_args)
     args += list(extra_args)
     return args
 

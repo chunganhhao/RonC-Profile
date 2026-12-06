@@ -229,6 +229,41 @@ def local_state_subprofiles(profile_dir: Path) -> set[str]:
     return _inspect_local_state(profile_dir)[1]
 
 
+def is_guest_launch(extra_args: tuple[str, ...] | list[str]) -> bool:
+    """Return True when canonical `--guest` is requested; reject ambiguous/non-canonical Guest spellings."""
+    guest = False
+    for arg in extra_args:
+        if not isinstance(arg, str):
+            continue
+        parsed = parse_chromium_switch(arg)
+        if parsed is None or parsed[1] != "guest":
+            continue
+        if arg == "--guest":
+            guest = True
+        else:
+            raise ValueError(
+                f"Unsupported '--guest' argument spelling {arg!r}; pass '--guest' instead"
+            )
+    return guest
+
+
+def active_subprofile_name(
+    profile_dir: Path,
+    extra_args: tuple[str, ...] | list[str] = (),
+) -> str | None:
+    """Resolve the active subprofile for this launch, or None for Guest / unreadable Local State."""
+    req_list = requested_subprofiles(extra_args)
+    if is_guest_launch(extra_args):
+        return None
+    if req_list:
+        return req_list[0]
+    try:
+        last_used, _ = _inspect_local_state(profile_dir)
+    except ValueError:
+        return None
+    return last_used or "Default"
+
+
 def is_standard_subprofile_name(name: str) -> bool:
     return name in _STANDARD_SUBPROFILES or name.startswith("Profile ")
 

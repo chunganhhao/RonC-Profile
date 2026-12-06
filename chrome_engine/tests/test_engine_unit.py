@@ -24,11 +24,40 @@ P = Persona(seed=5, platform="windows", platform_version="15.0.0", hardware_conc
 def test_build_args_headed():
     args = build_args(P)
     assert args[:5] == P.to_args()
-    assert "--start-maximized" in args
+    assert "--start-maximized" not in args
+    ws_arg = next(a for a in args if a.startswith("--window-size="))
+    ww, wh = (int(x) for x in ws_arg.split("=", 1)[1].split(","))
+    assert 860 <= ww <= 1920
+    assert 600 <= wh <= 1080
+    assert 0.30 <= (ww * wh) / (1920 * 1080) <= 0.45
     assert "--disable-blink-features=AutomationControlled" not in args
     assert not any(a.startswith("--disable-blink-features") for a in args)
     assert not any(a.startswith("--disable-features") for a in args)
     assert not any(a.startswith("--proxy-server") for a in args)
+
+
+def test_build_args_headed_full_scale_override(monkeypatch):
+    from chrome_engine import persona as personas
+
+    monkeypatch.setenv("FOXPROFILE_WINDOW_SCALE", "1.0")
+    args = build_args(P)
+    assert "--start-maximized" in args
+    assert not any(a.startswith("--window-size=") for a in args)
+
+    mac = personas.generate("macos", seed=3)
+    mac_args = build_args(mac, headless=False)
+    assert "--start-maximized" not in mac_args
+    ws_arg = next(a for a in mac_args if a.startswith("--window-size="))
+    ww, wh = (int(x) for x in ws_arg.split("=", 1)[1].split(","))
+    assert ww == min(mac.screen_width, max(800, mac.screen_width - 4))
+    assert wh == min(mac.avail_height, max(600, min(mac.avail_height - 90, mac.screen_height - 90)))
+
+
+def test_build_args_headed_explicit_window_size_in_extra_args():
+    args = build_args(P, extra_args=["--window-size=1000,700"])
+    ws_args = [a for a in args if a.startswith("--window-size=")]
+    assert ws_args == ["--window-size=1000,700"]
+    assert "--start-maximized" not in args
 
 
 def test_build_args_with_extensions_and_pins(tmp_path):
@@ -86,6 +115,7 @@ def test_build_args_respects_macos_display_preset_bounds():
     ww, wh = (int(x) for x in ws_arg.split("=", 1)[1].split(","))
     assert 800 <= ww <= mac.screen_width
     assert 600 <= wh <= mac.avail_height
+    assert 0.30 <= (ww * wh) / (mac.screen_width * mac.screen_height) <= 0.45
 
     headless_args = build_args(mac, headless=True)
     assert f"--screen-info={{0,0 {mac.screen_width}x{mac.screen_height}}}" in headless_args
@@ -1317,3 +1347,436 @@ def test_restore_default_downloads_sends_cdp_and_detaches(tmp_path, monkeypatch)
     asyncio.run(eng4.start())
     assert eng4.warnings == []
     asyncio.run(eng4.stop())
+
+
+def test_clamp_default_window_placement(tmp_path):
+    from chrome_engine.engine import clamp_default_window_placement
+
+    prefs_path = tmp_path / "Default" / "Preferences"
+    prefs_path.parent.mkdir(parents=True)
+
+    # 1. No-op when window_placement is absent.
+    prefs_path.write_text(json.dumps({"browser": {}}), encoding="utf-8")
+    clamp_default_window_placement(tmp_path, 1152, 648, max_screen_width=1920, max_screen_height=1080)
+    assert json.loads(prefs_path.read_text("utf-8")) == {"browser": {}}
+
+    # 2. Shrinks oversized & maximized placement and clamps inside screen bounds.
+    prefs_path.write_text(
+        json.dumps(
+            {
+                "browser": {
+                    "window_placement": {
+                        "maximized": True,
+                        "left": 591,
+                        "top": 447,
+                        "right": 2099,
+                        "bottom": 1233,
+                        "work_area_left": 35,
+                        "work_area_top": 0,
+                        "work_area_right": 2560,
+                        "work_area_bottom": 1440,
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    clamp_default_window_placement(
+        tmp_path, 1152, 648, max_screen_width=1920, max_screen_height=1080, seed=5
+    )
+    wp = json.loads(prefs_path.read_text("utf-8"))["browser"]["window_placement"]
+    assert wp["maximized"] is False
+    assert wp["right"] - wp["left"] <= 1152
+    assert wp["bottom"] - wp["top"] <= 648
+    assert wp["left"] >= 35 and wp["right"] <= 2560
+    assert wp["top"] >= 0 and wp["bottom"] <= 1440
+
+    # 3. Preserves already-compact placement without rewriting.
+    compact_payload = {
+        "browser": {
+            "window_placement": {
+                "maximized": False,
+                "left": 100,
+                "top": 80,
+                "right": 1060,
+                "bottom": 700,
+                "work_area_left": 0,
+                "work_area_top": 0,
+                "work_area_right": 1920,
+                "work_area_bottom": 1080,
+            }
+        }
+    }
+    prefs_path.write_text(json.dumps(compact_payload), encoding="utf-8")
+    mtime_before = prefs_path.stat().st_mtime_ns
+    clamp_default_window_placement(tmp_path, 1152, 648, max_screen_width=1920, max_screen_height=1080)
+    assert prefs_path.stat().st_mtime_ns == mtime_before
+    assert json.loads(prefs_path.read_text("utf-8")) == compact_payload
+
+    # 4. Nonzero-origin lower monitor (559, 1440)-(2607, 2720) with persona 1512x982:
+    # valid compact window is untouched; oversized/maximized clamps inside work_area without 1px axis.
+    lower_compact = {
+        "browser": {
+            "window_placement": {
+                "maximized": False,
+                "left": 680,
+                "top": 1600,
+                "right": 1480,
+                "bottom": 2100,
+                "work_area_left": 559,
+                "work_area_top": 1440,
+                "work_area_right": 2607,
+                "work_area_bottom": 2720,
+            }
+        }
+    }
+    prefs_path.write_text(json.dumps(lower_compact), encoding="utf-8")
+    mtime_lower = prefs_path.stat().st_mtime_ns
+    clamp_default_window_placement(
+        tmp_path, 893, 604, max_screen_width=1512, max_screen_height=982, seed=5
+    )
+    assert prefs_path.stat().st_mtime_ns == mtime_lower
+    assert json.loads(prefs_path.read_text("utf-8")) == lower_compact
+
+    lower_oversized = {
+        "browser": {
+            "window_placement": {
+                "maximized": True,
+                "left": 559,
+                "top": 1440,
+                "right": 2559,
+                "bottom": 2640,
+                "work_area_left": 559,
+                "work_area_top": 1440,
+                "work_area_right": 2607,
+                "work_area_bottom": 2720,
+            }
+        }
+    }
+    prefs_path.write_text(json.dumps(lower_oversized), encoding="utf-8")
+    clamp_default_window_placement(
+        tmp_path, 893, 604, max_screen_width=1512, max_screen_height=982, seed=5
+    )
+    wp_low = json.loads(prefs_path.read_text("utf-8"))["browser"]["window_placement"]
+    assert wp_low["maximized"] is False
+    assert (wp_low["right"] - wp_low["left"], wp_low["bottom"] - wp_low["top"]) == (893, 604)
+    assert wp_low["left"] >= 559 and wp_low["right"] <= 2607
+    assert wp_low["top"] >= 1440 and wp_low["bottom"] <= 2720
+
+    # 5. Right-hand monitor (2560, 0)-(5120, 1440) and left-hand/upper monitor with zero edges.
+    right_oversized = {
+        "browser": {
+            "window_placement": {
+                "maximized": True,
+                "left": 2560,
+                "top": 0,
+                "right": 5120,
+                "bottom": 1440,
+                "work_area_left": 2560,
+                "work_area_top": 0,
+                "work_area_right": 5120,
+                "work_area_bottom": 1440,
+            }
+        }
+    }
+    prefs_path.write_text(json.dumps(right_oversized), encoding="utf-8")
+    clamp_default_window_placement(
+        tmp_path, 893, 604, max_screen_width=1512, max_screen_height=982, seed=5
+    )
+    wp_right = json.loads(prefs_path.read_text("utf-8"))["browser"]["window_placement"]
+    assert (wp_right["right"] - wp_right["left"], wp_right["bottom"] - wp_right["top"]) == (893, 604)
+    assert wp_right["left"] >= 2560 and wp_right["right"] <= 5120
+
+    zero_edge_compact = {
+        "browser": {
+            "window_placement": {
+                "maximized": False,
+                "left": -900,
+                "top": -700,
+                "right": -100,
+                "bottom": -100,
+                "work_area_left": -1920,
+                "work_area_top": -1080,
+                "work_area_right": 0,
+                "work_area_bottom": 0,
+            }
+        }
+    }
+    prefs_path.write_text(json.dumps(zero_edge_compact), encoding="utf-8")
+    clamp_default_window_placement(
+        tmp_path, 893, 604, max_screen_width=1512, max_screen_height=982, seed=5
+    )
+    assert json.loads(prefs_path.read_text("utf-8")) == zero_edge_compact
+
+    zero_edge_oversized = {
+        "browser": {
+            "window_placement": {
+                "maximized": True,
+                "left": -1920,
+                "top": -1080,
+                "right": 0,
+                "bottom": 0,
+                "work_area_left": -1920,
+                "work_area_top": -1080,
+                "work_area_right": 0,
+                "work_area_bottom": 0,
+            }
+        }
+    }
+    prefs_path.write_text(json.dumps(zero_edge_oversized), encoding="utf-8")
+    clamp_default_window_placement(
+        tmp_path, 893, 604, max_screen_width=1512, max_screen_height=982, seed=5
+    )
+    wp_zero = json.loads(prefs_path.read_text("utf-8"))["browser"]["window_placement"]
+    assert wp_zero["maximized"] is False
+    assert (wp_zero["right"] - wp_zero["left"], wp_zero["bottom"] - wp_zero["top"]) == (893, 604)
+    assert wp_zero["left"] >= -1920 and wp_zero["right"] <= 0
+    assert wp_zero["top"] >= -1080 and wp_zero["bottom"] <= 0
+
+
+def test_chrome_engine_subprofile_window_placement_isolation(tmp_path, monkeypatch):
+    import playwright.async_api as pw
+
+    from chrome_engine import persona as personas
+    from chrome_engine import search
+    from chrome_engine.release import active_subprofile_name
+
+    async def no_search(_ctx):
+        pass
+
+    monkeypatch.setattr(search, "initialize_search", no_search)
+
+    exe = tmp_path / "chrome"
+    exe.write_text("", encoding="utf-8")
+    prof = tmp_path / "prof"
+    personas.save(prof, personas.generate("windows", seed=11))
+
+    oversized = {
+        "browser": {
+            "window_placement": {
+                "maximized": True,
+                "left": 0,
+                "top": 0,
+                "right": 1600,
+                "bottom": 1000,
+                "work_area_left": 0,
+                "work_area_top": 0,
+                "work_area_right": 2560,
+                "work_area_bottom": 1440,
+            }
+        }
+    }
+    for sub in ("Default", "Profile 1"):
+        p = prof / sub / "Preferences"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(json.dumps(oversized), encoding="utf-8")
+
+    monkeypatch.setattr(engine_mod, "host_os", lambda: "windows")
+    monkeypatch.setattr(engine_mod, "bundle_sha256", lambda _e: None)
+
+    class FakeContext:
+        pages = []
+
+        def on(self, *_a, **_kw):
+            pass
+
+        async def close(self):
+            pass
+
+    class FakePW:
+        class chromium:
+            @staticmethod
+            async def launch_persistent_context(*_args, **_kwargs):
+                return FakeContext()
+
+        async def stop(self):
+            pass
+
+    class FakeStarter:
+        async def start(self):
+            return FakePW()
+
+    monkeypatch.setattr(pw, "async_playwright", lambda: FakeStarter())
+
+    eng = ChromeEngine(
+        prof,
+        platform="windows",
+        executable=exe,
+        version="148.0.7778.215",
+        extra_args=("--profile-directory=Profile 1",),
+        geoip=False,
+        stealth_js=False,
+    )
+    asyncio.run(eng.start())
+    asyncio.run(eng.stop())
+
+    default_wp = json.loads((prof / "Default" / "Preferences").read_text("utf-8"))["browser"][
+        "window_placement"
+    ]
+    prof1_wp = json.loads((prof / "Profile 1" / "Preferences").read_text("utf-8"))["browser"][
+        "window_placement"
+    ]
+    assert default_wp == oversized["browser"]["window_placement"]
+    assert prof1_wp["maximized"] is False
+    assert prof1_wp["right"] - prof1_wp["left"] < 1600
+    assert prof1_wp["bottom"] - prof1_wp["top"] < 1000
+
+    # Corrupt Local State fails closed (returns None instead of falling back to Default).
+    (prof / "Local State").write_text("{corrupt", encoding="utf-8")
+    assert active_subprofile_name(prof) is None
+
+
+def test_chrome_engine_guest_skips_regular_profile_window_placement(tmp_path, monkeypatch):
+    import playwright.async_api as pw
+
+    from chrome_engine import persona as personas
+    from chrome_engine import search
+    from chrome_engine.release import active_subprofile_name, is_guest_launch
+
+    async def no_search(_ctx):
+        pass
+
+    monkeypatch.setattr(search, "initialize_search", no_search)
+    monkeypatch.setattr(engine_mod, "host_os", lambda: "windows")
+    monkeypatch.setattr(engine_mod, "bundle_sha256", lambda _e: None)
+
+    class FakeContext:
+        pages = []
+
+        def on(self, *_a, **_kw):
+            pass
+
+        async def close(self):
+            pass
+
+    class FakePW:
+        class chromium:
+            @staticmethod
+            async def launch_persistent_context(*_args, **_kwargs):
+                return FakeContext()
+
+        async def stop(self):
+            pass
+
+    class FakeStarter:
+        async def start(self):
+            return FakePW()
+
+    monkeypatch.setattr(pw, "async_playwright", lambda: FakeStarter())
+
+    exe = tmp_path / "chrome"
+    exe.write_text("", encoding="utf-8")
+    prof = tmp_path / "prof"
+    personas.save(prof, personas.generate("windows", seed=11))
+    (prof / "Local State").write_text(
+        json.dumps({"profile": {"last_used": "Profile 1"}}), encoding="utf-8"
+    )
+
+    oversized = {
+        "browser": {
+            "window_placement": {
+                "maximized": True,
+                "left": 0,
+                "top": 0,
+                "right": 1600,
+                "bottom": 1000,
+                "work_area_left": 0,
+                "work_area_top": 0,
+                "work_area_right": 2560,
+                "work_area_bottom": 1440,
+            }
+        }
+    }
+    default_pref = prof / "Default" / "Preferences"
+    prof1_pref = prof / "Profile 1" / "Preferences"
+    for p in (default_pref, prof1_pref):
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(json.dumps(oversized), encoding="utf-8")
+
+    # 1. Canonical --guest is accepted; non-canonical/ambiguous Guest spellings fail before profile access.
+    for guest_args in (
+        ("--guest",),
+        ("--guest", "--profile-directory=Profile 1"),
+    ):
+        assert is_guest_launch(guest_args) is True
+        assert active_subprofile_name(prof, guest_args) is None
+
+    def _fail_profile_access():
+        raise AssertionError("_before_profile_access must not run on invalid --guest spelling")
+
+    prof1_before = prof1_pref.read_bytes()
+    for bad_guest in (
+        ("--Guest",),
+        ("-guest",),
+        ("/Guest",),
+        ("--guest=1",),
+    ):
+        with pytest.raises(ValueError, match="Unsupported '--guest' argument spelling"):
+            is_guest_launch(bad_guest)
+        with pytest.raises(ValueError, match="Unsupported '--guest' argument spelling"):
+            active_subprofile_name(prof, bad_guest)
+        with pytest.raises(ValueError, match="Unsupported '--guest' argument spelling"):
+            build_args(personas.generate("windows", seed=11), extra_args=bad_guest)
+
+        eng_bad = ChromeEngine(
+            prof,
+            platform="windows",
+            executable=exe,
+            version="148.0.7778.215",
+            extra_args=bad_guest,
+            geoip=False,
+            stealth_js=False,
+        )
+        eng_bad._before_profile_access = _fail_profile_access
+        with pytest.raises(EngineError, match="Unsupported '--guest' argument spelling"):
+            asyncio.run(eng_bad.start())
+        assert prof1_pref.read_bytes() == prof1_before
+
+    # 2. --guest + valid oversized Profile 1/Preferences leaves Profile 1 byte-for-byte untouched.
+    prof1_before = prof1_pref.read_bytes()
+    eng_guest = ChromeEngine(
+        prof,
+        platform="windows",
+        executable=exe,
+        version="148.0.7778.215",
+        extra_args=("--guest",),
+        geoip=False,
+        stealth_js=False,
+    )
+    asyncio.run(eng_guest.start())
+    asyncio.run(eng_guest.stop())
+    assert prof1_pref.read_bytes() == prof1_before
+
+    # 3. --guest + corrupt Profile 1/Preferences ("{") launches cleanly without EngineError.
+    prof1_pref.write_text("{", encoding="utf-8")
+    eng_corrupt_guest = ChromeEngine(
+        prof,
+        platform="windows",
+        executable=exe,
+        version="148.0.7778.215",
+        extra_args=("--guest",),
+        geoip=False,
+        stealth_js=False,
+    )
+    asyncio.run(eng_corrupt_guest.start())
+    asyncio.run(eng_corrupt_guest.stop())
+    assert prof1_pref.read_text("utf-8") == "{"
+
+    # 4. Without --guest, last_used="Profile 1" clamps Profile 1 while preserving Default.
+    prof1_pref.write_text(json.dumps(oversized), encoding="utf-8")
+    default_before = default_pref.read_bytes()
+    eng_normal = ChromeEngine(
+        prof,
+        platform="windows",
+        executable=exe,
+        version="148.0.7778.215",
+        geoip=False,
+        stealth_js=False,
+    )
+    asyncio.run(eng_normal.start())
+    asyncio.run(eng_normal.stop())
+    assert default_pref.read_bytes() == default_before
+    prof1_wp = json.loads(prof1_pref.read_text("utf-8"))["browser"]["window_placement"]
+    assert prof1_wp["maximized"] is False
+    assert prof1_wp["right"] - prof1_wp["left"] < 1600
+    assert prof1_wp["bottom"] - prof1_wp["top"] < 1000

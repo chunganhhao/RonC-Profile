@@ -42,6 +42,7 @@ from .fury import (
     build_fury_config,
     common_chromium_args,
     detect_cookie_key_mode,
+    headed_window_scale,
     is_verified_fury_bundle,
     prepare_fury_launch,
     resolve_fury_disable_features,
@@ -50,7 +51,15 @@ from .fury import (
 from .geo import ExitGeo, lookup, remembered_locale
 from .native_bundle import bundle_sha256
 from .proxy_bridge import ProxyBridge, Upstream
-from .release import get_release, host_os, infer_unbound_chrome_version, requested_subprofiles
+from .release import (
+    active_subprofile_name,
+    get_release,
+    host_os,
+    infer_unbound_chrome_version,
+    is_guest_launch,
+    requested_subprofiles,
+    validate_subprofile_name,
+)
 from .stealth import build_anti_cdp_init_script
 
 # Playwright defaults a page can observe, or that make the browser behave
@@ -297,6 +306,113 @@ def set_default_download_preferences(profile_dir: Path, *, recover_corrupt: bool
     if not isinstance(download, dict):
         download = prefs["download"] = {}
     download["prompt_for_download"] = False
+    _write_preferences(path, prefs)
+
+
+def _is_plain_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _extract_window_size(args: list[str] | tuple[str, ...]) -> tuple[int, int] | None:
+    """Parse the last --window-size=<w>,<h> switch from Chromium CLI args."""
+    for arg in reversed(args):
+        if not isinstance(arg, str) or not arg.startswith("--window-size="):
+            continue
+        raw = arg.split("=", 1)[1].strip()
+        parts = raw.split(",", 1)
+        if len(parts) != 2:
+            continue
+        try:
+            w, h = int(parts[0]), int(parts[1])
+        except ValueError:
+            continue
+        if w > 0 and h > 0:
+            return (w, h)
+    return None
+
+
+def _clamp_axis_origin(
+    origin: int,
+    size: int,
+    work_min: int,
+    work_max: int,
+    offset: int,
+) -> int:
+    max_origin = max(work_min, work_max - size)
+    if work_min <= origin <= max_origin:
+        return origin
+    return min(max_origin, work_min + offset)
+
+
+def clamp_default_window_placement(
+    profile_dir: Path,
+    target_width: int,
+    target_height: int,
+    *,
+    max_screen_width: int | None = None,
+    max_screen_height: int | None = None,
+    subprofile: str = "Default",
+    seed: int = 0,
+    recover_corrupt: bool = False,
+) -> None:
+    """Shrink oversized or maximized saved window_placement so Chromium opens compact."""
+    if target_width <= 0 or target_height <= 0:
+        return
+    subprofile = validate_subprofile_name(subprofile)
+    sub_dir = profile_dir / subprofile
+    path = sub_dir / "Preferences"
+    if sub_dir.is_symlink() or path.is_symlink() or not path.exists():
+        return
+    prefs = _load_preferences(path, recover_corrupt=recover_corrupt)
+    browser = prefs.get("browser")
+    wp = browser.get("window_placement") if isinstance(browser, dict) else None
+    if not isinstance(wp, dict):
+        return
+    left, top = wp.get("left"), wp.get("top")
+    right, bottom = wp.get("right"), wp.get("bottom")
+    if not (_is_plain_int(left) and _is_plain_int(top) and _is_plain_int(right) and _is_plain_int(bottom)):
+        return
+
+    saved_w = right - left
+    saved_h = bottom - top
+    maximized = bool(wp.get("maximized", False))
+
+    max_w = (
+        min(target_width, max_screen_width)
+        if (_is_plain_int(max_screen_width) and max_screen_width > 0)
+        else target_width
+    )
+    max_h = (
+        min(target_height, max_screen_height)
+        if (_is_plain_int(max_screen_height) and max_screen_height > 0)
+        else target_height
+    )
+
+    wl, wr = wp.get("work_area_left"), wp.get("work_area_right")
+    has_work_x = _is_plain_int(wl) and _is_plain_int(wr) and wr > wl
+    wt, wb = wp.get("work_area_top"), wp.get("work_area_bottom")
+    has_work_y = _is_plain_int(wt) and _is_plain_int(wb) and wb > wt
+    if has_work_x:
+        max_w = min(max_w, wr - wl)
+    if has_work_y:
+        max_h = min(max_h, wb - wt)
+
+    size_ok = (400 <= saved_w <= max_w) and (300 <= saved_h <= max_h)
+    x_ok = (wl <= left and right <= wr) if has_work_x else True
+    y_ok = (wt <= top and bottom <= wb) if has_work_y else True
+    if not maximized and size_ok and x_ok and y_ok:
+        return
+
+    new_w = min(saved_w, max_w) if saved_w >= 400 else max_w
+    new_h = min(saved_h, max_h) if saved_h >= 300 else max_h
+    new_left = _clamp_axis_origin(left, new_w, wl, wr, (seed % 9) * 24) if has_work_x else left
+    new_top = _clamp_axis_origin(top, new_h, wt, wb, (seed % 7) * 20) if has_work_y else top
+
+    wp["maximized"] = False
+    wp["left"] = new_left
+    wp["top"] = new_top
+    wp["right"] = new_left + new_w
+    wp["bottom"] = new_top + new_h
     _write_preferences(path, prefs)
 
 
@@ -993,6 +1109,28 @@ class ChromeEngine:
                 unpinned_ids=self._unpinned_extension_ids,
             )
             set_default_download_preferences(self.profile_dir)
+            if self.headless is False and headed_window_scale() < 0.99:
+                ws = _extract_window_size(self.args)
+                target_subprofile = active_subprofile_name(self.profile_dir, self._extra_args)
+                if ws is not None and target_subprofile is not None:
+                    if is_fury and fury_cfg is not None:
+                        max_sw = fury_cfg["screen"]["width"]
+                        max_sh = fury_cfg["screen"]["height"]
+                    elif native_026 and persona.screen_width and persona.screen_height:
+                        max_sw = persona.screen_width
+                        max_sh = persona.screen_height
+                    else:
+                        max_sw = None
+                        max_sh = None
+                    clamp_default_window_placement(
+                        self.profile_dir,
+                        ws[0],
+                        ws[1],
+                        max_screen_width=max_sw,
+                        max_screen_height=max_sh,
+                        subprofile=target_subprofile,
+                        seed=persona.seed,
+                    )
             self.profile_dir.mkdir(parents=True, exist_ok=True)
             if initialize_profile_search:
                 # Browser startup creates Web Data even if the native editor later fails.
@@ -1085,6 +1223,7 @@ class ChromeEngine:
         """Resolve the Chrome executable and verify it against the selected release."""
         try:
             requested_subprofiles(self._extra_args)
+            is_guest_launch(self._extra_args)
         except ValueError as exc:
             raise EngineError(str(exc)) from exc
         target_version = self._target_version()

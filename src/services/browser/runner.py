@@ -12,8 +12,10 @@ import signal
 import sys
 import tempfile
 import uuid
+import zlib
 from collections.abc import Callable
 from time import perf_counter
+from typing import Any
 
 sys.path.insert(
     0,
@@ -23,6 +25,7 @@ sys.path.insert(
 from camoufox.async_api import AsyncCamoufox
 from camoufox.virtdisplay import VirtualDisplay
 
+from chrome_engine.fury import headed_window_scale, headed_window_size
 from src.core.config import (
     DATA_DIR,
     HEADLESS,
@@ -431,6 +434,120 @@ def pin_geoip_locale(locale: str) -> None:
     SELECTOR.from_region = lambda region: pinned
 
 
+def _is_plain_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _apply_compact_camoufox_window(
+    launch_config: dict[str, Any],
+    fp: dict[str, Any],
+    profile_name: str,
+) -> None:
+    """Override Camoufox headed window geometry via config without mutating fp."""
+    if headed_window_scale() >= 0.99:
+        return
+
+    from camoufox import coherence
+    from camoufox.fingerprints import (
+        clamp_screen_to_display,
+        clamp_window_dimensions,
+        clamp_window_position,
+        fix_hardware_concurrency,
+        fix_navigator_arch,
+        follow_baseline_protection,
+        from_fpgen,
+        raise_screen_to_modern_floor,
+    )
+    from camoufox.utils import _physical_scale, get_screen_cons, get_target_os, has_display
+
+    proj = from_fpgen(fp)
+    existing_cfg = launch_config.get("config")
+    has_caller_nav = isinstance(existing_cfg, dict) and any(
+        k.startswith("navigator.") for k in existing_cfg
+    )
+    if isinstance(existing_cfg, dict):
+        proj.update(existing_cfg)
+    target_os = get_target_os(proj)
+
+    if coherence.screen_is_implausible(proj):
+        coherence.repair_screen_orientation(proj)
+        raise_screen_to_modern_floor(proj)
+    raise_screen_to_modern_floor(proj)
+
+    screen_cons = get_screen_cons(False) if has_display(os.environ) else None
+    if screen_cons:
+        fit = _physical_scale(proj)
+        max_w = screen_cons.max_width and int(screen_cons.max_width / fit)
+        max_h = screen_cons.max_height and int(screen_cons.max_height / fit)
+        clamp_screen_to_display(proj, max_w, max_h)
+
+    orig_mtp = proj.get("navigator.maxTouchPoints")
+    follow_baseline_protection(proj, target_os)
+    mtp_changed = (
+        "navigator.maxTouchPoints" in proj and proj["navigator.maxTouchPoints"] != orig_mtp
+    )
+    clamp_window_dimensions(proj)
+    clamp_window_position(proj)
+
+    sw = proj.get("screen.width")
+    sh = proj.get("screen.height")
+    if not (_is_plain_int(sw) and _is_plain_int(sh)) or sw < 1 or sh < 1:
+        return
+
+    raw_aw = proj.get("screen.availWidth")
+    raw_ah = proj.get("screen.availHeight")
+    avail_w = min(sw, raw_aw if (_is_plain_int(raw_aw) and raw_aw > 0) else sw)
+    avail_h = min(sh, raw_ah if (_is_plain_int(raw_ah) and raw_ah > 0) else sh)
+
+    ow_orig = proj.get("window.outerWidth") if _is_plain_int(proj.get("window.outerWidth")) else avail_w
+    oh_orig = proj.get("window.outerHeight") if _is_plain_int(proj.get("window.outerHeight")) else avail_h
+    iw_orig = proj.get("window.innerWidth") if _is_plain_int(proj.get("window.innerWidth")) else ow_orig
+    ih_orig = (
+        proj.get("window.innerHeight")
+        if _is_plain_int(proj.get("window.innerHeight"))
+        else max(1, oh_orig - coherence.BROWSER_CHROME_HEIGHT)
+    )
+    chrome_w = max(0, min(64, ow_orig - iw_orig))
+    chrome_h = max(coherence.BROWSER_CHROME_HEIGHT, min(180, oh_orig - ih_orig))
+
+    seed = zlib.crc32(profile_name.encode("utf-8")) & 0xFFFFFFFF
+    target_ow, target_oh = headed_window_size(sw, sh, avail_h, seed=seed)
+    target_ow = min(avail_w, target_ow)
+    target_oh = min(avail_h, target_oh)
+    target_iw = max(1, target_ow - chrome_w)
+    target_ih = max(1, target_oh - chrome_h)
+
+    orig_x = proj.get("window.screenX") if _is_plain_int(proj.get("window.screenX")) else 0
+    orig_y = proj.get("window.screenY") if _is_plain_int(proj.get("window.screenY")) else 0
+    screen_x = max(0, min(orig_x, max(0, sw - target_ow)))
+    screen_y = max(0, min(orig_y, max(0, sh - target_oh)))
+
+    cfg_override = launch_config.setdefault("config", {})
+    cfg_override["screen.width"] = sw
+    cfg_override["screen.height"] = sh
+    cfg_override["screen.availWidth"] = avail_w
+    cfg_override["screen.availHeight"] = avail_h
+    if mtp_changed:
+        cfg_override["navigator.maxTouchPoints"] = proj["navigator.maxTouchPoints"]
+        if not has_caller_nav:
+            fix_navigator_arch(proj, target_os)
+            fix_hardware_concurrency(proj, can_pin=False)
+            for nav_key in (
+                "navigator.platform",
+                "navigator.oscpu",
+                "navigator.hardwareConcurrency",
+            ):
+                if nav_key in proj:
+                    cfg_override[nav_key] = proj[nav_key]
+    cfg_override["window.outerWidth"] = target_ow
+    cfg_override["window.outerHeight"] = target_oh
+    cfg_override["window.innerWidth"] = target_iw
+    cfg_override["window.innerHeight"] = target_ih
+    cfg_override["window.screenX"] = screen_x
+    cfg_override["window.screenY"] = screen_y
+    launch_config["i_know_what_im_doing"] = True
+
+
 async def run_browser(
     profile_name: str,
     proxy_str: str,
@@ -547,6 +664,9 @@ async def run_browser(
             if fits:
                 launch_config["webgl_config"] = (vendor, renderer)
                 launch_config["i_know_what_im_doing"] = True
+
+    if HEADLESS is False and isinstance(fp, dict) and fp:
+        _apply_compact_camoufox_window(launch_config, fp, profile_name)
 
     if extra.get("webrtc_mode") == "disable":
         launch_config["block_webrtc"] = True
