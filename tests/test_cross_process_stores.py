@@ -7,9 +7,11 @@ import subprocess
 import sys
 import threading
 import time
+import unicodedata
 import zipfile
 from pathlib import Path
 
+import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
@@ -30,6 +32,44 @@ from src.services.warming import scheduler
 from src.services.warming.scheduler import WarmingSchedulerService
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def test_unicode_alias_shares_cross_process_profile_lease(tmp_path):
+    nfc = tmp_path / "Hồ sơ"
+    nfd = tmp_path / unicodedata.normalize("NFD", nfc.name)
+    nfc.mkdir()
+    if not nfd.exists() or not nfd.samefile(nfc):
+        pytest.skip("filesystem does not alias canonical Unicode spellings")
+
+    script = (
+        "import sys\n"
+        "from src.services.browser.lease import profile_lease\n"
+        "try:\n"
+        "    with profile_lease(sys.argv[1]):\n"
+        "        print('acquired')\n"
+        "except (BlockingIOError, PermissionError):\n"
+        "    print('blocked')\n"
+    )
+
+    def peer(path):
+        return subprocess.check_output(
+            [sys.executable, "-c", script, str(path)], cwd=ROOT, text=True, timeout=10
+        ).strip()
+
+    with profile_lease(nfc):
+        assert peer(nfc) == "blocked"
+        assert peer(nfd) == "blocked"
+    assert peer(nfd) == "acquired"
+
+
+def test_unicode_alias_reenters_same_store_lease(tmp_path):
+    nfc = tmp_path / "Hồ sơ.json"
+    nfd = tmp_path / unicodedata.normalize("NFD", nfc.name)
+    nfc.touch()
+    if not nfd.exists() or not nfd.samefile(nfc):
+        pytest.skip("filesystem does not alias canonical Unicode spellings")
+    with store_lease(nfc), store_lease(nfd):
+        assert lease._STORE_OWNER.key == unicodedata.normalize("NFC", str(nfc.resolve()))
 
 
 def _archive(name: str) -> bytes:
