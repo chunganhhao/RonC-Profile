@@ -1729,6 +1729,7 @@ def test_fetch_download_cancels_during_stalled_tcp_connect_and_supports_https(
 def test_chrome_runner_no_cdp_emits_control_none_before_browser_started(tmp_path, monkeypatch):
     from chrome_engine import runner as runner_mod
 
+    monkeypatch.setattr("src.services.browser.cores.bound_executable", lambda *_: tmp_path / "fury")
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("FOXPROFILE_DATA_DIR", str(tmp_path / "data"))
     monkeypatch.setenv("FOXPROFILE_HEADLESS", "false")
@@ -1900,6 +1901,7 @@ def test_chrome_runner_nocdp_distinguishes_forced_stop_from_clean_stop(
     from chrome_engine import runner as runner_mod
     from src.services.browser import process as proc_mod
 
+    monkeypatch.setattr("src.services.browser.cores.bound_executable", lambda *_: tmp_path / "fury")
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("FOXPROFILE_DATA_DIR", str(tmp_path / "data"))
     monkeypatch.setenv("FOXPROFILE_HEADLESS", "false")
@@ -2000,6 +2002,7 @@ def test_chrome_runner_nocdp_distinguishes_forced_stop_from_clean_stop(
         )
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="Uses POSIX #!/bin/sh stub and pass_fds")
 def test_chrome_runner_nocdp_reports_nonzero_child_exit_after_ready(tmp_path, monkeypatch):
     from chrome_engine import runner as runner_mod
 

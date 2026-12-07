@@ -416,3 +416,22 @@ def test_export_with_data_excludes_widevine_cdm(tmp_path):
     names = set(zipfile.ZipFile(zip_path).namelist())
     assert "data/Default/Cookies" in names
     assert not any(n.startswith("data/WidevineCdm/") for n in names), names
+
+
+def test_export_with_data_excludes_case_variant_widevine_cdm(tmp_path):
+    from src.models.profile import Profile
+    from src.services.profile.transfer import export_to_zip
+
+    data = tmp_path / "data"
+    cdm = data / "widevinecdm"
+    cdm.mkdir(parents=True)
+    (cdm / "libwidevinecdm.dylib").write_bytes(b"proprietary-blob")
+    nested = data / "Default" / "widevinecdm"
+    nested.mkdir(parents=True)
+    (nested / "keep").write_bytes(b"profile data")
+
+    ok, zip_path = export_to_zip(Profile(name="alice", engine="chrome"), str(data), str(tmp_path))
+    assert ok, zip_path
+    with zipfile.ZipFile(zip_path) as archive:
+        assert "data/Default/widevinecdm/keep" in archive.namelist()
+        assert "data/widevinecdm/libwidevinecdm.dylib" not in archive.namelist()
