@@ -489,6 +489,7 @@ def test_disable_component_update_scoped_to_macos_fury_playwright(tmp_path, monk
     stub_exe = tmp_path / "Chromium"
     stub_exe.write_text("#!/bin/sh\n", encoding="utf-8")
     stub_exe.chmod(0o755)
+    monkeypatch.setattr(engine_mod, "host_os", lambda: "macos")
     monkeypatch.setattr(engine_mod, "_start_playwright", _fake_start_pw)
     monkeypatch.setattr(search_mod, "initialize_search", _noop_search)
     monkeypatch.setattr(engine_mod, "is_verified_fury_bundle", lambda *_a, **_k: False)
@@ -797,6 +798,7 @@ while True:
     bin_path.chmod(0o755)
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="Uses POSIX #!/bin/sh stub and pass_fds")
 def test_chrome_engine_native_fury_fd_preflight_guest_crash_and_stop(tmp_path, monkeypatch):
     stub = tmp_path / "Fury"
     capture = tmp_path / "capture.json"
@@ -805,6 +807,7 @@ def test_chrome_engine_native_fury_fd_preflight_guest_crash_and_stop(tmp_path, m
         tmp_path, ["158.0.8127.108"], plat="mac_arm64", cdm_version="4.10.3112.0"
     )
 
+    monkeypatch.setattr(engine_mod, "host_os", lambda: "macos")
     monkeypatch.setattr(engine_mod, "get_release", lambda _v: object())
     monkeypatch.setattr(engine_mod, "verify_release_executable", lambda *_a, **_k: "stub-digest")
     monkeypatch.setattr(engine_mod, "is_verified_fury_bundle", lambda *_a, **_k: True)
@@ -923,6 +926,7 @@ def test_chrome_engine_native_fury_fd_preflight_guest_crash_and_stop(tmp_path, m
     asyncio.run(_run_crash())
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="Uses POSIX #!/bin/sh stub and pass_fds")
 def test_chrome_engine_and_runner_fail_and_reap_lockless_child(tmp_path, monkeypatch):
     from chrome_engine import runner as runner_mod
 
@@ -934,6 +938,7 @@ def test_chrome_engine_and_runner_fail_and_reap_lockless_child(tmp_path, monkeyp
     )
 
     monkeypatch.setattr(engine_mod, "_NATIVE_FURY_READY_TIMEOUT", 0.7)
+    monkeypatch.setattr(engine_mod, "host_os", lambda: "macos")
     monkeypatch.setattr(engine_mod, "get_release", lambda _v: object())
     monkeypatch.setattr(engine_mod, "verify_release_executable", lambda *_a, **_k: "stub-digest")
     monkeypatch.setattr(engine_mod, "is_verified_fury_bundle", lambda *_a, **_k: True)
@@ -1000,6 +1005,7 @@ def test_chrome_engine_and_runner_fail_and_reap_lockless_child(tmp_path, monkeyp
         os.kill(pid2, 0)
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="Uses POSIX #!/bin/sh stub and pass_fds")
 def test_chrome_runner_sigterm_during_lock_wait_cancels_and_reaps_child(tmp_path):
     from src.services.browser import process as proc_mod
     from src.services.browser.lease import LEASE_OWNER_ENV, read_lease_owner, write_lease_owner
@@ -1040,6 +1046,7 @@ chrome = pathlib.Path({str(chrome)!r})
 engine_mod.get_release = lambda _v: object()
 engine_mod.verify_release_executable = lambda *_a, **_k: "stub-digest"
 engine_mod.is_verified_fury_bundle = lambda *_a, **_k: True
+engine_mod.host_os = lambda: "macos"
 fury_mod._MACOS_CHROME_CANDIDATES = (chrome,)
 cores_mod.bound_executable = lambda *_a, **_k: stub
 sys.exit(runner_mod.main())
@@ -2009,6 +2016,7 @@ def test_chrome_runner_nocdp_reports_nonzero_child_exit_after_ready(tmp_path, mo
     chrome = _fake_chrome_bundle(
         tmp_path, ["158.0.8127.108"], plat="mac_arm64", cdm_version="4.10.3112.0"
     )
+    monkeypatch.setattr(engine_mod, "host_os", lambda: "macos")
     monkeypatch.setattr(engine_mod, "get_release", lambda _v: object())
     monkeypatch.setattr(engine_mod, "verify_release_executable", lambda *_a, **_k: "stub-digest")
     monkeypatch.setattr(engine_mod, "is_verified_fury_bundle", lambda *_a, **_k: True)
