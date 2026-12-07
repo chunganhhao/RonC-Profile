@@ -325,7 +325,7 @@ def install(
 ) -> Path:
     """Install a pinned build if needed and return its executable.
 
-    Safe across processes (FoxProfile prefetches while runners may launch): one
+    Safe across processes (RonC Profile prefetches while runners may launch): one
     process holds `<version>.lock` and installs; the others wait for it, then
     use its install instead of downloading the build again.
     """
@@ -792,7 +792,9 @@ def download(
 
     digest = hashlib.sha256()
     done = 0
-    request = urllib.request.Request(asset.url, headers={"User-Agent": "foxprofile-chrome-engine"})
+    request = urllib.request.Request(
+        asset.url, headers={"User-Agent": "ronc-profile-chrome-engine"}
+    )
     try:
         with urllib.request.urlopen(request, timeout=60) as resp:
             if _pinned is not None:

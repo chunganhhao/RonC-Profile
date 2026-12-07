@@ -47,7 +47,7 @@ async def main():
 
         await page.click(".chips button:has-text('Cursor')")
         cursor = json.loads(await page.text_content("pre.code"))
-        print("cursor json valid:", cursor["mcpServers"]["foxprofile"]["url"])
+        print("cursor json valid:", cursor["mcpServers"]["ronc-profile"]["url"])
 
         await page.click(".chips button:has-text('Claude Desktop')")
         print("desktop note:", (await page.text_content("#modal-root .note"))[:70])

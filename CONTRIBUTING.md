@@ -1,4 +1,4 @@
-# Đóng góp cho FoxProfile
+# Đóng góp cho RonC Profile
 
 Cảm ơn bạn đã muốn đóng góp! Mọi đóng góp đều được chào đón: báo lỗi, đề xuất tính năng, sửa tài liệu, dịch thuật hay viết code.
 
@@ -56,7 +56,7 @@ Cảm ơn bạn đã muốn đóng góp! Mọi đóng góp đều được chào
 ```text
 src/
   api/          REST API (FastAPI): routes, schemas, token auth, /mcp over HTTP
-  mcp_server/   MCP tools (client of the REST API; stdio entry: foxprofile_mcp.py)
+  mcp_server/   MCP tools (client of the REST API; stdio entry: ronc_profile_mcp.py)
   web/          web panel (one HTML file, no build step)
   server.py     server mode entry point (API + panel, no desktop UI)
   core/         cấu hình, log, chuỗi đa ngôn ngữ

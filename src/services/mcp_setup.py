@@ -8,7 +8,7 @@ import sys
 from dataclasses import asdict, dataclass
 
 TOKEN_PLACEHOLDER = "<FOXPROFILE_API_TOKEN>"
-MCP_SCRIPT = pathlib.Path(__file__).resolve().parents[2] / "foxprofile_mcp.py"
+MCP_SCRIPT = pathlib.Path(__file__).resolve().parents[2] / "ronc_profile_mcp.py"
 
 
 @dataclass
@@ -35,7 +35,7 @@ def build_configs(
     """Configs for common MCP clients.
 
     `token` is the real token, a placeholder, or None when the API has none.
-    `local` adds a Claude Desktop config that starts FoxProfile's stdio MCP
+    `local` adds a Claude Desktop config that starts RonC Profile's stdio MCP
     server on this machine; otherwise Claude Desktop goes through mcp-remote.
     """
     auth = {"Authorization": f"Bearer {token}"} if token else {}
@@ -47,7 +47,7 @@ def build_configs(
             name="Claude Code",
             where="Terminal",
             language="bash",
-            code=f"claude mcp add --transport http foxprofile {mcp_url}{header_flag}",
+            code=f"claude mcp add --transport http ronc-profile {mcp_url}{header_flag}",
         ),
         ClientConfig(
             id="cursor",
@@ -57,7 +57,7 @@ def build_configs(
             code=_json(
                 {
                     "mcpServers": {
-                        "foxprofile": {"url": mcp_url, **({"headers": auth} if auth else {})}
+                        "ronc-profile": {"url": mcp_url, **({"headers": auth} if auth else {})}
                     }
                 },
             ),
@@ -70,7 +70,7 @@ def build_configs(
             code=_json(
                 {
                     "servers": {
-                        "foxprofile": {
+                        "ronc-profile": {
                             "type": "http",
                             "url": mcp_url,
                             **({"headers": auth} if auth else {}),
@@ -109,7 +109,7 @@ def build_configs(
             name="Claude Desktop",
             where=desktop_where,
             language="json",
-            code=_json({"mcpServers": {"foxprofile": server}}),
+            code=_json({"mcpServers": {"ronc-profile": server}}),
         ),
     )
     return configs

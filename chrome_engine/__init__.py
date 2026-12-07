@@ -1,4 +1,4 @@
-"""Chrome engine for FoxProfile, built on fingerprint-chromium.
+"""Chrome engine for RonC Profile, supporting Fury (Chromium 158) and fingerprint-chromium (148).
 
 The second browser engine next to Camoufox: a patched Chromium
 whose fingerprint (navigator, client hints, WebGL, canvas, audio, fonts) is

@@ -1,4 +1,4 @@
-"""Drive FoxProfile's MCP endpoint over Streamable HTTP, as Claude Code / Cursor would."""
+"""Drive RonC Profile's MCP endpoint over Streamable HTTP, as Claude Code / Cursor would."""
 
 import asyncio
 import base64
@@ -51,7 +51,7 @@ async def main():
         ClientSession(read, write) as s,
     ):
         init = await s.initialize()
-        check("initialize over HTTP", init.serverInfo.name == "foxprofile")
+        check("initialize over HTTP", init.serverInfo.name == "RonC Profile")
         tools = (await s.list_tools()).tools
         check("27 tools over HTTP", len(tools) == 27, len(tools))
 

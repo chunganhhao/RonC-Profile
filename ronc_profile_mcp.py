@@ -1,6 +1,6 @@
-"""Start the FoxProfile MCP server from any working directory.
+"""Start the RonC Profile MCP server from any working directory.
 
-Point your MCP client at this file:  python /path/to/foxprofile/foxprofile_mcp.py
+Point your MCP client at this file:  python /path/to/RonC-Profile/ronc_profile_mcp.py
 """
 
 import os

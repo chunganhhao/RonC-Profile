@@ -26,7 +26,7 @@ RonC Profile is forked from [FoxProfile](https://github.com/chienbm98/foxprofile
 
 ![RonC Profile](docs/images/en/main.png)
 
-RonC Profile manages anti-detect browser profiles: each profile is a separate identity with its own device fingerprint, cookies, proxy, timezone and locale. The default browser is [Camoufox](https://github.com/daijro/camoufox), a Firefox build that spoofs fingerprints at the engine level; a Chrome engine based on [fingerprint-chromium](https://github.com/adryfish/fingerprint-chromium) is also available. It is a self-hosted alternative, on your machine or a VPS, to paid anti-detect browsers such as GoLogin, GPM or MoreLogin.
+RonC Profile manages anti-detect browser profiles: each profile is a separate identity with its own device fingerprint, cookies, proxy, timezone and locale. The default browser is [Camoufox](https://github.com/daijro/camoufox), a Firefox build that spoofs fingerprints at the engine level; a Chrome engine powered by [Fury](https://github.com/furyteamtop/fury-antidetect-browser) (Chromium 158, default on macOS Apple Silicon) and [fingerprint-chromium](https://github.com/adryfish/fingerprint-chromium) (Chromium 148, Windows/Linux and legacy) is also available. It is a self-hosted alternative, on your machine or a VPS, to paid anti-detect browsers such as GoLogin, GPM or MoreLogin.
 
 ## Contents
 
@@ -49,7 +49,7 @@ RonC Profile manages anti-detect browser profiles: each profile is a separate id
 ## Features
 
 - **Persistent per-profile fingerprint.** The first launch generates a device (screen, GPU, CPU cores, fonts, canvas/audio noise) and stores it; later launches reuse the same device. Generate a new one on demand.
-- **Two engines.** Camoufox (Firefox, default) or Chrome (fingerprint-chromium), chosen when the profile is created. The Chrome build is downloaded automatically when needed.
+- **Two engines.** Camoufox (Firefox, default) or Chrome ([Fury](https://github.com/furyteamtop/fury-antidetect-browser) 158 on macOS Apple Silicon / [fingerprint-chromium](https://github.com/adryfish/fingerprint-chromium) 148 on Windows and Linux), chosen when the profile is created. The Chrome build is downloaded automatically when needed.
 - **Sessions that stick.** History, cookies and logins live in the profile directory; the tabs that were open are reopened on the next launch.
 - **Per-profile proxy**: HTTP/HTTPS/SOCKS4/SOCKS5, with or without auth, including the `host:port:user:pass` format, plus a proxy checker.
 - **Timezone and locale** follow the exit IP or can be pinned per profile. **Check IP** compares the exit IP across Cloudflare, ipinfo and ip-api and warns about country/timezone mismatches and datacenter IPs.
@@ -91,7 +91,7 @@ Run the app:
 python -m src.main
 ```
 
-On Windows you can also double-click `run_foxprofile.bat`. The app opens the manager window and serves the API on `http://127.0.0.1:8000`; API docs are at `http://127.0.0.1:8000/docs`. Set `FOXPROFILE_LANG=vi` for the Vietnamese UI.
+On Windows you can also double-click `run_ronc_profile.bat`. The app opens the manager window and serves the API on `http://127.0.0.1:8000`; API docs are at `http://127.0.0.1:8000/docs`. Set `FOXPROFILE_LANG=vi` for the Vietnamese UI.
 
 ## Timezone, locale and Check IP
 
@@ -143,17 +143,17 @@ MCP is served over HTTP at `/mcp` on RonC Profile's own port, so it also works w
 
 ```bash
 # Claude Code
-claude mcp add --transport http foxprofile http://127.0.0.1:8000/mcp
+claude mcp add --transport http ronc-profile http://127.0.0.1:8000/mcp
 # Server with a token:
-claude mcp add --transport http foxprofile https://your-vps.example.com/mcp --header "Authorization: Bearer <token>"
+claude mcp add --transport http ronc-profile https://your-vps.example.com/mcp --header "Authorization: Bearer <token>"
 ```
 
 ```jsonc
 // Cursor: ~/.cursor/mcp.json
-{ "mcpServers": { "foxprofile": { "url": "http://127.0.0.1:8000/mcp" } } }
+{ "mcpServers": { "ronc-profile": { "url": "http://127.0.0.1:8000/mcp" } } }
 ```
 
-Claude Desktop only launches local MCP servers: use `foxprofile_mcp.py` on the same machine, or the `npx mcp-remote` bridge from another one. The Connect AI dialog generates both.
+Claude Desktop only launches local MCP servers: use `ronc_profile_mcp.py` on the same machine, or the `npx mcp-remote` bridge from another one. The Connect AI dialog generates both.
 
 Then just ask, e.g. *"Open profile tiktok-us-02, go to tiktok.com and send me a screenshot"*.
 
@@ -172,7 +172,7 @@ Safety limits: cross-OS personas are refused by default because native worker We
 
 New Chrome profiles initialize Google search through Chromium's own settings editor. Existing search choices are not overwritten; use `chrome://settings/searchEngines` to change an existing profile manually. No search suggestions provider is enabled by this initialization.
 
-Besides Camoufox (Firefox), a profile can run on the **Chrome** engine: a Chromium build with fingerprint spoofing patched in C++ ([fingerprint-chromium](https://github.com/adryfish/fingerprint-chromium), BSD-3 license). Pick it in **Engine** when creating a profile; it cannot be changed afterwards. The browser build (~140-190 MB depending on the OS, fetched from fingerprint-chromium's GitHub releases and verified by SHA-256) is downloaded in the background as soon as the first Chrome profile is created, or on launch if it is still missing; progress shows in the log. To fetch it ahead of time: `python -m chrome_engine fetch`.
+Besides Camoufox (Firefox), a profile can run on the **Chrome** engine: a Chromium build with fingerprint spoofing patched in C++ ([Fury](https://github.com/furyteamtop/fury-antidetect-browser) 158, AGPL-3.0, default on macOS Apple Silicon; and [fingerprint-chromium](https://github.com/adryfish/fingerprint-chromium) 148, BSD-3-Clause, for Windows/Linux and legacy). Pick it in **Engine** when creating a profile; it cannot be changed afterwards. The browser build (~110-190 MB depending on the OS, fetched from upstream GitHub releases and verified by SHA-256) is downloaded in the background as soon as the first Chrome profile is created, or on launch if it is still missing; progress shows in the log. To fetch it ahead of time: `python -m chrome_engine fetch`.
 
 Pick the OS of the machine running RonC Profile: a persona of another OS leaks the machine's fonts, and a Linux persona on Windows/macOS is refused because WebGL reveals the real GPU. Supported: Windows x64, macOS Apple Silicon, Linux x64 (fewer tests on real hardware so far). Details and test results (in Vietnamese): [chrome_engine/README.md](chrome_engine/README.md).
 
@@ -311,11 +311,12 @@ Anti-detect browsers are legitimate tools for privacy, web testing and agencies 
 
 Released under the [MIT License](LICENSE): `Copyright (c) 2026 chienbm98`; RonC Profile modifications `Copyright (c) 2026 chunganhhao`.
 
-Third-party code, patches, fonts, and upstream browser engines retain their respective licenses (including BSD-3-Clause in [`native/chromium-148/LICENSE`](native/chromium-148/LICENSE), SIL Open Font License 1.1 in `src/assets/fonts/`, MPL-2.0 for the Camoufox browser binary, and BSD-3-Clause for `fingerprint-chromium` / `ungoogled-chromium`). See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for the complete inventory and full license notices.
+Third-party code, patches, fonts, and upstream browser engines retain their respective licenses (including AGPL-3.0 for the runtime-downloaded Fury browser core, BSD-3-Clause in [`native/chromium-148/LICENSE`](native/chromium-148/LICENSE), SIL Open Font License 1.1 in `src/assets/fonts/`, MPL-2.0 for the Camoufox browser binary, and BSD-3-Clause for `fingerprint-chromium` / `ungoogled-chromium`). See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for the complete inventory and full license notices.
 
 ## Acknowledgements
 
 - **[FoxProfile](https://github.com/chienbm98/foxprofile)** by **[chienbm98](https://github.com/chienbm98)** (MIT) — upstream base project that RonC Profile is forked from.
+- **[Fury](https://github.com/furyteamtop/fury-antidetect-browser)** by **furyteamtop** (AGPL-3.0, [furybrowser.dev](https://furybrowser.dev)) — Chromium 158 anti-detect browser core used as the default Chrome engine runtime on macOS Apple Silicon (downloaded at runtime, pinned by SHA-256).
 - **[Camoufox](https://github.com/daijro/camoufox)** by **daijro** (browser engine MPL-2.0; Python client MIT; runtime GeoIP bundles via [`daijro/geoip-all-in-one`](https://github.com/daijro/geoip-all-in-one)).
 - **[fingerprint-chromium](https://github.com/adryfish/fingerprint-chromium)** by **adryfish** (BSD-3-Clause) for the Chrome engine, including **[PR #109](https://github.com/adryfish/fingerprint-chromium/pull/109)** by **woolong900** (canvas pixel-addressing fix on the **[Bromite](https://github.com/bromite/bromite)** canvas-noise patch by **csagan5** / **Slaviro**).
 - **[ungoogled-chromium](https://github.com/ungoogled-software/ungoogled-chromium)** and **[ungoogled-chromium-macos](https://github.com/ungoogled-software/ungoogled-chromium-macos)** by The ungoogled-chromium Authors (BSD-3-Clause), together with **[Chromium](https://chromium.googlesource.com/chromium/src)** and **[Google Dawn](https://dawn.googlesource.com/dawn)** (BSD-3-Clause).

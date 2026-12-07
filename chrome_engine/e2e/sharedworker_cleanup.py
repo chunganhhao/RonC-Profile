@@ -23,7 +23,7 @@ from chrome_engine.persona import Persona
 from chrome_engine.stealth import build_anti_cdp_init_script
 
 HTML = """<!doctype html><title>SharedWorker cleanup E2E</title>
-<h1>FoxProfile SharedWorker cleanup</h1>
+<h1>RonC Profile SharedWorker cleanup</h1>
 <button id="run">Run cleanup checks</button><p id="status">Ready</p>
 <pre id="result"></pre><div id="frames"></div>
 <script>
@@ -123,7 +123,7 @@ async def run(out: Path, hold: bool = False) -> dict:
 
     try:
         with (
-            tempfile.TemporaryDirectory(prefix="foxprofile-worker-e2e-") as profile,
+            tempfile.TemporaryDirectory(prefix="ronc-profile-worker-e2e-") as profile,
             patch.object(engine_mod, "build_anti_cdp_init_script", observed_script),
         ):
             engine = ChromeEngine(

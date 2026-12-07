@@ -14,7 +14,7 @@ Maintainer sẽ phản hồi trong vòng 7 ngày và công bố bản sửa trư
 
 ## Phạm vi đáng chú ý
 
-FoxProfile lưu cookie đăng nhập và proxy của nhiều tài khoản, nên các lỗi sau được ưu tiên cao nhất:
+RonC Profile lưu cookie đăng nhập và proxy của nhiều tài khoản, nên các lỗi sau được ưu tiên cao nhất:
 
 - Đọc hoặc ghi file ngoài thư mục dữ liệu (path traversal qua tên profile hay file ZIP nhập vào)
 - Lộ cookie, proxy hoặc mật khẩu proxy ra log hay ra ngoài máy

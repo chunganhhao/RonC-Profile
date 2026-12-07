@@ -2,11 +2,11 @@
 
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
-FoxProfile is a Python 3.10+ manager for [Camoufox](https://github.com/daijro/camoufox) anti-detect browser profiles: a Flet desktop UI, a FastAPI REST API + single-file web panel, and an MCP server for AI agents.
+RonC Profile is a Python 3.10+ manager for [Camoufox](https://github.com/daijro/camoufox) anti-detect browser profiles: a Flet desktop UI, a FastAPI REST API + single-file web panel, and an MCP server for AI agents.
 
 ## Open source first
 
-This is a public MIT-licensed repository (`github.com/chienbm98/foxprofile`). Everything committed, including commit messages, PR descriptions, test fixtures and docs, is published and stays in git history.
+This is a public MIT-licensed repository (`github.com/chunganhhao/RonC-Profile`). Everything committed, including commit messages, PR descriptions, test fixtures and docs, is published and stays in git history.
 
 - No secrets or personal data in tracked files or history: real proxies and their credentials, cookies, API tokens, server/VPS IPs and hostnames, provider names, personal or work emails, local paths such as `/Users/<name>/`, investigation logs. Commit with the repo's GitHub noreply identity.
 - Examples, tests and screenshots use fake data: IPs from the documentation ranges `192.0.2.0/24`, `198.51.100.0/24`, `203.0.113.0/24`, placeholder credentials (`user:pass`), made-up profile names.
@@ -23,7 +23,7 @@ python -m camoufox fetch                # download the browser; needed only to a
 
 python -m src.main                      # desktop app + API on 127.0.0.1:8000
 python -m src.server [--port N] [--headed]   # API + web panel at /, no desktop window, browsers hidden
-python foxprofile_mcp.py                # MCP over stdio (client of a running API; FOXPROFILE_URL / FOXPROFILE_API_TOKEN)
+python ronc_profile_mcp.py                # MCP over stdio (client of a running API; FOXPROFILE_URL / FOXPROFILE_API_TOKEN)
 
 ruff check src tests chrome_engine
 ruff format --check src tests chrome_engine
@@ -31,7 +31,7 @@ pytest                                  # tests + chrome_engine/tests; real-brow
 pytest tests/test_validation.py::test_parse_proxy_with_auth   # single test
 ```
 
-CI (`.github/workflows/ci.yml`) runs lint plus pytest on Windows/macOS/Linux × Python 3.10/3.12. `tests/e2e/*.py` are manual scripts against a real FoxProfile (browser + network) and are not part of pytest; see `tests/e2e/README.md`, and point them at a scratch `FOXPROFILE_DATA_DIR` / `FOXPROFILE_PROFILES_FILE`.
+CI (`.github/workflows/ci.yml`) runs lint plus pytest on Windows/macOS/Linux × Python 3.10/3.12. `tests/e2e/*.py` are manual scripts against a real RonC Profile (browser + network) and are not part of pytest; see `tests/e2e/README.md`, and point them at a scratch `FOXPROFILE_DATA_DIR` / `FOXPROFILE_PROFILES_FILE`.
 
 Run everything from the repo root: `profiles.json`, `camoufox_data/`, `logs/` and `.env` are resolved relative to the working directory.
 

@@ -26,7 +26,7 @@ RonC Profile được fork từ [FoxProfile](https://github.com/chienbm98/foxpro
 
 ![RonC Profile](docs/images/main.png)
 
-RonC Profile quản lý các profile trình duyệt chống phát hiện: mỗi profile là một danh tính riêng với fingerprint thiết bị, cookie, proxy, timezone và locale của nó. Trình duyệt mặc định là [Camoufox](https://github.com/daijro/camoufox), một bản Firefox được chỉnh sửa ở tầng mã nguồn để giả lập fingerprint; ngoài ra có engine Chrome dựa trên [fingerprint-chromium](https://github.com/adryfish/fingerprint-chromium). RonC Profile là lựa chọn tự host, chạy trên máy bạn hoặc VPS, thay cho các antidetect browser trả phí như GoLogin, GPM hay MoreLogin.
+RonC Profile quản lý các profile trình duyệt chống phát hiện: mỗi profile là một danh tính riêng với fingerprint thiết bị, cookie, proxy, timezone và locale của nó. Trình duyệt mặc định là [Camoufox](https://github.com/daijro/camoufox), một bản Firefox được chỉnh sửa ở tầng mã nguồn để giả lập fingerprint; ngoài ra có engine Chrome dùng [Fury](https://github.com/furyteamtop/fury-antidetect-browser) (Chromium 158, mặc định trên macOS Apple Silicon) và [fingerprint-chromium](https://github.com/adryfish/fingerprint-chromium) (Chromium 148, Windows/Linux và legacy). RonC Profile là lựa chọn tự host, chạy trên máy bạn hoặc VPS, thay cho các antidetect browser trả phí như GoLogin, GPM hay MoreLogin.
 
 ## Mục lục
 
@@ -49,7 +49,7 @@ RonC Profile quản lý các profile trình duyệt chống phát hiện: mỗi 
 ## Tính năng
 
 - **Fingerprint cố định cho từng profile.** Lần mở đầu tiên sinh ra một thiết bị (màn hình, GPU, số nhân CPU, font, nhiễu canvas/audio) và lưu lại; các lần sau mở lại đúng thiết bị đó. Có thể chủ động tạo fingerprint mới.
-- **Hai engine.** Camoufox (Firefox, mặc định) hoặc Chrome (fingerprint-chromium), chọn khi tạo profile. Bản Chrome được tự tải về khi cần.
+- **Hai engine.** Camoufox (Firefox, mặc định) hoặc Chrome ([Fury](https://github.com/furyteamtop/fury-antidetect-browser) 158 trên macOS Apple Silicon / [fingerprint-chromium](https://github.com/adryfish/fingerprint-chromium) 148 trên Windows và Linux), chọn khi tạo profile. Bản Chrome được tự tải về khi cần.
 - **Giữ phiên làm việc.** Lịch sử, cookie và đăng nhập nằm trong thư mục của profile; các tab đang mở được mở lại ở lần khởi động sau.
 - **Mỗi profile một proxy riêng**, hỗ trợ HTTP/HTTPS/SOCKS4/SOCKS5 có hoặc không có mật khẩu, kể cả dạng `host:port:user:pass`, có nút kiểm tra proxy.
 - **Timezone và locale** tự khớp theo IP hoặc đặt cố định cho từng profile. Nút **Kiểm tra IP** đối chiếu IP ra với Cloudflare, ipinfo, ip-api và cảnh báo khi lệch quốc gia/timezone hoặc IP bị gắn datacenter.
@@ -91,7 +91,7 @@ Chạy ứng dụng:
 python -m src.main
 ```
 
-Trên Windows có thể bấm đúp `run_foxprofile.bat`. Ứng dụng mở cửa sổ quản lý và đồng thời chạy API tại `http://127.0.0.1:8000`; tài liệu API ở `http://127.0.0.1:8000/docs`. Đặt `FOXPROFILE_LANG=vi` để dùng giao diện tiếng Việt.
+Trên Windows có thể bấm đúp `run_ronc_profile.bat`. Ứng dụng mở cửa sổ quản lý và đồng thời chạy API tại `http://127.0.0.1:8000`; tài liệu API ở `http://127.0.0.1:8000/docs`. Đặt `FOXPROFILE_LANG=vi` để dùng giao diện tiếng Việt.
 
 ## Timezone, locale và Kiểm tra IP
 
@@ -143,17 +143,17 @@ MCP được phục vụ qua HTTP tại `/mcp`, ngay trên cổng của RonC Pro
 
 ```bash
 # Claude Code
-claude mcp add --transport http foxprofile http://127.0.0.1:8000/mcp
+claude mcp add --transport http ronc-profile http://127.0.0.1:8000/mcp
 # Server có token:
-claude mcp add --transport http foxprofile https://vps.cua-ban.com/mcp --header "Authorization: Bearer <token>"
+claude mcp add --transport http ronc-profile https://vps.cua-ban.com/mcp --header "Authorization: Bearer <token>"
 ```
 
 ```jsonc
 // Cursor: ~/.cursor/mcp.json
-{ "mcpServers": { "foxprofile": { "url": "http://127.0.0.1:8000/mcp" } } }
+{ "mcpServers": { "ronc-profile": { "url": "http://127.0.0.1:8000/mcp" } } }
 ```
 
-Claude Desktop chỉ chạy được server MCP cục bộ: dùng `foxprofile_mcp.py` (cùng máy) hoặc cầu nối `npx mcp-remote` (máy khác). Hộp thoại "Kết nối AI" sinh sẵn cả hai.
+Claude Desktop chỉ chạy được server MCP cục bộ: dùng `ronc_profile_mcp.py` (cùng máy) hoặc cầu nối `npx mcp-remote` (máy khác). Hộp thoại "Kết nối AI" sinh sẵn cả hai.
 
 Sau đó chỉ cần nhắn AI, ví dụ: *"Mở profile tiktok-us-02, vào tiktok.com và chụp màn hình cho tôi"*.
 
@@ -168,7 +168,7 @@ MCP **không** có tool xóa profile, để AI không thể vô tình xóa cooki
 
 ## Engine Chrome
 
-Ngoài Camoufox (Firefox), profile có thể chạy trên engine **Chrome**: một bản Chromium đã vá fingerprint ở tầng C++ ([fingerprint-chromium](https://github.com/adryfish/fingerprint-chromium), giấy phép BSD-3). Chọn ở ô **Engine** khi tạo profile; không đổi được sau khi tạo. Bản trình duyệt (~140-190 MB tuỳ hệ điều hành, tải từ GitHub của fingerprint-chromium và kiểm tra SHA-256) được tự tải ở nền ngay khi tạo profile Chrome đầu tiên, hoặc lúc mở profile nếu chưa có; tiến độ hiện trong log. Muốn tải trước bằng tay: `python -m chrome_engine fetch`.
+Ngoài Camoufox (Firefox), profile có thể chạy trên engine **Chrome**: bản Chromium đã vá fingerprint ở tầng C++ ([Fury](https://github.com/furyteamtop/fury-antidetect-browser) 158, giấy phép AGPL-3.0, mặc định trên macOS Apple Silicon; và [fingerprint-chromium](https://github.com/adryfish/fingerprint-chromium) 148, giấy phép BSD-3-Clause, cho Windows/Linux và legacy). Chọn ở ô **Engine** khi tạo profile; không đổi được sau khi tạo. Bản trình duyệt (~110-190 MB tuỳ hệ điều hành, tải từ GitHub release upstream và kiểm tra SHA-256) được tự tải ở nền ngay khi tạo profile Chrome đầu tiên, hoặc lúc mở profile nếu chưa có; tiến độ hiện trong log. Muốn tải trước bằng tay: `python -m chrome_engine fetch`.
 
 Nên chọn đúng hệ điều hành của máy đang chạy RonC Profile: persona khác hệ điều hành sẽ lộ font của máy, và persona Linux trên Windows/macOS bị từ chối vì WebGL lộ GPU thật. Hỗ trợ Windows x64, macOS Apple Silicon và Linux x64 (hiện ít kiểm thử trên máy thật hơn). Chi tiết và kết quả kiểm thử: [chrome_engine/README.md](chrome_engine/README.md).
 
@@ -307,11 +307,12 @@ Antidetect browser là công cụ hợp pháp, thường dùng để bảo vệ 
 
 Phát hành theo [giấy phép MIT](LICENSE): `Copyright (c) 2026 chienbm98`; phần chỉnh sửa của RonC Profile `Copyright (c) 2026 chunganhhao`.
 
-Mã nguồn, patch, font và browser engine bên thứ ba giữ nguyên license tương ứng của từng nguồn (bao gồm BSD-3-Clause trong [`native/chromium-148/LICENSE`](native/chromium-148/LICENSE), SIL Open Font License 1.1 trong `src/assets/fonts/`, MPL-2.0 cho binary trình duyệt Camoufox và BSD-3-Clause cho `fingerprint-chromium` / `ungoogled-chromium`). Xem [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) để đọc danh sách đầy đủ và toàn văn các thông báo license.
+Mã nguồn, patch, font và browser engine bên thứ ba giữ nguyên license tương ứng của từng nguồn (bao gồm AGPL-3.0 cho lõi trình duyệt Fury tải lúc chạy, BSD-3-Clause trong [`native/chromium-148/LICENSE`](native/chromium-148/LICENSE), SIL Open Font License 1.1 trong `src/assets/fonts/`, MPL-2.0 cho binary trình duyệt Camoufox và BSD-3-Clause cho `fingerprint-chromium` / `ungoogled-chromium`). Xem [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) để đọc danh sách đầy đủ và toàn văn các thông báo license.
 
 ## Ghi công
 
 - **[FoxProfile](https://github.com/chienbm98/foxprofile)** của **[chienbm98](https://github.com/chienbm98)** (MIT) — dự án gốc upstream mà RonC Profile được fork từ đó.
+- **[Fury](https://github.com/furyteamtop/fury-antidetect-browser)** của **furyteamtop** (AGPL-3.0, [furybrowser.dev](https://furybrowser.dev)) — lõi trình duyệt chống phát hiện Chromium 158 dùng làm runtime mặc định cho engine Chrome trên macOS Apple Silicon (tải lúc chạy, ghim SHA-256).
 - **[Camoufox](https://github.com/daijro/camoufox)** của **daijro** (browser engine MPL-2.0; thư viện Python MIT; dữ liệu GeoIP tải lúc chạy qua [`daijro/geoip-all-in-one`](https://github.com/daijro/geoip-all-in-one)).
 - **[fingerprint-chromium](https://github.com/adryfish/fingerprint-chromium)** của **adryfish** (BSD-3-Clause) cho engine Chrome, bao gồm **[PR #109](https://github.com/adryfish/fingerprint-chromium/pull/109)** của **woolong900** (sửa tính địa chỉ pixel canvas trên patch nhiễu canvas của **[Bromite](https://github.com/bromite/bromite)** do **csagan5** / **Slaviro** viết).
 - **[ungoogled-chromium](https://github.com/ungoogled-software/ungoogled-chromium)** và **[ungoogled-chromium-macos](https://github.com/ungoogled-software/ungoogled-chromium-macos)** của The ungoogled-chromium Authors (BSD-3-Clause), cùng **[Chromium](https://chromium.googlesource.com/chromium/src)** và **[Google Dawn](https://dawn.googlesource.com/dawn)** (BSD-3-Clause).

@@ -6,10 +6,12 @@
 
 ### Thêm
 
+- Bổ sung ghi công đầy đủ cho **[Fury](https://github.com/furyteamtop/fury-antidetect-browser)** (`furyteamtop`, AGPL-3.0) trong `THIRD_PARTY_NOTICES.md`, `README.md`, `README.vi.md` và `chrome_engine/README.md`.
 - Bổ sung tệp [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) và cập nhật ghi công đầy đủ các nguồn upstream, tác giả, bản vá, font và thư viện phụ thuộc trong `LICENSE`, `README.md`, `README.vi.md`, `pyproject.toml`, `native/chromium-148/README.md` và `chrome_engine/README.md`.
 
 ### Thay đổi
 
+- Hoàn tất đồng bộ thương hiệu **RonC Profile** trong các tài liệu/cấu hình (`CONTRIBUTING.md`, `SECURITY.md`, `PRODUCT.md`, `DESIGN.md`, `CLAUDE.md`, `docs/DEPLOY.md`, `.env.example`), đổi tên `foxprofile_mcp.py` → `ronc_profile_mcp.py`, `run_foxprofile.bat` → `run_ronc_profile.bat`, `deploy/foxprofile.service` → `deploy/ronc-profile.service`, `deploy/nginx-foxprofile.conf` → `deploy/nginx-ronc-profile.conf`, và key server MCP thành `ronc-profile` (vẫn giữ tương thích biến môi trường `FOXPROFILE_*`).
 - Chụp lại toàn bộ 12 ảnh giao diện **RonC Profile** (EN + VI) trong `docs/images/`, đồng bộ mô tả nhãn trạng thái trong `README.md` / `README.vi.md`, và dọn các comment `PionLogin` cũ trong mã nguồn giao diện.
 
 ### Sửa

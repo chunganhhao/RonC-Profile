@@ -12,12 +12,12 @@ Upstream BSD-3-Clause notice is retained in [`LICENSE`](LICENSE).
 ## Apply at the right layer
 
 This is a patch **to the upstream patch repository**, not to the Chromium source
-tree and not to FoxProfile's installed binary. In a separate clean checkout at
+tree and not to RonC Profile's installed binary. In a separate clean checkout at
 the exact base above, apply it BEFORE the upstream Chromium patch-series step:
 
 ```sh
-git apply --check /absolute/path/to/foxprofile/native/chromium-148/patches/109-canvas-pixel-addressing.patch
-git apply /absolute/path/to/foxprofile/native/chromium-148/patches/109-canvas-pixel-addressing.patch
+git apply --check /absolute/path/to/RonC-Profile/native/chromium-148/patches/109-canvas-pixel-addressing.patch
+git apply /absolute/path/to/RonC-Profile/native/chromium-148/patches/109-canvas-pixel-addressing.patch
 ```
 
 Do not apply it twice or relax patch failures. If upstream merges it, use the

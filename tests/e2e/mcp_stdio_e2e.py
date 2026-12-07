@@ -68,7 +68,7 @@ async def main():
     )
     async with stdio_client(params) as (read, write), ClientSession(read, write) as session:
         init = await session.initialize()
-        check("MCP initialize", init.serverInfo.name == "foxprofile", init.serverInfo)
+        check("MCP initialize", init.serverInfo.name == "RonC Profile", init.serverInfo)
         tools = (await session.list_tools()).tools
         check("MCP lists 27 tools", len(tools) == 27, len(tools))
 

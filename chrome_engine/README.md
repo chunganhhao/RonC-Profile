@@ -1,8 +1,8 @@
 # Chrome engine
 
-Engine trình duyệt thứ hai cho FoxProfile, chạy song song với Camoufox: một bản Chromium đã vá sẵn để giả fingerprint ngay trong C++ ([fingerprint-chromium](https://github.com/adryfish/fingerprint-chromium), BSD-3, dựa trên ungoogled-chromium). Engine không tự build Chromium. Nó tải một bản build đã ghim checksum rồi thêm những phần mà fork chưa có.
+Engine trình duyệt thứ hai cho RonC Profile, chạy song song với Camoufox: hỗ trợ [Fury](https://github.com/furyteamtop/fury-antidetect-browser) 158 (AGPL-3.0, mặc định trên macOS Apple Silicon) và [fingerprint-chromium](https://github.com/adryfish/fingerprint-chromium) 148 (BSD-3-Clause, dựa trên ungoogled-chromium, Windows/Linux và legacy). Engine không tự build Chromium. Nó tải bản build đã ghim checksum rồi thêm những phần mà fork chưa có.
 
-Engine đã được nối vào FoxProfile: profile có trường `engine` (`camoufox` hoặc `chrome`, cố định sau khi tạo). `BrowserLauncher` chạy `python -m chrome_engine.runner` cho profile Chrome (cùng protocol với runner Camoufox), cookie đi qua `cookie_tool.py` với engine `chrome`, và vân tay của profile Chrome là `chrome_persona.json`.
+Engine đã được nối vào RonC Profile: profile có trường `engine` (`camoufox` hoặc `chrome`, cố định sau khi tạo). `BrowserLauncher` chạy `python -m chrome_engine.runner` cho profile Chrome (cùng protocol với runner Camoufox), cookie đi qua `cookie_tool.py` với engine `chrome`, và vân tay của profile Chrome là `chrome_persona.json`.
 
 ## Cài và dùng
 
@@ -23,7 +23,7 @@ async with ChromeEngine("data/alice", proxy="http://u:p@1.2.3.4:8080") as contex
     await page.goto("https://example.com")
 ```
 
-`context` là một `BrowserContext` Playwright bình thường. Runner cho FoxProfile:
+`context` là một `BrowserContext` Playwright bình thường. Runner cho RonC Profile:
 
 ```bash
 python -m chrome_engine.runner <tên> <proxy|None> <windows|macos|linux> [timezone] [locale]
@@ -94,6 +94,7 @@ python chrome_engine/e2e/detection_e2e.py headed headless   # cần internet
 ## Ghi công & Giấy phép
 
 - **[FoxProfile](https://github.com/chienbm98/foxprofile)** (`chienbm98`, giấy phép MIT) — nguồn gốc kiến trúc `chrome_engine` ban đầu.
+- **[Fury](https://github.com/furyteamtop/fury-antidetect-browser)** (`furyteamtop`, AGPL-3.0, [furybrowser.dev](https://furybrowser.dev)) — lõi Chromium 158 mặc định trên macOS Apple Silicon (tải lúc chạy, ghim SHA-256).
 - **[fingerprint-chromium](https://github.com/adryfish/fingerprint-chromium)** (`adryfish`, BSD-3-Clause) — binary Chromium vá fingerprint được ghim SHA-256 và tải lúc chạy.
 - **[ungoogled-chromium](https://github.com/ungoogled-software/ungoogled-chromium)** (BSD-3-Clause) — nền tảng gốc của `fingerprint-chromium`.
 - **[Playwright](https://github.com/microsoft/playwright-python)** (`Microsoft Corporation`, Apache-2.0) — driver điều khiển trình duyệt.

@@ -1,13 +1,13 @@
 [Unit]
-Description=FoxProfile (Camoufox profile manager)
+Description=RonC Profile (dual-engine browser profile manager)
 After=network-online.target
 Wants=network-online.target
 
 [Service]
-User=foxprofile
-Group=foxprofile
-WorkingDirectory=/opt/foxprofile/app
-ExecStart=/opt/foxprofile/app/.venv/bin/python -m src.server
+User=roncprofile
+Group=roncprofile
+WorkingDirectory=/opt/ronc-profile/app
+ExecStart=/opt/ronc-profile/app/.venv/bin/python -m src.server
 Restart=on-failure
 RestartSec=5
 # Hardening: the service can only write its own directory.
@@ -15,7 +15,7 @@ NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=true
-ReadWritePaths=/opt/foxprofile
+ReadWritePaths=/opt/ronc-profile
 ProtectKernelTunables=true
 ProtectControlGroups=true
 

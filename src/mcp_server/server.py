@@ -48,8 +48,11 @@ _PAGE_READ = ToolAnnotations(readOnlyHint=True, openWorldHint=True)
 _PAGE_ACT = ToolAnnotations(readOnlyHint=False, destructiveHint=False, openWorldHint=True)
 
 
-class FoxProfileError(Exception):
+class RonCProfileError(Exception):
     pass
+
+
+FoxProfileError = RonCProfileError
 
 
 def _request(
@@ -71,9 +74,9 @@ def _request(
         with urllib.request.urlopen(request, timeout=TIMEOUT) as response:
             payload = response.read()
     except urllib.error.HTTPError as e:
-        raise FoxProfileError(f"RonC Profile API {e.code}: {_error_detail(e.read())}") from e
+        raise RonCProfileError(f"RonC Profile API {e.code}: {_error_detail(e.read())}") from e
     except urllib.error.URLError as e:
-        raise FoxProfileError(
+        raise RonCProfileError(
             f"Cannot reach RonC Profile at {BASE_URL}: {e.reason}. "
             "Start the desktop app or `python -m src.server` first.",
         ) from e
