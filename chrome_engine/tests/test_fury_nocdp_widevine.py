@@ -2000,6 +2000,7 @@ def test_chrome_runner_nocdp_distinguishes_forced_stop_from_clean_stop(
         )
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="Uses POSIX #!/bin/sh stub and pass_fds")
 def test_chrome_runner_nocdp_reports_nonzero_child_exit_after_ready(tmp_path, monkeypatch):
     from chrome_engine import runner as runner_mod
 
