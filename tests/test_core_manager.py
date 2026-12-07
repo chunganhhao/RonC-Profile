@@ -309,6 +309,24 @@ def test_backed_up_apply_only_changes_future_binding(apply_fixture, tmp_path):
     assert not bl.running_profile_names()
 
 
+@pytest.mark.parametrize("dirname", ["WidevineCdm", "widevinecdm"])
+def test_backup_and_apply_excludes_root_widevine_cdm_without_removing_it(apply_fixture, dirname):
+    _, _, source, _ = apply_fixture
+    cdm = source / dirname / "libwidevinecdm.dylib"
+    cdm.parent.mkdir()
+    cdm.write_bytes(b"local Widevine fixture")
+    nested = source / "Default" / dirname / "keep"
+    nested.parent.mkdir(parents=True)
+    nested.write_bytes(b"profile data")
+
+    result = apply_call(apply_fixture)
+    assert result["applied"]
+    assert cdm.read_bytes() == b"local Widevine fixture"
+    with zipfile.ZipFile(result["backup_path"]) as archive:
+        assert f"data/{dirname}/{cdm.name}" not in archive.namelist()
+        assert archive.read(f"data/Default/{dirname}/keep") == b"profile data"
+
+
 @pytest.mark.parametrize("backup,apply", [(False, False), (True, False), (False, True)])
 def test_apply_needs_both_confirmations(apply_fixture, tmp_path, backup, apply):
     pm, bl, source, release = apply_fixture

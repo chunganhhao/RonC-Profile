@@ -339,7 +339,7 @@ def backup_and_apply(
     import zipfile
     from datetime import datetime, timezone
 
-    from ..profile.transfer import export_to_zip
+    from ..profile.transfer import export_to_zip, is_widevine_cdm_dir_name
     from .lease import native_profile_guard, profile_lease, store_lease
 
     if not (confirm_backup and confirm_apply):
@@ -499,6 +499,8 @@ def backup_and_apply(
                     for item in dirs + names:
                         if (Path(base) / item).is_symlink():
                             raise CoreError("Profile contains symbolic links; backup refused")
+                    if Path(base) == source:
+                        dirs[:] = [d for d in dirs if not is_widevine_cdm_dir_name(d)]
                     for item in names:
                         if Path(base) == source and item in persistent_locks:
                             continue

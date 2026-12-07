@@ -53,6 +53,10 @@ def _raise_walk_error(exc: OSError) -> None:
     raise exc
 
 
+def is_widevine_cdm_dir_name(name: str) -> bool:
+    return name.casefold() == "widevinecdm"
+
+
 def export_to_zip(
     profile: Profile,
     profile_data_dir: str,
@@ -100,7 +104,7 @@ def export_to_zip(
                     root_abs = os.path.abspath(profile_data_dir)
                     for root, dirs, files in os.walk(profile_data_dir, onerror=_raise_walk_error):
                         if os.path.abspath(root) == root_abs:
-                            dirs[:] = [d for d in dirs if d != "WidevineCdm"]
+                            dirs[:] = [d for d in dirs if not is_widevine_cdm_dir_name(d)]
                         for file in files:
                             if file.startswith(_EXPORT_STAGING_PREFIX) and file.endswith(
                                 _EXPORT_STAGING_SUFFIX
