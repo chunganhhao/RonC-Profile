@@ -1109,9 +1109,7 @@ def test_fury_color_scheme_matches_persona_across_realms(chrome_exe, tmp_path):
             "jsLight: window.matchMedia('(prefers-color-scheme: light)').matches,"
             "cssColor: getComputedStyle(document.documentElement).color"
             "};"
-            "</script></head><body>"
-            + extra_body
-            + "</body></html>"
+            "</script></head><body>" + extra_body + "</body></html>"
         ).encode("utf-8")
 
     class _Handler(http.server.BaseHTTPRequestHandler):
@@ -1147,13 +1145,25 @@ def test_fury_color_scheme_matches_persona_across_realms(chrome_exe, tmp_path):
     async def _check_seed(seed: int, expected_scheme: str):
         p = persona_mod.generate("macos", seed=seed, timezone="America/New_York", locale="en-US")
         assert p.color_scheme == expected_scheme
-        eng = ChromeEngine(tmp_path / f"seed-{seed}", executable=chrome_exe, persona=p, headless=False)
+        eng = ChromeEngine(
+            tmp_path / f"seed-{seed}", executable=chrome_exe, persona=p, headless=False
+        )
         context = await eng.start()
         try:
             page = context.pages[0] if context.pages else await context.new_page()
-            await page.goto(f"http://127.0.0.1:{srv_main.server_address[1]}/main", wait_until="load")
-            same_frame = next(f for f in page.frames if f.url.startswith("http://127.0.0.1:") and f.url.endswith("/child"))
-            cross_frame = next(f for f in page.frames if f.url.startswith("http://localhost:") and f.url.endswith("/child"))
+            await page.goto(
+                f"http://127.0.0.1:{srv_main.server_address[1]}/main", wait_until="load"
+            )
+            same_frame = next(
+                f
+                for f in page.frames
+                if f.url.startswith("http://127.0.0.1:") and f.url.endswith("/child")
+            )
+            cross_frame = next(
+                f
+                for f in page.frames
+                if f.url.startswith("http://localhost:") and f.url.endswith("/child")
+            )
             async with page.expect_popup() as pop_info:
                 await page.click("#open-pop")
             popup = await pop_info.value
@@ -1167,19 +1177,27 @@ def test_fury_color_scheme_matches_persona_across_realms(chrome_exe, tmp_path):
             }
             for realm_name, data in realms.items():
                 assert data["jsDark"] is (expected_scheme == "dark"), f"{seed}/{realm_name}: {data}"
-                assert data["jsLight"] is (expected_scheme == "light"), f"{seed}/{realm_name}: {data}"
-                assert data["cssColor"] == expected_css[expected_scheme], f"{seed}/{realm_name}: {data}"
+                assert data["jsLight"] is (expected_scheme == "light"), (
+                    f"{seed}/{realm_name}: {data}"
+                )
+                assert data["cssColor"] == expected_css[expected_scheme], (
+                    f"{seed}/{realm_name}: {data}"
+                )
             assert eng.crashes == []
         finally:
             await eng.stop()
 
     async def _check_fallback():
         p = Persona(seed=5, platform="macos", platform_version="15.6.1", color_scheme=None)
-        eng = ChromeEngine(tmp_path / "fallback-none", executable=chrome_exe, persona=p, headless=False)
+        eng = ChromeEngine(
+            tmp_path / "fallback-none", executable=chrome_exe, persona=p, headless=False
+        )
         context = await eng.start()
         try:
             page = context.pages[0] if context.pages else await context.new_page()
-            await page.goto(f"http://127.0.0.1:{srv_main.server_address[1]}/child", wait_until="load")
+            await page.goto(
+                f"http://127.0.0.1:{srv_main.server_address[1]}/child", wait_until="load"
+            )
             data = await page.evaluate("() => window.__EARLY_SCHEME__")
             assert data["jsDark"] != data["jsLight"]
             assert data["cssColor"] in expected_css.values()

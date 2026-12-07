@@ -1357,7 +1357,9 @@ def test_clamp_default_window_placement(tmp_path):
 
     # 1. No-op when window_placement is absent.
     prefs_path.write_text(json.dumps({"browser": {}}), encoding="utf-8")
-    clamp_default_window_placement(tmp_path, 1152, 648, max_screen_width=1920, max_screen_height=1080)
+    clamp_default_window_placement(
+        tmp_path, 1152, 648, max_screen_width=1920, max_screen_height=1080
+    )
     assert json.loads(prefs_path.read_text("utf-8")) == {"browser": {}}
 
     # 2. Shrinks oversized & maximized placement and clamps inside screen bounds.
@@ -1409,7 +1411,9 @@ def test_clamp_default_window_placement(tmp_path):
     }
     prefs_path.write_text(json.dumps(compact_payload), encoding="utf-8")
     mtime_before = prefs_path.stat().st_mtime_ns
-    clamp_default_window_placement(tmp_path, 1152, 648, max_screen_width=1920, max_screen_height=1080)
+    clamp_default_window_placement(
+        tmp_path, 1152, 648, max_screen_width=1920, max_screen_height=1080
+    )
     assert prefs_path.stat().st_mtime_ns == mtime_before
     assert json.loads(prefs_path.read_text("utf-8")) == compact_payload
 
@@ -1484,7 +1488,10 @@ def test_clamp_default_window_placement(tmp_path):
         tmp_path, 893, 604, max_screen_width=1512, max_screen_height=982, seed=5
     )
     wp_right = json.loads(prefs_path.read_text("utf-8"))["browser"]["window_placement"]
-    assert (wp_right["right"] - wp_right["left"], wp_right["bottom"] - wp_right["top"]) == (893, 604)
+    assert (wp_right["right"] - wp_right["left"], wp_right["bottom"] - wp_right["top"]) == (
+        893,
+        604,
+    )
     assert wp_right["left"] >= 2560 and wp_right["right"] <= 5120
 
     zero_edge_compact = {

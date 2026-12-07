@@ -67,10 +67,14 @@ def test_apply_compact_camoufox_window_sets_coherent_compact_bounds(monkeypatch)
     assert not any(k.startswith("navigator.") for k in cfg)
 
 
-def test_apply_compact_camoufox_window_clamps_to_smaller_display_and_preserves_baseline(monkeypatch):
+def test_apply_compact_camoufox_window_clamps_to_smaller_display_and_preserves_baseline(
+    monkeypatch,
+):
     monkeypatch.delenv("FOXPROFILE_WINDOW_SCALE", raising=False)
     monkeypatch.setattr("camoufox.utils.has_display", lambda _env: True)
-    monkeypatch.setattr("camoufox.utils.get_screen_cons", lambda _h=False: Screen(max_width=1920, max_height=1080))
+    monkeypatch.setattr(
+        "camoufox.utils.get_screen_cons", lambda _h=False: Screen(max_width=1920, max_height=1080)
+    )
     monkeypatch.setattr("camoufox.utils._physical_scale", lambda _c, _p=None: 1.0)
 
     fp = generate_fingerprint(os="windows")
@@ -124,7 +128,9 @@ def test_apply_compact_camoufox_window_noop_at_full_scale(monkeypatch):
 def test_apply_compact_camoufox_window_omitted_vs_empty_config_equivalence(monkeypatch):
     monkeypatch.delenv("FOXPROFILE_WINDOW_SCALE", raising=False)
     monkeypatch.setattr("camoufox.utils.has_display", lambda _env: True)
-    monkeypatch.setattr("camoufox.utils.get_screen_cons", lambda _h=False: Screen(max_width=1920, max_height=1080))
+    monkeypatch.setattr(
+        "camoufox.utils.get_screen_cons", lambda _h=False: Screen(max_width=1920, max_height=1080)
+    )
     monkeypatch.setattr("camoufox.utils._physical_scale", lambda _c, _p=None: 1.0)
 
     fp = generate_fingerprint(os="windows")
