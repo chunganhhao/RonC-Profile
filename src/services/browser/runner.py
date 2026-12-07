@@ -500,9 +500,15 @@ def _apply_compact_camoufox_window(
     avail_w = min(sw, raw_aw if (_is_plain_int(raw_aw) and raw_aw > 0) else sw)
     avail_h = min(sh, raw_ah if (_is_plain_int(raw_ah) and raw_ah > 0) else sh)
 
-    ow_orig = proj.get("window.outerWidth") if _is_plain_int(proj.get("window.outerWidth")) else avail_w
-    oh_orig = proj.get("window.outerHeight") if _is_plain_int(proj.get("window.outerHeight")) else avail_h
-    iw_orig = proj.get("window.innerWidth") if _is_plain_int(proj.get("window.innerWidth")) else ow_orig
+    ow_orig = (
+        proj.get("window.outerWidth") if _is_plain_int(proj.get("window.outerWidth")) else avail_w
+    )
+    oh_orig = (
+        proj.get("window.outerHeight") if _is_plain_int(proj.get("window.outerHeight")) else avail_h
+    )
+    iw_orig = (
+        proj.get("window.innerWidth") if _is_plain_int(proj.get("window.innerWidth")) else ow_orig
+    )
     ih_orig = (
         proj.get("window.innerHeight")
         if _is_plain_int(proj.get("window.innerHeight"))

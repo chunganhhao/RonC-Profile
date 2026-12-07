@@ -370,7 +370,12 @@ def clamp_default_window_placement(
         return
     left, top = wp.get("left"), wp.get("top")
     right, bottom = wp.get("right"), wp.get("bottom")
-    if not (_is_plain_int(left) and _is_plain_int(top) and _is_plain_int(right) and _is_plain_int(bottom)):
+    if not (
+        _is_plain_int(left)
+        and _is_plain_int(top)
+        and _is_plain_int(right)
+        and _is_plain_int(bottom)
+    ):
         return
 
     saved_w = right - left

@@ -72,9 +72,7 @@ def headed_window_size(
         else max(1, avail_h)
     )
     eff_scale = (
-        headed_window_scale()
-        if scale is None
-        else max(_MIN_HEADED_WINDOW_SCALE, min(1.0, scale))
+        headed_window_scale() if scale is None else max(_MIN_HEADED_WINDOW_SCALE, min(1.0, scale))
     )
     if eff_scale >= 0.99:
         return (max_w, max_h)
@@ -86,6 +84,8 @@ def headed_window_size(
     win_w = min(max_w, max(min_w, round(screen_w * eff_scale) + jitter_w))
     win_h = min(max_h, max(min_h, round(screen_h * eff_scale) + jitter_h))
     return (win_w, win_h)
+
+
 # Chromium 158 macOS turns on KeychainKeyProviderUserDataDirProtection, wiping v10
 # mock-keychain cookies under custom --user-data-dir; pre-fix Fury profiles hold v11 rows.
 FURY_V10_KEYCHAIN_FEATURE = "KeychainKeyProviderUserDataDirProtection"
@@ -850,9 +850,7 @@ def common_chromium_args(
             if headed_window_scale() >= 0.99 and not use_preset_screen:
                 args.append("--start-maximized")
             else:
-                hw, hh = headed_window_size(
-                    screen_w, screen_h, avail_h, seed=persona.seed
-                )
+                hw, hh = headed_window_size(screen_w, screen_h, avail_h, seed=persona.seed)
                 args.append(f"--window-size={hw},{hh}")
     ext_paths = [str(Path(p).resolve()) for p in extensions if p]
     if ext_paths:
