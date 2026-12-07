@@ -22,6 +22,7 @@ import select
 import selectors
 import shutil
 import socket
+import ssl
 import stat
 import struct
 import subprocess
@@ -226,6 +227,33 @@ def _wait_connect_cancellable(
                 raise TimeoutError("timed out")
             if sel.select(timeout=wait):
                 return
+
+
+def _handshake_cancellable(sock: ssl.SSLSocket, cancel_event: threading.Event) -> None:
+    timeout = sock.gettimeout()
+    deadline = None if timeout is None else time.monotonic() + timeout
+    sock.setblocking(False)
+    try:
+        with selectors.DefaultSelector() as sel:
+            sel.register(sock, selectors.EVENT_READ)
+            while True:
+                _raise_if_cancelled(cancel_event)
+                try:
+                    sock.do_handshake()
+                    return
+                except ssl.SSLWantReadError:
+                    sel.modify(sock, selectors.EVENT_READ)
+                except ssl.SSLWantWriteError:
+                    sel.modify(sock, selectors.EVENT_WRITE)
+                while True:
+                    _raise_if_cancelled(cancel_event)
+                    wait = 0.05 if deadline is None else min(0.05, deadline - time.monotonic())
+                    if wait <= 0:
+                        raise TimeoutError("TLS handshake timed out")
+                    if sel.select(timeout=wait):
+                        break
+    finally:
+        sock.settimeout(timeout)
 
 
 def _create_connection_cancellable(
@@ -1110,9 +1138,10 @@ def download(
                             server_hostname=server_hostname,
                             do_handshake_on_connect=False,
                         )
+                        tracker.unregister_sock(self.sock)
                         self.sock = ssl_sock
+                        _handshake_cancellable(ssl_sock, cancel_event)
                         tracker.register_sock(ssl_sock)
-                        ssl_sock.do_handshake()
 
                 class _CancelHTTPHandler(urllib.request.HTTPHandler):
                     def http_open(self, req):

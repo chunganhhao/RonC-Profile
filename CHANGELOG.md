@@ -20,6 +20,7 @@
 - Giữ thời điểm dừng của phiên trình duyệt trước nếu lần mở lại profile thất bại trước khi trình duyệt sẵn sàng.
 - Bỏ qua bài kiểm thử Fury dùng shell POSIX và truyền file descriptor khi chạy CI trên Windows.
 - Không đưa thư mục WidevineCdm vào tệp ZIP của profile dù tên khác chữ hoa/thường; xác minh bản sao lưu khi đổi core theo cùng quy tắc.
+- Cho phép hủy cài đặt core khi kết nối tải xuống bị treo ở bước bắt tay TLS.
 - Trình xem giữ tiêu điểm khi chọn tab và đồng bộ URL, tab với trang đang hiển thị; thông báo lỗi khi kiểm tra proxy từ danh sách profile dùng ngôn ngữ đã chọn.
 - Khi mở trình xem từ web panel, giữ tiêu điểm bàn phím bên trong và trả về nút Xem màn hình khi đóng.
 - Chấp nhận URL khởi động dạng `host:cổng?truy_vấn` hoặc `host:cổng#đoạn` mà không cần thêm dấu gạch chéo.
