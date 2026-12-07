@@ -92,6 +92,7 @@ class IBrowserLauncher(Protocol):
         on_stop: Callable[[], None] | None = None,
         *,
         headless: bool | None = None,
+        control: bool = True,
         on_session_ready: Callable[..., None] | None = None,
         on_session_stop: Callable[[float], None] | None = None,
     ) -> bool: ...

@@ -15,21 +15,27 @@ import contextlib
 import errno
 import fnmatch
 import hashlib
+import http.client
 import json
 import os
+import select
+import selectors
 import shutil
+import socket
 import stat
 import struct
 import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import time
 import urllib.request
 import uuid
 import zipfile
 from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 try:
     import fcntl
@@ -47,6 +53,235 @@ Progress = Callable[[int, int], None]
 
 class FetchError(RuntimeError):
     pass
+
+
+class InstallCancelled(FetchError):
+    """Raised when an in-progress download or install is cancelled."""
+
+
+_ORIG_URLOPEN = urllib.request.urlopen
+
+
+def _raise_if_cancelled(cancel_event: threading.Event | None) -> None:
+    if cancel_event is not None and cancel_event.is_set():
+        raise InstallCancelled("Chrome engine install cancelled")
+
+
+def _sleep_cancellable(seconds: float, cancel_event: threading.Event | None) -> None:
+    if cancel_event is None:
+        time.sleep(seconds)
+        return
+    if cancel_event.wait(seconds):
+        raise InstallCancelled("Chrome engine install cancelled")
+
+
+def _copy_stream(src, dst, cancel_event: threading.Event | None = None) -> None:
+    while True:
+        _raise_if_cancelled(cancel_event)
+        chunk = src.read(_CHUNK)
+        if not chunk:
+            return
+        _raise_if_cancelled(cancel_event)
+        dst.write(chunk)
+
+
+class _DownloadCancelTracker:
+    """Abort active HTTP sockets/responses promptly when `cancel_event` fires."""
+
+    def __init__(self, cancel_event: threading.Event) -> None:
+        self._cancel_event = cancel_event
+        self._lock = threading.Lock()
+        self._socks: list[socket.socket] = []
+        self._resps: list[object] = []
+        self._closed = False
+        self._done = threading.Event()
+        self._watcher: threading.Thread | None = None
+
+    def register_sock(self, sock: socket.socket | None) -> None:
+        if sock is None:
+            return
+        with self._lock:
+            if self._closed or self._cancel_event.is_set():
+                self._abort_sock(sock)
+                raise InstallCancelled("Chrome engine install cancelled")
+            self._socks.append(sock)
+
+    def unregister_sock(self, sock: socket.socket) -> None:
+        with self._lock, contextlib.suppress(ValueError):
+            self._socks.remove(sock)
+
+    def register_response(self, resp: object) -> None:
+        with self._lock:
+            if self._closed or self._cancel_event.is_set():
+                with contextlib.suppress(OSError):
+                    resp.close()  # type: ignore[attr-defined]
+                raise InstallCancelled("Chrome engine install cancelled")
+            self._resps.append(resp)
+
+    @staticmethod
+    def _abort_sock(sock: socket.socket) -> None:
+        with contextlib.suppress(OSError):
+            sock.shutdown(socket.SHUT_RDWR)
+        with contextlib.suppress(OSError):
+            sock.close()
+
+    def abort_all(self) -> None:
+        with self._lock:
+            self._closed = True
+            socks = list(self._socks)
+            resps = list(self._resps)
+            self._socks.clear()
+            self._resps.clear()
+        for sock in socks:
+            self._abort_sock(sock)
+        for resp in resps:
+            with contextlib.suppress(OSError):
+                resp.close()  # type: ignore[attr-defined]
+
+    def __enter__(self) -> _DownloadCancelTracker:
+        def _watch() -> None:
+            while not self._done.is_set():
+                if self._cancel_event.wait(0.02):
+                    self.abort_all()
+                    return
+
+        self._watcher = threading.Thread(target=_watch, daemon=True)
+        self._watcher.start()
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self._done.set()
+        if self._watcher is not None:
+            self._watcher.join(timeout=0.5)
+
+
+_CONNECT_IN_PROGRESS_ERRNOS = frozenset(
+    err
+    for err in (
+        errno.EINPROGRESS,
+        errno.EALREADY,
+        errno.EWOULDBLOCK,
+        errno.EAGAIN,
+        getattr(errno, "WSAEWOULDBLOCK", None),
+        getattr(errno, "WSAEINPROGRESS", None),
+        getattr(errno, "WSAEALREADY", None),
+    )
+    if err is not None
+)
+
+
+def _resolve_host_cancellable(
+    host: str,
+    port: int | str | None,
+    timeout: float | None,
+    cancel_event: threading.Event,
+) -> list[tuple[Any, ...]]:
+    """Resolve `host`/`port` on a daemon thread so cancellation does not block on DNS."""
+    _raise_if_cancelled(cancel_event)
+    done = threading.Event()
+    result: list[tuple[Any, ...]] = []
+    error: list[BaseException] = []
+
+    def _lookup() -> None:
+        try:
+            result.extend(socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM))
+        except BaseException as exc:
+            error.append(exc)
+        finally:
+            done.set()
+
+    threading.Thread(target=_lookup, daemon=True).start()
+    deadline = None if timeout is None else time.monotonic() + timeout
+    while not done.wait(0.02):
+        _raise_if_cancelled(cancel_event)
+        if deadline is not None and time.monotonic() >= deadline:
+            raise TimeoutError("timed out")
+    _raise_if_cancelled(cancel_event)
+    if error:
+        raise error[0]
+    return result
+
+
+def _wait_connect_cancellable(
+    sock: socket.socket,
+    deadline: float | None,
+    cancel_event: threading.Event,
+) -> None:
+    """Wait for a non-blocking TCP connect to finish while polling `cancel_event`."""
+    if os.name == "nt":
+        while True:
+            _raise_if_cancelled(cancel_event)
+            wait = 0.05 if deadline is None else min(0.05, deadline - time.monotonic())
+            if wait <= 0:
+                raise TimeoutError("timed out")
+            _, writable, errored = select.select([], [sock], [sock], wait)
+            if writable or errored:
+                return
+    with selectors.DefaultSelector() as sel:
+        sel.register(sock, selectors.EVENT_WRITE)
+        while True:
+            _raise_if_cancelled(cancel_event)
+            wait = 0.05 if deadline is None else min(0.05, deadline - time.monotonic())
+            if wait <= 0:
+                raise TimeoutError("timed out")
+            if sel.select(timeout=wait):
+                return
+
+
+def _create_connection_cancellable(
+    address: tuple[str, int | str | None],
+    timeout: float | None,
+    source_address: tuple[str, int] | None,
+    tracker: _DownloadCancelTracker,
+    cancel_event: threading.Event,
+) -> socket.socket:
+    """Connect to `address` with cancellable DNS resolution and non-blocking TCP connect."""
+    host, port = address
+    effective_timeout = (
+        socket.getdefaulttimeout() if timeout is socket._GLOBAL_DEFAULT_TIMEOUT else timeout
+    )
+    infos = _resolve_host_cancellable(host, port, effective_timeout, cancel_event)
+    if not infos:
+        raise OSError("getaddrinfo returns an empty list")
+    last_err: OSError | None = None
+    for af, socktype, proto, _canonname, sa in infos:
+        _raise_if_cancelled(cancel_event)
+        sock: socket.socket | None = None
+        try:
+            sock = socket.socket(af, socktype, proto)
+            tracker.register_sock(sock)
+            if source_address:
+                sock.bind(source_address)
+            sock.setblocking(False)
+            err = sock.connect_ex(sa)
+            if err in _CONNECT_IN_PROGRESS_ERRNOS:
+                deadline = (
+                    None if effective_timeout is None else time.monotonic() + effective_timeout
+                )
+                _wait_connect_cancellable(sock, deadline, cancel_event)
+                _raise_if_cancelled(cancel_event)
+                so_err = sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
+                if so_err != 0:
+                    raise OSError(so_err, os.strerror(so_err))
+            elif err not in (0, errno.EISCONN):
+                raise OSError(err, os.strerror(err))
+            sock.settimeout(effective_timeout)
+            return sock
+        except InstallCancelled:
+            if sock is not None:
+                tracker.unregister_sock(sock)
+                with contextlib.suppress(OSError):
+                    sock.close()
+            raise
+        except (OSError, ValueError) as exc:
+            if sock is not None:
+                tracker.unregister_sock(sock)
+                with contextlib.suppress(OSError):
+                    sock.close()
+            _raise_if_cancelled(cancel_event)
+            last_err = exc if isinstance(exc, OSError) else OSError(str(exc))
+    assert last_err is not None
+    raise last_err
 
 
 def engine_home() -> Path:
@@ -322,6 +557,8 @@ def install(
     home: Path | None = None,
     progress: Progress | None = None,
     host: str | None = None,
+    *,
+    cancel_event: threading.Event | None = None,
 ) -> Path:
     """Install a pinned build if needed and return its executable.
 
@@ -329,13 +566,14 @@ def install(
     process holds `<version>.lock` and installs; the others wait for it, then
     use its install instead of downloading the build again.
     """
+    _raise_if_cancelled(cancel_event)
     release = get_release(version or default_version(host))
     asset = release.asset_for(host or host_platform())
     home = home or engine_home()
     existing = installed_release(release, home)
     if existing:
         return existing
-    return install_release(release, asset, home, progress)
+    return install_release(release, asset, home, progress, cancel_event=cancel_event)
 
 
 def install_release(
@@ -344,12 +582,16 @@ def install_release(
     home: Path,
     progress: Progress | None = None,
     prepare: Callable[[Path, Path], None] | None = None,
+    *,
+    cancel_event: threading.Event | None = None,
 ) -> Path:
     """Stage a caller-approved, checksum-pinned release beside existing builds."""
+    _raise_if_cancelled(cancel_event)
     with _open_pinned_home(home) as pinned:
         lock_name = f"{release.version}.lock"
         retry_attempts = 0
         while True:
+            _raise_if_cancelled(cancel_event)
             state, owner, lock_id, lock_fd = _try_acquire_lock_pinned(pinned, lock_name)
             if state == "acquired":
                 assert lock_id is not None and lock_fd is not None
@@ -369,18 +611,21 @@ def install_release(
                             else os.lstat(pinned.data_dir / part_name)
                         )
                         progress(min(st.st_size, asset.size), asset.size)
-                time.sleep(min(0.05, _POLL_SECONDS) if state == "busy" else _POLL_SECONDS)
+                _sleep_cancellable(
+                    min(0.05, _POLL_SECONDS) if state == "busy" else _POLL_SECONDS, cancel_event
+                )
             else:
                 retry_attempts += 1
                 if retry_attempts >= _MAX_LOCK_TAKEOVER_ATTEMPTS:
                     raise FetchError(f"Unable to acquire install lock '{lock_name}'")
                 if retry_attempts > 1:
-                    time.sleep(0.05)
+                    _sleep_cancellable(0.05, cancel_event)
             pinned.verify()
             existing = _installed_release_pinned(release, pinned)
             if existing:
                 return existing
         try:
+            _raise_if_cancelled(cancel_event)
             pinned.verify()
             existing = _installed_release_pinned(release, pinned)
             if existing:
@@ -390,9 +635,18 @@ def install_release(
             archive = home / archive_name
             out_file, archive_id = _open_archive_pinned(pinned, archive_name)
             try:
+                _raise_if_cancelled(cancel_event)
                 pinned.verify()
                 if download is _ORIG_DOWNLOAD:
-                    download(asset, archive, progress, _out_file=out_file, _pinned=pinned)
+                    download(
+                        asset,
+                        archive,
+                        progress,
+                        _out_file=out_file,
+                        _pinned=pinned,
+                        cancel_event=cancel_event,
+                    )
+                    _raise_if_cancelled(cancel_event)
                     pinned.verify()
                     out_file.seek(0)
                     return unpack(
@@ -403,12 +657,22 @@ def install_release(
                         prepare=prepare,
                         _pinned=pinned,
                         _archive_file=out_file,
+                        cancel_event=cancel_event,
                     )
                 out_file.close()
                 download(asset, archive, progress)
+                _raise_if_cancelled(cancel_event)
                 pinned.verify()
                 archive_id = _stat_child_id(pinned, archive_name) or archive_id
-                return unpack(release, asset, archive, home, prepare=prepare, _pinned=pinned)
+                return unpack(
+                    release,
+                    asset,
+                    archive,
+                    home,
+                    prepare=prepare,
+                    _pinned=pinned,
+                    cancel_event=cancel_event,
+                )
             finally:
                 with contextlib.suppress(OSError):
                     out_file.close()
@@ -786,39 +1050,124 @@ def download(
     *,
     _out_file=None,
     _pinned=None,
+    cancel_event: threading.Event | None = None,
 ) -> None:
     """Stream `asset` to `dest`, failing unless its SHA-256 matches the pin."""
     from src.core.config import StorageVolumeUnmountedError
 
+    _raise_if_cancelled(cancel_event)
     digest = hashlib.sha256()
     done = 0
     request = urllib.request.Request(
         asset.url, headers={"User-Agent": "ronc-profile-chrome-engine"}
     )
     try:
-        with urllib.request.urlopen(request, timeout=60) as resp:
-            if _pinned is not None:
-                _pinned.verify()
-            total = int(resp.headers.get("Content-Length") or asset.size)
-            with contextlib.ExitStack() as stack:
-                out = _out_file if _out_file is not None else stack.enter_context(open(dest, "wb"))
-                while chunk := resp.read(_CHUNK):
-                    if _pinned is not None:
-                        _pinned.verify()
-                    out.write(chunk)
-                    digest.update(chunk)
-                    done += len(chunk)
-                    if progress:
-                        progress(done, total)
+        tracker_ctx = (
+            _DownloadCancelTracker(cancel_event)
+            if cancel_event is not None
+            else contextlib.nullcontext(None)
+        )
+        with tracker_ctx as tracker:
+            if tracker is not None and urllib.request.urlopen is _ORIG_URLOPEN:
+                assert cancel_event is not None
+
+                class _CancelHTTPConnection(http.client.HTTPConnection):
+                    def connect(self) -> None:
+                        self.sock = _create_connection_cancellable(
+                            (self.host, self.port),
+                            self.timeout,
+                            self.source_address,
+                            tracker,
+                            cancel_event,
+                        )
+                        try:
+                            self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                        except OSError as exc:
+                            if exc.errno != errno.ENOPROTOOPT:
+                                raise
+                        if self._tunnel_host:
+                            self._tunnel()
+
+                class _CancelHTTPSConnection(http.client.HTTPSConnection):
+                    def connect(self) -> None:
+                        self.sock = _create_connection_cancellable(
+                            (self.host, self.port),
+                            self.timeout,
+                            self.source_address,
+                            tracker,
+                            cancel_event,
+                        )
+                        try:
+                            self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                        except OSError as exc:
+                            if exc.errno != errno.ENOPROTOOPT:
+                                raise
+                        if self._tunnel_host:
+                            self._tunnel()
+                        server_hostname = self._tunnel_host if self._tunnel_host else self.host
+                        ssl_sock = self._context.wrap_socket(
+                            self.sock,
+                            server_hostname=server_hostname,
+                            do_handshake_on_connect=False,
+                        )
+                        self.sock = ssl_sock
+                        tracker.register_sock(ssl_sock)
+                        ssl_sock.do_handshake()
+
+                class _CancelHTTPHandler(urllib.request.HTTPHandler):
+                    def http_open(self, req):
+                        return self.do_open(_CancelHTTPConnection, req)
+
+                class _CancelHTTPSHandler(urllib.request.HTTPSHandler):
+                    def https_open(self, req):
+                        return self.do_open(_CancelHTTPSConnection, req, context=self._context)
+
+                opener = urllib.request.build_opener(_CancelHTTPHandler, _CancelHTTPSHandler)
+                resp_cm = opener.open(request, timeout=60)
+            else:
+                resp_cm = urllib.request.urlopen(request, timeout=60)
+
+            with resp_cm as resp:
+                if tracker is not None:
+                    tracker.register_response(resp)
+                _raise_if_cancelled(cancel_event)
                 if _pinned is not None:
                     _pinned.verify()
-                out.flush()
+                total = int(resp.headers.get("Content-Length") or asset.size)
+                with contextlib.ExitStack() as stack:
+                    out = (
+                        _out_file
+                        if _out_file is not None
+                        else stack.enter_context(open(dest, "wb"))
+                    )
+                    while True:
+                        _raise_if_cancelled(cancel_event)
+                        chunk = resp.read(_CHUNK)
+                        _raise_if_cancelled(cancel_event)
+                        if not chunk:
+                            break
+                        if _pinned is not None:
+                            _pinned.verify()
+                        out.write(chunk)
+                        digest.update(chunk)
+                        done += len(chunk)
+                        if progress:
+                            progress(done, total)
+                    _raise_if_cancelled(cancel_event)
+                    if _pinned is not None:
+                        _pinned.verify()
+                    out.flush()
+    except InstallCancelled:
+        raise
     except StorageVolumeUnmountedError:
         raise
-    except OSError as e:
+    except (OSError, http.client.HTTPException) as e:
+        if cancel_event is not None and cancel_event.is_set():
+            raise InstallCancelled("Chrome engine install cancelled") from e
         if _pinned is not None:
             _pinned.verify()
         raise FetchError(f"Download failed: {asset.url}: {e}") from e
+    _raise_if_cancelled(cancel_event)
     if digest.hexdigest() != asset.sha256:
         raise FetchError(
             f"Checksum mismatch for {asset.url}: expected {asset.sha256}, got {digest.hexdigest()}"
@@ -837,10 +1186,12 @@ def unpack(
     prepare: Callable[[Path, Path], None] | None = None,
     _pinned=None,
     _archive_file=None,
+    cancel_event: threading.Event | None = None,
 ) -> Path:
     """Extract a verified archive into <home>/<version> and return the executable."""
     from src.core.config import StorageVolumeUnmountedError
 
+    _raise_if_cancelled(cancel_event)
     pin_ctx = _open_pinned_home(home) if _pinned is None else contextlib.nullcontext(_pinned)
 
     with pin_ctx as pinned:
@@ -849,11 +1200,12 @@ def unpack(
         staging_name = f".{release.version}-{uuid.uuid4().hex[:12]}"
         staging = pinned.mkdir_child(staging_name, mode=0o700)
         try:
+            _raise_if_cancelled(cancel_event)
             archive_src = _archive_file if _archive_file is not None else archive
             if asset.kind == "zip":
                 with zipfile.ZipFile(archive_src) as zf:
                     _check_members(zf.namelist())
-                    _extract_zip_pinned(zf, pinned, staging_name)
+                    _extract_zip_pinned(zf, pinned, staging_name, cancel_event=cancel_event)
             elif asset.kind == "tar.xz":
                 with (
                     tarfile.open(fileobj=_archive_file, mode="r:xz")
@@ -867,19 +1219,23 @@ def unpack(
                         staging_name,
                         staging,
                         strip_appledouble=_is_macos_app_tar_asset(release, asset),
+                        cancel_event=cancel_event,
                     )
             elif asset.kind == "dmg":
-                _extract_dmg_pinned(archive, pinned, staging_name)
+                _extract_dmg_pinned(archive, pinned, staging_name, cancel_event=cancel_event)
             else:
                 raise FetchError(f"Unknown archive kind {asset.kind}")
 
+            _raise_if_cancelled(cancel_event)
             pinned.verify()
             rel_parts = _locate_executable_pinned(pinned, staging_name, asset.executable)
             _make_executable_pinned(pinned, (staging_name, *rel_parts[:-1]), rel_parts[-1])
             exe = staging.joinpath(*rel_parts)
             if prepare:
+                _raise_if_cancelled(cancel_event)
                 pinned.verify()
                 prepare(staging, exe)
+            _raise_if_cancelled(cancel_event)
             pinned.verify()
             relative = "/".join(rel_parts)
             # Another process finished first: keep its copy, which may already be running.
@@ -887,6 +1243,7 @@ def unpack(
             if finished:
                 pinned.remove_child_tree(staging_name, ignore_errors=True)
                 return finished
+            _raise_if_cancelled(cancel_event)
             pinned.verify()
             pinned.write_file_atomic(
                 (staging_name,),
@@ -895,6 +1252,7 @@ def unpack(
                     {"version": release.version, "sha256": asset.sha256, "executable": relative}
                 ).encode("utf-8"),
             )
+            _raise_if_cancelled(cancel_event)
             pinned.verify()
             # A target without a marker is an unfinished copy; one with a marker is
             # in use and is never removed.
@@ -903,6 +1261,7 @@ def unpack(
             ):
                 pinned.remove_child_tree(release.version, ignore_errors=True)
             for attempt in range(_RENAME_ATTEMPTS):
+                _raise_if_cancelled(cancel_event)
                 try:
                     pinned.rename_child(staging_name, release.version)
                     break
@@ -917,7 +1276,7 @@ def unpack(
                     if attempt == _RENAME_ATTEMPTS - 1:
                         raise
                     # Antivirus and indexers hold freshly extracted files for a moment.
-                    time.sleep(_RENAME_DELAY)
+                    _sleep_cancellable(_RENAME_DELAY, cancel_event)
             pinned.verify()
             return target.joinpath(*rel_parts)
         except BaseException:
@@ -993,8 +1352,15 @@ def _create_hardlink_pinned(
     os.link(src, dst)
 
 
-def _extract_zip_pinned(zf: zipfile.ZipFile, pinned, staging_name: str) -> None:
+def _extract_zip_pinned(
+    zf: zipfile.ZipFile,
+    pinned,
+    staging_name: str,
+    *,
+    cancel_event: threading.Event | None = None,
+) -> None:
     for info in zf.infolist():
+        _raise_if_cancelled(cancel_event)
         pinned.verify()
         parts = _safe_member_parts(info.filename)
         if info.is_dir():
@@ -1005,7 +1371,7 @@ def _extract_zip_pinned(zf: zipfile.ZipFile, pinned, staging_name: str) -> None:
             raise FetchError(f"Unsafe path in archive: {info.filename}")
         parent_parts = (staging_name, *parts[:-1])
         with zf.open(info, "r") as src, pinned.open_file_write(parent_parts, parts[-1]) as dst:
-            shutil.copyfileobj(src, dst, length=_CHUNK)
+            _copy_stream(src, dst, cancel_event)
 
 
 _APPLEDOUBLE_MAGIC = 0x00051607
@@ -1078,6 +1444,7 @@ def _extract_tar_pinned(
     staging: Path,
     *,
     strip_appledouble: bool = False,
+    cancel_event: threading.Event | None = None,
 ) -> None:
     has_filter = hasattr(tarfile, "data_filter")
     members = tf.getmembers()
@@ -1088,6 +1455,7 @@ def _extract_tar_pinned(
         )
     member_paths = {_safe_member_parts(m.name) for m in members} if strip_appledouble else set()
     for member in members:
+        _raise_if_cancelled(cancel_event)
         pinned.verify()
         if has_filter:
             try:
@@ -1134,14 +1502,21 @@ def _extract_tar_pinned(
                 with pinned.open_file_write(parent_parts, parts[-1], mode=mode) as dst:
                     if head:
                         dst.write(head)
-                    shutil.copyfileobj(src, dst, length=_CHUNK)
+                    _copy_stream(src, dst, cancel_event)
             if not sys.platform.startswith("win") and (mode & 0o111):
                 _chmod_pinned(pinned, parent_parts, parts[-1], mode)
 
 
-def _extract_dmg_pinned(archive: Path, pinned, staging_name: str) -> None:
+def _extract_dmg_pinned(
+    archive: Path,
+    pinned,
+    staging_name: str,
+    *,
+    cancel_event: threading.Event | None = None,
+) -> None:
     if sys.platform != "darwin":
         raise FetchError("A .dmg build can only be unpacked on macOS")
+    _raise_if_cancelled(cancel_event)
     pinned.verify()
     mount = Path(tempfile.mkdtemp(prefix="fpchrome-mnt-"))
     attached = False
@@ -1167,12 +1542,14 @@ def _extract_dmg_pinned(archive: Path, pinned, staging_name: str) -> None:
         root_name = app_root.name
         pinned.ensure_subdir((staging_name, root_name), mode=0o755)
         for dirpath, dirnames, filenames in os.walk(app_root, topdown=True, followlinks=False):
+            _raise_if_cancelled(cancel_event)
             pinned.verify()
             cur = Path(dirpath)
             rel_dir = cur.relative_to(app_root).parts
             parent_parts = (staging_name, root_name, *rel_dir)
             kept_dirs: list[str] = []
             for dname in dirnames:
+                _raise_if_cancelled(cancel_event)
                 src_dir = cur / dname
                 if src_dir.is_symlink():
                     _create_symlink_pinned(pinned, parent_parts, dname, os.readlink(src_dir))
@@ -1181,6 +1558,7 @@ def _extract_dmg_pinned(archive: Path, pinned, staging_name: str) -> None:
                     kept_dirs.append(dname)
             dirnames[:] = kept_dirs
             for fname in filenames:
+                _raise_if_cancelled(cancel_event)
                 src_file = cur / fname
                 if src_file.is_symlink():
                     _create_symlink_pinned(pinned, parent_parts, fname, os.readlink(src_file))
@@ -1191,7 +1569,7 @@ def _extract_dmg_pinned(archive: Path, pinned, staging_name: str) -> None:
                         open(src_file, "rb") as src,
                         pinned.open_file_write(parent_parts, fname, mode=mode) as dst,
                     ):
-                        shutil.copyfileobj(src, dst, length=_CHUNK)
+                        _copy_stream(src, dst, cancel_event)
                     if mode & 0o111:
                         _chmod_pinned(pinned, parent_parts, fname, mode)
     finally:

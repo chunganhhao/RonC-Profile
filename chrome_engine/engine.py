@@ -24,8 +24,10 @@ import hashlib
 import json
 import os
 import re
+import signal
 import sys
 import tempfile
+from collections import deque
 from collections.abc import Callable
 from dataclasses import replace
 from datetime import datetime, timezone
@@ -38,14 +40,19 @@ from . import fetch
 from . import persona as personas
 from .fury import (
     FuryLaunchWrapper,
+    _validate_startup_url,
     build_fury_args,
     build_fury_config,
+    build_native_fury_args,
     common_chromium_args,
     detect_cookie_key_mode,
+    forget_unclean_exit,
+    has_native_session,
     headed_window_scale,
     is_verified_fury_bundle,
     prepare_fury_launch,
     resolve_fury_disable_features,
+    stage_widevine_into_profile,
     verify_release_executable,
 )
 from .geo import ExitGeo, lookup, remembered_locale
@@ -84,6 +91,10 @@ IGNORED_DEFAULT_ARGS = (
     "--enable-unsafe-swiftshader",
 )
 HEADLESS_SCREEN = (1920, 1080)
+_NATIVE_FURY_READY_TIMEOUT = 15.0
+_NATIVE_FURY_GRACEFUL_STOP_TIMEOUT = 5.0
+_NATIVE_FURY_FORCE_TERM_TIMEOUT = 1.0
+_NATIVE_FURY_FORCE_KILL_TIMEOUT = 1.0
 
 # Native realm capability only, not release/anonymity approval. Pin the complete
 # Run #12, Run #14, Run #15, Run #17, Run #19, Run #21, and Run 45260495371 (029) payloads so existing profiles keep manifest parity.
@@ -370,7 +381,12 @@ def clamp_default_window_placement(
         return
     left, top = wp.get("left"), wp.get("top")
     right, bottom = wp.get("right"), wp.get("bottom")
-    if not (_is_plain_int(left) and _is_plain_int(top) and _is_plain_int(right) and _is_plain_int(bottom)):
+    if not (
+        _is_plain_int(left)
+        and _is_plain_int(top)
+        and _is_plain_int(right)
+        and _is_plain_int(bottom)
+    ):
         return
 
     saved_w = right - left
@@ -914,6 +930,9 @@ class ChromeEngine:
         extensions: tuple[str | Path, ...] | list[str | Path] = (),
         pinned_extension_ids: tuple[str, ...] | list[str] = (),
         unpinned_extension_ids: tuple[str, ...] | list[str] = (),
+        control: bool = True,
+        startup_urls: tuple[str, ...] | list[str] = (),
+        restore_last_session: bool = False,
     ) -> None:
         if headless not in (True, False, "offscreen"):
             raise ValueError("headless must be True, False or 'offscreen'")
@@ -935,6 +954,9 @@ class ChromeEngine:
         self._extensions = tuple(extensions)
         self._pinned_extension_ids = tuple(pinned_extension_ids)
         self._unpinned_extension_ids = tuple(unpinned_extension_ids)
+        self.control = bool(control)
+        self._startup_urls = tuple(startup_urls)
+        self._restore_last_session = bool(restore_last_session)
 
         self.persona: personas.Persona | None = None
         self.geo: ExitGeo | None = None
@@ -944,6 +966,11 @@ class ChromeEngine:
         self.crashes: list[str] = []
         self.context: Any = None
         self._playwright: Any = None
+        self._native_proc: asyncio.subprocess.Process | None = None
+        self._native_stop_forced: bool = False
+        self._native_exit_code: int | None = None
+        self._native_stderr_task: asyncio.Task[None] | None = None
+        self._native_stderr_tail: deque[str] = deque(maxlen=30)
         self._selected_executable: Path | None = None
         self._verified_bundle_cache: dict[
             tuple[Path, str | None], tuple[dict[str, Any], str] | None
@@ -956,6 +983,18 @@ class ChromeEngine:
         self._locale_pending: set[Any] = set()
         self._locale_reschedule: set[Any] = set()
         self._locale_tasks: set[asyncio.Task[Any]] = set()
+
+    @property
+    def native_process(self) -> asyncio.subprocess.Process | None:
+        return self._native_proc
+
+    @property
+    def native_stop_forced(self) -> bool:
+        return self._native_stop_forced
+
+    @property
+    def native_exit_code(self) -> int | None:
+        return self._native_exit_code
 
     # --- lifecycle --------------------------------------------------------
 
@@ -971,7 +1010,7 @@ class ChromeEngine:
         await self.stop()
 
     async def start(self) -> Any:
-        if self.context is not None or self.bridge is not None:
+        if self.context is not None or self._native_proc is not None or self.bridge is not None:
             raise EngineError("The engine is already running; stop() it first")
         try:
             return await self._start()
@@ -980,11 +1019,14 @@ class ChromeEngine:
             raise
 
     async def _start(self) -> Any:
+        self._native_stop_forced = False
+        self._native_exit_code = None
         self._verified_bundle_cache.clear()
         self._fury_bundle_cache.clear()
         with launch_stage("chrome_core_resolve"):
             executable, digest = self.resolve_verified_executable()
             is_fury = digest is not None
+        use_native_fury = is_fury and not self.control and self.headless is False
         if self._before_profile_access is not None:
             self._before_profile_access()
         fury_preflight: tuple[bool, list[str], list[str]] | None = None
@@ -998,11 +1040,14 @@ class ChromeEngine:
                     self._extra_args,
                     disable_keychain_udir_protection=disable_keychain,
                 )
+                if use_native_fury:
+                    for url in self._startup_urls:
+                        _validate_startup_url(url)
                 fury_preflight = (disable_keychain, disabled_features, filtered_extra)
             except ValueError as exc:
                 raise EngineError(str(exc)) from exc
         search_pending = self.profile_dir / ".search-bootstrap-pending"
-        initialize_profile_search = (
+        initialize_profile_search = not use_native_fury and (
             search_pending.exists() or not (self.profile_dir / "Default" / "Web Data").exists()
         )
         _load_preferences(self.profile_dir / "Default" / "Preferences")
@@ -1071,7 +1116,36 @@ class ChromeEngine:
             WEBRTC_POLICY_PROXY if (self.bridge or self.block_webrtc) else WEBRTC_POLICY_DIRECT
         )
         fury_cfg: dict[str, Any] | None = None
-        if is_fury:
+        target_subprofile: str | None = None
+        restore_session = False
+        if use_native_fury:
+            assert fury_preflight is not None
+            try:
+                target_subprofile = active_subprofile_name(self.profile_dir, self._extra_args)
+                restore_session = bool(
+                    self._restore_last_session
+                    and target_subprofile is not None
+                    and has_native_session(self.profile_dir, subprofile=target_subprofile)
+                )
+                effective_urls = (
+                    () if (target_subprofile is None or restore_session) else self._startup_urls
+                )
+                self.args = build_native_fury_args(
+                    persona,
+                    self.profile_dir,
+                    proxy_url=self.bridge.url if self.bridge else None,
+                    extra_args=self._extra_args,
+                    extensions=self._extensions,
+                    sandbox=self.sandbox,
+                    restore_last_session=restore_session,
+                    startup_urls=effective_urls,
+                    disable_keychain_udir_protection=fury_preflight[0],
+                    prevalidated_features=fury_preflight,
+                )
+                fury_cfg = build_fury_config(persona, webrtc_policy=webrtc_policy, geo=self.geo)
+            except ValueError as exc:
+                raise EngineError(str(exc)) from exc
+        elif is_fury:
             assert fury_preflight is not None
             try:
                 self.args = build_fury_args(
@@ -1096,10 +1170,11 @@ class ChromeEngine:
                 include_display_profile=native_026,
             )
 
-        from playwright.async_api import async_playwright
+        if not use_native_fury:
+            from playwright.async_api import async_playwright
 
-        with launch_stage("chrome_driver"):
-            self._playwright = await _start_playwright(async_playwright)
+            with launch_stage("chrome_driver"):
+                self._playwright = await _start_playwright(async_playwright)
         with launch_stage("chrome_preferences"):
             # Always keep Default/Preferences restrictive as defense-in-depth behind proxies.
             set_webrtc_policy(self.profile_dir, webrtc_policy)
@@ -1111,7 +1186,8 @@ class ChromeEngine:
             set_default_download_preferences(self.profile_dir)
             if self.headless is False and headed_window_scale() < 0.99:
                 ws = _extract_window_size(self.args)
-                target_subprofile = active_subprofile_name(self.profile_dir, self._extra_args)
+                if not use_native_fury:
+                    target_subprofile = active_subprofile_name(self.profile_dir, self._extra_args)
                 if ws is not None and target_subprofile is not None:
                     if is_fury and fury_cfg is not None:
                         max_sw = fury_cfg["screen"]["width"]
@@ -1131,10 +1207,30 @@ class ChromeEngine:
                         subprofile=target_subprofile,
                         seed=persona.seed,
                     )
+            if use_native_fury and restore_session and target_subprofile is not None:
+                forget_unclean_exit(self.profile_dir, subprofile=target_subprofile)
             self.profile_dir.mkdir(parents=True, exist_ok=True)
+            if is_fury:
+                try:
+                    staged_wv = stage_widevine_into_profile(self.profile_dir)
+                except ValueError as exc:
+                    raise EngineError(str(exc)) from exc
+                except OSError as exc:
+                    self.warnings.append(f"Could not stage Widevine CDM: {exc}")
+                else:
+                    if staged_wv is None and sys.platform == "darwin":
+                        self.warnings.append(
+                            "Widevine CDM not found in local Google Chrome; DRM/EME checks may fail"
+                        )
             if initialize_profile_search:
                 # Browser startup creates Web Data even if the native editor later fails.
                 search_pending.touch(exist_ok=True)
+        if use_native_fury:
+            assert fury_cfg is not None
+            # shortcut: No-CDP manual Fury inherits host OS prefers-color-scheme (FD-5 v0.7.5 has no colorScheme key); upgrade when upstream adds FD-5 colorScheme.
+            with launch_stage("chrome_context_start"):
+                await self._start_native_fury(executable, fury_cfg, self.args)
+            return None
         with launch_stage("chrome_context_start"):
             launch_exe = executable
             if is_fury:
@@ -1146,13 +1242,20 @@ class ChromeEngine:
                 if is_fury and persona.color_scheme in ("light", "dark")
                 else "null"
             )
+            ignored_default_args = self._ignored_default_args()
+            if (
+                is_fury
+                and sys.platform == "darwin"
+                and "--disable-component-update" not in ignored_default_args
+            ):
+                ignored_default_args = [*ignored_default_args, "--disable-component-update"]
             try:
                 self.context = await self._playwright.chromium.launch_persistent_context(
                     str(self.profile_dir),
                     executable_path=str(launch_exe),
                     headless=self.headless is True,
                     args=self.args,
-                    ignore_default_args=self._ignored_default_args(),
+                    ignore_default_args=ignored_default_args,
                     no_viewport=True,
                     color_scheme=launch_color_scheme,
                     chromium_sandbox=self.sandbox,
@@ -1182,6 +1285,78 @@ class ChromeEngine:
         self.context.on("page", self._watch)
         return self.context
 
+    async def _drain_native_stderr(self, stream: asyncio.StreamReader | None) -> None:
+        if stream is None:
+            return
+        try:
+            while True:
+                line = await stream.readline()
+                if not line:
+                    break
+                text = line.decode("utf-8", errors="replace").strip()
+                if text:
+                    self._native_stderr_tail.append(text[:300])
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            pass
+
+    async def _start_native_fury(
+        self,
+        executable: Path,
+        fury_cfg: dict[str, Any],
+        native_args: list[str],
+    ) -> None:
+        self._native_stderr_tail.clear()
+        with tempfile.TemporaryFile(mode="w+b") as cfg_file:
+            cfg_file.write(json.dumps(fury_cfg).encode("utf-8"))
+            cfg_file.flush()
+            cfg_file.seek(0)
+            fd = cfg_file.fileno()
+            proc = await asyncio.create_subprocess_exec(
+                str(executable),
+                f"--fury-fp-fd={fd}",
+                *native_args,
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.PIPE,
+                pass_fds=(fd,),
+            )
+
+        self._native_proc = proc
+        self._native_stderr_task = asyncio.create_task(self._drain_native_stderr(proc.stderr))
+
+        user_data_dir = self.profile_dir
+        for arg in native_args:
+            if arg.startswith("--user-data-dir="):
+                candidate = arg.split("=", 1)[1]
+                if candidate:
+                    user_data_dir = Path(candidate)
+        lock_path = user_data_dir / "SingletonLock"
+        loop = asyncio.get_running_loop()
+        ready_deadline = loop.time() + _NATIVE_FURY_READY_TIMEOUT
+        while True:
+            if proc.returncode is not None:
+                if self._native_stderr_task is not None:
+                    with contextlib.suppress(Exception):
+                        await asyncio.wait_for(self._native_stderr_task, timeout=0.5)
+                    self._native_stderr_task = None
+                tail = " | ".join(self._native_stderr_tail)
+                raise EngineError(
+                    f"Fury exited during startup (code {proc.returncode})"
+                    + (f": {tail}" if tail else "")
+                )
+            with contextlib.suppress(OSError):
+                if lock_path.is_symlink() and os.readlink(lock_path).endswith(f"-{proc.pid}"):
+                    break
+            if loop.time() >= ready_deadline:
+                tail = " | ".join(self._native_stderr_tail)
+                raise EngineError(
+                    f"Fury did not acquire profile lock within {_NATIVE_FURY_READY_TIMEOUT:.1f}s"
+                    + (f": {tail}" if tail else "")
+                )
+            await asyncio.sleep(0.05)
+
     async def stop(self) -> None:
         self._cleanup_fury_launch()
         self._cdp_locale_override = None
@@ -1197,6 +1372,46 @@ class ChromeEngine:
             with contextlib.suppress(Exception):
                 await cdp.detach()
         self._locale_sessions.clear()
+        if self._native_proc is not None:
+            proc = self._native_proc
+            self._native_proc = None
+            if proc.returncode is None:
+                # Chromium maps SIGTERM to SessionEnding() on macOS/Linux (skips cookie flush); SIGINT runs AttemptExit().
+                signaled = False
+                try:
+                    if sys.platform != "win32":
+                        proc.send_signal(signal.SIGINT)
+                    else:
+                        proc.terminate()
+                    signaled = True
+                except ProcessLookupError:
+                    pass
+                try:
+                    await asyncio.wait_for(proc.wait(), timeout=_NATIVE_FURY_GRACEFUL_STOP_TIMEOUT)
+                except asyncio.TimeoutError:
+                    self._native_stop_forced = True
+                    with contextlib.suppress(ProcessLookupError):
+                        proc.terminate()
+                    try:
+                        await asyncio.wait_for(proc.wait(), timeout=_NATIVE_FURY_FORCE_TERM_TIMEOUT)
+                    except asyncio.TimeoutError:
+                        with contextlib.suppress(ProcessLookupError):
+                            proc.kill()
+                        with contextlib.suppress(asyncio.TimeoutError, Exception):
+                            await asyncio.wait_for(
+                                proc.wait(), timeout=_NATIVE_FURY_FORCE_KILL_TIMEOUT
+                            )
+                else:
+                    if signaled and proc.returncode not in (0, None):
+                        self._native_stop_forced = True
+            self._native_exit_code = proc.returncode
+        if self._native_stderr_task is not None:
+            task = self._native_stderr_task
+            self._native_stderr_task = None
+            if not task.done():
+                task.cancel()
+            with contextlib.suppress(BaseException):
+                await task
         if self.context is not None:
             with contextlib.suppress(Exception):
                 await self.context.close()

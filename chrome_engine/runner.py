@@ -13,12 +13,15 @@ restore and tab snapshots are RonC Profile's own, shared with Camoufox.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import os
 import signal
 import sys
+import threading
 from pathlib import Path
 from time import perf_counter
+from typing import Any
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -58,12 +61,17 @@ def _compact(exc: BaseException, limit: int = 220) -> str:
     return text[:limit] + ("..." if len(text) > limit else "")
 
 
-def _install_progress() -> fetch.Progress:
+_ORIG_FETCH_INSTALL = fetch.install
+
+
+def _install_progress(cancel_event: threading.Event | None = None) -> fetch.Progress:
     """Report download progress every 10% (the launcher shows these lines in the log)."""
     last = -1
 
     def report(done: int, total: int) -> None:
         nonlocal last
+        if cancel_event is not None and cancel_event.is_set():
+            raise fetch.InstallCancelled("Chrome engine install cancelled")
         pct = done * 100 // total if total else 0
         if pct // 10 != last // 10:
             last = pct
@@ -83,13 +91,67 @@ async def ensure_installed(version: str | None = None) -> None:
             f"or a backed-up Core Manager upgrade to {default_version()}"
         )
     _say("Chrome engine is not installed yet; downloading it once...")
-    await asyncio.to_thread(fetch.install, progress=_install_progress())
+    cancel_event = threading.Event()
+    install_kwargs: dict[str, Any] = {"progress": _install_progress(cancel_event)}
+    if fetch.install is _ORIG_FETCH_INSTALL:
+        install_kwargs["cancel_event"] = cancel_event
+    install_fut = asyncio.ensure_future(asyncio.to_thread(fetch.install, **install_kwargs))
+    try:
+        await asyncio.shield(install_fut)
+    except asyncio.CancelledError:
+        cancel_event.set()
+        if not install_fut.done():
+            if fetch.install is _ORIG_FETCH_INSTALL:
+                with contextlib.suppress(fetch.InstallCancelled, Exception):
+                    await install_fut
+            else:
+                with contextlib.suppress(asyncio.TimeoutError, fetch.InstallCancelled, Exception):
+                    await asyncio.wait_for(install_fut, timeout=5.0)
+        else:
+            with contextlib.suppress(BaseException):
+                install_fut.result()
+        raise
+    except fetch.InstallCancelled as exc:
+        raise asyncio.CancelledError() from exc
     _say("Chrome engine installed")
 
 
 def _headless() -> bool:
     # "virtual" means a hidden Xvfb display for Camoufox; Chrome runs headless instead.
     return HEADLESS in (True, "virtual")
+
+
+def _no_cdp_enabled() -> bool:
+    return os.getenv("RONC_NO_CDP", "").strip().lower() in ("1", "true", "yes")
+
+
+async def _wait_for_shutdown_signal() -> None:
+    try:
+        await _shutdown.wait()
+    except RuntimeError:
+        # In-process multi-asyncio.run() callers may leave module _shutdown bound to a closed loop.
+        while not _shutdown.is_set():
+            await asyncio.sleep(0.05)
+
+
+async def _await_until_shutdown(coro: Any) -> Any:
+    work_task = asyncio.create_task(coro)
+    shutdown_task = asyncio.create_task(_wait_for_shutdown_signal())
+    try:
+        done, _ = await asyncio.wait(
+            [work_task, shutdown_task], return_when=asyncio.FIRST_COMPLETED
+        )
+        if not work_task.done() and shutdown_task in done:
+            work_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await work_task
+            raise asyncio.CancelledError()
+        return work_task.result()
+    finally:
+        if not shutdown_task.done():
+            shutdown_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await shutdown_task
 
 
 async def run_browser(
@@ -141,6 +203,14 @@ async def run_browser(
             return 1
     if extra.get("webrtc_mode") == "disable":
         engine_kwargs["block_webrtc"] = True
+    no_cdp = _no_cdp_enabled()
+    if no_cdp:
+        saved_urls = session.load(profile_dir) if RESTORE_TABS else []
+        start_url = normalize_start_url(extra.get("start_url"))
+        fallback_urls = saved_urls or (session.restorable([start_url]) if start_url else [])
+        engine_kwargs["control"] = False
+        engine_kwargs["restore_last_session"] = bool(RESTORE_TABS)
+        engine_kwargs["startup_urls"] = fallback_urls
     try:
         from src.services.browser.extensions import ExtensionService
 
@@ -166,14 +236,19 @@ async def run_browser(
         locale=locale,
         **engine_kwargs,
     )
+    shutdown_pre_set = _shutdown.is_set()
     _say(f"Starting Chrome engine for {profile_name}...")
     try:
         if not core_version and "executable" not in engine_kwargs:
             with launch_stage("install_check"):
                 if effective_version == default_version():
-                    await ensure_installed()
+                    await _await_until_shutdown(ensure_installed())
                 else:
-                    await ensure_installed(effective_version)
+                    await _await_until_shutdown(ensure_installed(effective_version))
+        if not shutdown_pre_set and _shutdown.is_set():
+            _say("LAUNCH_CANCELLED")
+            await engine.stop()
+            return 1
 
         def _prepare_storage() -> None:
             require_no_pending_delete(profile_dir)
@@ -190,7 +265,7 @@ async def run_browser(
         else:
             _prepare_storage()
         with launch_stage("browser_start"):
-            context = await engine.start()
+            context = await _await_until_shutdown(engine.start())
     except asyncio.CancelledError:
         _say("LAUNCH_CANCELLED")
         await engine.stop()
@@ -203,8 +278,55 @@ async def run_browser(
         return 1
 
     try:
+        if not shutdown_pre_set and _shutdown.is_set():
+            _say("LAUNCH_CANCELLED")
+            return 1
         for warning in engine.warnings:
             _say(f"Warning: {warning}")
+        if context is None:
+            native_proc = engine.native_process
+            if native_proc is None:
+                raise RuntimeError("Native browser process missing after ChromeEngine.start()")
+            try:
+                publish_ready_lease_owner(profile_dir)
+            except OSError as exc:
+                _say(f"LAUNCH_FAILED: {_compact(exc, 220)}")
+                return 1
+            # CONTROL must precede BROWSER_STARTED (see the Camoufox runner).
+            _say("CONTROL:NONE")
+            report_timing("launch_ready_total", launch_started)
+            _say("BROWSER_STARTED")
+
+            native_wait_task = asyncio.create_task(native_proc.wait())
+            shutdown_task = asyncio.create_task(_shutdown.wait())
+            done, pending = await asyncio.wait(
+                [native_wait_task, shutdown_task], return_when=asyncio.FIRST_COMPLETED
+            )
+            exited_rc: int | None = None
+            if native_wait_task in done:
+                exited_rc = native_wait_task.result()
+            for task in pending:
+                task.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
+            await engine.stop()
+            final_rc = getattr(engine, "native_exit_code", None)
+            if final_rc is None:
+                final_rc = exited_rc
+            if final_rc is None:
+                final_rc = getattr(native_proc, "returncode", None)
+            if getattr(engine, "native_stop_forced", False):
+                _say("Warning: Browser forced to stop; recent profile writes may not be saved")
+                return 1
+            if final_rc not in (0, None):
+                _say(
+                    f"Warning: Browser exited unexpectedly (code {final_rc}); "
+                    "recent profile writes may not be saved"
+                )
+                return 1
+            if native_wait_task in done:
+                _say("BROWSER_CLOSED")
+            return 0
+
         with launch_stage("restore_tabs"):
             if not context.pages:
                 await context.new_page()
@@ -297,6 +419,9 @@ async def _async_main(argv: list[str]) -> int:
             return 1
         except (ValueError, OSError, RuntimeError) as exc:
             _say(f"LAUNCH_FAILED: {_compact(exc, 220)}")
+            return 1
+        if _shutdown.is_set():
+            _say("LAUNCH_CANCELLED")
             return 1
         return await run_browser(*args, version)
 

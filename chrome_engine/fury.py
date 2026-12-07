@@ -7,14 +7,21 @@ import hashlib
 import json
 import math
 import os
+import platform
+import re
 import shlex
 import shutil
 import sqlite3
 import stat
+import struct
+import subprocess
+import sys
 import tempfile
+from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from . import persona as personas
 from .geo import ExitGeo
@@ -30,6 +37,7 @@ from .release import (
     local_state_subprofiles,
     parse_chromium_switch,
     requested_subprofiles,
+    validate_subprofile_name,
 )
 
 FURY_BUNDLES: frozenset[str] = frozenset({FURY_158_MACOS_BUNDLE_SHA256})
@@ -72,9 +80,7 @@ def headed_window_size(
         else max(1, avail_h)
     )
     eff_scale = (
-        headed_window_scale()
-        if scale is None
-        else max(_MIN_HEADED_WINDOW_SCALE, min(1.0, scale))
+        headed_window_scale() if scale is None else max(_MIN_HEADED_WINDOW_SCALE, min(1.0, scale))
     )
     if eff_scale >= 0.99:
         return (max_w, max_h)
@@ -86,6 +92,8 @@ def headed_window_size(
     win_w = min(max_w, max(min_w, round(screen_w * eff_scale) + jitter_w))
     win_h = min(max_h, max(min_h, round(screen_h * eff_scale) + jitter_h))
     return (win_w, win_h)
+
+
 # Chromium 158 macOS turns on KeychainKeyProviderUserDataDirProtection, wiping v10
 # mock-keychain cookies under custom --user-data-dir; pre-fix Fury profiles hold v11 rows.
 FURY_V10_KEYCHAIN_FEATURE = "KeychainKeyProviderUserDataDirProtection"
@@ -393,6 +401,16 @@ _GREASE_ORDERS = (
     (1, 2, 0),
     (2, 0, 1),
     (2, 1, 0),
+)
+# Realistic Chromium-quantized desktop broadband/Wi-Fi NetworkInformation tuples:
+# rtt in 50 ms buckets (50/100 ms), downlink in 0.05 Mbps buckets capped at 10.0 Mbps.
+_DESKTOP_NETINFO_PROFILES: tuple[tuple[float, int], ...] = (
+    (10.0, 50),
+    (10.0, 50),
+    (10.0, 100),
+    (9.65, 50),
+    (8.9, 100),
+    (7.85, 100),
 )
 
 
@@ -713,6 +731,9 @@ def build_fury_config(
     languages = (
         personas.accept_languages(persona.locale).split(",") if persona.locale else ["en-US", "en"]
     )
+    net_downlink, net_rtt = _DESKTOP_NETINFO_PROFILES[
+        _sub_seed(aligned_seed, "netinfo") % len(_DESKTOP_NETINFO_PROFILES)
+    ]
     webgl_params = dict(_WEBGL_BASE_PARAMS)
     webgl_params["UNMASKED_RENDERER_WEBGL"] = (
         f"ANGLE (Apple, ANGLE Metal Renderer: {slot.chip}, Unspecified Version)"
@@ -774,7 +795,12 @@ def build_fury_config(
         },
         "fonts": list(_MACOS_CORE_FONTS),
         "fontsHidden": list(_HIDDEN_NON_MACOS_FONTS),
-        "netinfo": {"effectiveType": "4g", "downlink": 5.5, "rtt": 150, "saveData": False},
+        "netinfo": {
+            "effectiveType": "4g",
+            "downlink": net_downlink,
+            "rtt": net_rtt,
+            "saveData": False,
+        },
         "noise": {
             "canvasSeed": _sub_seed(aligned_seed, "canvas"),
             "audioSeed": _sub_seed(aligned_seed, "audio"),
@@ -850,9 +876,7 @@ def common_chromium_args(
             if headed_window_scale() >= 0.99 and not use_preset_screen:
                 args.append("--start-maximized")
             else:
-                hw, hh = headed_window_size(
-                    screen_w, screen_h, avail_h, seed=persona.seed
-                )
+                hw, hh = headed_window_size(screen_w, screen_h, avail_h, seed=persona.seed)
                 args.append(f"--window-size={hw},{hh}")
     ext_paths = [str(Path(p).resolve()) for p in extensions if p]
     if ext_paths:
@@ -993,3 +1017,739 @@ def prepare_fury_launch(executable: Path, config: dict[str, Any]) -> FuryLaunchW
     except BaseException:
         shutil.rmtree(launch_dir, ignore_errors=True)
         raise
+
+
+_CDM_VERSION_RE = re.compile(r"^\d+(?:\.\d+)*$")
+_MACHO_MAGIC_64 = 0xFEEDFACF
+_MACHO_FAT_MAGICS = frozenset({0xCAFEBABE, 0xBEBAFECA})
+_MACHO_MH_DYLIB = 6
+_MACHO_LC_SEGMENT_64 = 0x19
+_MACHO_LC_CODE_SIGNATURE = 0x1D
+_MACHO_CPU_BY_PLATFORM = {"mac_arm64": 0x0100000C, "mac_x64": 0x01000007}
+_WIDEVINE_REQUIRED_SYMBOLS = (b"_CreateCdmInstance", b"_InitializeCdmModule_4")
+_WIDEVINE_SUPPORTED_MODULE_VERSIONS = frozenset({4})
+_WIDEVINE_SUPPORTED_INTERFACE_VERSIONS = frozenset({10, 11})
+_WIDEVINE_SUPPORTED_HOST_VERSIONS = frozenset({10, 11})
+_WIDEVINE_KNOWN_CODECS = frozenset(
+    {"vp8", "vp9", "vp09", "avc1", "av01", "hev1", "hvc1", "opus", "vorbis", "flac"}
+)
+_WIDEVINE_ENCRYPTION_SCHEMES = frozenset({"cenc", "cbcs"})
+_MAX_CDM_INT_DIGITS = 10
+_MAX_VERSION_PART_DIGITS = 10
+_MAX_VERSION_COMPONENTS = 8
+_SESSION_FILE_RE = re.compile(r"^Session_\d+$")
+_SNSS_MAGIC = b"SNSS"
+_SNSS_VALID_VERSIONS = frozenset({1, 2, 3, 4})
+_SNSS_CMD_UPDATE_TAB_NAV = 6
+_SNSS_CMD_INITIAL_STATE_MARKER = 255
+_MACOS_CHROME_CANDIDATES: tuple[Path, ...] = (
+    Path("/Applications/Google Chrome.app"),
+    Path("/Applications/Google Chrome Beta.app"),
+    Path.home() / "Applications" / "Google Chrome.app",
+)
+
+
+@dataclass(frozen=True)
+class WidevineSource:
+    version: str
+    platform_dir: str
+    manifest_path: Path
+    library_path: Path
+    sig_path: Path | None
+
+
+def _parse_version_key(version: Any) -> tuple[int, ...] | None:
+    """Parse a dotted numeric version into bounded uint32 components without int() overflow."""
+    if not isinstance(version, str) or not _CDM_VERSION_RE.fullmatch(version):
+        return None
+    parts = version.split(".")
+    if len(parts) > _MAX_VERSION_COMPONENTS:
+        return None
+    parsed: list[int] = []
+    for part in parts:
+        if len(part) > _MAX_VERSION_PART_DIGITS:
+            return None
+        val = int(part)
+        if val > 0xFFFFFFFF:
+            return None
+        parsed.append(val)
+    return tuple(parsed)
+
+
+def _parse_cdm_int_csv(raw: Any) -> set[int] | None:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    values: set[int] = set()
+    for token in raw.split(","):
+        part = token.strip()
+        if not part or not (part.isascii() and part.isdigit()):
+            return None
+        if len(part) > _MAX_CDM_INT_DIGITS:
+            continue
+        val = int(part)
+        if val <= 0x7FFFFFFF:
+            values.add(val)
+    return values or None
+
+
+def _is_compatible_widevine_manifest(
+    data: Any, *, expected_version: str | None = None, platform_dir: str | None = None
+) -> bool:
+    """Validate Chromium-required CDM manifest fields before registering or preferring a Widevine dir."""
+    if not isinstance(data, dict):
+        return False
+    version = data.get("version")
+    if not isinstance(version, str) or _parse_version_key(version) is None:
+        return False
+    if expected_version is not None and version != expected_version:
+        return False
+    mv = data.get("manifest_version")
+    if not isinstance(mv, int) or isinstance(mv, bool) or mv != 2:
+        return False
+    min_chrome = data.get("minimum_chrome_version")
+    if min_chrome is not None:
+        min_key = _parse_version_key(min_chrome)
+        fury_key = _parse_version_key(FURY_158_VERSION)
+        if min_key is None or (fury_key is not None and min_key > fury_key):
+            return False
+    for key, supported in (
+        ("x-cdm-module-versions", _WIDEVINE_SUPPORTED_MODULE_VERSIONS),
+        ("x-cdm-interface-versions", _WIDEVINE_SUPPORTED_INTERFACE_VERSIONS),
+        ("x-cdm-host-versions", _WIDEVINE_SUPPORTED_HOST_VERSIONS),
+    ):
+        parsed = _parse_cdm_int_csv(data.get(key))
+        if not parsed or not (parsed & supported):
+            return False
+    codecs = data.get("x-cdm-codecs")
+    if not isinstance(codecs, str) or not codecs.strip():
+        return False
+    codec_tokens = [tok.strip() for tok in codecs.split(",")]
+    if any(not tok for tok in codec_tokens) or not any(
+        tok in _WIDEVINE_KNOWN_CODECS for tok in codec_tokens
+    ):
+        return False
+    if "x-cdm-supported-encryption-schemes" in data:
+        schemes = data["x-cdm-supported-encryption-schemes"]
+        if (
+            not isinstance(schemes, list)
+            or not schemes
+            or not all(isinstance(s, str) for s in schemes)
+            or not any(s in _WIDEVINE_ENCRYPTION_SCHEMES for s in schemes)
+        ):
+            return False
+    if "x-cdm-persistent-license-support" in data and not isinstance(
+        data["x-cdm-persistent-license-support"], bool
+    ):
+        return False
+    if "x-cdm-supported-session-types" in data:
+        stypes = data["x-cdm-supported-session-types"]
+        if not isinstance(stypes, list) or not all(isinstance(s, str) for s in stypes):
+            return False
+    if "platforms" in data:
+        plats = data["platforms"]
+        if not isinstance(plats, list) or not all(isinstance(item, dict) for item in plats):
+            return False
+        if (
+            plats
+            and platform_dir
+            and not any(
+                isinstance(sub := item.get("sub_package_path"), str)
+                and platform_dir in Path(sub).parts
+                for item in plats
+            )
+        ):
+            return False
+    return True
+
+
+def _macos_cdm_platform_dir() -> str:
+    return "mac_arm64" if platform.machine().lower() in ("arm64", "aarch64") else "mac_x64"
+
+
+def find_system_widevine_cdm(
+    *,
+    chrome_candidates: Sequence[Path] | None = None,
+    platform_dir: str | None = None,
+) -> WidevineSource | None:
+    """Locate the newest WidevineCdm installed inside a local Google Chrome bundle."""
+    plat = platform_dir or _macos_cdm_platform_dir()
+    candidates = _MACOS_CHROME_CANDIDATES if chrome_candidates is None else chrome_candidates
+    for chrome in candidates:
+        versions_dir = (
+            chrome / "Contents" / "Frameworks" / "Google Chrome Framework.framework" / "Versions"
+        )
+        if versions_dir.is_symlink() or not versions_dir.is_dir():
+            continue
+        try:
+            ver_pairs = [
+                (key, entry)
+                for entry in versions_dir.iterdir()
+                if not entry.is_symlink()
+                and entry.is_dir()
+                and (key := _parse_version_key(entry.name)) is not None
+            ]
+        except OSError:
+            continue
+        ver_pairs.sort(key=lambda item: item[0], reverse=True)
+        for _ver_key, ver_dir in ver_pairs:
+            libs_dir = ver_dir / "Libraries"
+            wv_dir = libs_dir / "WidevineCdm"
+            plat_parent = wv_dir / "_platform_specific"
+            plat_dir = plat_parent / plat
+            if any(
+                d.is_symlink() or not d.is_dir() for d in (libs_dir, wv_dir, plat_parent, plat_dir)
+            ):
+                continue
+            manifest = wv_dir / "manifest.json"
+            lib = plat_dir / "libwidevinecdm.dylib"
+            if (
+                manifest.is_symlink()
+                or not manifest.is_file()
+                or lib.is_symlink()
+                or not lib.is_file()
+            ):
+                continue
+            try:
+                data = json.loads(manifest.read_text(encoding="utf-8"))
+            except (OSError, UnicodeDecodeError, ValueError):
+                continue
+            if not _is_compatible_widevine_manifest(data, platform_dir=plat):
+                continue
+            version = data["version"]
+            sig = lib.with_name("libwidevinecdm.dylib.sig")
+            sig_path = sig if (not sig.is_symlink() and sig.is_file()) else None
+            return WidevineSource(
+                version=version,
+                platform_dir=plat,
+                manifest_path=manifest,
+                library_path=lib,
+                sig_path=sig_path,
+            )
+    return None
+
+
+def _atomic_copy_regular(src_path: Path, dst_path: Path, mode: int) -> None:
+    """Copy a regular non-symlink file into `dst_path` atomically without following symlinks."""
+    if src_path.is_symlink() or not src_path.is_file():
+        raise ValueError(f"Refusing non-regular Widevine source file: {src_path}")
+    in_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    in_fd = os.open(src_path, in_flags)
+    tmp_path: Path | None = None
+    try:
+        with os.fdopen(in_fd, "rb") as src_f:
+            tmp_fd, tmp_name = tempfile.mkstemp(
+                prefix=f".{dst_path.name}.", suffix=".tmp", dir=dst_path.parent
+            )
+            tmp_path = Path(tmp_name)
+            with os.fdopen(tmp_fd, "wb") as dst_f:
+                shutil.copyfileobj(src_f, dst_f, length=64 * 1024)
+                dst_f.flush()
+                if hasattr(os, "fchmod"):
+                    os.fchmod(dst_f.fileno(), mode)
+        os.replace(tmp_path, dst_path)
+    except BaseException:
+        if tmp_path is not None:
+            with contextlib.suppress(OSError):
+                tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _same_file_content(src_path: Path, dst_path: Path) -> bool:
+    """Return True if both non-symlink regular files exist and match byte-for-byte."""
+    in_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        src_fd = os.open(src_path, in_flags)
+    except OSError:
+        return False
+    try:
+        with os.fdopen(src_fd, "rb") as src_f:
+            try:
+                dst_fd = os.open(dst_path, in_flags)
+            except OSError:
+                return False
+            with os.fdopen(dst_fd, "rb") as dst_f:
+                src_st = os.fstat(src_f.fileno())
+                dst_st = os.fstat(dst_f.fileno())
+                if not (stat.S_ISREG(src_st.st_mode) and stat.S_ISREG(dst_st.st_mode)):
+                    return False
+                if src_st.st_size != dst_st.st_size:
+                    return False
+                while True:
+                    chunk_a = src_f.read(64 * 1024)
+                    chunk_b = dst_f.read(64 * 1024)
+                    if chunk_a != chunk_b:
+                        return False
+                    if not chunk_a:
+                        return True
+    except OSError:
+        return False
+
+
+def _validate_macho_slice(handle: Any, offset: int, size: int, expected_cpu: int) -> bool:
+    """Validate 64-bit Mach-O MH_DYLIB header, load commands, bounds, and CDM entry symbols."""
+    if offset < 0 or size < 32:
+        return False
+    handle.seek(offset)
+    hdr = handle.read(32)
+    if len(hdr) != 32:
+        return False
+    magic, cputype, _cpusubtype, filetype, ncmds, sizeofcmds, _flags, _reserved = struct.unpack(
+        "<IIIIIIII", hdr
+    )
+    if (
+        magic != _MACHO_MAGIC_64
+        or cputype != expected_cpu
+        or filetype != _MACHO_MH_DYLIB
+        or ncmds == 0
+        or 32 + sizeofcmds > size
+    ):
+        return False
+    cmds_buf = handle.read(sizeofcmds)
+    if len(cmds_buf) != sizeofcmds:
+        return False
+    pos = 0
+    for _ in range(ncmds):
+        if pos + 8 > sizeofcmds:
+            return False
+        cmd, cmdsize = struct.unpack_from("<II", cmds_buf, pos)
+        if cmdsize < 8 or pos + cmdsize > sizeofcmds:
+            return False
+        if cmd == _MACHO_LC_SEGMENT_64 and cmdsize >= 72:
+            fileoff, filesize = struct.unpack_from("<QQ", cmds_buf, pos + 40)
+            if fileoff + filesize > size:
+                return False
+        elif cmd == _MACHO_LC_CODE_SIGNATURE and cmdsize >= 16:
+            dataoff, datasize = struct.unpack_from("<II", cmds_buf, pos + 8)
+            if dataoff + datasize > size:
+                return False
+        pos += cmdsize
+
+    remaining = size
+    handle.seek(offset)
+    found = [False] * len(_WIDEVINE_REQUIRED_SYMBOLS)
+    tail = b""
+    while remaining > 0 and not all(found):
+        chunk = handle.read(min(256 * 1024, remaining))
+        if not chunk:
+            break
+        remaining -= len(chunk)
+        window = tail + chunk
+        for idx, sym in enumerate(_WIDEVINE_REQUIRED_SYMBOLS):
+            if not found[idx] and sym in window:
+                found[idx] = True
+        tail = window[-64:]
+    return all(found)
+
+
+def _is_valid_macho_widevine_dylib(lib: Path, *, platform_dir: str) -> bool:
+    """Return True if `lib` is a non-symlink regular Mach-O dylib with CDM symbols for `platform_dir`."""
+    expected_cpu = _MACHO_CPU_BY_PLATFORM.get(platform_dir)
+    if expected_cpu is None:
+        return False
+    in_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(lib, in_flags)
+    except OSError:
+        return False
+    try:
+        with os.fdopen(fd, "rb") as handle:
+            st = os.fstat(handle.fileno())
+            if not stat.S_ISREG(st.st_mode) or st.st_size < 32:
+                return False
+            magic_bytes = handle.read(4)
+            if len(magic_bytes) != 4:
+                return False
+            le_magic = struct.unpack("<I", magic_bytes)[0]
+            if le_magic == _MACHO_MAGIC_64:
+                return _validate_macho_slice(handle, 0, st.st_size, expected_cpu)
+            be_magic = struct.unpack(">I", magic_bytes)[0]
+            if be_magic in _MACHO_FAT_MAGICS:
+                nfat_bytes = handle.read(4)
+                if len(nfat_bytes) != 4:
+                    return False
+                nfat = struct.unpack(">I", nfat_bytes)[0]
+                if not (1 <= nfat <= 16) or 8 + nfat * 20 > st.st_size:
+                    return False
+                for _ in range(nfat):
+                    arch_bytes = handle.read(20)
+                    if len(arch_bytes) != 20:
+                        return False
+                    cputype, _sub, slice_off, slice_size, _align = struct.unpack(
+                        ">IIIII", arch_bytes
+                    )
+                    if cputype == expected_cpu:
+                        if slice_off + slice_size > st.st_size:
+                            return False
+                        return _validate_macho_slice(handle, slice_off, slice_size, expected_cpu)
+            return False
+    except OSError:
+        return False
+
+
+def _verify_widevine_codesign(lib: Path) -> bool:
+    """Verify macOS code signature on `lib` before trusting a newer pre-existing CDM."""
+    if sys.platform != "darwin":
+        return True
+    try:
+        proc = subprocess.run(
+            ["/usr/bin/codesign", "--verify", "--strict", str(lib)],
+            capture_output=True,
+            timeout=5,
+            check=False,
+        )
+        return proc.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def _quarantine_invalid_widevine_dir(child: Path) -> None:
+    """Move an unusable version dir to `<ver>.invalid` without deleting any user/diagnostic files."""
+    if child.is_symlink() or not child.is_dir():
+        return
+    for suffix in ("", *(f".{idx}" for idx in range(1, 100))):
+        target = child.with_name(f"{child.name}.invalid{suffix}")
+        if not target.exists() and not target.is_symlink():
+            with contextlib.suppress(OSError):
+                child.rename(target)
+            return
+
+
+def _find_newer_valid_staged_widevine(
+    wv_root: Path, *, min_version: str, platform_dir: str
+) -> Path | None:
+    """Return an existing verified Widevine library newer than `min_version`, quarantining bad ones."""
+    if wv_root.is_symlink() or not wv_root.is_dir():
+        return None
+    min_key = _parse_version_key(min_version)
+    if min_key is None:
+        return None
+    try:
+        candidates = [
+            (key, entry)
+            for entry in wv_root.iterdir()
+            if not entry.is_symlink()
+            and entry.is_dir()
+            and (key := _parse_version_key(entry.name)) is not None
+            and key > min_key
+        ]
+    except OSError:
+        return None
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    for _key, child in candidates:
+        manifest = child / "manifest.json"
+        plat_parent = child / "_platform_specific"
+        plat_dir = plat_parent / platform_dir
+        valid = False
+        lib = plat_dir / "libwidevinecdm.dylib"
+        if not (
+            manifest.is_symlink()
+            or not manifest.is_file()
+            or plat_parent.is_symlink()
+            or not plat_parent.is_dir()
+            or plat_dir.is_symlink()
+            or not plat_dir.is_dir()
+            or lib.is_symlink()
+            or not lib.is_file()
+        ):
+            try:
+                data = json.loads(manifest.read_text(encoding="utf-8"))
+            except (OSError, UnicodeDecodeError, ValueError):
+                data = None
+            if (
+                _is_compatible_widevine_manifest(
+                    data, expected_version=child.name, platform_dir=platform_dir
+                )
+                and _is_valid_macho_widevine_dylib(lib, platform_dir=platform_dir)
+                and _verify_widevine_codesign(lib)
+            ):
+                valid = True
+        if valid:
+            return lib
+        _quarantine_invalid_widevine_dir(child)
+    return None
+
+
+def stage_widevine_into_profile(
+    profile_dir: Path,
+    *,
+    chrome_candidates: Sequence[Path] | None = None,
+    platform_dir: str | None = None,
+) -> Path | None:
+    """Stage local Chrome's WidevineCdm into `<profile_dir>/WidevineCdm/<version>/` on macOS."""
+    if sys.platform != "darwin" and chrome_candidates is None:
+        return None
+    if profile_dir.is_symlink():
+        raise ValueError(f"Refusing symlinked profile directory: {profile_dir}")
+    if profile_dir.exists() and not profile_dir.is_dir():
+        raise ValueError(f"Unexpected non-directory profile path: {profile_dir}")
+
+    src = find_system_widevine_cdm(chrome_candidates=chrome_candidates, platform_dir=platform_dir)
+    if src is None:
+        return None
+
+    wv_root = profile_dir / "WidevineCdm"
+    if wv_root.is_symlink():
+        raise ValueError(f"Refusing symlinked WidevineCdm directory: {wv_root}")
+    if wv_root.exists() and not wv_root.is_dir():
+        raise ValueError(f"Unexpected non-directory WidevineCdm path: {wv_root}")
+    existing_newer = _find_newer_valid_staged_widevine(
+        wv_root, min_version=src.version, platform_dir=src.platform_dir
+    )
+    if existing_newer is not None:
+        return existing_newer
+
+    ver_root = wv_root / src.version
+    plat_parent = ver_root / "_platform_specific"
+    plat_dir = plat_parent / src.platform_dir
+    for d in (ver_root, plat_parent, plat_dir):
+        if d.is_symlink():
+            raise ValueError(f"Refusing symlinked WidevineCdm directory: {d}")
+        if d.exists() and not d.is_dir():
+            raise ValueError(f"Unexpected non-directory WidevineCdm path: {d}")
+
+    dest_manifest = ver_root / "manifest.json"
+    dest_lib = plat_dir / "libwidevinecdm.dylib"
+    dest_sig = plat_dir / "libwidevinecdm.dylib.sig"
+    for f in (dest_manifest, dest_lib, dest_sig):
+        if f.is_symlink():
+            raise ValueError(f"Refusing symlinked WidevineCdm file: {f}")
+        if f.exists() and not f.is_file():
+            raise ValueError(f"Unexpected non-regular WidevineCdm file: {f}")
+
+    sig_matches = (
+        _same_file_content(src.sig_path, dest_sig)
+        if src.sig_path is not None
+        else not dest_sig.exists()
+    )
+    already_staged = (
+        _same_file_content(src.manifest_path, dest_manifest)
+        and _same_file_content(src.library_path, dest_lib)
+        and sig_matches
+    )
+    if not already_staged:
+        plat_dir.mkdir(parents=True, exist_ok=True)
+        # Invalidate manifest before replacing binaries so partial repairs are never treated as complete.
+        dest_manifest.unlink(missing_ok=True)
+        _atomic_copy_regular(src.library_path, dest_lib, 0o755)
+        if src.sig_path is not None:
+            _atomic_copy_regular(src.sig_path, dest_sig, 0o644)
+        else:
+            dest_sig.unlink(missing_ok=True)
+        # Write manifest.json last so its presence implies all binaries match it.
+        _atomic_copy_regular(src.manifest_path, dest_manifest, 0o644)
+
+    # shortcut: keep prior WidevineCdm version dirs instead of recursive rmtree so unowned files are never deleted; add targeted cleanup only if CDM churn grows disk noticeably.
+    return dest_lib
+
+
+def _validate_startup_url(url: str) -> str:
+    cleaned = url.strip()
+    if not cleaned or cleaned.startswith("-"):
+        raise ValueError(f"Unsafe startup URL for native launch: {url!r}")
+    parts = urlsplit(cleaned)
+    if parts.scheme.lower() not in ("http", "https") or not parts.netloc:
+        raise ValueError(f"Unsupported startup URL scheme for native launch: {url!r}")
+    return cleaned
+
+
+def build_native_fury_args(
+    persona: personas.Persona,
+    profile_dir: Path,
+    proxy_url: str | None = None,
+    extra_args: tuple[str, ...] | list[str] = (),
+    extensions: tuple[str | Path, ...] | list[str | Path] = (),
+    *,
+    sandbox: bool = True,
+    restore_last_session: bool = False,
+    startup_urls: tuple[str, ...] | list[str] = (),
+    disable_keychain_udir_protection: bool = True,
+    prevalidated_features: tuple[bool, list[str], list[str]] | None = None,
+) -> list[str]:
+    """Build Chromium CLI switches for direct No-CDP Fury 158 execution."""
+    base_args = build_fury_args(
+        persona,
+        proxy_url=proxy_url,
+        headless=False,
+        extra_args=extra_args,
+        extensions=extensions,
+        disable_keychain_udir_protection=disable_keychain_udir_protection,
+        prevalidated_features=prevalidated_features,
+    )
+    guest = is_guest_launch(extra_args)
+    existing_switches = {
+        parsed[1] for arg in extra_args if (parsed := parse_chromium_switch(arg)) is not None
+    }
+    native_prefix: list[str] = []
+    if "user-data-dir" not in existing_switches:
+        native_prefix.append(f"--user-data-dir={profile_dir}")
+    for flag in (
+        "--use-mock-keychain",
+        "--password-store=basic",
+        "--disable-breakpad",
+        "--disable-search-engine-choice-screen",
+    ):
+        parsed = parse_chromium_switch(flag)
+        if parsed and parsed[1] not in existing_switches:
+            native_prefix.append(flag)
+    if proxy_url and "disable-quic" not in existing_switches:
+        native_prefix.append("--disable-quic")
+    if not sandbox and "no-sandbox" not in existing_switches:
+        native_prefix.append("--no-sandbox")
+    if restore_last_session and not guest and "restore-last-session" not in existing_switches:
+        native_prefix.append("--restore-last-session")
+
+    args = native_prefix + base_args
+    if not guest and not restore_last_session and startup_urls:
+        args.extend(_validate_startup_url(u) for u in startup_urls)
+    return args
+
+
+def forget_unclean_exit(profile_dir: Path, *, subprofile: str) -> bool:
+    """Clear `profile.exit_type == 'Crashed'` so `--restore-last-session` works without prompt."""
+    safe_sub = validate_subprofile_name(subprofile)
+    sub_dir = profile_dir / safe_sub
+    if sub_dir.is_symlink() or not sub_dir.is_dir():
+        return False
+    prefs_path = sub_dir / "Preferences"
+    if prefs_path.is_symlink() or not prefs_path.is_file():
+        return False
+    try:
+        data = json.loads(prefs_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError):
+        return False
+    if not isinstance(data, dict):
+        return False
+    prof = data.get("profile")
+    if not isinstance(prof, dict) or prof.get("exit_type") != "Crashed":
+        return False
+    prof["exit_type"] = "Normal"
+    prof["exited_cleanly"] = True
+    payload = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    tmp_fd, tmp_name = tempfile.mkstemp(prefix=".Preferences.", suffix=".tmp", dir=sub_dir)
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(tmp_fd, "wb") as handle:
+            handle.write(payload)
+            handle.flush()
+        os.replace(tmp_path, prefs_path)
+        return True
+    except OSError:
+        with contextlib.suppress(OSError):
+            tmp_path.unlink(missing_ok=True)
+        return False
+
+
+def _is_valid_tab_navigation_pickle(body: bytes) -> bool:
+    """Validate mandatory SerializedNavigationEntry base::Pickle prefix for SNSS cmd 6."""
+    if len(body) < 28:
+        return False
+    pickle_size, tab_id, nav_idx, url_len = struct.unpack_from("<IiiI", body, 0)
+    if 4 + pickle_size != len(body) or tab_id <= 0 or nav_idx < 0 or url_len == 0:
+        return False
+    url_end = 16 + url_len
+    pos = 16 + ((url_len + 3) & ~3)
+    if pos + 4 > len(body):
+        return False
+    try:
+        url_text = body[16:url_end].decode("utf-8")
+        if (
+            not url_text
+            or url_text.strip() != url_text
+            or any(ord(ch) < 0x20 for ch in url_text)
+            or not urlsplit(url_text).scheme
+        ):
+            return False
+    except (UnicodeDecodeError, ValueError):
+        return False
+    title_len = struct.unpack_from("<I", body, pos)[0]
+    pos += 4 + ((title_len * 2 + 3) & ~3)
+    if pos + 4 > len(body):
+        return False
+    state_len = struct.unpack_from("<I", body, pos)[0]
+    pos += 4 + ((state_len + 3) & ~3)
+    return pos + 4 <= len(body)
+
+
+def _classify_snss_session_file(path: Path) -> str:
+    """Classify a Session_* file as 'usable', 'terminal_unusable', or 'skip'."""
+    in_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, in_flags)
+    except OSError:
+        return "skip"
+    try:
+        with os.fdopen(fd, "rb") as handle:
+            st = os.fstat(handle.fileno())
+            if not stat.S_ISREG(st.st_mode) or st.st_size <= 8:
+                return "skip"
+            header = handle.read(8)
+            if len(header) != 8 or header[:4] != _SNSS_MAGIC:
+                return "skip"
+            version = int.from_bytes(header[4:8], "little")
+            if version not in _SNSS_VALID_VERSIONS:
+                return "skip"
+            pos = 8
+            complete_commands = 0
+            has_marker = False
+            has_navigation = False
+            while pos + 2 <= st.st_size:
+                size_bytes = handle.read(2)
+                if len(size_bytes) != 2:
+                    break
+                cmd_size = int.from_bytes(size_bytes, "little")
+                if cmd_size < 1 or pos + 2 + cmd_size > st.st_size:
+                    break
+                cmd_id_bytes = handle.read(1)
+                if len(cmd_id_bytes) != 1:
+                    break
+                cmd_id = cmd_id_bytes[0]
+                if version in (1, 3) and cmd_id == _SNSS_CMD_UPDATE_TAB_NAV:
+                    payload = handle.read(cmd_size - 1)
+                    if len(payload) != cmd_size - 1:
+                        break
+                    if _is_valid_tab_navigation_pickle(payload):
+                        has_navigation = True
+                else:
+                    if cmd_size > 1:
+                        handle.seek(cmd_size - 1, os.SEEK_CUR)
+                    if version in (1, 3) and cmd_id == _SNSS_CMD_INITIAL_STATE_MARKER:
+                        has_marker = True
+                pos += 2 + cmd_size
+                complete_commands += 1
+            if version == 3:
+                if has_marker and has_navigation:
+                    return "usable"
+                # Chromium picks the newest InitialStateMarker-bearing Session_* file and stops
+                # scanning older ones, so a marked session with zero valid tabs opens blank.
+                return "terminal_unusable" if has_marker else "skip"
+            if version == 1:
+                return "usable" if has_navigation else "skip"
+            if version == 4:
+                return "usable" if complete_commands >= 2 else "skip"
+            return "usable" if complete_commands >= 1 else "skip"
+    except OSError:
+        return "skip"
+
+
+def has_native_session(profile_dir: Path, *, subprofile: str) -> bool:
+    """Return True if Chromium will restore at least one usable `Session_<id>` for `subprofile`."""
+    safe_sub = validate_subprofile_name(subprofile)
+    sessions_dir = profile_dir / safe_sub / "Sessions"
+    if sessions_dir.is_symlink() or not sessions_dir.is_dir():
+        return False
+    try:
+        candidates = [
+            entry
+            for entry in sessions_dir.iterdir()
+            if not entry.is_symlink() and entry.is_file() and _SESSION_FILE_RE.fullmatch(entry.name)
+        ]
+    except OSError:
+        return False
+    candidates.sort(key=lambda entry: int(entry.name.split("_", 1)[1]), reverse=True)
+    for entry in candidates:
+        status = _classify_snss_session_file(entry)
+        if status == "usable":
+            return True
+        if status == "terminal_unusable":
+            return False
+    return False

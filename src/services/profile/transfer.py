@@ -97,7 +97,10 @@ def export_to_zip(
 
                 if include_data and source_existed:
                     archive_stat = os.fstat(staging.fileno())
-                    for root, _dirs, files in os.walk(profile_data_dir, onerror=_raise_walk_error):
+                    root_abs = os.path.abspath(profile_data_dir)
+                    for root, dirs, files in os.walk(profile_data_dir, onerror=_raise_walk_error):
+                        if os.path.abspath(root) == root_abs:
+                            dirs[:] = [d for d in dirs if d != "WidevineCdm"]
                         for file in files:
                             if file.startswith(_EXPORT_STAGING_PREFIX) and file.endswith(
                                 _EXPORT_STAGING_SUFFIX

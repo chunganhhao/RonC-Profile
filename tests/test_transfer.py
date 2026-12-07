@@ -395,3 +395,24 @@ def test_export_without_data_keeps_the_identity(tmp_path):
     names = set(zipfile.ZipFile(zip_path).namelist())
     assert {"data/fingerprint.json", "data/chrome_persona.json", "data/geo_locale.json"} <= names
     assert "data/Default/Cookies" not in names
+
+
+def test_export_with_data_excludes_widevine_cdm(tmp_path):
+    from src.models.profile import Profile
+    from src.services.profile.transfer import export_to_zip
+
+    data = tmp_path / "data"
+    (data / "Default").mkdir(parents=True)
+    (data / "Default" / "Cookies").write_text("keep-me", encoding="utf-8")
+    wv = data / "WidevineCdm" / "4.10.3112.0" / "_platform_specific" / "mac_arm64"
+    wv.mkdir(parents=True)
+    (wv / "libwidevinecdm.dylib").write_bytes(b"proprietary-blob")
+    (data / "WidevineCdm" / "4.10.3112.0" / "manifest.json").write_text("{}", encoding="utf-8")
+
+    ok, zip_path = export_to_zip(
+        Profile(name="alice", engine="chrome"), str(data), str(tmp_path), True
+    )
+    assert ok, zip_path
+    names = set(zipfile.ZipFile(zip_path).namelist())
+    assert "data/Default/Cookies" in names
+    assert not any(n.startswith("data/WidevineCdm/") for n in names), names

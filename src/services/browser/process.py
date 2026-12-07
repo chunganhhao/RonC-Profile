@@ -50,7 +50,12 @@ def host_supports_headed() -> bool:
     return bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
 
 
-def spawn_browser(profile: Profile, *, headless: bool | None = None) -> subprocess.Popen:
+def spawn_browser(
+    profile: Profile,
+    *,
+    headless: bool | None = None,
+    control: bool = True,
+) -> subprocess.Popen:
     """Spawn the browser subprocess for the given profile."""
     env = os.environ.copy()
     existing_pythonpath = env.get("PYTHONPATH", "")
@@ -62,6 +67,10 @@ def spawn_browser(profile: Profile, *, headless: bool | None = None) -> subproce
     env[LEASE_OWNER_ENV] = lease_owner
     if headless is not None:
         env["FOXPROFILE_HEADLESS"] = "true" if headless else "false"
+    if control is False:
+        env["RONC_NO_CDP"] = "1"
+    else:
+        env.pop("RONC_NO_CDP", None)
     proc = subprocess.Popen(
         runner_command(profile),
         stdin=subprocess.PIPE,
@@ -105,8 +114,13 @@ def terminate(proc: subprocess.Popen, name: str, timeout: int = STOP_TIMEOUT_SEC
     try:
         proc.terminate()
         try:
-            proc.wait(timeout=timeout)
-            logger.info("Browser %s terminated gracefully", name)
+            rc = proc.wait(timeout=timeout)
+            if rc in (0, None):
+                logger.info("Browser %s terminated gracefully", name)
+            else:
+                logger.warning(
+                    "Browser %s stopped with forced or non-clean exit (code %s)", name, rc
+                )
         except subprocess.TimeoutExpired:
             proc.kill()
             proc.wait(timeout=1)

@@ -3678,3 +3678,228 @@ finally:
     assert read_lease_owner(str(data_dir / "PostRoll")) == owner_a3
     assert reloaded_c3.profiles["PostRoll"].last_launched_at is not None
     assert reloaded_c3.profiles["PostRoll"].last_stopped_at is not None
+
+
+def test_launcher_nocdp_control_none_and_cleanup(monkeypatch):
+    from src.services.browser import process
+    from src.services.browser.launcher import BrowserControlError
+
+    bl = BrowserLauncher()
+    captured_envs: list[dict[str, str]] = []
+
+    class _FakePopen:
+        def __init__(self, stdout_lines=None):
+            import io
+
+            self.pid = 999999
+            self.stdin = None
+            self.stdout = io.StringIO("".join(f"{ln}\n" for ln in (stdout_lines or [])))
+            self._rc = None
+
+        def poll(self):
+            return self._rc
+
+        def terminate(self):
+            self._rc = 0
+
+        def wait(self, timeout=None):
+            self._rc = 0
+            return 0
+
+    def _fake_popen(_cmd, **kwargs):
+        captured_envs.append(dict(kwargs["env"]))
+        return _FakePopen()
+
+    monkeypatch.setenv("RONC_NO_CDP", "1")
+    monkeypatch.setattr(process.subprocess, "Popen", _fake_popen)
+    process.spawn_browser(Profile(name="p1", engine="chrome"), control=True)
+    assert "RONC_NO_CDP" not in captured_envs[-1]
+    process.spawn_browser(Profile(name="p1", engine="chrome"), control=False)
+    assert captured_envs[-1]["RONC_NO_CDP"] == "1"
+
+    # Monitor handles CONTROL:NONE -> 409 no_cdp_mode -> cleans up on stop_profile.
+    proc = _FakePopen(["CONTROL:NONE", "BROWSER_STARTED"])
+    bl._active_sessions["manual"] = proc
+    result = launcher_mod._LaunchResult()
+    bl._monitor_process(proc, "manual", lambda _m: None, None, lambda: None, result)
+    assert result.settled.is_set() and result.ok is True
+    with pytest.raises(BrowserControlError) as exc_info:
+        bl.control("manual", "tabs")
+    assert exc_info.value.status == 409
+    assert exc_info.value.error_code == "no_cdp_mode"
+    assert bl.stop_profile("manual") is True
+    assert "manual" not in bl._no_control
+
+
+def test_ui_launch_or_stop_passes_control_false_when_supported(tmp_path):
+    from unittest.mock import MagicMock
+
+    pm = MagicMock()
+    pm.profiles = {"p": Profile(name="p", engine="chrome")}
+    pm.get_data_path.return_value = str(tmp_path / "p")
+    state = AppState()
+
+    seen_control: list[object] = []
+
+    class _ModernBL:
+        def is_running(self, _n):
+            return False
+
+        def start_thread(
+            self,
+            profile,
+            log_callback,
+            on_start=None,
+            on_ready=None,
+            on_stop=None,
+            *,
+            headless=None,
+            control=True,
+            on_session_ready=None,
+            on_session_stop=None,
+        ):
+            seen_control.append(control)
+            return True
+
+    launch_or_stop("p", pm, _ModernBL(), state, lambda _m: None)
+    assert seen_control == [False]
+
+    # Legacy stub without `control` parameter still works.
+    seen_legacy: list[str] = []
+
+    class _LegacyBL:
+        def is_running(self, _n):
+            return False
+
+        def start_thread(
+            self,
+            profile,
+            log_callback,
+            on_start=None,
+            on_ready=None,
+            on_stop=None,
+            *,
+            on_session_ready=None,
+            on_session_stop=None,
+        ):
+            seen_legacy.append(profile.name)
+            return True
+
+    launch_or_stop("p", pm, _LegacyBL(), AppState(), lambda _m: None)
+    assert seen_legacy == ["p"]
+
+
+def test_launcher_ignores_stale_runner_control_after_relaunch():
+    import queue
+    import threading
+
+    from src.services.browser.launcher import BrowserControlError
+
+    class _StreamFake:
+        def __init__(self, q: "queue.Queue[str]"):
+            self._q = q
+            self.closed = False
+
+        def readline(self) -> str:
+            return self._q.get()
+
+        def close(self) -> None:
+            self.closed = True
+
+    class _DelayedProc:
+        def __init__(self, q: "queue.Queue[str]", pid: int):
+            self.pid = pid
+            self.stdin = None
+            self.stdout = _StreamFake(q)
+            self._rc = None
+
+        def poll(self):
+            return self._rc
+
+        def terminate(self):
+            self._rc = 0
+
+        def wait(self, timeout=None):
+            self._rc = 0
+            return 0
+
+    bl = BrowserLauncher()
+
+    # Case A: Replacement announces CONTROL:<port>:<token>, then old runner emits CONTROL:NONE.
+    q_old_a: queue.Queue[str] = queue.Queue()
+    q_new_a: queue.Queue[str] = queue.Queue()
+    proc_old_a = _DelayedProc(q_old_a, 1001)
+    proc_new_a = _DelayedProc(q_new_a, 1002)
+
+    bl._active_sessions["p1"] = proc_old_a
+    t_old_a = threading.Thread(
+        target=bl._monitor_process,
+        args=(proc_old_a, "p1", lambda _m: None, None, lambda: None, launcher_mod._LaunchResult()),
+        daemon=True,
+    )
+    t_old_a.start()
+
+    assert bl.stop_profile("p1") is True
+    bl._active_sessions["p1"] = proc_new_a
+    res_new_a = launcher_mod._LaunchResult()
+    t_new_a = threading.Thread(
+        target=bl._monitor_process,
+        args=(proc_new_a, "p1", lambda _m: None, None, lambda: None, res_new_a),
+        daemon=True,
+    )
+    t_new_a.start()
+    q_new_a.put("CONTROL:22222:new-tok\n")
+    q_new_a.put("BROWSER_STARTED\n")
+    q_new_a.put("")
+    assert res_new_a.settled.wait(timeout=2.0) and res_new_a.ok is True
+    t_new_a.join(timeout=2.0)
+
+    # Deliver stale CONTROL:NONE from the terminated old runner after replacement is live.
+    q_old_a.put("CONTROL:NONE\n")
+    q_old_a.put("")
+    t_old_a.join(timeout=2.0)
+
+    assert bl._controls.get("p1") == (22222, "new-tok")
+    assert "p1" not in bl._no_control
+
+    # Case B: Replacement announces CONTROL:NONE, then old runner emits CONTROL:<port>:<token>.
+    q_old_b: queue.Queue[str] = queue.Queue()
+    q_new_b: queue.Queue[str] = queue.Queue()
+    proc_old_b = _DelayedProc(q_old_b, 2001)
+    proc_new_b = _DelayedProc(q_new_b, 2002)
+
+    bl.stop_profile("p1")
+    bl._active_sessions["p1"] = proc_old_b
+    t_old_b = threading.Thread(
+        target=bl._monitor_process,
+        args=(proc_old_b, "p1", lambda _m: None, None, lambda: None, launcher_mod._LaunchResult()),
+        daemon=True,
+    )
+    t_old_b.start()
+
+    assert bl.stop_profile("p1") is True
+    bl._active_sessions["p1"] = proc_new_b
+    res_new_b = launcher_mod._LaunchResult()
+    t_new_b = threading.Thread(
+        target=bl._monitor_process,
+        args=(proc_new_b, "p1", lambda _m: None, None, lambda: None, res_new_b),
+        daemon=True,
+    )
+    t_new_b.start()
+    q_new_b.put("CONTROL:NONE\n")
+    q_new_b.put("BROWSER_STARTED\n")
+    q_new_b.put("")
+    assert res_new_b.settled.wait(timeout=2.0) and res_new_b.ok is True
+    t_new_b.join(timeout=2.0)
+
+    # Deliver stale CONTROL:<port>:<token> from old runner after replacement declared no-CDP.
+    q_old_b.put("CONTROL:11111:old-tok\n")
+    q_old_b.put("")
+    t_old_b.join(timeout=2.0)
+
+    assert "p1" in bl._no_control
+    assert "p1" not in bl._controls
+    with pytest.raises(BrowserControlError) as exc_info:
+        bl.control("p1", "tabs")
+    assert exc_info.value.status == 409
+    assert exc_info.value.error_code == "no_cdp_mode"

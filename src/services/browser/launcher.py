@@ -252,6 +252,7 @@ class BrowserLauncher:
         self._launch_results: dict[str, _LaunchResult] = {}
         self._busy: set[str] = set()
         self._controls: dict[str, tuple[int, str]] = {}
+        self._no_control: set[str] = set()
         self._session_seq = 0
         self._launcher_id = uuid.uuid4().hex
         self._latest_ready_session_id: dict[str, int] = {}
@@ -304,6 +305,7 @@ class BrowserLauncher:
             ]
             self._active_sessions.clear()
             self._controls.clear()
+            self._no_control.clear()
         for name, proc, notifier, finalizer in sessions:
             if notifier:
                 notifier.set()
@@ -322,6 +324,7 @@ class BrowserLauncher:
         on_stop: Callable[[], None] | None = None,
         *,
         headless: bool | None = None,
+        control: bool = True,
         on_session_ready: Callable[..., None] | None = None,
         on_session_stop: Callable[[float], None] | None = None,
     ) -> bool:
@@ -409,6 +412,7 @@ class BrowserLauncher:
                     # A newer launch may already own this name; leave it alone.
                     if self._stop_notifiers.get(profile.name) is stop_event:
                         self._controls.pop(profile.name, None)
+                        self._no_control.discard(profile.name)
                         self._active_sessions.pop(profile.name, None)
                         self._stop_notifiers.pop(profile.name, None)
                         self._stop_finalizers.pop(profile.name, None)
@@ -428,13 +432,16 @@ class BrowserLauncher:
                 on_start()
 
             try:
-                proc = (
-                    spawn_browser(profile, headless=headless)
-                    if headless is not None
-                    else spawn_browser(profile)
-                )
+                spawn_kwargs: dict[str, Any] = {}
+                if headless is not None:
+                    spawn_kwargs["headless"] = headless
+                if control is False:
+                    spawn_kwargs["control"] = False
+                proc = spawn_browser(profile, **spawn_kwargs)
                 lease_owner = getattr(proc, "_ronc_lease_owner", None)
                 with self._lock:
+                    self._controls.pop(profile.name, None)
+                    self._no_control.discard(profile.name)
                     self._active_sessions[profile.name] = proc
                     self._stop_notifiers[profile.name] = stop_event
                     self._stop_finalizers[profile.name] = record_stop_once
@@ -483,6 +490,7 @@ class BrowserLauncher:
             notifier = self._stop_notifiers.pop(profile_name, None)
             finalizer = self._stop_finalizers.pop(profile_name, None)
             self._controls.pop(profile_name, None)
+            self._no_control.discard(profile_name)
         if notifier:
             notifier.set()
         terminate(proc, profile_name, timeout)
@@ -506,9 +514,17 @@ class BrowserLauncher:
         """Run a page action in a running profile's browser and return its result."""
         with self._lock:
             endpoint = self._controls.get(profile_name)
+            no_control = profile_name in self._no_control
         if not self.is_running(profile_name):
             raise BrowserControlError("Browser is not running", status=409)
         if endpoint is None:
+            if no_control:
+                raise BrowserControlError(
+                    "Browser was launched in no-CDP manual mode (page control disabled). "
+                    "Stop and relaunch via automation/API to control pages.",
+                    status=409,
+                    error_code="no_cdp_mode",
+                )
             # Process is up but has not announced its control channel yet.
             raise BrowserControlError("Browser is still starting", status=503)
         port, token = endpoint
@@ -563,6 +579,7 @@ class BrowserLauncher:
                 self._stop_notifiers.pop(n, None)
                 self._stop_finalizers.pop(n, None)
                 self._controls.pop(n, None)
+                self._no_control.discard(n)
             return set(self._active_sessions.keys())
 
     def running_count(self) -> int:
@@ -578,6 +595,7 @@ class BrowserLauncher:
             self._stop_notifiers.pop(profile_name, None)
             self._stop_finalizers.pop(profile_name, None)
             self._controls.pop(profile_name, None)
+            self._no_control.discard(profile_name)
             return False
 
     def _monitor_process(
@@ -598,11 +616,19 @@ class BrowserLauncher:
                 msg = line.strip()
                 if not msg:
                     continue
+                if msg == "CONTROL:NONE":
+                    with self._lock:
+                        if self._active_sessions.get(name) is proc:
+                            self._controls.pop(name, None)
+                            self._no_control.add(name)
+                    continue
                 if msg.startswith("CONTROL:"):
                     # Holds the control token: never log this line.
                     _, port, token = msg.split(":", 2)
                     with self._lock:
-                        self._controls[name] = (int(port), token)
+                        if self._active_sessions.get(name) is proc:
+                            self._no_control.discard(name)
+                            self._controls[name] = (int(port), token)
                     continue
                 if msg == "BROWSER_STARTED":
                     if not ready_notified:

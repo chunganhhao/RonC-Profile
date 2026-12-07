@@ -1,3 +1,4 @@
+import inspect
 import threading
 from collections.abc import Callable
 
@@ -8,6 +9,19 @@ from ...services.browser.launcher import ProfileBusyError, create_session_timest
 from ..state import AppState
 
 logger = get_logger("ui.actions.browser")
+
+
+def _supports_control_param(bl: IBrowserLauncher) -> bool:
+    start_fn = getattr(bl, "start_thread", None)
+    if not callable(start_fn):
+        return False
+    try:
+        sig = inspect.signature(start_fn)
+    except (TypeError, ValueError):
+        return False
+    return "control" in sig.parameters or any(
+        p.kind is inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+    )
 
 
 def launch_or_stop(
@@ -84,14 +98,19 @@ def launch_or_stop(
         log(message)
 
     try:
+        start_kwargs: dict[str, object] = {
+            "on_ready": _on_ready,
+            "on_stop": _on_stop,
+            "on_session_ready": on_session_ready,
+            "on_session_stop": record_session_stop,
+        }
+        if _supports_control_param(bl):
+            start_kwargs["control"] = False
         started = bl.start_thread(
             profile,
             _launch_log,
             None,
-            on_ready=_on_ready,
-            on_stop=_on_stop,
-            on_session_ready=on_session_ready,
-            on_session_stop=record_session_stop,
+            **start_kwargs,
         )
     except ProfileBusyError:
         state.set_loading(name, False)
