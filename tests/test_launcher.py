@@ -852,7 +852,6 @@ def test_late_ready_from_dead_session_cannot_reclaim_ownership_from_newer_sessio
 def test_clean_process_exit_atexit_persists_stop_when_on_ready_is_slow(tmp_path):
     import os
     import subprocess
-    import time
 
     from src.services.profile import manager as pm_mod
     from src.ui.components.profile_card import effective_idle_timestamp
@@ -862,7 +861,7 @@ def test_clean_process_exit_atexit_persists_stop_when_on_ready_is_slow(tmp_path)
     pid_file = tmp_path / "child.pid"
 
     script = f"""
-import os, sys, time
+import atexit, os, sys, time
 from fastapi.testclient import TestClient
 from src.api.app import create_app
 from src.core.container import Container
@@ -871,6 +870,8 @@ from src.services.profile import manager as pm_mod
 
 pm_mod.PROFILES_FILE = {str(profiles_file)!r}
 pm_mod.DATA_DIR = {str(data_dir)!r}
+
+atexit.register(lambda: print(f"ATEXIT_DONE {{time.monotonic():.4f}}", flush=True))
 
 container = Container()
 pm = container.profile_manager
@@ -902,18 +903,20 @@ deadline = time.monotonic() + 2
 while pm.profiles["ExitSlow"].last_launched_at is None and time.monotonic() < deadline:
     time.sleep(0.01)
 assert pm.profiles["ExitSlow"].last_launched_at is not None
+print(f"ATEXIT_BEGIN {{time.monotonic():.4f}}", flush=True)
 """
 
-    t0 = time.monotonic()
     proc = subprocess.run(
         [sys.executable, "-c", script],
         capture_output=True,
         text=True,
         timeout=15,
     )
-    elapsed = time.monotonic() - t0
     assert proc.returncode == 0, proc.stderr
-    assert elapsed < 2.0, f"atexit waited on slow daemon on_ready ({elapsed:.2f}s)"
+    begin_line = next(ln for ln in proc.stdout.splitlines() if ln.startswith("ATEXIT_BEGIN "))
+    done_line = next(ln for ln in proc.stdout.splitlines() if ln.startswith("ATEXIT_DONE "))
+    atexit_elapsed = float(done_line.split()[1]) - float(begin_line.split()[1])
+    assert atexit_elapsed < 1.8, f"atexit waited on slow daemon on_ready ({atexit_elapsed:.3f}s)"
 
     child_pid = int(pid_file.read_text(encoding="utf-8").strip())
     with pytest.raises(ProcessLookupError):
@@ -1188,7 +1191,7 @@ def test_atexit_bounds_wait_when_manager_rlock_held_by_slow_fsync(tmp_path, monk
     fsync_entered_flag = tmp_path / "fsync_entered"
 
     script = f"""
-import os, pathlib, sys, time
+import atexit, os, pathlib, sys, time
 from fastapi.testclient import TestClient
 from src.api.app import create_app
 from src.core.container import Container
@@ -1197,6 +1200,8 @@ from src.services.profile import manager as pm_mod
 
 pm_mod.PROFILES_FILE = {str(profiles_file)!r}
 pm_mod.DATA_DIR = {str(data_dir)!r}
+
+atexit.register(lambda: print(f"ATEXIT_DONE {{time.monotonic():.4f}}", flush=True))
 
 container = Container()
 pm = container.profile_manager
@@ -1243,18 +1248,20 @@ flag_path = pathlib.Path({str(fsync_entered_flag)!r})
 while not flag_path.exists() and time.monotonic() < deadline:
     time.sleep(0.01)
 assert flag_path.exists(), "monitor did not enter os.fsync"
+print(f"ATEXIT_BEGIN {{time.monotonic():.4f}}", flush=True)
 """
 
-    t0 = time.monotonic()
     proc = subprocess.run(
         [sys.executable, "-c", script],
         capture_output=True,
         text=True,
         timeout=15,
     )
-    elapsed = time.monotonic() - t0
     assert proc.returncode == 0, proc.stderr
-    assert elapsed < 3.2, f"atexit waited past bounded lock deadline ({elapsed:.2f}s)"
+    begin_line = next(ln for ln in proc.stdout.splitlines() if ln.startswith("ATEXIT_BEGIN "))
+    done_line = next(ln for ln in proc.stdout.splitlines() if ln.startswith("ATEXIT_DONE "))
+    atexit_elapsed = float(done_line.split()[1]) - float(begin_line.split()[1])
+    assert atexit_elapsed < 2.9, f"atexit waited past bounded lock deadline ({atexit_elapsed:.3f}s)"
     assert "Failed to record stop timestamp for SlowFsync" in proc.stderr
 
     child_pid = int(pid_file.read_text(encoding="utf-8").strip())
