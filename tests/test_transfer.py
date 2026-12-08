@@ -435,3 +435,75 @@ def test_export_with_data_excludes_case_variant_widevine_cdm(tmp_path):
     with zipfile.ZipFile(zip_path) as archive:
         assert "data/Default/widevinecdm/keep" in archive.namelist()
         assert "data/widevinecdm/libwidevinecdm.dylib" not in archive.namelist()
+
+
+def test_import_from_zip_skips_root_widevine_cdm_in_both_modes(tmp_path):
+    from src.core.config import PinnedStorageRoot, storage_root_identity
+    from src.models.profile import Profile
+    from src.services.profile.transfer import import_from_zip
+
+    archive_path = tmp_path / "incoming.zip"
+    with zipfile.ZipFile(archive_path, "w") as zf:
+        zf.writestr("profile.json", json.dumps(Profile(name="alice", engine="chrome").to_dict()))
+        zf.writestr(
+            "data/WidevineCdm/9.9.9.9/_platform_specific/mac_arm64/libwidevinecdm.dylib", b"bad1"
+        )
+        zf.writestr("data/widevinecdm/9.9.9.9/manifest.json", b"bad2")
+        zf.writestr("data/Default/WidevineCdm/keep", b"keep-nested")
+        zf.writestr("data/Default/Cookies", b"cookie-bytes")
+
+    # Non-pinned import
+    dest_plain = tmp_path / "plain_data"
+    dest_plain.mkdir()
+    ok1, prof1 = import_from_zip(str(archive_path), str(dest_plain))
+    assert ok1, prof1
+    assert not (dest_plain / "alice" / "WidevineCdm").exists()
+    assert not (dest_plain / "alice" / "widevinecdm").exists()
+    assert (
+        dest_plain / "alice" / "Default" / "WidevineCdm" / "keep"
+    ).read_bytes() == b"keep-nested"
+    assert (dest_plain / "alice" / "Default" / "Cookies").read_bytes() == b"cookie-bytes"
+
+    # PinnedStorageRoot import
+    dest_pinned = tmp_path / "pinned_data"
+    dest_pinned.mkdir()
+    with PinnedStorageRoot(
+        dest_pinned, mount_check=lambda _p: None, identity_fn=storage_root_identity
+    ) as pinned:
+        ok2, prof2 = import_from_zip(str(archive_path), str(dest_pinned), pinned=pinned)
+    assert ok2, prof2
+    assert not (dest_pinned / "alice" / "WidevineCdm").exists()
+    assert not (dest_pinned / "alice" / "widevinecdm").exists()
+    assert (
+        dest_pinned / "alice" / "Default" / "WidevineCdm" / "keep"
+    ).read_bytes() == b"keep-nested"
+    # Regular file directly at root WidevineCdm / widevinecdm must also be skipped,
+    # while nested Default/WidevineCdm stays intact.
+    file_archive = tmp_path / "incoming_file_collision.zip"
+    with zipfile.ZipFile(file_archive, "w") as zf:
+        zf.writestr("profile.json", json.dumps(Profile(name="bob", engine="chrome").to_dict()))
+        zf.writestr("data/WidevineCdm", b"blocking-file")
+        zf.writestr("data/widevinecdm", b"blocking-file-lower")
+        zf.writestr("data/Default/WidevineCdm/keep", b"keep-nested-bob")
+        zf.writestr("data/Default/Cookies", b"bob-cookies")
+
+    ok3, prof3 = import_from_zip(str(file_archive), str(dest_plain))
+    assert ok3, prof3
+    assert not (dest_plain / "bob" / "WidevineCdm").exists()
+    assert not (dest_plain / "bob" / "widevinecdm").exists()
+    assert (
+        dest_plain / "bob" / "Default" / "WidevineCdm" / "keep"
+    ).read_bytes() == b"keep-nested-bob"
+    assert (dest_plain / "bob" / "Default" / "Cookies").read_bytes() == b"bob-cookies"
+
+    with PinnedStorageRoot(
+        dest_pinned, mount_check=lambda _p: None, identity_fn=storage_root_identity
+    ) as pinned:
+        ok4, prof4 = import_from_zip(str(file_archive), str(dest_pinned), pinned=pinned)
+    assert ok4, prof4
+    assert not (dest_pinned / "bob" / "WidevineCdm").exists()
+    assert not (dest_pinned / "bob" / "widevinecdm").exists()
+    assert (
+        dest_pinned / "bob" / "Default" / "WidevineCdm" / "keep"
+    ).read_bytes() == b"keep-nested-bob"
+    assert (dest_pinned / "bob" / "Default" / "Cookies").read_bytes() == b"bob-cookies"

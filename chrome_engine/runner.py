@@ -224,8 +224,12 @@ async def run_browser(
             engine_kwargs["pinned_extension_ids"] = pinned_ids
         if unpinned_ids:
             engine_kwargs["unpinned_extension_ids"] = unpinned_ids
-    except Exception:
-        pass
+    except Exception as exc:
+        get_logger("chrome.runner").warning(
+            "Failed to resolve extensions for %s: %s", profile_name, exc
+        )
+        if extra.get("extension_ids"):
+            _say(f"Warning: Could not load configured extensions ({_compact(exc, 160)})")
     engine = ChromeEngine(
         profile_dir,
         platform=os_type,

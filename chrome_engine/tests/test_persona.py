@@ -329,3 +329,20 @@ def test_save_cleans_up_temp_file_on_replace_failure(tmp_path, monkeypatch):
     assert personas.persona_path(tmp_path).read_bytes() == orig_bytes
     assert unrelated.read_text(encoding="utf-8") == "keep-me"
     assert sorted(p.name for p in tmp_path.iterdir()) == ["chrome_persona.json", "unrelated.tmp"]
+
+
+def test_macos_m4_persona_never_gets_macos_14_and_heals_on_load(tmp_path):
+    # M4 seeds (slot indices 0, 7, 11 -> aligned seeds 39, 33, 24) require macOS >= 15
+    # even when generated with coherence_026=False.
+    for seed in (39, 33, 24):
+        p = personas.generate("macos", seed=seed, coherence_026=False)
+        assert int(p.platform_version.split(".", 1)[0]) >= 15
+
+    bad = personas.Persona(
+        seed=39, platform="macos", platform_version="14.7.6", hardware_concurrency=10
+    )
+    personas.save(tmp_path, bad)
+    healed = personas.load_or_create(tmp_path, "macos")
+    assert int(healed.platform_version.split(".", 1)[0]) >= 15
+    persisted = personas.load(tmp_path)
+    assert persisted is not None and persisted.platform_version == healed.platform_version

@@ -11,7 +11,8 @@ from __future__ import annotations
 import json
 import os
 import pathlib
-from urllib.parse import urlparse
+
+from chrome_engine.fury import validate_startup_url
 
 from ...core.logging import get_logger
 
@@ -19,7 +20,6 @@ logger = get_logger("browser.session")
 
 TABS_FILE = "tabs.json"
 MAX_TABS = 30
-_RESTORABLE_SCHEMES = ("http", "https")
 
 
 def tabs_path(profile_dir: str) -> pathlib.Path:
@@ -27,8 +27,15 @@ def tabs_path(profile_dir: str) -> pathlib.Path:
 
 
 def restorable(urls: list[str]) -> list[str]:
-    """Keep the URLs worth reopening: http(s) only, at most MAX_TABS."""
-    kept = [u for u in urls if isinstance(u, str) and urlparse(u).scheme in _RESTORABLE_SCHEMES]
+    """Keep the URLs worth reopening: http(s) with valid host/port, at most MAX_TABS."""
+    kept: list[str] = []
+    for u in urls:
+        if not isinstance(u, str):
+            continue
+        try:
+            kept.append(validate_startup_url(u))
+        except ValueError:
+            continue
     return kept[:MAX_TABS]
 
 

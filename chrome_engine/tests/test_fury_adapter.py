@@ -2470,3 +2470,18 @@ def test_outer_whitespace_cli_tokens_rejected_before_profile_access_or_startup(
                 )
     assert not (mixed_padded / "chrome_persona.json").exists()
     assert json.loads((v11_saved / "chrome_persona.json").read_text("utf-8"))["locale"] == "en-US"
+
+
+def test_build_fury_config_and_args_align_default_en_us_when_locale_none():
+    mac = Persona(
+        seed=3,
+        platform="macos",
+        platform_version="15.6.1",
+        hardware_concurrency=8,
+        locale=None,
+    )
+    cfg = fury_mod.build_fury_config(mac, webrtc_policy=engine_mod.WEBRTC_POLICY_DIRECT)
+    args = fury_mod.build_fury_args(mac)
+    assert cfg["navigator"]["languages"] == ["en-US", "en"]
+    assert cfg["locale"]["locale"] == "en-US"
+    assert "--lang=en-US" in args

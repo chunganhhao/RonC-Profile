@@ -422,6 +422,10 @@ def allowed_macos_cores_for_model(
     return list(slot.cores)
 
 
+def _min_macos_major(slot: AppleSiliconSlot) -> int:
+    return min(int(ver.split(".", 1)[0]) for ver, _ in slot.os_versions)
+
+
 _LOCALE = re.compile(r"^[a-z]{2,3}(?:-[A-Z][a-z]{3})?(?:-[A-Z]{2}|-\d{3})?$")
 _VERSION = re.compile(r"^\d+\.\d+\.\d+$")
 
@@ -705,7 +709,9 @@ def generate(
     return Persona(
         seed=seed,
         platform=platform,
-        platform_version=_pick(rng, _PLATFORM_VERSIONS[platform]),
+        platform_version=_pick(
+            rng, slot.os_versions if slot is not None else _PLATFORM_VERSIONS[platform]
+        ),
         brand=brand,
         hardware_concurrency=_pick(rng, slot.cores if slot is not None else _CORES[platform]),
         timezone=timezone,
@@ -783,6 +789,10 @@ def load_or_create(
         persona = loaded.with_aligned_seed()
     else:
         persona = loaded
+    if persona.platform == "macos":
+        slot = apple_silicon_slot_for_seed(persona.seed)
+        if int(persona.platform_version.split(".", 1)[0]) < _min_macos_major(slot):
+            persona = replace(persona, platform_version=slot.os_versions[0][0])
     overrides = {k: (v or None) for k, v in overrides.items() if v is not None}
     if overrides:
         persona = replace(persona, **overrides)
