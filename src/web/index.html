@@ -700,6 +700,7 @@ const I18N = {
     fp_platform: "Nền tảng", fp_screen: "Màn hình", fp_cpu: "CPU",
     confirm_reset: "Tạo fingerprint mới cho “{name}”? Trang web sẽ thấy đây là một máy khác.", close: "Đóng",
     launching: "Đang mở {name}...", started: "Đã mở {name}", stopped: "Đã dừng {name}", created: "Đã tạo {name}", saved: "Đã lưu",
+    viewer_manual_mode: "Profile này được mở từ app desktop. Hãy dừng rồi mở lại từ web panel hoặc API để xem màn hình.",
     deleted: "Đã xoá {name}", deleted_n: "Đã xoá {n} profile", exported: "Đã xuất {n} cookie", imported: "Đã nhập {n} cookie", fp_reset: "Đã tạo fingerprint mới",
     mcp_button: "Kết nối AI (MCP)", mcp_title: "Kết nối AI agent qua MCP",
     mcp_intro: "Cho Claude, Cursor hay VS Code tự quản lý profile và lướt web giúp bạn: mở trang, đọc nội dung, click, gõ và chụp màn hình.",
@@ -778,6 +779,7 @@ const I18N = {
     fp_platform: "Platform", fp_screen: "Screen", fp_cpu: "CPU",
     confirm_reset: "Create a new fingerprint for “{name}”? Sites will see a different machine.", close: "Close",
     launching: "Launching {name}...", started: "Started {name}", stopped: "Stopped {name}", created: "Created {name}", saved: "Saved",
+    viewer_manual_mode: "This profile was launched in the desktop app. Stop it and launch it from the web panel or API to view its screen.",
     deleted: "Deleted {name}", deleted_n: "Deleted {n} profiles", exported: "Exported {n} cookies", imported: "Imported {n} cookies", fp_reset: "New fingerprint created",
     mcp_button: "Connect AI (MCP)", mcp_title: "Connect an AI agent over MCP",
     mcp_intro: "Let Claude, Cursor or VS Code manage profiles and browse for you: open pages, read them, click, type and take screenshots.",
@@ -1101,7 +1103,9 @@ function toast(msg, isError = false) {
 }
 
 let authEpoch = 0;
-class ApiError extends Error { constructor(status, msg) { super(msg); this.status = status; } }
+class ApiError extends Error {
+  constructor(status, msg, code = null) { super(msg); this.status = status; this.code = code; }
+}
 async function api(method, path, body, { raw = false, authToken = token, signal = undefined } = {}) {
   const reqEpoch = authEpoch;
   const headers = {};
@@ -1123,7 +1127,7 @@ async function api(method, path, body, { raw = false, authToken = token, signal 
       else if (Array.isArray(j.detail)) msg = j.detail.map((d) => { const f = d.loc && d.loc.length > 1 ? d.loc[d.loc.length - 1] + ": " : ""; return f + (d.msg || JSON.stringify(d)); }).join("; ");
       else msg = j.message || JSON.stringify(j.detail);
     } catch {}
-    throw new ApiError(res.status, msg);
+    throw new ApiError(res.status, msg, res.headers.get("X-Browser-Error-Code"));
   }
   if (raw) return res;
   const ct = res.headers.get("content-type") || "";
@@ -2206,8 +2210,11 @@ async function updateScreen(withTabs, generation) {
       }
     }
   } catch (e) {
-    // 503: still starting, the next tick retries. 409: the browser is gone.
-    if (generation === viewGeneration && e.status === 409) { toast(t("stopped", { name: viewing }), true); closeViewer(); }
+    // A 503 can be retried on the next tick.
+    if (generation === viewGeneration && e.status === 409) {
+      toast(e.code === "no_cdp_mode" ? t("viewer_manual_mode") : t("stopped", { name: viewing }), true);
+      closeViewer();
+    }
   } finally { if (shotInFlight === generation) shotInFlight = null; }
 }
 async function updateTabs(generation) {
