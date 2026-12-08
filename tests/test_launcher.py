@@ -3518,23 +3518,35 @@ client = TestClient(
 try:
     r = client.patch("/api/v1/profiles/{src_name}", json={{"name": "{dst_name}"}})
     recreate_status = None
+    recreate_detail = None
     if not {fail_save_enospc!r} and {recreate_note is not None!r}:
-        r2 = client.post(
-            "/api/v1/profiles",
-            json={{
-                "name": "{src_name}",
-                "os_type": "macos",
-                "engine": "chrome",
-                "notes": {recreate_note!r},
-            }},
-        )
-        recreate_status = r2.status_code
+        recreate_dl = time.monotonic() + 2.0
+        while True:
+            r2 = client.post(
+                "/api/v1/profiles",
+                json={{
+                    "name": "{src_name}",
+                    "os_type": "macos",
+                    "engine": "chrome",
+                    "notes": {recreate_note!r},
+                }},
+            )
+            recreate_status = r2.status_code
+            recreate_detail = r2.text
+            if (
+                recreate_status != 409
+                or "Profile/store is busy" not in recreate_detail
+                or time.monotonic() >= recreate_dl
+            ):
+                break
+            time.sleep(0.01)
     print(
         "B_JSON "
         + json.dumps(
             {{
                 "status": r.status_code,
                 "recreate_status": recreate_status,
+                "recreate_detail": recreate_detail,
                 "write_owner_calls": write_owner_calls,
             }}
         ),
@@ -3630,7 +3642,7 @@ finally:
         [ln for ln in out_b2.splitlines() if ln.startswith("B_JSON ")][0].split(" ", 1)[1]
     )
     assert b2_data["status"] == 200
-    assert b2_data["recreate_status"] == 201
+    assert b2_data["recreate_status"] == 201, b2_data
     assert b2_data["write_owner_calls"] == []
 
     out_a2, err_a2 = proc_a2.communicate(timeout=20)
