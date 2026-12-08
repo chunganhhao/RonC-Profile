@@ -1,6 +1,33 @@
 import { test, type Browser } from '@e2e-dev/web';
 import { expect } from 'e2e';
 
+test('viewer explains why a running desktop browser cannot be viewed', async ({ app, browser }) => {
+  await app.open('/');
+  await browser.locator('#token').fill('fixture-token-' + 't'.repeat(32));
+  await browser.locator('#login-form button').click();
+  await expect(browser.locator('[data-select-profile]')).toHaveCount(2);
+  await browser.evaluate(() => {
+    const fetchReal = window.fetch;
+    window.fetch = (url, options) => {
+      if (url === '/api/v1/browser') return Promise.resolve(Response.json({ running: ['Studio Gmail'] }));
+      if (String(url).endsWith('/page/screenshot')) return Promise.resolve(Response.json(
+        { detail: 'Browser was launched in no-CDP manual mode (page control disabled).' },
+        { status: 409, headers: { 'X-Browser-Error-Code': 'no_cdp_mode' } },
+      ));
+      return fetchReal(url, options);
+    };
+  });
+  await browser.locator('#sync-btn').click();
+  const view = 'button[aria-label="View screen: Studio Gmail"]';
+  await browser.locator(view).press('Enter');
+  await expect(browser.locator('#toast span')).toHaveText(
+    'This profile was launched in the desktop app. Stop it and launch it from the web panel or API to view its screen.',
+  );
+  await expect(browser.locator('#viewer')).not.toBeVisible();
+  await expect(browser.locator(view)).not.toHaveAttribute('disabled', '');
+  expect(await browser.evaluate(selector => document.activeElement?.matches(selector), view)).toBe(true);
+});
+
 test('viewer traps keyboard focus and returns it to View screen on Escape', async ({ app, browser }) => {
   await app.open('/');
   await browser.locator('#token').fill('fixture-token-' + 't'.repeat(32));

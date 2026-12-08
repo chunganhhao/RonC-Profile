@@ -1,8 +1,33 @@
 import asyncio
+from types import SimpleNamespace
 
 import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
 
+from src.api.routes import page
+from src.models.profile import Profile
 from src.services.browser.control import ControlError, PageController, _check_url
+from src.services.browser.launcher import BrowserControlError
+
+
+def test_page_api_preserves_manual_mode_error_code_and_detail():
+    detail = "Browser was launched in no-CDP manual mode (page control disabled)."
+
+    def control(*_args):
+        raise BrowserControlError(detail, status=409, error_code="no_cdp_mode")
+
+    app = FastAPI()
+    app.include_router(page.router)
+    app.dependency_overrides[page.get_profile_manager] = lambda: SimpleNamespace(
+        get_profile=Profile
+    )
+    app.dependency_overrides[page.get_browser_launcher] = lambda: SimpleNamespace(control=control)
+
+    response = TestClient(app).get("/browser/manual/page/screenshot")
+    assert response.status_code == 409
+    assert response.json() == {"detail": detail}
+    assert response.headers.get("X-Browser-Error-Code") == "no_cdp_mode"
 
 
 @pytest.mark.parametrize(

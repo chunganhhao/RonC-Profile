@@ -16,6 +16,7 @@
 
 ### Sửa
 
+- Web panel hướng dẫn mở lại profile từ web panel hoặc API để xem màn hình khi profile được mở từ app desktop, thay vì báo nhầm là trình duyệt đã dừng.
 - Khôi phục bước kiểm tra định dạng Ruff trong CI cho thay đổi cửa sổ trình duyệt; không đổi hành vi.
 - Trên macOS, các cách viết Unicode tương đương của cùng một đường dẫn dùng chung khóa cho profile và kho dữ liệu.
 - Giữ thời điểm dừng của phiên trình duyệt trước nếu lần mở lại profile thất bại trước khi trình duyệt sẵn sàng.

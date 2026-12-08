@@ -40,7 +40,8 @@ def _run(
     try:
         return bl.control(name, action, params or {})
     except BrowserControlError as e:
-        raise HTTPException(status_code=e.status, detail=str(e)) from e
+        headers = {"X-Browser-Error-Code": "no_cdp_mode"} if e.error_code == "no_cdp_mode" else None
+        raise HTTPException(status_code=e.status, detail=str(e), headers=headers) from e
 
 
 _PM = Depends(get_profile_manager)
