@@ -74,6 +74,28 @@ def _widevine_manifest_dict(
     }
 
 
+def _make_minimal_macho_widevine_dylib(cputype: int = 0x0100000C, tag: bytes = b"") -> bytes:
+    syms = b"\x00_CreateCdmInstance\x00_InitializeCdmModule_4\x00" + tag + b"\x00"
+    sizeofcmds = 72
+    total_size = 32 + sizeofcmds + len(syms)
+    hdr = struct.pack("<IIIIIIII", 0xFEEDFACF, cputype, 0, 6, 1, sizeofcmds, 0, 0)
+    seg = struct.pack(
+        "<II16sQQQQIIII",
+        0x19,
+        72,
+        b"__TEXT",
+        0,
+        4096,
+        0,
+        total_size,
+        5,
+        5,
+        0,
+        0,
+    )
+    return hdr + seg + syms
+
+
 def _fake_chrome_bundle(
     root: Path,
     chrome_versions: list[str],
@@ -82,6 +104,7 @@ def _fake_chrome_bundle(
     cdm_version: str = "4.10.2891.0",
     with_sig: bool = True,
 ) -> Path:
+    cputype = 0x0100000C if plat == "mac_arm64" else 0x01000007
     chrome = root / "Google Chrome.app"
     versions_dir = (
         chrome / "Contents" / "Frameworks" / "Google Chrome Framework.framework" / "Versions"
@@ -95,13 +118,16 @@ def _fake_chrome_bundle(
             json.dumps(_widevine_manifest_dict(cdm_version, plat=plat)),
             encoding="utf-8",
         )
-        (plat_dir / "libwidevinecdm.dylib").write_bytes(b"cdm-binary-" + ver.encode("utf-8"))
+        (plat_dir / "libwidevinecdm.dylib").write_bytes(
+            _make_minimal_macho_widevine_dylib(cputype, tag=b"cdm-binary-" + ver.encode("utf-8"))
+        )
         if with_sig:
             (plat_dir / "libwidevinecdm.dylib.sig").write_bytes(b"sig-" + ver.encode("utf-8"))
     return chrome
 
 
-def test_find_system_widevine_cdm_newest_version_and_validation(tmp_path):
+def test_find_system_widevine_cdm_newest_version_and_validation(tmp_path, monkeypatch):
+    monkeypatch.setattr(fury_mod, "_verify_widevine_codesign", lambda _p: True)
     chrome = _fake_chrome_bundle(
         tmp_path,
         ["158.0.8127.9", "158.0.8127.108"],
@@ -157,29 +183,8 @@ def test_find_system_widevine_cdm_newest_version_and_validation(tmp_path):
         assert src3 is not None and b"158.0.8127.9" in src3.library_path.read_bytes()
 
 
-def _make_minimal_macho_widevine_dylib(cputype: int = 0x0100000C) -> bytes:
-    syms = b"\x00_CreateCdmInstance\x00_InitializeCdmModule_4\x00"
-    sizeofcmds = 72
-    total_size = 32 + sizeofcmds + len(syms)
-    hdr = struct.pack("<IIIIIIII", 0xFEEDFACF, cputype, 0, 6, 1, sizeofcmds, 0, 0)
-    seg = struct.pack(
-        "<II16sQQQQIIII",
-        0x19,
-        72,
-        b"__TEXT",
-        0,
-        4096,
-        0,
-        total_size,
-        5,
-        5,
-        0,
-        0,
-    )
-    return hdr + seg + syms
-
-
-def test_stage_widevine_into_profile_idempotent_prune_and_symlink_guards(tmp_path):
+def test_stage_widevine_into_profile_idempotent_prune_and_symlink_guards(tmp_path, monkeypatch):
+    monkeypatch.setattr(fury_mod, "_verify_widevine_codesign", lambda _p: True)
     chrome = _fake_chrome_bundle(
         tmp_path, ["158.0.8127.108"], plat="mac_arm64", cdm_version="4.10.3112.0"
     )
@@ -266,6 +271,7 @@ def test_stage_widevine_into_profile_idempotent_prune_and_symlink_guards(tmp_pat
 
 
 def test_stage_widevine_content_repair_ownership_and_newer_version(tmp_path, monkeypatch):
+    monkeypatch.setattr(fury_mod, "_verify_widevine_codesign", lambda _p: True)
     chrome = _fake_chrome_bundle(
         tmp_path / "src_chrome",
         ["158.0.8127.108"],
@@ -307,13 +313,13 @@ def test_stage_widevine_content_repair_ownership_and_newer_version(tmp_path, mon
             raise OSError("simulated disk full")
         real_copy(src_p, dst_p, mode)
 
-    monkeypatch.setattr(fury_mod, "_atomic_copy_regular", _fail_lib_copy)
-    with pytest.raises(OSError, match="simulated disk full"):
-        fury_mod.stage_widevine_into_profile(
-            profile_dir, chrome_candidates=[chrome], platform_dir="mac_arm64"
-        )
+    with monkeypatch.context() as fail_mp:
+        fail_mp.setattr(fury_mod, "_atomic_copy_regular", _fail_lib_copy)
+        with pytest.raises(OSError, match="simulated disk full"):
+            fury_mod.stage_widevine_into_profile(
+                profile_dir, chrome_candidates=[chrome], platform_dir="mac_arm64"
+            )
     assert not dest_manifest.exists()
-    monkeypatch.undo()
     fury_mod.stage_widevine_into_profile(
         profile_dir, chrome_candidates=[chrome], platform_dir="mac_arm64"
     )
@@ -410,7 +416,7 @@ def test_stage_widevine_content_repair_ownership_and_newer_version(tmp_path, mon
         json.dumps(_widevine_manifest_dict("4.10.9999.0", plat="mac_arm64")),
         encoding="utf-8",
     )
-    monkeypatch.setattr(fury_mod, "_verify_widevine_codesign", lambda _p: False)
+    monkeypatch.setattr(fury_mod, "_verify_widevine_codesign", lambda p: p != newer_lib)
     chosen_after_bad_sig = fury_mod.stage_widevine_into_profile(
         profile_dir, chrome_candidates=[chrome], platform_dir="mac_arm64"
     )
@@ -420,7 +426,7 @@ def test_stage_widevine_content_repair_ownership_and_newer_version(tmp_path, mon
 
     # 6. Same-version in-place repair -> upgrade regression: repairing pre-existing unowned
     # 4.10.1.0 with an unrelated diagnostic file and then upgrading to 4.10.2.0 keeps diagnostic.txt.
-    monkeypatch.undo()
+    monkeypatch.setattr(fury_mod, "_verify_widevine_codesign", lambda _p: True)
     prof_repair = tmp_path / "prof_repair"
     v1_dir = prof_repair / "WidevineCdm" / "4.10.1.0"
     v1_plat = v1_dir / "_platform_specific" / "mac_arm64"
@@ -779,13 +785,17 @@ user_dir = None
 for a in sys.argv[1:]:
     if a.startswith('--fury-fp-fd='):
         fd = int(a.split('=', 1)[1])
-    elif a.startswith('--user-data-dir='):
+    elif a.startswith(('--user-data-dir=', '-user-data-dir=')):
         user_dir = a.split('=', 1)[1]
 payload = json.loads(os.read(fd, 1_000_000).decode('utf-8')) if fd is not None else None
 if user_dir:
-    lock = pathlib.Path(user_dir) / 'SingletonLock'
+    ud = pathlib.Path(user_dir)
+    lock = ud / 'SingletonLock'
     if not lock.exists() and not lock.is_symlink():
         lock.symlink_to(f'testhost-{{os.getpid()}}')
+    rcv = ud / 'RunningChromeVersion'
+    rcv.unlink(missing_ok=True)
+    rcv.symlink_to('158.0.8127.89:1')
 pathlib.Path({str(capture_path)!r}).write_text(json.dumps({{'argv': sys.argv[1:], 'cfg': payload}}), encoding='utf-8')
 while True:
     time.sleep(0.05)
@@ -808,6 +818,7 @@ def test_chrome_engine_native_fury_fd_preflight_guest_crash_and_stop(tmp_path, m
     )
 
     monkeypatch.setattr(engine_mod, "host_os", lambda: "macos")
+    monkeypatch.setattr(fury_mod, "_verify_widevine_codesign", lambda _p: True)
     monkeypatch.setattr(engine_mod, "get_release", lambda _v: object())
     monkeypatch.setattr(engine_mod, "verify_release_executable", lambda *_a, **_k: "stub-digest")
     monkeypatch.setattr(engine_mod, "is_verified_fury_bundle", lambda *_a, **_k: True)
@@ -939,6 +950,7 @@ def test_chrome_engine_and_runner_fail_and_reap_lockless_child(tmp_path, monkeyp
 
     monkeypatch.setattr(engine_mod, "_NATIVE_FURY_READY_TIMEOUT", 0.7)
     monkeypatch.setattr(engine_mod, "host_os", lambda: "macos")
+    monkeypatch.setattr(fury_mod, "_verify_widevine_codesign", lambda _p: True)
     monkeypatch.setattr(engine_mod, "get_release", lambda _v: object())
     monkeypatch.setattr(engine_mod, "verify_release_executable", lambda *_a, **_k: "stub-digest")
     monkeypatch.setattr(engine_mod, "is_verified_fury_bundle", lambda *_a, **_k: True)
@@ -2017,6 +2029,7 @@ def test_chrome_runner_nocdp_reports_nonzero_child_exit_after_ready(tmp_path, mo
         tmp_path, ["158.0.8127.108"], plat="mac_arm64", cdm_version="4.10.3112.0"
     )
     monkeypatch.setattr(engine_mod, "host_os", lambda: "macos")
+    monkeypatch.setattr(fury_mod, "_verify_widevine_codesign", lambda _p: True)
     monkeypatch.setattr(engine_mod, "get_release", lambda _v: object())
     monkeypatch.setattr(engine_mod, "verify_release_executable", lambda *_a, **_k: "stub-digest")
     monkeypatch.setattr(engine_mod, "is_verified_fury_bundle", lambda *_a, **_k: True)
@@ -2042,9 +2055,13 @@ for a in sys.argv[1:]:
     if a.startswith('--user-data-dir='):
         user_dir = a.split('=', 1)[1]
 if user_dir:
-    lock = pathlib.Path(user_dir) / 'SingletonLock'
+    ud = pathlib.Path(user_dir)
+    lock = ud / 'SingletonLock'
     if not lock.exists() and not lock.is_symlink():
         lock.symlink_to(f'testhost-{{os.getpid()}}')
+    rcv = ud / 'RunningChromeVersion'
+    rcv.unlink(missing_ok=True)
+    rcv.symlink_to('158.0.8127.89:1')
 trig = pathlib.Path({str(trigger_path)!r})
 while not trig.exists():
     time.sleep(0.01)
@@ -3044,3 +3061,406 @@ def test_live_fury_runner_nocdp_stop_persists_new_cookie_and_cleans_up(chrome_ex
                 proc_mod.terminate(p, "alice")
         server.shutdown()
         server.server_close()
+
+
+def test_find_system_widevine_skips_invalid_macho_or_codesign_and_falls_back(tmp_path, monkeypatch):
+    chrome = _fake_chrome_bundle(
+        tmp_path,
+        ["158.0.8127.9", "158.0.8127.10", "158.0.8127.11", "158.0.8127.12"],
+        plat="mac_arm64",
+        cdm_version="4.10.3112.0",
+    )
+    versions_dir = (
+        chrome / "Contents" / "Frameworks" / "Google Chrome Framework.framework" / "Versions"
+    )
+    # 158.0.8127.12: corrupt non-Mach-O binary; 158.0.8127.11: wrong-arch Mach-O;
+    # 158.0.8127.10: failing codesign; 158.0.8127.9: valid fallback.
+    lib12 = (
+        versions_dir
+        / "158.0.8127.12"
+        / "Libraries"
+        / "WidevineCdm"
+        / "_platform_specific"
+        / "mac_arm64"
+        / "libwidevinecdm.dylib"
+    )
+    lib12.write_bytes(b"not-a-macho")
+    lib11 = (
+        versions_dir
+        / "158.0.8127.11"
+        / "Libraries"
+        / "WidevineCdm"
+        / "_platform_specific"
+        / "mac_arm64"
+        / "libwidevinecdm.dylib"
+    )
+    lib11.write_bytes(_make_minimal_macho_widevine_dylib(0x01000007))
+    lib10 = (
+        versions_dir
+        / "158.0.8127.10"
+        / "Libraries"
+        / "WidevineCdm"
+        / "_platform_specific"
+        / "mac_arm64"
+        / "libwidevinecdm.dylib"
+    )
+    lib9 = (
+        versions_dir
+        / "158.0.8127.9"
+        / "Libraries"
+        / "WidevineCdm"
+        / "_platform_specific"
+        / "mac_arm64"
+        / "libwidevinecdm.dylib"
+    )
+    monkeypatch.setattr(fury_mod, "_verify_widevine_codesign", lambda p: p != lib10)
+    src = fury_mod.find_system_widevine_cdm(chrome_candidates=[chrome], platform_dir="mac_arm64")
+    assert src is not None
+    assert src.library_path == lib9
+
+    monkeypatch.setattr(fury_mod, "_verify_widevine_codesign", lambda _p: False)
+    assert (
+        fury_mod.find_system_widevine_cdm(chrome_candidates=[chrome], platform_dir="mac_arm64")
+        is None
+    )
+
+
+def test_verify_widevine_codesign_pins_google_team_id(tmp_path, monkeypatch):
+    is_macos_host = sys.platform == "darwin"
+    dummy = tmp_path / "libwidevinecdm.dylib"
+    dummy.write_bytes(_make_minimal_macho_widevine_dylib())
+
+    seen_cmds: list[list[str]] = []
+
+    def _fake_run(cmd, **_kwargs):
+        seen_cmds.append(list(cmd))
+        return type("_P", (), {"returncode": 0})()
+
+    with monkeypatch.context() as mp:
+        mp.setattr(fury_mod.sys, "platform", "darwin")
+        mp.setattr(fury_mod.subprocess, "run", _fake_run)
+        assert fury_mod._verify_widevine_codesign(dummy) is True
+        assert seen_cmds == [
+            [
+                "/usr/bin/codesign",
+                "--verify",
+                "--strict",
+                "-R",
+                fury_mod._GOOGLE_DEVELOPER_ID_REQUIREMENT,
+                "--",
+                str(dummy),
+            ]
+        ]
+        assert "EQHXZ8M8AV" in fury_mod._GOOGLE_DEVELOPER_ID_REQUIREMENT
+
+    if is_macos_host:
+        assert fury_mod._verify_widevine_codesign(dummy) is False
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Uses POSIX #!/bin/sh stub and pass_fds")
+def test_start_native_fury_honors_single_dash_user_data_dir_for_lock(tmp_path, monkeypatch):
+    stub = tmp_path / "Fury"
+    capture = tmp_path / "capture.json"
+    _write_stub_fury(stub, capture, mode="ok")
+    chrome = _fake_chrome_bundle(
+        tmp_path, ["158.0.8127.108"], plat="mac_arm64", cdm_version="4.10.3112.0"
+    )
+    custom_udir = tmp_path / "custom_udir"
+    custom_udir.mkdir()
+
+    monkeypatch.setattr(engine_mod, "host_os", lambda: "macos")
+    monkeypatch.setattr(engine_mod, "_NATIVE_FURY_READY_TIMEOUT", 2.0)
+    monkeypatch.setattr(engine_mod, "get_release", lambda _v: object())
+    monkeypatch.setattr(engine_mod, "verify_release_executable", lambda *_a, **_k: "stub-digest")
+    monkeypatch.setattr(engine_mod, "is_verified_fury_bundle", lambda *_a, **_k: True)
+    monkeypatch.setattr(fury_mod, "_MACOS_CHROME_CANDIDATES", (chrome,))
+    monkeypatch.setattr(fury_mod, "_verify_widevine_codesign", lambda _p: True)
+
+    eng = ChromeEngine(
+        tmp_path / "prof",
+        platform="macos",
+        persona=_mac_persona(),
+        executable=stub,
+        version=FURY_158_VERSION,
+        geoip=False,
+        control=False,
+        extra_args=(f"-user-data-dir={custom_udir}",),
+    )
+
+    async def _run():
+        await eng.start()
+        assert eng.native_process is not None
+        await eng.stop()
+
+    asyncio.run(_run())
+    assert (custom_udir / "SingletonLock").is_symlink()
+
+
+def test_runner_logs_warning_when_extension_resolution_fails(tmp_path, monkeypatch, caplog):
+    import logging
+
+    from chrome_engine import runner as runner_mod
+    from src.services.browser import cores as cores_mod
+    from src.services.browser import extensions as ext_mod
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("FOXPROFILE_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("FOXPROFILE_HEADLESS", "false")
+    monkeypatch.setenv("FOXPROFILE_RESTORE_TABS", "false")
+    monkeypatch.setenv("RONC_NO_CDP", "1")
+    (tmp_path / "data" / "alice").mkdir(parents=True)
+
+    class _FakeProc:
+        async def wait(self) -> int:
+            return 0
+
+    class _FakeEngine:
+        def __init__(self, *_a, **_k):
+            self.warnings: list[str] = []
+            self.native_process = _FakeProc()
+
+        async def start(self):
+            return None
+
+        async def stop(self) -> None:
+            return None
+
+    class _BoomExtService:
+        def resolve_for_profile(self, _ids):
+            raise RuntimeError("extensions store unreadable")
+
+    output: list[str] = []
+    monkeypatch.setattr(runner_mod, "_shutdown", asyncio.Event())
+    monkeypatch.setattr(runner_mod, "ChromeEngine", _FakeEngine)
+    monkeypatch.setattr(runner_mod, "_say", output.append)
+    monkeypatch.setattr(runner_mod, "_read_profile_extra", lambda _n: {"extension_ids": ["ext1"]})
+    monkeypatch.setattr(runner_mod, "publish_ready_lease_owner", lambda _d: None)
+    monkeypatch.setattr(runner_mod, "report_timing", lambda *_a, **_k: None)
+    monkeypatch.setattr(cores_mod, "bound_executable", lambda *_a, **_k: tmp_path / "fury")
+    monkeypatch.setattr(ext_mod, "ExtensionService", _BoomExtService)
+
+    with caplog.at_level(logging.WARNING, logger="foxprofile.chrome.runner"):
+        rc = asyncio.run(
+            runner_mod.run_browser("alice", "None", "macos", core_version=FURY_158_VERSION)
+        )
+    assert rc == 0
+    assert any("Failed to resolve extensions for alice" in r.message for r in caplog.records)
+    assert any("Could not load configured extensions" in line for line in output)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Uses POSIX #!/bin/sh stub and pass_fds")
+def test_start_native_fury_waits_for_running_chrome_version_after_lock(tmp_path, monkeypatch):
+    prof = tmp_path / "prof"
+    prof.mkdir(parents=True)
+    # Pre-populate a stale same-version RunningChromeVersion to verify refresh detection.
+    (prof / "RunningChromeVersion").symlink_to("158.0.8127.89")
+
+    stub = tmp_path / "Fury"
+    py_path = stub.with_suffix(".py")
+    trigger = tmp_path / "allow_rcv"
+    py_path.write_text(
+        f"""import os, pathlib, signal, sys, time
+
+signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+signal.signal(signal.SIGINT, lambda *_: sys.exit(0))
+user_dir = None
+for a in sys.argv[1:]:
+    if a.startswith(('--user-data-dir=', '-user-data-dir=')):
+        user_dir = a.split('=', 1)[1]
+ud = pathlib.Path(user_dir)
+lock = ud / 'SingletonLock'
+lock.symlink_to(f'testhost-{{os.getpid()}}')
+trig = pathlib.Path({str(trigger)!r})
+while not trig.exists():
+    time.sleep(0.01)
+rcv = ud / 'RunningChromeVersion'
+rcv.unlink(missing_ok=True)
+rcv.symlink_to('158.0.8127.89:1')
+while True:
+    time.sleep(0.05)
+""",
+        encoding="utf-8",
+    )
+    stub.write_text(
+        f'#!/bin/sh\nexec {shlex.quote(sys.executable)} {shlex.quote(str(py_path))} "$@"\n',
+        encoding="utf-8",
+    )
+    stub.chmod(0o755)
+
+    chrome = _fake_chrome_bundle(
+        tmp_path, ["158.0.8127.108"], plat="mac_arm64", cdm_version="4.10.3112.0"
+    )
+    monkeypatch.setattr(engine_mod, "host_os", lambda: "macos")
+    monkeypatch.setattr(engine_mod, "_NATIVE_FURY_READY_TIMEOUT", 4.0)
+    monkeypatch.setattr(engine_mod, "get_release", lambda _v: object())
+    monkeypatch.setattr(engine_mod, "verify_release_executable", lambda *_a, **_k: "stub-digest")
+    monkeypatch.setattr(engine_mod, "is_verified_fury_bundle", lambda *_a, **_k: True)
+    monkeypatch.setattr(fury_mod, "_MACOS_CHROME_CANDIDATES", (chrome,))
+    monkeypatch.setattr(fury_mod, "_verify_widevine_codesign", lambda _p: True)
+
+    eng = ChromeEngine(
+        prof,
+        platform="macos",
+        persona=_mac_persona(),
+        executable=stub,
+        version=FURY_158_VERSION,
+        geoip=False,
+        control=False,
+    )
+
+    async def _run():
+        start_task = asyncio.create_task(eng.start())
+        try:
+            deadline = asyncio.get_running_loop().time() + 2.0
+            while not (prof / "SingletonLock").is_symlink():
+                if asyncio.get_running_loop().time() >= deadline:
+                    raise TimeoutError("Stub never created SingletonLock")
+                await asyncio.sleep(0.01)
+            # With SingletonLock present but stale RunningChromeVersion unchanged,
+            # start() must NOT declare Ready yet.
+            await asyncio.sleep(0.15)
+            assert not start_task.done()
+            trigger.write_text("go", encoding="utf-8")
+            await start_task
+            assert os.readlink(prof / "RunningChromeVersion") == "158.0.8127.89:1"
+        finally:
+            await eng.stop()
+
+    asyncio.run(_run())
+
+    trigger.unlink(missing_ok=True)
+    (prof / "SingletonLock").unlink(missing_ok=True)
+    monkeypatch.setattr(engine_mod, "_NATIVE_FURY_READY_TIMEOUT", 0.25)
+    eng2 = ChromeEngine(
+        prof,
+        platform="macos",
+        persona=_mac_persona(),
+        executable=stub,
+        version=FURY_158_VERSION,
+        geoip=False,
+        control=False,
+    )
+    with pytest.raises(
+        EngineError, match="acquired profile lock but did not refresh RunningChromeVersion"
+    ):
+        asyncio.run(eng2.start())
+    assert eng2.native_process is None
+
+
+def test_session_restorable_drops_hostless_and_unsafe_urls(tmp_path):
+    from src.services.browser import session
+
+    assert session.restorable(
+        [
+            "http://",
+            "https://",
+            "http:foo",
+            "http://[::1",
+            "http://:8080/bad",
+            "http://example.com:99999/bad",
+            "file:///etc/passwd",
+            "  https://example.com/a ",
+            "http://127.0.0.1:8080/ok",
+        ]
+    ) == ["https://example.com/a", "http://127.0.0.1:8080/ok"]
+
+    for bad_url in ("http://[::1", "http://:8080/bad", "http://example.com:99999/bad"):
+        with pytest.raises(ValueError):
+            fury_mod.validate_startup_url(bad_url)
+
+    bad_then_good = tmp_path / "p_good"
+    bad_then_good.mkdir()
+    (bad_then_good / session.TABS_FILE).write_text(
+        json.dumps({"tabs": ["http://[::1", "http://:8080/bad", "http://127.0.0.1:9000/good"]}),
+        encoding="utf-8",
+    )
+    assert session.load(str(bad_then_good)) == ["http://127.0.0.1:9000/good"]
+
+    only_bad = tmp_path / "p_only_bad"
+    only_bad.mkdir()
+    (only_bad / session.TABS_FILE).write_text(
+        json.dumps({"tabs": ["http://[::1", "http://:8080/bad", "http://example.com:99999/x"]}),
+        encoding="utf-8",
+    )
+    assert session.load(str(only_bad)) == []
+
+
+@pytest.mark.browser
+def test_live_fury_immediate_stop_after_ready_exits_cleanly(chrome_exe, tmp_path):
+    from src.services.browser import lease as lease_mod
+    from src.services.browser import process as proc_mod
+
+    if sys.platform != "darwin" or not fury_mod.is_verified_fury_bundle(chrome_exe):
+        pytest.skip("requires verified macOS Fury 158 bundle")
+
+    root = Path(__file__).resolve().parents[2]
+    data_dir = tmp_path / "data"
+    (data_dir / "alice").mkdir(parents=True)
+    profiles_file = data_dir / "profiles.json"
+    profiles_file.write_text(
+        json.dumps({"alice": {"name": "alice", "engine": "chrome", "os_type": "macos"}}),
+        encoding="utf-8",
+    )
+
+    env = {
+        **os.environ,
+        "FOXPROFILE_PROFILES_FILE": str(profiles_file),
+        "FOXPROFILE_DATA_DIR": str(data_dir),
+        "FOXPROFILE_HEADLESS": "false",
+        "FOXPROFILE_RESTORE_TABS": "false",
+        "RONC_NO_CDP": "1",
+        "FOXPROFILE_CHROME_EXECUTABLE": str(chrome_exe),
+        "FOXPROFILE_CHROME_HOME": str(chrome_exe.parents[4]),
+        "PYTHONPATH": str(root),
+    }
+
+    lock_path = data_dir / "alice" / "SingletonLock"
+    rcv_path = data_dir / "alice" / "RunningChromeVersion"
+
+    for iteration in range(3):
+        proc = subprocess.Popen(
+            [
+                sys.executable,
+                "-m",
+                "chrome_engine.runner",
+                "alice",
+                "None",
+                "macos",
+                "America/New_York",
+                "en-US",
+            ],
+            cwd=root,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            bufsize=0,
+        )
+        try:
+            lines = _read_stdout_until_marker(proc, "BROWSER_STARTED", timeout=30.0)
+            assert "CONTROL:NONE" in lines, lines
+            assert "BROWSER_STARTED" in lines, lines
+            assert lock_path.is_symlink(), f"Missing SingletonLock on iter {iteration}"
+            assert rcv_path.is_symlink(), f"Missing RunningChromeVersion on iter {iteration}"
+            target = os.readlink(lock_path)
+            fury_pid = int(target.rsplit("-", 1)[1])
+
+            proc_mod.terminate(proc, "alice")
+            remaining_out = (
+                proc.stdout.read().decode("utf-8", errors="replace") if proc.stdout else ""
+            )
+            assert proc.returncode == 0, (
+                f"iter={iteration} rc={proc.returncode} out={remaining_out!r}"
+            )
+            assert (
+                "forced" not in remaining_out.lower()
+                and "unexpectedly" not in remaining_out.lower()
+            )
+            with pytest.raises(ProcessLookupError):
+                os.kill(fury_pid, 0)
+            assert not lock_path.exists() and not lock_path.is_symlink()
+            assert not rcv_path.exists() and not rcv_path.is_symlink()
+            with lease_mod.profile_lease(data_dir / "alice", session_owner=f"probe-{iteration}"):
+                pass
+        finally:
+            if proc.poll() is None:
+                proc_mod.terminate(proc, "alice")

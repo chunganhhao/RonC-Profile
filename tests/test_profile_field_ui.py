@@ -340,6 +340,74 @@ def test_chrome_m2_desktop_cpu_picker_uses_chip_options(monkeypatch):
     assert cpu.value == "8"
 
 
+def test_chrome_m4_desktop_cpu_picker_scopes_to_device_model(monkeypatch):
+    from chrome_engine.persona import generate
+    from src.services.browser import fingerprint
+    from src.ui.dialogs.profile import open_profile_dialog
+
+    # Seed 39 maps to slot [0] Apple M4 (slot cores: 8, 10).
+    # MacBook Pro 14 (M4) supports only 10 cores; iMac 24 (M4) supports 8 and 10.
+    mbp = generate("macos", seed=39, coherence_026=True).to_json()
+    mbp["device_model"] = "MacBook Pro 14 (M4)"
+    mbp["hardware_concurrency"] = 10
+    monkeypatch.setattr(fingerprint, "load_saved_chrome_persona", lambda _: mbp)
+    page1 = Page()
+    open_profile_dialog(
+        page1, None, lambda *_args: None, Profile("m4-mbp", engine="chrome", os_type="macos")
+    )
+    cpu1 = next(
+        control
+        for control in walk(page1.dialog)
+        if isinstance(control, ft.Dropdown) and any(o.key == "10" for o in control.options)
+    )
+    assert [o.key for o in cpu1.options] == ["10"]
+
+    imac = dict(mbp)
+    imac["device_model"] = "iMac 24 (M4)"
+    monkeypatch.setattr(fingerprint, "load_saved_chrome_persona", lambda _: imac)
+    page2 = Page()
+    open_profile_dialog(
+        page2, None, lambda *_args: None, Profile("m4-imac", engine="chrome", os_type="macos")
+    )
+    cpu2 = next(
+        control
+        for control in walk(page2.dialog)
+        if isinstance(control, ft.Dropdown) and any(o.key == "10" for o in control.options)
+    )
+    assert [o.key for o in cpu2.options] == ["8", "10"]
+
+    # Legacy out-of-model saved override on MacBook Pro 14 (M4): picker keeps only ["10"],
+    # while summary + tooltip clearly surface the saved override and untouched Save preserves it.
+    mbp_override = dict(mbp)
+    mbp_override["hardware_concurrency"] = 8
+    monkeypatch.setattr(fingerprint, "load_saved_chrome_persona", lambda _: mbp_override)
+    page3 = Page()
+    saved_calls: list[dict] = []
+    open_profile_dialog(
+        page3,
+        None,
+        lambda *_args, **kwargs: saved_calls.append(kwargs),
+        Profile("m4-mbp-ovr", engine="chrome", os_type="macos"),
+    )
+    cpu3 = next(
+        control
+        for control in walk(page3.dialog)
+        if isinstance(control, ft.Dropdown) and any(o.key == "10" for o in control.options)
+    )
+    assert [o.key for o in cpu3.options] == ["10"]
+    assert cpu3.value == "10"
+    assert cpu3.tooltip and "Saved override: 8 Cores" in cpu3.tooltip
+    texts3 = [
+        c.value for c in walk(page3.dialog) if isinstance(c, ft.Text) and isinstance(c.value, str)
+    ]
+    assert any("8 Cores (saved override; picker applies 10 if edited)" in t for t in texts3), texts3
+
+    save_btn3 = next(c for c in walk(page3.dialog.actions[-1]) if isinstance(c, ft.Button))
+    save_btn3.on_click(None)
+    assert len(saved_calls) == 1
+    assert saved_calls[0]["initial_fingerprint"] is None
+
+
 def test_native_field_dialog_changes_name_not_account():
     page, saved = Page(), []
     profile = Profile("old", account_uid="fixed@example.test")

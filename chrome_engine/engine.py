@@ -64,6 +64,7 @@ from .release import (
     host_os,
     infer_unbound_chrome_version,
     is_guest_launch,
+    parse_chromium_switch,
     requested_subprofiles,
     validate_subprofile_name,
 )
@@ -90,7 +91,6 @@ IGNORED_DEFAULT_ARGS = (
     "--no-sandbox",
     "--enable-unsafe-swiftshader",
 )
-HEADLESS_SCREEN = (1920, 1080)
 _NATIVE_FURY_READY_TIMEOUT = 15.0
 _NATIVE_FURY_GRACEFUL_STOP_TIMEOUT = 5.0
 _NATIVE_FURY_FORCE_TERM_TIMEOUT = 1.0
@@ -906,6 +906,14 @@ def build_args(
     return args
 
 
+def _symlink_signature(path: Path) -> tuple[int, int, int, str] | None:
+    with contextlib.suppress(OSError):
+        if path.is_symlink():
+            st = path.lstat()
+            return (st.st_ino, st.st_ctime_ns, st.st_mtime_ns, os.readlink(path))
+    return None
+
+
 class ChromeEngine:
     """One running fingerprint-chromium profile. Use as an async context manager."""
 
@@ -1047,6 +1055,7 @@ class ChromeEngine:
             except ValueError as exc:
                 raise EngineError(str(exc)) from exc
         search_pending = self.profile_dir / ".search-bootstrap-pending"
+        # shortcut: No-CDP mode has no Playwright page for chrome://settings/searchEngines bootstrap; users rely on Fury's default or set it manually.
         initialize_profile_search = not use_native_fury and (
             search_pending.exists() or not (self.profile_dir / "Default" / "Web Data").exists()
         )
@@ -1142,7 +1151,12 @@ class ChromeEngine:
                     disable_keychain_udir_protection=fury_preflight[0],
                     prevalidated_features=fury_preflight,
                 )
-                fury_cfg = build_fury_config(persona, webrtc_policy=webrtc_policy, geo=self.geo)
+                fury_cfg = build_fury_config(
+                    persona,
+                    webrtc_policy=webrtc_policy,
+                    geo=self.geo,
+                    chrome_version=self._target_version(),
+                )
             except ValueError as exc:
                 raise EngineError(str(exc)) from exc
         elif is_fury:
@@ -1157,7 +1171,12 @@ class ChromeEngine:
                     disable_keychain_udir_protection=fury_preflight[0],
                     prevalidated_features=fury_preflight,
                 )
-                fury_cfg = build_fury_config(persona, webrtc_policy=webrtc_policy, geo=self.geo)
+                fury_cfg = build_fury_config(
+                    persona,
+                    webrtc_policy=webrtc_policy,
+                    geo=self.geo,
+                    chrome_version=self._target_version(),
+                )
             except ValueError as exc:
                 raise EngineError(str(exc)) from exc
         else:
@@ -1308,6 +1327,15 @@ class ChromeEngine:
         native_args: list[str],
     ) -> None:
         self._native_stderr_tail.clear()
+        user_data_dir = self.profile_dir
+        for arg in native_args:
+            parsed = parse_chromium_switch(arg)
+            if parsed is not None and parsed[1] == "user-data-dir" and parsed[2] and parsed[3]:
+                user_data_dir = Path(parsed[3])
+        lock_path = user_data_dir / "SingletonLock"
+        version_path = user_data_dir / "RunningChromeVersion"
+        prior_version_sig = _symlink_signature(version_path)
+
         with tempfile.TemporaryFile(mode="w+b") as cfg_file:
             cfg_file.write(json.dumps(fury_cfg).encode("utf-8"))
             cfg_file.flush()
@@ -1326,15 +1354,9 @@ class ChromeEngine:
         self._native_proc = proc
         self._native_stderr_task = asyncio.create_task(self._drain_native_stderr(proc.stderr))
 
-        user_data_dir = self.profile_dir
-        for arg in native_args:
-            if arg.startswith("--user-data-dir="):
-                candidate = arg.split("=", 1)[1]
-                if candidate:
-                    user_data_dir = Path(candidate)
-        lock_path = user_data_dir / "SingletonLock"
         loop = asyncio.get_running_loop()
         ready_deadline = loop.time() + _NATIVE_FURY_READY_TIMEOUT
+        lock_acquired = False
         while True:
             if proc.returncode is not None:
                 if self._native_stderr_task is not None:
@@ -1348,14 +1370,26 @@ class ChromeEngine:
                 )
             with contextlib.suppress(OSError):
                 if lock_path.is_symlink() and os.readlink(lock_path).endswith(f"-{proc.pid}"):
-                    break
+                    lock_acquired = True
+                    if sys.platform == "win32":
+                        break
+                    # Chromium creates SingletonLock before installing its SIGINT handler;
+                    # RunningChromeVersion appears after PostCreateMainMessageLoop().
+                    cur_ver_sig = _symlink_signature(version_path)
+                    if cur_ver_sig is not None and cur_ver_sig != prior_version_sig:
+                        break
             if loop.time() >= ready_deadline:
                 tail = " | ".join(self._native_stderr_tail)
+                reason = (
+                    "Fury acquired profile lock but did not refresh RunningChromeVersion"
+                    if lock_acquired
+                    else "Fury did not acquire profile lock"
+                )
                 raise EngineError(
-                    f"Fury did not acquire profile lock within {_NATIVE_FURY_READY_TIMEOUT:.1f}s"
+                    f"{reason} within {_NATIVE_FURY_READY_TIMEOUT:.1f}s"
                     + (f": {tail}" if tail else "")
                 )
-            await asyncio.sleep(0.05)
+            await asyncio.sleep(0.02)
 
     async def stop(self) -> None:
         self._cleanup_fury_launch()

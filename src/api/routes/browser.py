@@ -1,14 +1,18 @@
 from __future__ import annotations
 
+import os
 from typing import TYPE_CHECKING
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
 
+from chrome_engine.release import RELEASES, UnsupportedPlatformError, host_platform
+
+from ...core import config
 from ...core.config import LAUNCH_WAIT_TIMEOUT
 from ...core.logging import get_logger
 from ...services.browser.launcher import ProfileBusyError, create_session_timestamp_hooks
 from ..dependencies import get_browser_launcher, get_event_bus, get_profile_manager
-from ..helpers import require_profile
+from ..helpers import effective_chrome_core_version, require_profile
 from ..schemas.browser import (
     BrowserStatusResponse,
     LaunchResponse,
@@ -19,6 +23,7 @@ from ..schemas.common import ErrorResponse, SuccessResponse
 if TYPE_CHECKING:
     from ...core.events import EventBus
     from ...interfaces import IBrowserLauncher, IProfileManager
+    from ...models.profile import Profile
 
 logger = get_logger("api.browser")
 
@@ -27,6 +32,44 @@ router = APIRouter(prefix="/browser", tags=["browser"])
 
 def _api_log(msg: str) -> None:
     logger.info("[browser] %s", msg)
+
+
+def _require_no_cdp_launch_supported(profile: Profile) -> None:
+    headless = (
+        config._headless(os.environ["FOXPROFILE_HEADLESS"])
+        if "FOXPROFILE_HEADLESS" in os.environ
+        else config.HEADLESS
+    )
+    if headless:
+        raise HTTPException(
+            status_code=400,
+            detail="control=false (No-CDP manual launch) is not supported in headless mode",
+        )
+    if profile.engine != "chrome":
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "control=false (No-CDP manual launch) is only supported for Chrome/Fury profiles"
+                f", not '{profile.engine}'"
+            ),
+        )
+    data_root = os.getenv("FOXPROFILE_DATA_DIR", config.DATA_DIR)
+    profile_data_dir = os.path.join(os.getcwd(), data_root, profile.name)
+    eff = effective_chrome_core_version(profile, profile_data_dir)
+    rel = RELEASES.get(eff) if eff else None
+    try:
+        host: str | None = host_platform()
+    except UnsupportedPlatformError:
+        host = None
+    asset = rel.assets.get(host) if (rel and host) else None
+    if asset is None or asset.bundle_sha256 is None:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "control=false (No-CDP manual launch) requires a supported Fury core "
+                f"(resolved: {eff or 'unknown'} on {host or 'unsupported-host'})"
+            ),
+        )
 
 
 @router.get("", response_model=RunningBrowsersResponse)
@@ -55,6 +98,7 @@ def browser_status(
     "/{name}/launch",
     response_model=LaunchResponse,
     responses={
+        400: {"model": ErrorResponse},
         404: {"model": ErrorResponse},
         409: {"model": ErrorResponse},
         502: {"model": LaunchResponse},
@@ -71,11 +115,21 @@ def launch_browser(
             "Pass wait=false to return 202 immediately and poll GET /{name}/status."
         ),
     ),
+    control: bool = Query(
+        True,
+        description=(
+            "If true (default), launch with the local page-control channel enabled "
+            "(required for automation, MCP, and the Web Panel live viewer). "
+            "Pass control=false for direct No-CDP manual launch."
+        ),
+    ),
     pm: IProfileManager = Depends(get_profile_manager),
     bl: IBrowserLauncher = Depends(get_browser_launcher),
     bus: EventBus = Depends(get_event_bus),
 ) -> LaunchResponse:
     profile = require_profile(name, pm)
+    if not control:
+        _require_no_cdp_launch_supported(profile)
     if bl.is_running(name):
         raise HTTPException(status_code=409, detail="Browser already running")
 
@@ -98,6 +152,7 @@ def launch_browser(
             on_stop=_on_stop,
             on_session_ready=on_session_ready,
             on_session_stop=record_session_stop,
+            **({} if control else {"control": False}),
         )
     except ProfileBusyError as e:
         raise HTTPException(status_code=409, detail="Profile is busy") from e

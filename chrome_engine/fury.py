@@ -523,10 +523,6 @@ def _brand_list(major: int, version: str, full: bool, *, brand: str = "Chrome") 
     return out
 
 
-def _requested_subprofiles(extra_args: tuple[str, ...] | list[str]) -> set[str]:
-    return set(requested_subprofiles(extra_args))
-
-
 def _copy_nofollow_regular(src: Path, dst: Path) -> None:
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
     fd = os.open(src, flags)
@@ -620,7 +616,7 @@ def detect_cookie_key_mode(
     profile_dir: Path, *, extra_args: tuple[str, ...] | list[str] = ()
 ) -> str:
     """Inspect all reachable Cookies DBs read-only and return `'v10'` or `'v11'`; fail closed on ambiguity."""
-    requested = _requested_subprofiles(extra_args)
+    requested = set(requested_subprofiles(extra_args))
     if profile_dir.is_symlink():
         raise ValueError(f"Refusing symlinked profile directory: {profile_dir}")
     if not profile_dir.exists():
@@ -728,9 +724,8 @@ def build_fury_config(
     if persona.brand == "Edge":
         ua += f" Edg/{chrome_major}.0.0.0"
 
-    languages = (
-        personas.accept_languages(persona.locale).split(",") if persona.locale else ["en-US", "en"]
-    )
+    effective_locale = persona.locale or "en-US"
+    languages = personas.accept_languages(effective_locale).split(",")
     net_downlink, net_rtt = _DESKTOP_NETINFO_PROFILES[
         _sub_seed(aligned_seed, "netinfo") % len(_DESKTOP_NETINFO_PROFILES)
     ]
@@ -763,6 +758,7 @@ def build_fury_config(
             "fullVersion": chrome_version,
             "formFactors": ["Desktop"],
         },
+        # shortcut: FD-5 v0.7.5 has no colorGamut or isInternal keys (srgb 1080p presets inherit host display gamut); wire persona.color_gamut and persona.is_internal_display once upstream adds them.
         "screen": {
             "width": width,
             "height": height,
@@ -814,13 +810,10 @@ def build_fury_config(
         "battery": {"charging": True, "level": 1.0, "chargingTime": 0.0, "dischargingTime": -1.0},
     }
 
-    locale_cfg: dict[str, str] = {}
+    locale_cfg: dict[str, str] = {"locale": effective_locale}
     if persona.timezone:
         locale_cfg["timezone"] = persona.timezone
-    if persona.locale:
-        locale_cfg["locale"] = persona.locale
-    if locale_cfg:
-        cfg["locale"] = locale_cfg
+    cfg["locale"] = locale_cfg
 
     if geo is not None and geo.latitude is not None and geo.longitude is not None:
         cfg["geolocation"] = {
@@ -935,7 +928,7 @@ def build_fury_args(
     prevalidated_features: tuple[bool, list[str], list[str]] | None = None,
 ) -> list[str]:
     """Build Chromium CLI switches for Fury 158 (persona traits flow via FD-5 JSON)."""
-    args = [f"--lang={persona.locale}"] if persona.locale else []
+    args = [f"--lang={persona.locale or 'en-US'}"]
     if (
         prevalidated_features is not None
         and prevalidated_features[0] == disable_keychain_udir_protection
@@ -1046,6 +1039,12 @@ _MACOS_CHROME_CANDIDATES: tuple[Path, ...] = (
     Path("/Applications/Google Chrome.app"),
     Path("/Applications/Google Chrome Beta.app"),
     Path.home() / "Applications" / "Google Chrome.app",
+)
+_GOOGLE_DEVELOPER_ID_REQUIREMENT = (
+    "=anchor apple generic "
+    "and certificate 1[field.1.2.840.113635.100.6.2.6] "
+    "and certificate leaf[field.1.2.840.113635.100.6.1.13] "
+    "and certificate leaf[subject.OU] = EQHXZ8M8AV"
 )
 
 
@@ -1214,6 +1213,11 @@ def find_system_widevine_cdm(
             except (OSError, UnicodeDecodeError, ValueError):
                 continue
             if not _is_compatible_widevine_manifest(data, platform_dir=plat):
+                continue
+            if not (
+                _is_valid_macho_widevine_dylib(lib, platform_dir=plat)
+                and _verify_widevine_codesign(lib)
+            ):
                 continue
             version = data["version"]
             sig = lib.with_name("libwidevinecdm.dylib.sig")
@@ -1392,7 +1396,15 @@ def _verify_widevine_codesign(lib: Path) -> bool:
         return True
     try:
         proc = subprocess.run(
-            ["/usr/bin/codesign", "--verify", "--strict", str(lib)],
+            [
+                "/usr/bin/codesign",
+                "--verify",
+                "--strict",
+                "-R",
+                _GOOGLE_DEVELOPER_ID_REQUIREMENT,
+                "--",
+                str(lib),
+            ],
             capture_output=True,
             timeout=5,
             check=False,
@@ -1542,14 +1554,22 @@ def stage_widevine_into_profile(
     return dest_lib
 
 
-def _validate_startup_url(url: str) -> str:
+def validate_startup_url(url: str) -> str:
     cleaned = url.strip()
     if not cleaned or cleaned.startswith("-"):
         raise ValueError(f"Unsafe startup URL for native launch: {url!r}")
-    parts = urlsplit(cleaned)
-    if parts.scheme.lower() not in ("http", "https") or not parts.netloc:
+    try:
+        parts = urlsplit(cleaned)
+        hostname = parts.hostname
+        _ = parts.port
+    except ValueError as exc:
+        raise ValueError(f"Malformed startup URL for native launch: {url!r}") from exc
+    if parts.scheme.lower() not in ("http", "https") or not hostname:
         raise ValueError(f"Unsupported startup URL scheme for native launch: {url!r}")
     return cleaned
+
+
+_validate_startup_url = validate_startup_url
 
 
 def build_native_fury_args(
@@ -1724,6 +1744,7 @@ def _classify_snss_session_file(path: Path) -> str:
                 return "terminal_unusable" if has_marker else "skip"
             if version == 1:
                 return "usable" if has_navigation else "skip"
+            # shortcut: SNSS v2/v4 command frames are checked by command count only; add navigation-entry decoding if Fury switches away from SNSS v3.
             if version == 4:
                 return "usable" if complete_commands >= 2 else "skip"
             return "usable" if complete_commands >= 1 else "skip"

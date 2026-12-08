@@ -10,7 +10,7 @@ from typing import Any
 import flet as ft
 
 from chrome_engine import release as chrome_release
-from chrome_engine.persona import macos_cpu_counts_for_seed
+from chrome_engine.persona import allowed_macos_cores_for_model, apple_silicon_slot_for_seed
 from chrome_engine.release import host_os
 
 from ...core.config import DATA_DIR
@@ -614,11 +614,22 @@ def open_profile_dialog(
             ft.dropdown.Option("auto", "Auto")
         ]
 
+    hw_changed = {"value": False}
+    chrome_rolled = {"value": not is_edit}
+
+    def _macos_cpu_options_for_persona(persona_data: dict[str, Any]) -> tuple[int, ...]:
+        slot = apple_silicon_slot_for_seed(persona_data["seed"])
+        return tuple(
+            sorted(
+                c for c, _ in allowed_macos_cores_for_model(slot, persona_data.get("device_model"))
+            )
+        )
+
     def _core_options_for(os_name: str, renderer: str) -> list[ft.dropdown.Option]:
         if engine_dropdown.value == "chrome" and os_name == "macos":
             return [
                 ft.dropdown.Option(str(c), f"{c} Cores")
-                for c in macos_cpu_counts_for_seed(chrome_state["persona"]["seed"])
+                for c in _macos_cpu_options_for_persona(chrome_state["persona"])
             ]
         cores = set(fp_service.available_cores(os_name, renderer))
         if engine_dropdown.value == "chrome":
@@ -728,6 +739,16 @@ def open_profile_dialog(
         browser_ver_text = _browser_version_summary(
             is_chrome_mode, bound_core, prof_dir, camoufox_ver
         )
+        cpu_summary = f"{info['hardware_concurrency']} Cores"
+        cores_dropdown.tooltip = None
+        if is_chrome_mode and os_val == "macos" and is_edit and not hw_changed["value"]:
+            saved_cpu = info.get("hardware_concurrency")
+            allowed_cpus = _macos_cpu_options_for_persona(chrome_state["persona"])
+            if isinstance(saved_cpu, int) and saved_cpu not in allowed_cpus:
+                cpu_summary = f"{saved_cpu} Cores (saved override; picker applies {cores_dropdown.value} if edited)"
+                cores_dropdown.tooltip = (
+                    f"Saved override: {saved_cpu} Cores (kept unless hardware is edited)"
+                )
         trait_sig = f"{info.get('trait_hash') or '#--------'} · Win {info.get('window_inner') or info.get('screen') or 'Auto'}"
         dpr_text = f" · DPR {info['dpr']}" if info["dpr"] is not None else ""
         fp_summary_col.controls = [
@@ -741,7 +762,7 @@ def open_profile_dialog(
                 "Screen / Display",
                 f"{info.get('screen') or 'Auto'}{dpr_text} · {info['color_depth']}-bit",
             ),
-            _kv("CPU Concurrency", f"{info['hardware_concurrency']} Cores"),
+            _kv("CPU Concurrency", cpu_summary),
             _kv("WebGL Vendor", str(info.get("gpu_vendor") or "Auto")),
             _kv("WebGL Renderer", _short_gpu_label("", str(info.get("gpu_renderer") or "Auto"))),
             _kv(
@@ -768,9 +789,6 @@ def open_profile_dialog(
                 ),
             ),
         ]
-
-    hw_changed = {"value": False}
-    chrome_rolled = {"value": not is_edit}
 
     def _rebuild_fp(roll_new: bool = False, os_changed: bool = False) -> None:
         hw_changed["value"] = True
@@ -1237,7 +1255,7 @@ def open_profile_dialog(
                 latest = fp_service.load_saved_chrome_persona(os.path.join(DATA_DIR, profile.name))
                 if latest is None:
                     initial_fp["seed"] = chrome_state["persona"]["seed"]
-                elif selected_cpu not in macos_cpu_counts_for_seed(latest["seed"]):
+                elif selected_cpu not in _macos_cpu_options_for_persona(latest):
                     initial_fp["hardware_concurrency"] = None
         else:
             initial_fp = chrome_state["persona"] if is_chrome else fp_state["fp"]

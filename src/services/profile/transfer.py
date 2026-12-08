@@ -295,6 +295,8 @@ def import_from_zip(
                         rel_parts = _safe_archive_rel_parts(file)
                         if rel_parts is None:
                             return False, f"Unsafe path in archive: {file}"
+                        if is_widevine_cdm_dir_name(rel_parts[0]):
+                            continue
                         with (
                             zipf.open(file) as src,
                             pinned.open_file_write(
@@ -310,10 +312,12 @@ def import_from_zip(
                     for file in data_files:
                         if file.endswith("/"):
                             continue
-                        target_path = os.path.join(
-                            profile_data_dir,
-                            os.path.relpath(file, "data"),
-                        )
+                        rel_parts = _safe_archive_rel_parts(file)
+                        if rel_parts is None:
+                            return False, f"Unsafe path in archive: {file}"
+                        if is_widevine_cdm_dir_name(rel_parts[0]):
+                            continue
+                        target_path = os.path.join(profile_data_dir, *rel_parts)
                         # Reject entries such as data/../../evil that would be
                         # written outside the profile's own directory.
                         if not pathlib.Path(target_path).resolve().is_relative_to(root):

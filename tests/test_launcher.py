@@ -3903,3 +3903,74 @@ def test_launcher_ignores_stale_runner_control_after_relaunch():
         bl.control("p1", "tabs")
     assert exc_info.value.status == 409
     assert exc_info.value.error_code == "no_cdp_mode"
+
+
+def test_api_launch_forwards_control_query_param(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    from chrome_engine.release import FURY_158_VERSION, LEGACY_148_VERSION
+    from src.api.app import create_app
+    from src.api.routes import browser as browser_route
+    from src.core.container import Container
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("FOXPROFILE_HEADLESS", "false")
+    monkeypatch.setattr("src.api.routes.profiles.chrome_prefetch.start", lambda: None)
+    monkeypatch.setattr("src.api.routes.profiles.chrome_prefetch.unsupported_reason", lambda: None)
+    monkeypatch.setattr(browser_route, "host_platform", lambda: "macos")
+    container = Container()
+    client = TestClient(create_app(container), base_url="http://127.0.0.1")
+    assert client.post("/api/v1/profiles", json={"name": "p", "engine": "chrome"}).status_code in (
+        200,
+        201,
+    )
+    assert client.post(
+        "/api/v1/profiles", json={"name": "cfx", "engine": "camoufox"}
+    ).status_code in (200, 201)
+    assert client.post(
+        "/api/v1/profiles",
+        json={"name": "c148", "engine": "chrome"},
+    ).status_code in (200, 201)
+    container.profile_manager.profiles["p"].core_version = FURY_158_VERSION
+    container.profile_manager.profiles["c148"].core_version = LEGACY_148_VERSION
+
+    seen_controls: list[object] = []
+
+    def _fake_start(profile, _log, **kwargs):
+        seen_controls.append(kwargs.get("control"))
+        return True
+
+    monkeypatch.setattr(container.browser_launcher, "is_running", lambda _n: False)
+    monkeypatch.setattr(container.browser_launcher, "start_thread", _fake_start)
+    monkeypatch.setattr(container.browser_launcher, "wait_for_launch", lambda _n, _t: (True, None))
+
+    r_default = client.post("/api/v1/browser/p/launch")
+    assert r_default.status_code == 200
+    r_manual = client.post("/api/v1/browser/p/launch?control=false")
+    assert r_manual.status_code == 200
+    assert seen_controls == [None, False]
+
+    # Unsupported No-CDP combinations must fail closed with 400 without calling start_thread,
+    # while default control=true / omitted remains allowed.
+    for env_headless in ("true", "virtual"):
+        monkeypatch.setenv("FOXPROFILE_HEADLESS", env_headless)
+        before = len(seen_controls)
+        r_bad = client.post("/api/v1/browser/p/launch?control=false")
+        assert r_bad.status_code == 400, r_bad.text
+        assert len(seen_controls) == before
+        assert client.post("/api/v1/browser/p/launch").status_code == 200
+        assert client.post("/api/v1/browser/p/launch?control=true").status_code == 200
+
+    monkeypatch.setenv("FOXPROFILE_HEADLESS", "false")
+    for unsupported in ("cfx", "c148"):
+        before = len(seen_controls)
+        r_bad = client.post(f"/api/v1/browser/{unsupported}/launch?control=false")
+        assert r_bad.status_code == 400, r_bad.text
+        assert len(seen_controls) == before
+        assert client.post(f"/api/v1/browser/{unsupported}/launch").status_code == 200
+
+    monkeypatch.setattr(browser_route, "host_platform", lambda: "linux-x64")
+    before = len(seen_controls)
+    r_non_mac = client.post("/api/v1/browser/p/launch?control=false")
+    assert r_non_mac.status_code == 400, r_non_mac.text
+    assert len(seen_controls) == before
