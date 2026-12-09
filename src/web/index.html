@@ -859,6 +859,20 @@ Object.assign(I18N.en, {
   toolbar_running: "Running ({r})",
   nav_warming: "Account Warming",
   warm_title: "Account Warming Studio",
+  warming_result_stopped: "Stopped ({done}/{total})",
+  warming_result_ok: "OK ({done}/{total} profiles)",
+  warming_result_no_messages: "No messages ({done}/{total} profiles)",
+  warming_result_interrupted: "Interrupted ({done}/{total} profiles)",
+  warming_result_timed_out: "Timed out ({done}/{total} profiles)",
+  warming_result_launch_failed: "Launch failed ({done}/{total} profiles)",
+  warming_result_busy: "Busy ({done}/{total} profiles)",
+  warming_result_failed: "Failed ({done}/{total} profiles)",
+  warming_result_invalid_urls: "Invalid URLs (update task URLs)",
+  warming_detail_no_messages: "{count} no messages",
+  warming_detail_interrupted: "{count} interrupted",
+  warming_detail_timed_out: "{count} timed out",
+  warming_detail_launch_failed: "{count} launch failed",
+  warming_detail_busy: "{count} busy",
   warm_sub: "Separate scenarios with human-like web interactions and visual step editing",
   warm_targets: "Target Profiles",
   warm_targets_required: "Select at least one target profile",
@@ -959,6 +973,20 @@ Object.assign(I18N.vi, {
   toolbar_running: "Đang mở ({r})",
   nav_warming: "Ngâm Tài Khoản",
   warm_title: "Trạm Ngâm Tài Khoản (Warming Studio)",
+  warming_result_stopped: "Đã dừng ({done}/{total})",
+  warming_result_ok: "Thành công ({done}/{total} profile)",
+  warming_result_no_messages: "Không có thư ({done}/{total} profile)",
+  warming_result_interrupted: "Bị gián đoạn ({done}/{total} profile)",
+  warming_result_timed_out: "Quá thời gian ({done}/{total} profile)",
+  warming_result_launch_failed: "Không mở được trình duyệt ({done}/{total} profile)",
+  warming_result_busy: "Đang bận ({done}/{total} profile)",
+  warming_result_failed: "Thất bại ({done}/{total} profile)",
+  warming_result_invalid_urls: "URL không hợp lệ (hãy cập nhật URL của tác vụ)",
+  warming_detail_no_messages: "{count} không có thư",
+  warming_detail_interrupted: "{count} bị gián đoạn",
+  warming_detail_timed_out: "{count} quá thời gian",
+  warming_detail_launch_failed: "{count} không mở được",
+  warming_detail_busy: "{count} đang bận",
   warm_sub: "Tách riêng từng kịch bản, xem trước chuỗi hành động giống người thật và chỉnh từng bước",
   warm_targets: "Hồ sơ mục tiêu",
   warm_targets_required: "Chọn ít nhất một profile mục tiêu",
@@ -1056,6 +1084,24 @@ function flashFeedback(name, action) {
 function t(key, vars = {}) {
   const s = (I18N[lang] && I18N[lang][key]) || I18N.en[key] || key;
   return s.replace(/\{(\w+)\}/g, (_, k) => (k in vars ? vars[k] : `{${k}}`));
+}
+function localizeWarmingResult(message) {
+  if (message === "Invalid URLs (update task URLs)") return t("warming_result_invalid_urls");
+  const stopped = message.match(/^Stopped \(([0-9]+)\/([0-9]+)\)$/);
+  if (stopped?.[0] === message) return t("warming_result_stopped", { done: stopped[1], total: stopped[2] });
+  const [summary, ...suffix] = message.split("; ");
+  const match = summary.match(/^(OK|No messages|Interrupted|Timed out|Launch failed|Busy|Failed) \(([0-9]+)\/([0-9]+) profiles\)$/);
+  if (match?.[0] !== summary) return message;
+  const result = t("warming_result_" + match[1].toLowerCase().replaceAll(" ", "_"), { done: match[2], total: match[3] });
+  if (!suffix.length) return result;
+  if (suffix.length !== 1) return message;
+  const details = [];
+  for (const item of suffix[0].split(", ")) {
+    const detail = item.match(/^([0-9]+) (no messages|interrupted|timed out|launch failed|busy)$/);
+    if (detail?.[0] !== item) return message;
+    details.push(t("warming_detail_" + detail[2].replaceAll(" ", "_"), { count: detail[1] }));
+  }
+  return result + "; " + details.join(", ");
 }
 function applyI18n() {
   document.documentElement.lang = lang;
@@ -1180,6 +1226,13 @@ function visible() {
 }
 
 let lastRender = "";
+function rowActionSelector(control) {
+  const action = control?.dataset.rowAction;
+  const profile = action && control.closest("[data-row-profile]")?.dataset.rowProfile;
+  if (profile === undefined || !action) return null;
+  return `[data-row-profile="${CSS.escape(profile)}"] [data-row-action="${CSS.escape(action)}"]:not(:disabled)`;
+}
+
 function render() {
   const q = $("search").value.trim();
   const shown = visible();
@@ -1212,6 +1265,7 @@ function render() {
   const focused = document.activeElement;
   const focusedProfile = focused?.dataset.selectProfile;
   const focusedViewer = focused?.dataset.viewProfile;
+  const focusedRowAction = rowActionSelector(focused);
   const focusedSelectAll = focused?.id === "select-page";
   const focusedPager = focused?.closest(".sheet-foot") ? focused.id : null;
   const scrollLeft = $("sheet-scroll")?.scrollLeft ?? 0;
@@ -1232,6 +1286,8 @@ function render() {
     inner.querySelector(`[data-select-profile="${CSS.escape(focusedProfile)}"]`)?.focus({ preventScroll: true });
   } else if (focusedViewer !== undefined) {
     inner.querySelector(`[data-view-profile="${CSS.escape(focusedViewer)}"]:not(:disabled)`)?.focus({ preventScroll: true });
+  } else if (focusedRowAction) {
+    inner.querySelector(focusedRowAction)?.focus({ preventScroll: true });
   } else if (focusedPager) {
     const control = $(focusedPager);
     (control?.disabled ? $("page-size-select") : control)?.focus({ preventScroll: true });
@@ -1378,16 +1434,16 @@ function row(p) {
   const main = on
     ? h("button", { class: "btn btn-ink main", disabled: isBusy, onclick: () => toggle(p) }, icon("stop", true), t("stop"))
     : h("button", { class: "btn btn-line main", disabled: isBusy, onclick: () => toggle(p) }, icon("globe", true), t("launch"));
-  const iconBtn = (name, label, fn, cls = "", disabled = false) =>
+  const iconBtn = (name, label, fn, cls = "", disabled = false, action = null) =>
     h("button", { class: "icon-btn " + cls, title: label, "aria-label": `${label}: ${p.name}`, disabled, onclick: fn,
-      "data-view-profile": name === "monitor" ? p.name : null }, icon(name));
+      "data-view-profile": name === "monitor" ? p.name : null, "data-row-action": action }, icon(name));
   const userCopied = copyFeedback.has(p.name + ":copy_user");
   const recCopied = copyFeedback.has(p.name + ":copy_recovery");
   const bkpSaved = copyFeedback.has(p.name + ":edit_backup_codes") || copyFeedback.has(p.name + ":copy_backup_codes");
   const editSaved = copyFeedback.has(p.name + ":edit_profile");
   const recMail = p.recovery_email || "";
   const hasBkp = Boolean(p.has_backup_codes);
-  return h("div", { class: "row body" + (on ? " live" : "") + (selected.has(p.name) ? " selected" : ""), role: "row" },
+  return h("div", { class: "row body" + (on ? " live" : "") + (selected.has(p.name) ? " selected" : ""), role: "row", "data-row-profile": p.name },
     h("div", { class: "c-sel", role: "cell" }, box),
     h("div", { class: "c-id", role: "cell" }, editable(p, "display_order", String(p.display_order || profiles.indexOf(p) + 1))),
     h("div", { class: "c-name", role: "cell" }, editable(p, "name", h("div", {class:"stack"},
@@ -1411,10 +1467,10 @@ function row(p) {
     h("div", { class: "c-stamp", role: "cell" }, stamp(p)),
     h("div", { class: "actions", role: "cell" }, main,
       iconBtn("monitor", t("view"), () => openViewer(p.name), "", !on || isBusy),
-      iconBtn(bkpSaved ? "check" : "key", t("backup_codes"), () => openFieldEditor(p, "backup_codes"), bkpSaved ? "is-copied" : (hasBkp ? "has-data" : "")),
-      iconBtn("cookie", t("cookies"), () => openCookies(p), "", on),
-      iconBtn(editSaved ? "check" : "edit", t("edit"), () => openEditor(p), editSaved ? "is-copied" : ""),
-      iconBtn("trash", t("delete"), () => removeProfile(p), "danger", on)));
+      iconBtn(bkpSaved ? "check" : "key", t("backup_codes"), () => openFieldEditor(p, "backup_codes"), bkpSaved ? "is-copied" : (hasBkp ? "has-data" : ""), false, "field_backup_codes"),
+      iconBtn("cookie", t("cookies"), () => openCookies(p), "", on, "cookies"),
+      iconBtn(editSaved ? "check" : "edit", t("edit"), () => openEditor(p), editSaved ? "is-copied" : "", false, "edit"),
+      iconBtn("trash", t("delete"), () => removeProfile(p), "danger", on, "delete")));
 }
 
 function fieldLabel(key) { return t({display_order:"col_id", name:"col_profile", tags:"col_tags", proxy:"proxy_label", recovery_email:"recovery_email", backup_codes:"backup_codes", notes:"notes"}[key]); }
@@ -1422,7 +1478,7 @@ function editable(p, key, value) {
   const label = t("edit_field", {field:fieldLabel(key)});
   const done = copyFeedback.has(p.name + ":edit_" + key);
   return h("div", {class:"editable"}, h("div", {class:"field-value"}, value),
-    h("button", {type:"button", class:"icon-btn pencil" + (done ? " is-copied" : ""), title:done ? t("saved_badge") : label, "aria-label":`${label}: ${p.name}`, disabled:key === "name" && (running.has(p.name) || busy.has(p.name)), onclick:() => openFieldEditor(p, key)}, icon(done ? "check" : "edit", true)));
+    h("button", {type:"button", class:"icon-btn pencil" + (done ? " is-copied" : ""), title:done ? t("saved_badge") : label, "aria-label":`${label}: ${p.name}`, "data-row-action": "field_" + key, disabled:key === "name" && (running.has(p.name) || busy.has(p.name)), onclick:() => openFieldEditor(p, key)}, icon(done ? "check" : "edit", true)));
 }
 async function copyUser(p) {
   try {
@@ -1599,7 +1655,12 @@ async function toggle(p, { quiet = false, refreshAfter = true } = {}) {
 function modal(build, { wide = false, onDismiss = null } = {}) {
   const root = $("modal-root");
   const opener = document.activeElement;
-  const close = () => { bg.remove(); if (opener && opener.isConnected && opener.focus) opener.focus(); };
+  const openerSelector = rowActionSelector(opener);
+  const close = () => {
+    bg.remove();
+    if (opener?.isConnected) opener.focus?.();
+    else if (openerSelector) $("sheet").querySelector(openerSelector)?.focus();
+  };
   const dismiss = () => (onDismiss ? onDismiss() : close());
   const bg = h("div", { class: "modal-bg", onclick: (e) => { if (e.target === bg) dismiss(); } });
   bg.dismiss = dismiss;
@@ -3111,7 +3172,7 @@ function openWarmingModal() {
               )
             ),
             h("div", { class: "warm-task-acts" },
-              h("span", { class: stCls, style: "min-width:74px" }, isRun ? (tk.live_progress ? `${t("stamp_live")} · ${tk.live_progress}` : t("stamp_live")) : (tk.last_result || tk.status)),
+              h("span", { class: stCls, style: "min-width:74px" }, isRun ? (tk.live_progress ? `${t("stamp_live")} · ${tk.live_progress}` : t("stamp_live")) : (tk.last_result ? localizeWarmingResult(tk.last_result) : tk.status)),
               actBtn,
               delBtn
             )

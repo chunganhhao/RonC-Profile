@@ -16,6 +16,8 @@
 
 ### Sửa
 
+- Web panel trả tiêu điểm bàn phím về đúng nút của profile sau khi đóng hoặc lưu hộp thoại, kể cả khi danh sách đã được cập nhật.
+- Hiển thị kết quả ngâm tài khoản bằng ngôn ngữ đang chọn trên app desktop và web panel, không thay đổi dữ liệu đã lưu.
 - Web panel hướng dẫn mở lại profile từ web panel hoặc API để xem màn hình khi profile được mở từ app desktop, thay vì báo nhầm là trình duyệt đã dừng.
 - Khôi phục bước kiểm tra định dạng Ruff trong CI cho thay đổi cửa sổ trình duyệt; không đổi hành vi.
 - Trên macOS, các cách viết Unicode tương đương của cùng một đường dẫn dùng chung khóa cho profile và kho dữ liệu.

@@ -227,15 +227,70 @@ def _dialog_from(page):
     return page.show_dialog.call_args.args[0]
 
 
-def _open_warming(tmp_path, names):
+def _open_warming(tmp_path, names, results=()):
     from src.services.warming.scheduler import WarmingSchedulerService
     from src.ui.dialogs.warming import open_warming_dialog
 
     page = page_fake()
     pm = SimpleNamespace(list_profiles=lambda: [SimpleNamespace(name=n) for n in names])
     service = WarmingSchedulerService(file_path=str(tmp_path / "warming.json"))
+    for status, result in results:
+        task = service.add_task(result, names)
+        task.status = status
+        task.last_result = result
     open_warming_dialog(page, service, pm, SimpleNamespace())
     return list(walk(_dialog_from(page).content))
+
+
+@pytest.mark.parametrize("language", ["vi", "en"])
+def test_warming_result_badges_localize_known_persisted_results(tmp_path, language):
+    results = [
+        ("idle", "Stopped (1/4)", "Đã dừng (1/4)"),
+        (
+            "completed",
+            "OK (1/4 profiles); 2 no messages, 1 busy",
+            "Thành công (1/4 profile); 2 không có thư, 1 đang bận",
+        ),
+        (
+            "completed",
+            "No messages (2/4 profiles); 1 interrupted, 1 timed out",
+            "Không có thư (2/4 profile); 1 bị gián đoạn, 1 quá thời gian",
+        ),
+        (
+            "failed",
+            "Interrupted (0/3 profiles); 1 launch failed, 1 busy",
+            "Bị gián đoạn (0/3 profile); 1 không mở được, 1 đang bận",
+        ),
+        (
+            "failed",
+            "Timed out (0/2 profiles); 1 launch failed",
+            "Quá thời gian (0/2 profile); 1 không mở được",
+        ),
+        (
+            "failed",
+            "Launch failed (0/2 profiles); 1 busy",
+            "Không mở được trình duyệt (0/2 profile); 1 đang bận",
+        ),
+        ("failed", "Busy (0/1 profiles)", "Đang bận (0/1 profile)"),
+        ("failed", "Failed (0/1 profiles)", "Thất bại (0/1 profile)"),
+        (
+            "failed",
+            "Invalid URLs (update task URLs)",
+            "URL không hợp lệ (hãy cập nhật URL của tác vụ)",
+        ),
+        ("failed", "OK (1/4 profiles); unfamiliar detail", "OK (1/4 profiles); unfamiliar detail"),
+        ("failed", "Legacy diagnostic", "Legacy diagnostic"),
+    ]
+    original = current_language()
+    try:
+        set_language(language)
+        controls = _open_warming(tmp_path, ["Demo"], [(s, raw) for s, raw, _ in results])
+        labels = [c.value for c in controls if isinstance(c, ft.Text)]
+        for _, raw, vi in results:
+            assert labels.count(raw) == (2 if language == "en" or raw == vi else 1)
+            assert (vi if language == "vi" else raw) in labels
+    finally:
+        set_language(original)
 
 
 def test_warming_form_and_saved_tasks_share_one_scroll_viewport(tmp_path):

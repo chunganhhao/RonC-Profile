@@ -1,6 +1,45 @@
 import { test } from '@e2e-dev/web';
 import { expect } from 'e2e';
 
+test('Warming localizes persisted results when switching language', async ({ app, browser }) => {
+  await app.open('/');
+  await browser.evaluate(() => {
+    localStorage.setItem('foxprofile.lang', 'vi');
+  });
+  await browser.reload();
+  await browser.evaluate(() => {
+    const realFetch = window.fetch;
+    window.fetch = async (url, options) => {
+      const response = await realFetch(url, options);
+      if (url !== '/api/v1/warming/tasks' || !response.ok) return response;
+      return Response.json({ ...await response.json(), tasks: [
+        ['stopped', 'Stopped fixture', 'idle', 'Stopped (1/4)'],
+        ['completed', 'Completed fixture', 'completed', 'OK (1/4 profiles); 2 no messages, 1 busy'],
+        ['unknown', 'Unknown fixture', 'failed', 'Legacy diagnostic'],
+      ].map(([id, name, status, last_result]) => ({
+        id, name, status, last_result, profile_names: ['Research'], duration_minutes: 5, preset: 'custom',
+      })) });
+    };
+  });
+  await browser.locator('#token').fill('fixture-token-' + 't'.repeat(32));
+  await browser.locator('#login-form button').click();
+  await browser.locator('#warming-btn').click();
+  const tasks = browser.locator('#warm-tasks');
+  await expect(tasks).toContainText('Stopped fixture');
+  await expect(tasks).toContainText('Đã dừng (1/4)');
+  await expect(tasks).toContainText('Thành công (1/4 profile); 2 không có thư, 1 đang bận');
+  await expect(tasks).toContainText('Legacy diagnostic');
+  await browser.keyboard.press('Escape');
+  await browser.locator('#prefs-btn').click();
+  await browser.locator('#lang-select-btn').click();
+  await browser.locator('[data-lang=en]').click();
+  await browser.keyboard.press('Escape');
+  await browser.locator('#warming-btn').click();
+  await expect(tasks).toContainText('Stopped (1/4)');
+  await expect(tasks).toContainText('OK (1/4 profiles); 2 no messages, 1 busy');
+  await expect(tasks).toContainText('Legacy diagnostic');
+});
+
 test('Warming requires an explicitly selected profile', async ({ app, browser }) => {
   await app.open('/');
   await browser.locator('#token').fill('fixture-token-' + 't'.repeat(32));

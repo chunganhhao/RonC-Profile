@@ -484,6 +484,20 @@ STRINGS: dict[str, dict[str, str]] = {
         "warming_duration_label": "Duration / profile (mins)",
         "warming_schedule_label": "Daily Time (HH:MM)",
         "warming_schedule_hint": "e.g. 09:30 (blank = manual)",
+        "warming_result_stopped": "Stopped ({done}/{total})",
+        "warming_result_ok": "OK ({done}/{total} profiles)",
+        "warming_result_no_messages": "No messages ({done}/{total} profiles)",
+        "warming_result_interrupted": "Interrupted ({done}/{total} profiles)",
+        "warming_result_timed_out": "Timed out ({done}/{total} profiles)",
+        "warming_result_launch_failed": "Launch failed ({done}/{total} profiles)",
+        "warming_result_busy": "Busy ({done}/{total} profiles)",
+        "warming_result_failed": "Failed ({done}/{total} profiles)",
+        "warming_result_invalid_urls": "Invalid URLs (update task URLs)",
+        "warming_detail_no_messages": "{count} no messages",
+        "warming_detail_interrupted": "{count} interrupted",
+        "warming_detail_timed_out": "{count} timed out",
+        "warming_detail_launch_failed": "{count} launch failed",
+        "warming_detail_busy": "{count} busy",
         "warming_repeat_daily": "Repeat daily",
         "warming_hide_browser": "Hide browser (new launches only)",
         "warming_hide_browser_forced": "Hide browser (no display — new launches run hidden)",
@@ -974,6 +988,20 @@ STRINGS: dict[str, dict[str, str]] = {
         "warming_duration_label": "Thời lượng / hồ sơ (phút)",
         "warming_schedule_label": "Giờ chạy (HH:MM)",
         "warming_schedule_hint": "vd: 09:30 (trống = chạy tay)",
+        "warming_result_stopped": "Đã dừng ({done}/{total})",
+        "warming_result_ok": "Thành công ({done}/{total} profile)",
+        "warming_result_no_messages": "Không có thư ({done}/{total} profile)",
+        "warming_result_interrupted": "Bị gián đoạn ({done}/{total} profile)",
+        "warming_result_timed_out": "Quá thời gian ({done}/{total} profile)",
+        "warming_result_launch_failed": "Không mở được trình duyệt ({done}/{total} profile)",
+        "warming_result_busy": "Đang bận ({done}/{total} profile)",
+        "warming_result_failed": "Thất bại ({done}/{total} profile)",
+        "warming_result_invalid_urls": "URL không hợp lệ (hãy cập nhật URL của tác vụ)",
+        "warming_detail_no_messages": "{count} không có thư",
+        "warming_detail_interrupted": "{count} bị gián đoạn",
+        "warming_detail_timed_out": "{count} quá thời gian",
+        "warming_detail_launch_failed": "{count} không mở được",
+        "warming_detail_busy": "{count} đang bận",
         "warming_repeat_daily": "Lặp lại hàng ngày",
         "warming_hide_browser": "Ẩn trình duyệt (chỉ lần mở mới)",
         "warming_hide_browser_forced": "Ẩn trình duyệt (không màn hình — mở mới luôn ẩn)",
@@ -1013,6 +1041,36 @@ def localize_launch_error(message: str) -> str:
         names = {"windows": "Windows", "macos": "macOS", "linux": "Linux"}
         return get_string("chrome_cross_os", target=names[match[1]], host=names[match[2]])
     return message.replace("EngineError: ", "")
+
+
+def localize_warming_result(message: str) -> str:
+    if message == "Invalid URLs (update task URLs)":
+        return get_string("warming_result_invalid_urls")
+    stopped = re.fullmatch(r"Stopped \(([0-9]+)/([0-9]+)\)", message)
+    if stopped:
+        return get_string("warming_result_stopped", done=stopped[1], total=stopped[2])
+    summary, sep, details = message.partition("; ")
+    match = re.fullmatch(
+        r"(OK|No messages|Interrupted|Timed out|Launch failed|Busy|Failed) "
+        r"\(([0-9]+)/([0-9]+) profiles\)",
+        summary,
+    )
+    if not match:
+        return message
+    result_key = "warming_result_" + match[1].lower().replace(" ", "_")
+    result = get_string(result_key, done=match[2], total=match[3])
+    if not sep:
+        return result
+    pieces = []
+    for item in details.split(", "):
+        detail = re.fullmatch(
+            r"([0-9]+) (no messages|interrupted|timed out|launch failed|busy)", item
+        )
+        if not detail:
+            return message
+        detail_key = "warming_detail_" + detail[2].replace(" ", "_")
+        pieces.append(get_string(detail_key, count=detail[1]))
+    return result + sep + ", ".join(pieces)
 
 
 def set_language(code: str) -> None:

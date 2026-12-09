@@ -1,6 +1,62 @@
 import { test } from '@e2e-dev/web';
 import { expect } from 'e2e';
 
+test('Escape restores focus to the profile action after a peer refresh', async ({ app, browser }) => {
+  const token = 'fixture-token-' + 't'.repeat(32);
+  await app.open('/');
+  await browser.locator('#token').fill(token);
+  await browser.locator('#login-form button').click();
+  const opener = '[aria-label="Edit Tags: Studio Gmail"]';
+  await expect(browser.locator(opener)).toBeVisible();
+  await browser.evaluate((selector) => document.querySelector<HTMLButtonElement>(selector)!.focus(), opener);
+  await browser.keyboard.press('Enter');
+  await expect(browser.locator('#tag-input')).toBeVisible();
+  const patch = (notes: string) => browser.evaluate(async ({ token, notes }) => {
+    const response = await fetch('/api/v1/profiles/Research', {
+      method: 'PATCH', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ notes }),
+    });
+    if (!response.ok) throw new Error(`Profile PATCH failed (${response.status})`);
+  }, { token, notes });
+  try {
+    await patch('Peer focus update');
+    await expect(browser.locator('.notes-line:has-text("Peer focus update")')).toBeVisible({ timeout: 10000 });
+    await browser.keyboard.press('Escape');
+    await expect(browser.locator('[role=dialog]')).toHaveCount(0);
+    await expect(browser.locator(`${opener}:focus`)).toHaveCount(1);
+  } finally {
+    await patch('Review before signing in');
+  }
+});
+
+test('Enter-to-save keeps focus on the profile action through the feedback render', async ({ app, browser }) => {
+  const token = 'fixture-token-' + 't'.repeat(32);
+  await app.open('/');
+  await browser.locator('#token').fill(token);
+  await browser.locator('#login-form button').click();
+  const opener = '[aria-label="Edit Notes: Studio Gmail"]';
+  await expect(browser.locator(opener)).toBeVisible();
+  await browser.evaluate((selector) => document.querySelector<HTMLButtonElement>(selector)!.focus(), opener);
+  await browser.keyboard.press('Enter');
+  await browser.locator('#field-value').fill('Keyboard focus update');
+  try {
+    await browser.evaluate(() => document.querySelector<HTMLButtonElement>('#modal-root .btn-act')!.focus());
+    await browser.keyboard.press('Enter');
+    await expect(browser.locator('[role=dialog]')).toHaveCount(0);
+    await expect(browser.locator('.notes-line:has-text("Keyboard focus update")')).toBeVisible();
+    await expect(browser.locator(`${opener}:not(.is-copied)`)).toBeVisible();
+    await expect(browser.locator(`${opener}:focus`)).toHaveCount(1);
+  } finally {
+    await browser.evaluate(async (token) => {
+      const response = await fetch('/api/v1/profiles/Studio%20Gmail', {
+        method: 'PATCH', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ notes: 'Review before signing in' }),
+      });
+      if (!response.ok) throw new Error(`Profile PATCH failed (${response.status})`);
+    }, token);
+  }
+});
+
 test('pager keeps keyboard focus on the page size and Next controls', async ({ app, browser }) => {
   await app.open('/');
   await browser.evaluate(() => {

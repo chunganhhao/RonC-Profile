@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Any
 
 import flet as ft
 
-from ...core.strings import get_string
+from ...core.strings import get_string, localize_warming_result
 from ...services.browser.process import host_supports_headed
 from ...services.warming.scheduler import (
     SAMPLE_WARMING_SCRIPT,
@@ -763,6 +763,7 @@ def open_warming_dialog(
         scenario_strip_controls.append(card)
 
     def _status_badge(task: WarmingTask) -> ft.Container:
+        result = localize_warming_result(task.last_result)
         if task.status == "running":
             fg = COLORS["live"]
             ico = ft.Icons.BOLT_ROUNDED
@@ -771,15 +772,15 @@ def open_warming_dialog(
         elif task.status == "completed":
             fg = COLORS["success"]
             ico = ft.Icons.CHECK_CIRCLE_OUTLINE_ROUNDED
-            label = task.last_result or "OK"
+            label = result or "OK"
         elif task.status == "failed":
             fg = COLORS["error"]
             ico = ft.Icons.ERROR_OUTLINE_ROUNDED
-            label = task.last_result or get_string("stamp_failed")
+            label = result or get_string("stamp_failed")
         else:
             fg = COLORS["text_dim"]
             ico = ft.Icons.SCHEDULE_ROUNDED
-            label = task.last_result or get_string("stamp_idle")
+            label = result or get_string("stamp_idle")
         return ft.Container(
             padding=ft.Padding.symmetric(horizontal=8, vertical=4),
             border_radius=6,
