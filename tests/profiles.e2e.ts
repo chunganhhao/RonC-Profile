@@ -1,6 +1,100 @@
 import { test } from '@e2e-dev/web';
 import { expect } from 'e2e';
 
+for (const [label, fallback] of [['Copy Gmail', false], ['Copy Recovery Email', true]] as const) {
+  test(`keyboard row action keeps focus after ${label}`, async ({ app, browser }) => {
+    await browser.setViewport({ width: 1450, height: 850 });
+    await app.open('/');
+    await browser.evaluate((fallback) => {
+      const realFetch = window.fetch;
+      window.fetch = async (url, options) => {
+        const response = await realFetch(url, options);
+        if (url !== '/api/v1/profiles?panel=true' || !response.ok) return response;
+        const data = await response.json();
+        for (const profile of data.profiles) profile.recovery_email = 'recovery@example.test';
+        return Response.json(data);
+      };
+      navigator.clipboard.writeText = async () => {
+        if (fallback) throw new Error('Clipboard API unavailable');
+      };
+      document.execCommand = (command) => command === 'copy';
+    }, fallback);
+    await browser.locator('#token').fill('fixture-token-' + 't'.repeat(32));
+    await browser.locator('#login-form button').click();
+    const action = `[aria-label="${label}: Studio Gmail"]`;
+    await expect(browser.locator(action)).toBeVisible();
+    await browser.evaluate((selector) => document.querySelector<HTMLButtonElement>(selector)!.focus(), action);
+    await browser.keyboard.press('Enter');
+    await expect(browser.locator(`${action}.is-copied`)).toBeVisible();
+    await expect(browser.locator(`${action}:focus`)).toHaveCount(1);
+    await expect(browser.locator(`${action}:not(.is-copied):focus`)).toHaveCount(1);
+  });
+}
+
+test('keyboard row action keeps focus across Launch and Stop', async ({ app, browser }) => {
+  await app.open('/');
+  await browser.evaluate(() => {
+    const realFetch = window.fetch;
+    let running = false;
+    window.fetch = async (url, options) => {
+      if (url === '/api/v1/browser') return Response.json({ running: running ? ['Studio Gmail'] : [] });
+      if (url === '/api/v1/browser/Studio%20Gmail/launch') {
+        running = true;
+        return Response.json({ message: 'Browser started' });
+      }
+      if (url === '/api/v1/browser/Studio%20Gmail/stop') {
+        running = false;
+        return Response.json({});
+      }
+      return realFetch(url, options);
+    };
+  });
+  await browser.locator('#token').fill('fixture-token-' + 't'.repeat(32));
+  await browser.locator('#login-form button').click();
+  const action = '[data-row-profile="Studio Gmail"] .main';
+  await expect(browser.locator(action)).toHaveText('Launch');
+  await browser.evaluate((selector) => document.querySelector<HTMLButtonElement>(selector)!.focus(), action);
+  await browser.keyboard.press('Enter');
+  await expect(browser.locator(action)).toHaveText('Stop');
+  await expect(browser.locator(`${action}:focus`)).toHaveCount(1);
+  await browser.keyboard.press('Enter');
+  await expect(browser.locator(action)).toHaveText('Launch');
+  await expect(browser.locator(`${action}:focus`)).toHaveCount(1);
+});
+
+for (const [editor, label, input] of [
+  ['field editor', 'Edit Profile', '#field-value'],
+  ['full editor', 'Edit', '#f-name'],
+]) {
+  test(`keyboard rename restores focus from the ${editor}`, async ({ app, browser }) => {
+    const token = 'fixture-token-' + 't'.repeat(32);
+    const original = 'Studio Gmail';
+    const renamed = 'Hồ sơ [đổi tên]';
+    await app.open('/');
+    await browser.locator('#token').fill(token);
+    await browser.locator('#login-form button').click();
+    const action = (name: string) => `[aria-label="${label}: ${name}"]`;
+    await expect(browser.locator(action(original))).toBeVisible();
+    await browser.evaluate((selector) => document.querySelector<HTMLButtonElement>(selector)!.focus(), action(original));
+    await browser.keyboard.press('Enter');
+    try {
+      await browser.locator(input).fill(renamed);
+      await browser.locator('#modal-root .modal-foot .btn-act').click();
+      await expect(browser.locator(`[data-row-profile="${renamed}"] ${action(renamed)}`)).toBeVisible();
+      await expect(browser.locator('#modal-root [role=dialog]')).toHaveCount(0);
+      await expect(browser.locator(`${action(renamed)}:focus`)).toHaveCount(1);
+    } finally {
+      await browser.evaluate(async ({ token, original, renamed }) => {
+        const response = await fetch('/api/v1/profiles/' + encodeURIComponent(renamed), {
+          method: 'PATCH', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ name: original }),
+        });
+        if (!response.ok && response.status !== 404) throw new Error(`Profile cleanup failed (${response.status})`);
+      }, { token, original, renamed });
+    }
+  });
+}
+
 test('Escape restores focus to the profile action after a peer refresh', async ({ app, browser }) => {
   const token = 'fixture-token-' + 't'.repeat(32);
   await app.open('/');

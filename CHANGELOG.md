@@ -16,6 +16,8 @@
 
 ### Sửa
 
+- Web panel giữ tiêu điểm bàn phím trên nút sao chép, nút mở/dừng và nút sửa sau khi đổi tên profile.
+- Web panel hiển thị trạng thái ngâm tài khoản bằng ngôn ngữ đang chọn ngay cả khi chưa có kết quả đã lưu.
 - Web panel trả tiêu điểm bàn phím về đúng nút của profile sau khi đóng hoặc lưu hộp thoại, kể cả khi danh sách đã được cập nhật.
 - Hiển thị kết quả ngâm tài khoản bằng ngôn ngữ đang chọn trên app desktop và web panel, không thay đổi dữ liệu đã lưu.
 - Web panel hướng dẫn mở lại profile từ web panel hoặc API để xem màn hình khi profile được mở từ app desktop, thay vì báo nhầm là trình duyệt đã dừng.

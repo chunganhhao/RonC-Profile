@@ -108,7 +108,8 @@ svg.i.s { width: 16px; height: 16px; }
 /* Buttons */
 .btn { display: inline-flex; align-items: center; justify-content: center; gap: 8px; height: 36px; padding: 0 16px; border-radius: 8px; border: 1px solid transparent; background: transparent; cursor: pointer; font-weight: 600; white-space: nowrap; transition: background-color .15s, border-color .15s, color .15s, transform .1s; }
 .btn:active:not(:disabled), .icon-btn:active:not(:disabled) { transform: translateY(1px); }
-.btn:disabled { background: var(--paper-sunk); color: var(--ink-2); border-color: var(--rule); cursor: not-allowed; }
+.btn:disabled, .btn[aria-disabled="true"] { background: var(--paper-sunk); color: var(--ink-2); border-color: var(--rule); cursor: not-allowed; }
+.btn.main[aria-disabled="true"]:hover { background: var(--paper-sunk); color: var(--ink-2); border-color: var(--rule); }
 .btn-act { background: var(--act); color: var(--act-fg); }
 .btn-act:hover:not(:disabled) { background: var(--act-hover); }
 .btn-ink { background: var(--ink); color: var(--paper-raised); }
@@ -1226,9 +1227,8 @@ function visible() {
 }
 
 let lastRender = "";
-function rowActionSelector(control) {
+function rowActionSelector(control, profile = control?.closest("[data-row-profile]")?.dataset.rowProfile) {
   const action = control?.dataset.rowAction;
-  const profile = action && control.closest("[data-row-profile]")?.dataset.rowProfile;
   if (profile === undefined || !action) return null;
   return `[data-row-profile="${CSS.escape(profile)}"] [data-row-action="${CSS.escape(action)}"]:not(:disabled)`;
 }
@@ -1431,9 +1431,9 @@ function row(p) {
     onchange: (e) => { e.target.checked ? selected.add(p.name) : selected.delete(p.name); render(); } });
   box.checked = selected.has(p.name);
   const proxy = p.proxy_display;
-  const main = on
-    ? h("button", { class: "btn btn-ink main", disabled: isBusy, onclick: () => toggle(p) }, icon("stop", true), t("stop"))
-    : h("button", { class: "btn btn-line main", disabled: isBusy, onclick: () => toggle(p) }, icon("globe", true), t("launch"));
+  const main = h("button", { class: on ? "btn btn-ink main" : "btn btn-line main",
+    "aria-disabled": isBusy ? "true" : null, "data-row-action": "main", onclick: () => toggle(p) },
+    icon(on ? "stop" : "globe", true), t(on ? "stop" : "launch"));
   const iconBtn = (name, label, fn, cls = "", disabled = false, action = null) =>
     h("button", { class: "icon-btn " + cls, title: label, "aria-label": `${label}: ${p.name}`, disabled, onclick: fn,
       "data-view-profile": name === "monitor" ? p.name : null, "data-row-action": action }, icon(name));
@@ -1449,7 +1449,7 @@ function row(p) {
     h("div", { class: "c-name", role: "cell" }, editable(p, "name", h("div", {class:"stack"},
       h("span", { class: "name", title: p.name }, p.name),
       h("div", {class:"account-line minor"}, p.account_uid ? [h("span", {title:p.account_uid, class:userCopied ? "copied-text" : ""}, p.account_uid),
-        iconBtn(userCopied ? "check" : "copy", t("copy_user"), () => copyUser(p), userCopied ? "is-copied" : "")] : h("span", {}, engine))))),
+        iconBtn(userCopied ? "check" : "copy", t("copy_user"), () => copyUser(p), userCopied ? "is-copied" : "", false, "copy_user")] : h("span", {}, engine))))),
     h("div", { class: "c-tags", role: "cell" }, editable(p, "tags", h("div", {class:"tag-list"},
       profileTags(p).length ? profileTags(p).map((tag) => h("span", {class:"tag " + tagTone(tag), title:tag}, tag)) : h("span", {class:"minor"}, t("no_tags"))))),
     h("div", { class: "c-proxy", role: "cell" }, editable(p, "proxy", h("div", {class:"stack"},
@@ -1458,7 +1458,7 @@ function row(p) {
     h("div", { class: "c-rec", role: "cell" }, editable(p, "recovery_email", h("div", {class:"account-line"},
       recMail ? [
         h("span", {class:"data" + (recCopied ? " copied-text" : ""), title:recMail}, recMail),
-        iconBtn(recCopied ? "check" : "copy", t("copy_recovery"), () => copyRecovery(p), recCopied ? "is-copied" : ""),
+        iconBtn(recCopied ? "check" : "copy", t("copy_recovery"), () => copyRecovery(p), recCopied ? "is-copied" : "", false, "copy_recovery"),
       ] : h("span", {class:"minor"}, t("empty_recovery"))))),
     h("div", { class: "c-notes", role: "cell" }, editable(p, "notes", h("div", {class:"stack"},
       h("span", {class:"notes-line", title:p.notes || ""}, p.notes || t("empty_notes")),
@@ -1582,12 +1582,14 @@ function openFieldEditor(p, key) {
       const body = {[key]:key === "tags" ? tags : key === "display_order" ? Number(input.value) : isBackup ? normalizeBackupText(input.value) : input.value.trim()};
       saveBtn.disabled=true;
       try {
-        await api("PATCH", `/profiles/${enc(p.name)}`, body);
-        const nextName = key === "name" ? String(body.name) : p.name;
-        close();
+        const updated = await api("PATCH", `/profiles/${enc(p.name)}`, body);
+        const nextName = key === "name" ? updated.name : p.name;
+        const renamed = nextName !== p.name;
+        if (!renamed) close();
         flashFeedback(nextName, "edit_" + key);
         toast(t("saved"));
         await refresh();
+        if (renamed) close({ rowProfile: nextName });
       }
       catch (ex) {msg.textContent=ex.message;}
       finally {if (backupReady) saveBtn.disabled=false;}
@@ -1628,6 +1630,7 @@ async function bulk(action) {
 }
 
 async function toggle(p, { quiet = false, refreshAfter = true } = {}) {
+  if (busy.has(p.name)) return;
   const stopping = running.has(p.name);
   busy.set(p.name, stopping ? "stopping" : "starting");
   failed.delete(p.name);
@@ -1656,10 +1659,12 @@ function modal(build, { wide = false, onDismiss = null } = {}) {
   const root = $("modal-root");
   const opener = document.activeElement;
   const openerSelector = rowActionSelector(opener);
-  const close = () => {
+  const close = ({ rowProfile } = {}) => {
+    if (!bg.isConnected) return;
     bg.remove();
-    if (opener?.isConnected) opener.focus?.();
-    else if (openerSelector) $("sheet").querySelector(openerSelector)?.focus();
+    const selector = rowProfile === undefined ? openerSelector : rowActionSelector(opener, rowProfile);
+    if (rowProfile === undefined && opener?.isConnected) opener.focus?.();
+    else if (selector) $("sheet").querySelector(selector)?.focus();
   };
   const dismiss = () => (onDismiss ? onDismiss() : close());
   const bg = h("div", { class: "modal-bg", onclick: (e) => { if (e.target === bg) dismiss(); } });
@@ -1968,9 +1973,15 @@ function openEditor(p) {
             const latest = await api("GET", path);
             body.extension_ids = [...applyExtensionEdits(latest.extension_ids || [], edits)];
           }
-          await api("PATCH", path, body);
-          flashFeedback(body.name ?? p.name, "edit_profile");
+          const updated = await api("PATCH", path, body);
+          const nextName = body.name === undefined ? p.name : updated.name;
+          flashFeedback(nextName, "edit_profile");
           toast(t("saved"));
+          if (nextName !== p.name) {
+            await refresh();
+            close({ rowProfile: nextName });
+            return;
+          }
         }
         else { await api("POST", "/profiles", body); toast(t("created", { name: body.name })); }
         close(); refresh();
@@ -2149,10 +2160,13 @@ function openCookies(p) {
 async function copyText(text) {
   try { await navigator.clipboard.writeText(text); return true; } catch {}
   // navigator.clipboard needs a secure context; plain-HTTP panels fall back here.
+  const focused = document.activeElement;
   const area = h("textarea", { style: "position:fixed;opacity:0" });
   area.value = text; document.body.append(area); area.select();
   let ok = false; try { ok = document.execCommand("copy"); } catch {}
-  area.remove(); return ok;
+  area.remove();
+  focused?.focus({ preventScroll: true });
+  return ok;
 }
 
 async function openMcpGuide() {
@@ -3134,6 +3148,7 @@ function openWarmingModal() {
         ...[...tasks].reverse().map((tk) => {
           const isRun = tk.status === "running";
           const stCls = isRun ? "stamp" : tk.status === "completed" ? "stamp" : tk.status === "failed" ? "stamp failed" : "stamp pending";
+          const status = tk.status === "completed" ? "OK" : t(tk.status === "failed" ? "stamp_failed" : "idle");
           const actBtn = h("button", { type: "button", class: "btn btn-line", style: "height:30px;padding:0 10px;font-size:12px", onclick: async () => {
             try {
               const runRes = await api("POST", `/warming/tasks/${enc(tk.id)}/${isRun ? "stop" : "run"}`);
@@ -3172,7 +3187,7 @@ function openWarmingModal() {
               )
             ),
             h("div", { class: "warm-task-acts" },
-              h("span", { class: stCls, style: "min-width:74px" }, isRun ? (tk.live_progress ? `${t("stamp_live")} · ${tk.live_progress}` : t("stamp_live")) : (tk.last_result ? localizeWarmingResult(tk.last_result) : tk.status)),
+              h("span", { class: stCls, style: "min-width:74px" }, isRun ? (tk.live_progress ? `${t("stamp_live")} · ${tk.live_progress}` : t("stamp_live")) : (tk.last_result ? localizeWarmingResult(tk.last_result) : status)),
               actBtn,
               delBtn
             )

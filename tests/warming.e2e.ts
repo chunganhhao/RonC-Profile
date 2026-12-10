@@ -1,6 +1,39 @@
 import { test } from '@e2e-dev/web';
 import { expect } from 'e2e';
 
+test('Warming localizes statuses with no saved result', async ({ app, browser }) => {
+  await app.open('/');
+  await browser.evaluate(() => localStorage.setItem('foxprofile.lang', 'vi'));
+  await browser.reload();
+  await browser.evaluate(() => {
+    const realFetch = window.fetch;
+    window.fetch = async (url, options) => {
+      const response = await realFetch(url, options);
+      if (url !== '/api/v1/warming/tasks' || !response.ok) return response;
+      return Response.json({ ...await response.json(), tasks: ['idle', 'failed', 'completed'].map((status) => ({
+        id: status, name: status + ' fixture', status, last_result: '',
+        profile_names: ['Research'], duration_minutes: 5, preset: 'custom',
+      })) });
+    };
+  });
+  await browser.locator('#token').fill('fixture-token-' + 't'.repeat(32));
+  await browser.locator('#login-form button').click();
+  const check = async (idle: string, failed: string) => {
+    await browser.locator('#warming-btn').click();
+    const stamp = (status: string) => browser.locator(`#warm-tasks .warm-task-row:has-text("${status} fixture") .stamp`);
+    await expect(stamp('idle')).toHaveText(idle);
+    await expect(stamp('failed')).toHaveText(failed);
+    await expect(stamp('completed')).toHaveText('OK');
+  };
+  await check('Đã dừng', 'Lỗi');
+  await browser.keyboard.press('Escape');
+  await browser.locator('#prefs-btn').click();
+  await browser.locator('#lang-select-btn').click();
+  await browser.locator('[data-lang=en]').click();
+  await browser.keyboard.press('Escape');
+  await check('Stopped', 'Failed');
+});
+
 test('Warming localizes persisted results when switching language', async ({ app, browser }) => {
   await app.open('/');
   await browser.evaluate(() => {
