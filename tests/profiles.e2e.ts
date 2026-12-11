@@ -1,6 +1,58 @@
 import { test } from '@e2e-dev/web';
 import { expect } from 'e2e';
 
+test('keyboard bulk actions keep focus or return it to the list when the bulk bar closes', async ({ app, browser }) => {
+  await browser.setViewport({ width: 1450, height: 850 });
+  await app.open('/');
+  await browser.evaluate(() => {
+    const realFetch = window.fetch;
+    let running = false;
+    let deleted = false;
+    window.fetch = async (url, options) => {
+      if (url === '/api/v1/browser') return Response.json({ running: running ? ['Studio Gmail'] : [] });
+      if (url === '/api/v1/browser/Studio%20Gmail/launch') { running = true; return Response.json({}); }
+      if (url === '/api/v1/browser/Studio%20Gmail/stop') { running = false; return Response.json({}); }
+      if (url === '/api/v1/profiles/Studio%20Gmail' && options?.method === 'DELETE') {
+        deleted = true;
+        return Response.json({});
+      }
+      const response = await realFetch(url, options);
+      if (deleted && url === '/api/v1/profiles?panel=true' && response.ok) {
+        const data = await response.json();
+        return Response.json({ ...data, profiles: data.profiles.filter((p: { name: string }) => p.name !== 'Studio Gmail') });
+      }
+      return response;
+    };
+  });
+  await browser.locator('#token').fill('fixture-token-' + 't'.repeat(32));
+  await browser.locator('#login-form button').click();
+  const checkbox = browser.locator('[data-select-profile="Studio Gmail"]');
+  await checkbox.check();
+  const bulk = '.bulk button';
+  const rowAction = browser.locator('[data-row-profile="Studio Gmail"] .main');
+  const press = (i: number) => browser.locator(`${bulk}:nth-of-type(${i})`).press('Enter');
+  for (const [i, label] of [[1, 'Stop'], [2, 'Launch']] as const) {
+    await press(i);
+    await expect(rowAction).toHaveText(label);
+    await expect(browser.locator(`${bulk}:nth-of-type(${i}):focus`)).toHaveCount(1);
+  }
+  await press(3);
+  await browser.keyboard.press('Escape');
+  await expect(browser.locator(`${bulk}:nth-of-type(3):focus`)).toHaveCount(1);
+  await press(4);
+  await expect(browser.locator('.bulk')).toHaveCount(0);
+  await expect(browser.locator('#select-page:focus')).toHaveCount(1);
+  await checkbox.check();
+  await browser.setViewport({ width: 900, height: 600 });
+  await press(4);
+  await expect(browser.locator('#search:focus')).toHaveCount(1);
+  await checkbox.check();
+  await press(3);
+  await browser.locator('#modal-root .btn-danger').press('Enter');
+  await expect(checkbox).toHaveCount(0);
+  await expect(browser.locator('#search:focus')).toHaveCount(1);
+});
+
 for (const [label, fallback] of [['Copy Gmail', false], ['Copy Recovery Email', true]] as const) {
   test(`keyboard row action keeps focus after ${label}`, async ({ app, browser }) => {
     await browser.setViewport({ width: 1450, height: 850 });

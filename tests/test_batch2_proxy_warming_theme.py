@@ -2391,9 +2391,13 @@ def test_warming_script_api_and_ui_flow(tmp_path, monkeypatch):
     assert feedback.color == COLORS["success"]
     assert len(ws.list_tasks()) == 1
     assert ws.list_tasks()[0].preset == "script"
+    script_label = get_string(
+        "warming_queue_script",
+        scenario=get_string("warming_card_script_title"),
+        steps=get_string("warming_steps_count_badge", count=4),
+    )
     assert any(
-        isinstance(c, ft.Text) and "script (4 steps)" in (c.value or "")
-        for c in _walk_controls(page.dialog)
+        isinstance(c, ft.Text) and c.value == script_label for c in _walk_controls(page.dialog)
     )
 
 
@@ -3927,7 +3931,14 @@ def test_warming_dialog_hallmark_scenario_cards_step_preview_and_visual_builder(
     save_btn.on_click(None)
     assert len(ws.list_tasks()) == 1
     rendered_texts = [c.value or "" for c in _walk_controls(page.dialog) if isinstance(c, ft.Text)]
-    assert any(f"script ({len(before_steps)} steps)" in t for t in rendered_texts)
+    assert (
+        get_string(
+            "warming_queue_script",
+            scenario=get_string("warming_card_script_title"),
+            steps=get_string("warming_steps_count_badge", count=len(before_steps)),
+        )
+        in rendered_texts
+    )
     assert not any(" · " in t for t in rendered_texts)
 
 

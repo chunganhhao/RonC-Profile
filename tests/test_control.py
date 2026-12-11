@@ -111,6 +111,38 @@ def test_navigate_uses_active_tab():
     assert ctx.pages[-1].url == "https://example.com"
 
 
+def test_reload_api_reloads_only_the_active_tab_and_checks_its_url():
+    ctx = FakeContext(2)
+    controller = PageController(ctx)
+    run(controller.dispatch("tab_select", {"index": 0}))
+    reloaded = []
+
+    async def reload():
+        reloaded.append(0)
+
+    ctx.pages[0].reload = reload
+    app = FastAPI()
+    app.include_router(page.router)
+    app.dependency_overrides[page.get_profile_manager] = lambda: SimpleNamespace(
+        get_profile=Profile
+    )
+
+    def control(_name, action, params):
+        try:
+            return run(controller.dispatch(action, params))
+        except ControlError as exc:
+            raise BrowserControlError(str(exc), status=400) from exc
+
+    app.dependency_overrides[page.get_browser_launcher] = lambda: SimpleNamespace(control=control)
+    client = TestClient(app)
+    response = client.post("/browser/demo/page/reload")
+    assert response.status_code == 200
+    assert response.json() == {"url": "https://p0.test/", "title": "T"}
+    ctx.pages[0].url = "file:///tmp/private.html"
+    assert client.post("/browser/demo/page/reload").status_code == 400
+    assert reloaded == [0]
+
+
 def test_tabs_select_and_close():
     ctx = FakeContext(2)
     c = PageController(ctx)

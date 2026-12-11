@@ -59,6 +59,12 @@ def back(name: str, pm=_PM, bl=_BL) -> dict:
     return _run(name, pm, bl, "back")
 
 
+@router.post("/reload")
+def reload(name: str, pm=_PM, bl=_BL) -> dict:
+    """Reload the active tab (HTTP, HTTPS, or about:blank)."""
+    return _run(name, pm, bl, "reload")
+
+
 @router.get("/snapshot")
 def snapshot(name: str, max_chars: int = Query(40_000, ge=500, le=200_000), pm=_PM, bl=_BL) -> dict:
     """Accessibility tree of the active tab, the best view for choosing selectors."""

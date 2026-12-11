@@ -76,6 +76,8 @@ _SCENARIO_CARDS: tuple[tuple[str, Any, str, str], ...] = (
     ),
 )
 
+_SCENARIO_TITLE_KEYS = {preset: title for preset, _, title, _ in _SCENARIO_CARDS}
+
 _BUILDER_ACTIONS: tuple[str, ...] = (
     "navigate",
     "wait",
@@ -856,8 +858,18 @@ def open_warming_dialog(
                 last_str = (
                     time.strftime("%H:%M:%S", time.localtime(t.last_run)) if t.last_run else "-"
                 )
-                preset_tag = (
-                    f"script ({len(t.script_steps)} steps)" if t.preset == "script" else t.preset
+                preset_tag = get_string(_SCENARIO_TITLE_KEYS.get(t.preset, "warming_queue_unknown"))
+                if t.preset == "script":
+                    count = len(t.script_steps)
+                    step_key = "warming_step_one" if count == 1 else "warming_steps_count_badge"
+                    preset_tag = get_string(
+                        "warming_queue_script",
+                        scenario=preset_tag,
+                        steps=get_string(step_key, count=count),
+                    )
+                profile_count = len(t.profile_names)
+                count_key = (
+                    "warming_profile_one" if profile_count == 1 else "warming_profiles_short"
                 )
                 sched_widget = ft.Row(
                     spacing=4,
@@ -915,8 +927,8 @@ def open_warming_dialog(
                                                     ),
                                                     ft.Text(
                                                         get_string(
-                                                            "warming_profiles_short",
-                                                            count=len(t.profile_names),
+                                                            count_key,
+                                                            count=profile_count,
                                                         ),
                                                         size=11,
                                                         font_family=FONT_DATA,
