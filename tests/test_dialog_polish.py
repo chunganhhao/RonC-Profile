@@ -316,6 +316,42 @@ def test_warming_form_and_saved_tasks_share_one_scroll_viewport(tmp_path):
     )
 
 
+@pytest.mark.parametrize(
+    ("language", "script", "preset"),
+    [
+        ("vi", "Kịch bản Tùy biến (2 bước)", "Mạng xã hội & Tin tức"),
+        ("en", "Custom Script (2 steps)", "Social & News"),
+    ],
+)
+def test_saved_warming_metadata_is_localized(tmp_path, language, script, preset):
+    from src.services.warming.scheduler import WarmingSchedulerService
+    from src.ui.dialogs.warming import open_warming_dialog
+
+    page = page_fake(width=900, height=600)
+    pm = SimpleNamespace(list_profiles=lambda: [SimpleNamespace(name="Demo")])
+    service = WarmingSchedulerService(file_path=str(tmp_path / "warming.json"))
+    assert service.add_task(
+        "Saved script",
+        ["Demo"],
+        preset="script",
+        script_steps=[
+            {"action": "navigate", "url": "https://example.test"},
+            {"action": "wait", "seconds": 1},
+        ],
+    )
+    assert service.add_task("Saved preset", ["Demo"], preset="social_news")
+    original = current_language()
+    try:
+        set_language(language)
+        open_warming_dialog(page, service, pm, SimpleNamespace())
+        labels = [c.value for c in walk(_dialog_from(page).content) if isinstance(c, ft.Text)]
+        assert script in labels
+        assert labels.count(preset) == 2  # Scenario card and saved task.
+        assert "social_news" not in labels
+    finally:
+        set_language(original)
+
+
 @pytest.mark.parametrize("language,name", [("vi", "Ngâm 2 hồ sơ"), ("en", "Warm 2 profile(s)")])
 def test_warming_default_task_name_is_localized(tmp_path, language, name):
     original = current_language()

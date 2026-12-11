@@ -208,6 +208,12 @@ class PageController:
         await page.go_back()
         return await self._describe_after_mutation(page)
 
+    async def reload(self) -> dict[str, Any]:
+        page = await self._page()
+        _check_url(page.url)
+        await page.reload()
+        return await self._describe_after_mutation(page)
+
     async def snapshot(self, max_chars: int = MAX_TEXT) -> dict[str, Any]:
         """Accessibility tree of the page: roles, names and text, compact."""
         page = await self._page()
@@ -446,6 +452,7 @@ class PageController:
     ACTIONS = (
         "navigate",
         "back",
+        "reload",
         "snapshot",
         "text",
         "click",

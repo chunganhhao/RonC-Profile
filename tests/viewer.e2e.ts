@@ -1,6 +1,31 @@
 import { test, type Browser } from '@e2e-dev/web';
 import { expect } from 'e2e';
 
+test('viewer uses the active tab reload endpoint instead of pressing F5', async ({ app, browser }) => {
+  await app.open('/');
+  await browser.locator('#token').fill('fixture-token-' + 't'.repeat(32));
+  await browser.locator('#login-form button').click();
+  await browser.evaluate(() => {
+    const realFetch = window.fetch;
+    const calls: string[] = [];
+    Object.assign(window, { reloadCalls: calls });
+    window.fetch = (url, options) => {
+      if (url === '/api/v1/browser') return Promise.resolve(Response.json({ running: ['Studio Gmail'] }));
+      if (String(url).endsWith('/page/tabs')) return Promise.resolve(Response.json({ tabs: [] }));
+      if (String(url).endsWith('/page/screenshot')) return Promise.resolve(new Response('screenshot'));
+      if (/\/page\/(reload|press)$/.test(String(url))) {
+        calls.push(`${options?.method} ${String(url).split('/').at(-1)}`);
+        return Promise.resolve(Response.json({}));
+      }
+      return realFetch(url, options);
+    };
+  });
+  await browser.locator('#sync-btn').click();
+  await browser.locator('[data-view-profile="Studio Gmail"]').click();
+  await browser.locator('#v-reload').click();
+  expect(await browser.evaluate(() => (window as Window & { reloadCalls: string[] }).reloadCalls)).toEqual(['POST reload']);
+});
+
 test('viewer explains why a running desktop browser cannot be viewed', async ({ app, browser }) => {
   await app.open('/');
   await browser.locator('#token').fill('fixture-token-' + 't'.repeat(32));

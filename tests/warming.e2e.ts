@@ -1,6 +1,86 @@
 import { test } from '@e2e-dev/web';
 import { expect } from 'e2e';
 
+test('keyboard warming actions keep focus across task replacement and deletion', async ({ app, browser }) => {
+  await app.open('/');
+  await browser.evaluate(() => {
+    const realFetch = window.fetch;
+    const tasks = [
+      { id: 'one', name: 'First saved task', preset: 'custom', status: 'idle', duration_minutes: 1 },
+      { id: 'two', name: 'Second saved task', preset: 'custom', status: 'idle', duration_minutes: 1 },
+    ];
+    window.fetch = async (url, options) => {
+      const task = String(url).match(/\/warming\/tasks\/(one|two)(?:\/(run|stop))?$/);
+      if (task) {
+        const index = tasks.findIndex(t => t.id === task[1]);
+        if (options?.method === 'DELETE') tasks.splice(index, 1);
+        else tasks[index].status = task[2] === 'run' ? 'running' : 'idle';
+        return Response.json({ started: true });
+      }
+      const response = await realFetch(url, options);
+      if (String(url).endsWith('/warming/tasks') && response.ok) return Response.json({ ...await response.json(), tasks });
+      return response;
+    };
+  });
+  await browser.locator('#token').fill('fixture-token-' + 't'.repeat(32));
+  await browser.locator('#login-form button').click();
+  await browser.locator('#warming-btn').click();
+  const first = '.warm-task-row:first-child .warm-task-acts button:first-of-type';
+  const remove = (name: string) => browser.locator(`[aria-label="Delete: ${name}"]`).press('Enter');
+  for (const next of ['Stop', 'Launch']) {
+    await browser.locator(first).press('Enter');
+    await expect(browser.locator(first)).toHaveText(next);
+    await expect(browser.locator(`${first}:focus`)).toHaveCount(1);
+  }
+  await remove('Second saved task');
+  await expect(browser.locator('.warm-task-row')).toHaveCount(1);
+  await expect(browser.locator(`${first}:focus`)).toHaveCount(1);
+  await browser.keyboard.press('Enter');
+  await expect(browser.locator(first)).toHaveText('Stop');
+  await expect(browser.locator('.warm-task-row')).toHaveCount(1);
+  await browser.keyboard.press('Enter');
+  await expect(browser.locator(first)).toHaveText('Launch');
+  await remove('First saved task');
+  await expect(browser.locator('.warm-task-row')).toHaveCount(0);
+  await expect(browser.locator('#modal-root .modal-head button:focus')).toHaveCount(1);
+});
+
+test('warming queue localizes saved preset, script and target count in Vietnamese and English', async ({ app, browser }) => {
+  await app.open('/');
+  await browser.evaluate(() => {
+    const realFetch = window.fetch;
+    window.fetch = async (url, options) => {
+      const response = await realFetch(url, options);
+      if (!String(url).endsWith('/warming/tasks') || !response.ok) return response;
+      const base = { status: 'idle', duration_minutes: 1, profile_names: ['Studio Gmail'] };
+      return Response.json({ ...await response.json(), tasks: [
+        { ...base, id: 'preset', name: 'Saved preset', preset: 'social_news' },
+        { ...base, id: 'script', name: 'Saved script', preset: 'script', script_steps: [{}, {}] },
+        { ...base, id: 'legacy', name: 'Legacy task', preset: 'legacy_id' },
+      ] });
+    };
+  });
+  await browser.locator('#token').fill('fixture-token-' + 't'.repeat(32));
+  await browser.locator('#login-form button').click();
+  for (const [lang, script, preset, count, unknown] of [
+    ['en', 'Custom Script (2 steps)', 'Social & News', '1 profile', 'Unknown scenario'],
+    ['vi', 'Kịch bản Tùy biến (2 bước)', 'Mạng xã hội & Tin tức', '1 hồ sơ', 'Kịch bản không rõ'],
+  ]) {
+    await browser.locator('#prefs-btn').click();
+    await browser.locator('#lang-select-btn').click();
+    await browser.locator(`[data-lang="${lang}"]`).click();
+    await browser.keyboard.press('Escape');
+    await browser.locator('#warming-btn').click();
+    const labels = (row: number, field: number) =>
+      browser.locator(`.warm-task-row:nth-child(${row}) .warm-task-meta > span:nth-child(${field})`);
+    for (const [i, title] of [unknown, script, preset].entries()) {
+      await expect(labels(i + 1, 1)).toHaveText(title);
+      await expect(labels(i + 1, 2)).toHaveText(count);
+    }
+    await browser.keyboard.press('Escape');
+  }
+});
+
 test('Warming localizes statuses with no saved result', async ({ app, browser }) => {
   await app.open('/');
   await browser.evaluate(() => localStorage.setItem('foxprofile.lang', 'vi'));

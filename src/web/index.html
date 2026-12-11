@@ -884,6 +884,11 @@ Object.assign(I18N.en, {
   warm_steps_url_override_title: "URL Mode — Custom Override",
   warm_steps_script_title: "Script Steps (Active)",
   warm_steps_count: "{n} steps",
+  warm_step_one: "{n} step",
+  warm_profile_one: "{n} profile",
+  warm_profile_count: "{n} profiles",
+  warm_queue_script: "{scenario} ({steps})",
+  warm_queue_unknown: "Unknown scenario",
   warm_sites_count: "{n} sites",
   warm_url_template_note: "Runs all {n} interactive steps (search, click & scroll). Paste URLs below to switch to URL-only override, or click 'Edit steps as script'.",
   warm_catalog_loading: "Loading interactive script templates...",
@@ -998,6 +1003,11 @@ Object.assign(I18N.vi, {
   warm_steps_url_override_title: "Chế độ URL — URL ghi đè",
   warm_steps_script_title: "Kịch bản JSON (Sẽ chạy)",
   warm_steps_count: "{n} bước",
+  warm_step_one: "{n} bước",
+  warm_profile_one: "{n} hồ sơ",
+  warm_profile_count: "{n} hồ sơ",
+  warm_queue_script: "{scenario} ({steps})",
+  warm_queue_unknown: "Kịch bản không rõ",
   warm_sites_count: "{n} trang",
   warm_url_template_note: "Chạy trực tiếp {n} bước tương tác thật (gõ tìm kiếm, bấm link, cuộn đọc). Nhập URL bên dưới để ghi đè chỉ mở URL, hoặc bấm 'Tách & sửa thành Kịch bản'.",
   warm_catalog_loading: "Đang tải mẫu kịch bản tương tác...",
@@ -1233,6 +1243,12 @@ function rowActionSelector(control, profile = control?.closest("[data-row-profil
   return `[data-row-profile="${CSS.escape(profile)}"] [data-row-action="${CSS.escape(action)}"]:not(:disabled)`;
 }
 
+function bulkFocusTarget(action) {
+  const selectAll = $("select-page");
+  return $("sheet").querySelector(`[data-bulk-action="${CSS.escape(action)}"]:not(:disabled)`)
+    || (selectAll?.getClientRects().length ? selectAll : $("search"));
+}
+
 function render() {
   const q = $("search").value.trim();
   const shown = visible();
@@ -1266,11 +1282,16 @@ function render() {
   const focusedProfile = focused?.dataset.selectProfile;
   const focusedViewer = focused?.dataset.viewProfile;
   const focusedRowAction = rowActionSelector(focused);
+  const focusedBulk = focused?.dataset.bulkAction;
   const focusedSelectAll = focused?.id === "select-page";
   const focusedPager = focused?.closest(".sheet-foot") ? focused.id : null;
   const scrollLeft = $("sheet-scroll")?.scrollLeft ?? 0;
   sheet.replaceChildren();
-  if (!profiles.length) return sheet.append(emptyState(false));
+  if (!profiles.length) {
+    sheet.append(emptyState(false));
+    if (focusedBulk) bulkFocusTarget(focusedBulk).focus({ preventScroll: true });
+    return;
+  }
   if (selected.size) sheet.append(bulkBar(shown));
   const inner = h("div", { class: "sheet-inner" });
   inner.append(headRow(pageItems));
@@ -1288,6 +1309,8 @@ function render() {
     inner.querySelector(`[data-view-profile="${CSS.escape(focusedViewer)}"]:not(:disabled)`)?.focus({ preventScroll: true });
   } else if (focusedRowAction) {
     inner.querySelector(focusedRowAction)?.focus({ preventScroll: true });
+  } else if (focusedBulk) {
+    bulkFocusTarget(focusedBulk).focus({ preventScroll: true });
   } else if (focusedPager) {
     const control = $(focusedPager);
     (control?.disabled ? $("page-size-select") : control)?.focus({ preventScroll: true });
@@ -1605,10 +1628,10 @@ function bulkBar(shown) {
   return h("div", { class: "bulk" },
     h("span", { class: "n" }, t("selected", { n: names.length })),
     hidden ? h("span", { class: "hidden-n" }, t("selected_hidden", { n: hidden })) : null,
-    h("button", { class: "btn btn-act", onclick: () => bulk("launch") }, icon("play", true), t("bulk_launch")),
-    h("button", { class: "btn btn-line", onclick: () => bulk("stop") }, icon("stop", true), t("bulk_stop")),
-    h("button", { class: "btn btn-line", onclick: () => bulk("delete") }, icon("trash", true), t("bulk_delete")),
-    h("button", { class: "btn btn-ghost", style: "margin-left:auto", onclick: () => { selected.clear(); render(); } }, t("clear_sel")));
+    h("button", { class: "btn btn-act", "data-bulk-action": "launch", onclick: () => bulk("launch") }, icon("play", true), t("bulk_launch")),
+    h("button", { class: "btn btn-line", "data-bulk-action": "stop", onclick: () => bulk("stop") }, icon("stop", true), t("bulk_stop")),
+    h("button", { class: "btn btn-line", "data-bulk-action": "delete", onclick: () => bulk("delete") }, icon("trash", true), t("bulk_delete")),
+    h("button", { class: "btn btn-ghost", "data-bulk-action": "clear", style: "margin-left:auto", onclick: () => { selected.clear(); render(); } }, t("clear_sel")));
 }
 
 async function bulk(action) {
@@ -1659,12 +1682,14 @@ function modal(build, { wide = false, onDismiss = null } = {}) {
   const root = $("modal-root");
   const opener = document.activeElement;
   const openerSelector = rowActionSelector(opener);
+  const openerBulk = opener?.dataset.bulkAction;
   const close = ({ rowProfile } = {}) => {
     if (!bg.isConnected) return;
     bg.remove();
     const selector = rowProfile === undefined ? openerSelector : rowActionSelector(opener, rowProfile);
     if (rowProfile === undefined && opener?.isConnected) opener.focus?.();
     else if (selector) $("sheet").querySelector(selector)?.focus();
+    else if (openerBulk) bulkFocusTarget(openerBulk).focus({ preventScroll: true });
   };
   const dismiss = () => (onDismiss ? onDismiss() : close());
   const bg = h("div", { class: "modal-bg", onclick: (e) => { if (e.target === bg) dismiss(); } });
@@ -2327,7 +2352,7 @@ async function act(method, path, body) {
 
 $("v-close").onclick = closeViewer;
 $("v-back").onclick = () => act("POST", page("back"));
-$("v-reload").onclick = () => act("POST", page("press"), { key: "F5" });
+$("v-reload").onclick = () => act("POST", page("reload"));
 $("v-newtab").onclick = () => act("POST", page("tabs"), { url: null });
 $("v-url").oninput = () => { addressRevision += 1; addressDraft = true; };
 $("v-url").onblur = () => { if (!addressDraft && activeTab) $("v-url").value = activeTab.url; };
@@ -3138,9 +3163,22 @@ function openWarmingModal() {
       writeDraftSteps(cur);
     };
     const renderTasks = () => {
+      const focused = document.activeElement;
+      const focusedRow = focused?.closest("[data-warm-task]");
+      const index = Array.from(tasksList.children).indexOf(focusedRow);
+      const restoreFocus = () => {
+        if (index === -1) return;
+        const rows = Array.from(tasksList.children);
+        const sameRow = rows.find((el) => el.dataset.warmTask === focusedRow.dataset.warmTask);
+        const row = sameRow || (tasks.length ? rows[Math.min(index, rows.length - 1)] : null);
+        const target = row?.querySelector(sameRow && focused.matches("[data-warm-del]") ? "[data-warm-del]" : "[data-warm-toggle]")
+          || (saveBtn.disabled ? dialogBox.querySelector(".modal-head button") : saveBtn);
+        target.focus({ preventScroll: Boolean(row) });
+      };
       if (!tasks.length) {
         tasksList.replaceChildren(h("div", { class: "note calm" }, t("warm_empty")));
         tasksList.classList.toggle("hidden", Boolean(queueErrorMsg));
+        restoreFocus();
         return;
       }
       tasksList.classList.remove("hidden");
@@ -3149,7 +3187,7 @@ function openWarmingModal() {
           const isRun = tk.status === "running";
           const stCls = isRun ? "stamp" : tk.status === "completed" ? "stamp" : tk.status === "failed" ? "stamp failed" : "stamp pending";
           const status = tk.status === "completed" ? "OK" : t(tk.status === "failed" ? "stamp_failed" : "idle");
-          const actBtn = h("button", { type: "button", class: "btn btn-line", style: "height:30px;padding:0 10px;font-size:12px", onclick: async () => {
+          const actBtn = h("button", { type: "button", class: "btn btn-line", "data-warm-toggle": "", style: "height:30px;padding:0 10px;font-size:12px", onclick: async () => {
             try {
               const runRes = await api("POST", `/warming/tasks/${enc(tk.id)}/${isRun ? "stop" : "run"}`);
               mutationGen += 1;
@@ -3169,12 +3207,16 @@ function openWarmingModal() {
               else await fetchWarmingState({ force: true });
             } catch (e) { showMsg("err", e.message); }
           } }, icon("trash", true));
-          return h("div", { class: "warm-task-row" },
+          const presetKey = `warm_card_${tk.preset}_title`;
+          const scenario = Object.hasOwn(I18N.en, presetKey) ? t(presetKey) : t("warm_queue_unknown");
+          const steps = (tk.script_steps || []).length;
+          const count = (tk.profile_names || []).length;
+          return h("div", { class: "warm-task-row", "data-warm-task": tk.id },
             h("div", { style: "min-width:0;flex:1" },
               h("div", { class: "warm-task-name" }, tk.name),
               h("div", { class: "warm-task-meta" },
-                h("span", {}, tk.preset === "script" ? `script (${(tk.script_steps || []).length} steps)` : tk.preset),
-                h("span", {}, `${(tk.profile_names || []).length} profiles`),
+                h("span", {}, tk.preset === "script" ? t("warm_queue_script", { scenario, steps: t(steps === 1 ? "warm_step_one" : "warm_steps_count", { n: steps }) }) : scenario),
+                h("span", {}, t(count === 1 ? "warm_profile_one" : "warm_profile_count", { n: count })),
                 h("span", {}, `${tk.duration_minutes}m`),
                 h("span", {}, tk.schedule_time || t("warm_manual")),
                 tk.headless === true
@@ -3194,6 +3236,7 @@ function openWarmingModal() {
           );
         })
       );
+      restoreFocus();
     };
     const GET_TIMEOUT_MS = 5000;
     let dialogBox = null;
