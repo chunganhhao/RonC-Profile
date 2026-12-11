@@ -34,7 +34,12 @@ test('keyboard warming actions keep focus across task replacement and deletion',
   }
   await remove('Second saved task');
   await expect(browser.locator('.warm-task-row')).toHaveCount(1);
-  await expect(browser.locator('[aria-label="Delete: First saved task"]:focus')).toHaveCount(1);
+  await expect(browser.locator(`${first}:focus`)).toHaveCount(1);
+  await browser.keyboard.press('Enter');
+  await expect(browser.locator(first)).toHaveText('Stop');
+  await expect(browser.locator('.warm-task-row')).toHaveCount(1);
+  await browser.keyboard.press('Enter');
+  await expect(browser.locator(first)).toHaveText('Launch');
   await remove('First saved task');
   await expect(browser.locator('.warm-task-row')).toHaveCount(0);
   await expect(browser.locator('#modal-root .modal-head button:focus')).toHaveCount(1);

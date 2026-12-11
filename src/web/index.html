@@ -3169,9 +3169,9 @@ function openWarmingModal() {
       const restoreFocus = () => {
         if (index === -1) return;
         const rows = Array.from(tasksList.children);
-        const row = rows.find((el) => el.dataset.warmTask === focusedRow.dataset.warmTask)
-          || (tasks.length ? rows[Math.min(index, rows.length - 1)] : null);
-        const target = row?.querySelector(focused.matches("[data-warm-del]") ? "[data-warm-del]" : "[data-warm-toggle]")
+        const sameRow = rows.find((el) => el.dataset.warmTask === focusedRow.dataset.warmTask);
+        const row = sameRow || (tasks.length ? rows[Math.min(index, rows.length - 1)] : null);
+        const target = row?.querySelector(sameRow && focused.matches("[data-warm-del]") ? "[data-warm-del]" : "[data-warm-toggle]")
           || (saveBtn.disabled ? dialogBox.querySelector(".modal-head button") : saveBtn);
         target.focus({ preventScroll: Boolean(row) });
       };
