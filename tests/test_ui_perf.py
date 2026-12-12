@@ -779,3 +779,243 @@ def test_sidebar_filter_clears_stale_search_layout_gutter_and_initial_table_widt
     assert app.refs.search_field.suffix.visible is False
     assert len(app.refs.profile_list_area.controls) == 1
     assert isinstance(app.refs.profile_list_area.controls[0], ProfileRow)
+
+
+def test_recovery_email_search_smart_hint_desktop_lifecycle(tmp_path, monkeypatch):
+    monkeypatch.setattr(pm_mod, "PROFILES_FILE", str(tmp_path / "profiles.json"))
+    monkeypatch.setattr(pm_mod, "DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setattr(app_config, "PROXY_POOL_FILE", str(tmp_path / "proxies.json"))
+    monkeypatch.setattr(app_config, "WARMING_FILE", str(tmp_path / "warming.json"))
+    monkeypatch.setattr(app_config, "EXTENSIONS_FILE", str(tmp_path / "extensions.json"))
+    monkeypatch.setattr(app_config, "EXTENSIONS_DIR", str(tmp_path / "extensions"))
+    monkeypatch.setattr(app_config, "PREFERENCES_FILE", str(tmp_path / "preferences.json"))
+
+    container = Container()
+    pm = container.profile_manager
+    assert pm.add_profile(
+        "Child Beta",
+        "",
+        "macos",
+        engine="chrome",
+        tags=["TeamA"],
+        account_uid="child@gmail.com",
+        recovery_email="owner@gmail.com",
+    )
+    assert pm.add_profile(
+        "Owner Main",
+        "",
+        "macos",
+        engine="chrome",
+        tags=["TeamB"],
+        account_uid="owner@gmail.com",
+        recovery_email="vault@gmail.com",
+    )
+    assert pm.add_profile(
+        "Child Gamma",
+        "",
+        "macos",
+        engine="chrome",
+        tags=["TeamA"],
+        account_uid="gamma@gmail.com",
+        recovery_email="owner@gmail.com",
+    )
+
+    app = App(container)
+    app.preferences_file = str(tmp_path / "preferences.json")
+    page = SimpleNamespace(
+        title="",
+        window=ft.Window(width=1440, height=880, min_width=0, min_height=0),
+        padding=0,
+        spacing=0,
+        fonts={},
+        theme_mode=None,
+        bgcolor="",
+        theme=None,
+        services=[],
+        controls=[],
+        add=lambda ctrl: page.controls.append(ctrl),
+        update=lambda: None,
+    )
+    app.page = page
+    app._file_picker = None
+    app._build_ui()
+
+    def _row_names() -> list[str]:
+        return [
+            next(c.value for c in _walk(r._cells["name"]) if isinstance(c, ft.Text) and c.value)
+            for r in app.refs.profile_list_area.controls
+        ]
+
+    # 1. Mixed match: default search hides recovery-only profiles and shows top hint banner.
+    app.refs.search_field.value = "owner@gmail.com"
+    app._on_search("owner@gmail.com")
+    assert app.state.include_recovery_search is False
+    assert app._last_primary_match_count == 1
+    assert app._last_recovery_match_count == 2
+    assert _row_names() == ["Owner Main"]
+    assert app._recovery_hint_banner.visible is True
+    assert "(+2)" in str(app._recovery_hint_btn.content)
+
+    # 2. Clicking Show (+2) appends recovery-only rows AFTER primary row and switches button to Hide.
+    app._recovery_hint_btn.on_click(None)
+    assert app.state.include_recovery_search is True
+    assert _row_names() == ["Owner Main", "Child Beta", "Child Gamma"]
+    assert app._recovery_hint_banner.visible is True
+    assert app._recovery_hint_btn.content == get_string("search_recovery_hide")
+
+    # Theme rebuild preserves include_recovery_search and expanded rows.
+    from src.ui.theme.colors import current_theme_mode, set_theme_mode
+
+    prev_theme = current_theme_mode()
+    try:
+        app._set_theme("light" if prev_theme == "dark" else "dark")
+        assert app.state.include_recovery_search is True
+        assert app._recovery_hint_banner.visible is True
+        assert _row_names() == ["Owner Main", "Child Beta", "Child Gamma"]
+    finally:
+        set_theme_mode(prev_theme)
+
+    # Clicking Hide collapses back to primary match only.
+    app._recovery_hint_btn.on_click(None)
+    assert app.state.include_recovery_search is False
+    assert _row_names() == ["Owner Main"]
+
+    # 3. Pure recovery-only match: top banner hidden, empty state offers empty_show_recovery_btn.
+    app.refs.search_field.value = "vault@gmail.com"
+    app._on_search("vault@gmail.com")
+    assert app._last_primary_match_count == 0
+    assert app._last_recovery_match_count == 1
+    assert app._recovery_hint_banner.visible is False
+    controls = {getattr(c, "key", None): c for c in _walk(app.refs.profile_list_area)}
+    show_only_btn = controls["empty_show_recovery_btn"]
+    show_only_btn.on_click(None)
+    assert app.state.include_recovery_search is True
+    assert _row_names() == ["Owner Main"]
+    assert app._recovery_hint_banner.visible is True
+    assert app._recovery_hint_btn.content == get_string("search_recovery_hide")
+
+    # 4. Active tag filter scopes recovery count; changing query or sidebar filter resets toggle.
+    app._on_filter("group:TeamA", clear_search=True)
+    assert app.state.include_recovery_search is False
+    app.refs.search_field.value = "owner@gmail.com"
+    app._on_search("owner@gmail.com")
+    assert app._last_primary_match_count == 0
+    assert app._last_recovery_match_count == 2
+    assert app._recovery_hint_banner.visible is False
+    controls = {getattr(c, "key", None): c for c in _walk(app.refs.profile_list_area)}
+    controls["empty_show_recovery_btn"].on_click(None)
+    assert app.state.include_recovery_search is True
+    assert _row_names() == ["Child Beta", "Child Gamma"]
+    # Changing search query resets include_recovery_search back to False.
+    app._on_search("owner@gmail")
+    assert app.state.include_recovery_search is False
+
+
+def test_recovery_email_search_uses_cleaned_notes_before_reload(tmp_path, monkeypatch):
+    monkeypatch.setattr(pm_mod, "PROFILES_FILE", str(tmp_path / "profiles.json"))
+    monkeypatch.setattr(pm_mod, "DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setattr(app_config, "PROXY_POOL_FILE", str(tmp_path / "proxies.json"))
+    monkeypatch.setattr(app_config, "WARMING_FILE", str(tmp_path / "warming.json"))
+    monkeypatch.setattr(app_config, "EXTENSIONS_FILE", str(tmp_path / "extensions.json"))
+    monkeypatch.setattr(app_config, "EXTENSIONS_DIR", str(tmp_path / "extensions"))
+    monkeypatch.setattr(app_config, "PREFERENCES_FILE", str(tmp_path / "preferences.json"))
+
+    container = Container()
+    pm = container.profile_manager
+    assert pm.add_profile(
+        "Raw Note Email",
+        "",
+        "macos",
+        engine="chrome",
+        notes="owner@gmail.com",
+    )
+    assert pm.add_profile(
+        "Prefixed Note Email",
+        "",
+        "macos",
+        engine="chrome",
+        notes="Recovery: owner@gmail.com",
+    )
+    assert pm.add_profile(
+        "Mixed Note Child",
+        "",
+        "macos",
+        engine="chrome",
+        notes="Temp placeholder",
+    )
+    assert pm.patch_profile(
+        "Mixed Note Child",
+        recovery_email="",
+        notes="VIP memo owner@gmail.com",
+    )
+
+    def _make_app(active_container: Container) -> App:
+        instance = App(active_container)
+        instance.preferences_file = str(tmp_path / "preferences.json")
+        page = SimpleNamespace(
+            title="",
+            window=ft.Window(width=1440, height=880, min_width=0, min_height=0),
+            padding=0,
+            spacing=0,
+            fonts={},
+            theme_mode=None,
+            bgcolor="",
+            theme=None,
+            services=[],
+            controls=[],
+            add=lambda ctrl: page.controls.append(ctrl),
+            update=lambda: None,
+        )
+        instance.page = page
+        instance._file_picker = None
+        instance._build_ui()
+        return instance
+
+    app = _make_app(container)
+
+    # Before reload: recovery emails embedded in raw notes must not count as primary matches.
+    app._on_search("owner@gmail.com")
+    assert app._last_primary_match_count == 0
+    assert app._last_recovery_match_count == 3
+
+    # Ordinary note text kept after extraction remains searchable as a primary match.
+    app._on_search("VIP memo")
+    assert app._last_primary_match_count == 1
+    assert app._last_recovery_match_count == 0
+
+    # Owner matching both account_uid and recovery_email is counted once in primary, never duplicated.
+    assert pm.add_profile(
+        "Owner Dual Match",
+        "",
+        "macos",
+        engine="chrome",
+        account_uid="owner@gmail.com",
+        recovery_email="owner@gmail.com",
+    )
+    app._on_search("owner@gmail.com")
+    assert app._last_primary_match_count == 1
+    assert app._last_recovery_match_count == 3
+    app._toggle_recovery_search(True)
+    shown, _, _ = app._get_page_profiles()
+    assert [p.name for p in shown] == [
+        "Owner Dual Match",
+        "Raw Note Email",
+        "Prefixed Note Email",
+        "Mixed Note Child",
+    ]
+
+    # Trailing whitespace preserves expansion and page 2; real character change collapses to page 1.
+    app.state.items_per_page = 2
+    app.state.current_page = 2
+    app._on_search("owner@gmail.com ")
+    assert app.state.include_recovery_search is True
+    assert app.state.current_page == 2
+    app._on_search("owner@gmail.co")
+    assert app.state.include_recovery_search is False
+    assert app.state.current_page == 1
+
+    # Reloaded container produces identical primary/recovery counts.
+    reloaded = _make_app(Container())
+    reloaded._on_search("owner@gmail.com")
+    assert reloaded._last_primary_match_count == 1
+    assert reloaded._last_recovery_match_count == 3

@@ -81,6 +81,7 @@ def build_content_area(
     running_filter_btn: ft.Control | None = None,
     initial_table_width: float | None = None,
     on_table_resize: Callable[[float], None] | None = None,
+    search_hint_banner: ft.Control | None = None,
 ) -> ft.Container:
     """Main workspace: Top header, Action toolbar, Data table, Pagination & Status bar."""
     is_dark = current_theme_mode() == "dark"
@@ -355,6 +356,7 @@ def build_content_area(
                     ],
                 ),
                 ft.Container(height=10),
+                *([search_hint_banner] if search_hint_banner is not None else []),
                 sheet,
                 ft.Container(height=8),
                 ft.Row(

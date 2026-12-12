@@ -228,6 +228,12 @@ main { min-width: 0; padding: 24px 28px 40px; }
 .copied-text { color: var(--live); font-weight: 600; }
 .btn-running { height: 36px; padding: 0 12px; font-size: 13px; }
 .btn-running.active { background: var(--live-tint); border-color: var(--live); color: var(--live); }
+.search-hint { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; padding: 8px 12px; margin-bottom: 10px; border-radius: 8px; border: 1px solid var(--rule-strong); background: var(--paper-sunk); font-size: 13px; color: var(--ink-2); }
+.search-hint.active { border-color: var(--accent); }
+.search-hint svg { color: var(--accent); flex: none; }
+.search-hint-copy { flex: 1; min-width: 180px; }
+.search-hint .btn { height: 28px; padding: 0 10px; font-size: 12px; }
+.empty-actions { display: flex; align-items: center; justify-content: center; gap: 10px; flex-wrap: wrap; }
 
 /* Table */
 .sheet { container: sheet / inline-size; background: var(--paper-raised); border: 1px solid var(--rule); border-radius: 10px; box-shadow: var(--sheet-shadow); }
@@ -614,6 +620,7 @@ input.ext-switch:checked::after { transform: translateX(16px); background: var(-
         </div>
       </div>
     </div>
+    <div id="search-hint" class="search-hint hidden" role="status" aria-live="polite"></div>
     <div class="sheet" id="sheet" role="table"></div>
   </main>
 </div>
@@ -681,6 +688,12 @@ const I18N = {
     col_profile: "Profile", col_device: "Thiết bị", col_proxy: "Proxy", col_geo: "Timezone · Locale", col_status: "Trạng thái",
     empty_title: "Chưa có profile nào", empty: "Mỗi profile là một danh tính riêng: fingerprint, cookie và proxy của nó. Tạo profile đầu tiên để bắt đầu.",
     no_match_title: "Không tìm thấy profile", no_match: "Không có profile nào khớp “{q}” trong bộ lọc này.", clear_filters: "Xoá bộ lọc",
+    search_recovery_hint_more: "Cũng là Mail khôi phục của {n} hồ sơ khác",
+    search_recovery_hint_showing: "Đang hiện {n} hồ sơ khớp Mail khôi phục",
+    search_recovery_show: "Hiện thêm (+{n})",
+    search_recovery_hide: "Ẩn bớt",
+    search_recovery_empty_hint: "Không có hồ sơ chính nào khớp “{q}”, nhưng có {n} hồ sơ khớp Mail khôi phục.",
+    search_recovery_show_only: "Hiện {n} hồ sơ khớp Mail khôi phục",
     launch: "Mở", stop: "Dừng", view: "Xem màn hình", cookies: "Cookie & fingerprint", edit: "Sửa", delete: "Xoá",
     stamp_live: "Đang chạy", stamp_starting: "Đang mở", stamp_stopping: "Đang dừng", stamp_failed: "Lỗi", idle: "Đã dừng",
     direct: "Trực tiếp", follow_ip: "Theo IP", no_fp_short: "chưa có fingerprint", no_proxy_short: "không proxy", selected: "Đã chọn {n}", selected_hidden: "{n} đang bị bộ lọc ẩn", bulk_launch: "Mở", bulk_stop: "Dừng", bulk_delete: "Xoá", clear_sel: "Bỏ chọn",
@@ -760,6 +773,12 @@ const I18N = {
     col_profile: "Profile", col_device: "Device", col_proxy: "Proxy", col_geo: "Timezone · Locale", col_status: "Status",
     empty_title: "No profiles yet", empty: "Each profile is its own identity: its fingerprint, cookies and proxy. Create the first one to get started.",
     no_match_title: "No profile found", no_match: "Nothing matches “{q}” in this filter.", clear_filters: "Clear filters",
+    search_recovery_hint_more: "Also in Recovery Mail ({n} more)",
+    search_recovery_hint_showing: "Showing Recovery Mail matches (+{n})",
+    search_recovery_show: "Show (+{n})",
+    search_recovery_hide: "Hide",
+    search_recovery_empty_hint: "No main profile matches “{q}”, but Recovery Mail matches {n}.",
+    search_recovery_show_only: "Show Recovery Mail matches ({n})",
     launch: "Launch", stop: "Stop", view: "View screen", cookies: "Cookies & fingerprint", edit: "Edit", delete: "Delete",
     stamp_live: "Running", stamp_starting: "Starting", stamp_stopping: "Stopping", stamp_failed: "Failed", idle: "Stopped",
     direct: "Direct", follow_ip: "Follows IP", no_fp_short: "no fingerprint yet", no_proxy_short: "no proxy", selected: "{n} selected", selected_hidden: "{n} hidden by the filter", bulk_launch: "Launch", bulk_stop: "Stop", bulk_delete: "Delete", clear_sel: "Clear",
@@ -1068,6 +1087,8 @@ let profiles = [], running = new Set(), extensions = [];
 let storageOffline = false, storageError = "";
 let syncOpenCookies = null;
 let filter = "all";
+let includeRecoverySearch = false;
+let lastSearchQuery = "";
 const busy = new Map();          // name -> "starting" | "stopping"
 const failed = new Map();        // name -> error message of the last failed launch
 let hostOS;
@@ -1231,15 +1252,25 @@ const FILTERS = [
   ["chrome", "f_chrome", (p) => p.engine === "chrome"],
 ];
 function profileNameKey(name) {
-  return name.normalize("NFC").toLowerCase();
+  return (name || "").normalize("NFC").toLowerCase();
 }
 
-function visible() {
+function searchPartition() {
   const query = $("search").value.trim();
+  const pass = FILTERS.find((f) => f[0] === filter)?.[2] || ((p) => profileTags(p).includes(filter.slice(4)));
+  const scoped = profiles.filter(pass);
+  if (!query) return { primary: scoped, recoveryOnly: [] };
   const nameQuery = profileNameKey(query);
   const q = query.toLowerCase();
-  const pass = FILTERS.find((f) => f[0] === filter)?.[2] || ((p) => profileTags(p).includes(filter.slice(4)));
-  return profiles.filter((p) => pass(p) && (!q || profileNameKey(p.name).includes(nameQuery) || [p.proxy, p.account_uid, p.recovery_email, p.notes, ...profileTags(p)].some((v) => (v || "").toLowerCase().includes(q))));
+  const primary = [];
+  const recoveryOnly = [];
+  for (const p of scoped) {
+    const isPrimary = profileNameKey(p.name).includes(nameQuery)
+      || [p.proxy, p.account_uid, p.notes, ...profileTags(p)].some((v) => (v || "").toLowerCase().includes(q));
+    if (isPrimary) primary.push(p);
+    else if ((p.recovery_email || "").toLowerCase().includes(q)) recoveryOnly.push(p);
+  }
+  return { primary, recoveryOnly };
 }
 
 let lastRender = "";
@@ -1257,17 +1288,19 @@ function bulkFocusTarget(action) {
 
 function render() {
   const q = $("search").value.trim();
-  const shown = visible();
+  const { primary, recoveryOnly } = searchPartition();
+  const shown = includeRecoverySearch ? [...primary, ...recoveryOnly] : primary;
   const totalPages = Math.max(1, Math.ceil(shown.length / pageSize));
   if (currentPage > totalPages) currentPage = totalPages;
   if (currentPage < 1) currentPage = 1;
   const pageItems = shown.slice((currentPage - 1) * pageSize, currentPage * pageSize);
   // Rebuilding the list replaces every button; skip it when nothing changed so a
   // periodic refresh cannot swap the button under the user's cursor mid-click.
-  const key = JSON.stringify([lang, q, filter, pageSize, currentPage, profiles, storageOffline, storageError, [...running].sort(), [...busy], [...failed], [...selected].sort(),
+  const key = JSON.stringify([lang, q, filter, includeRecoverySearch, pageSize, currentPage, profiles, storageOffline, storageError, [...running].sort(), [...busy], [...failed], [...selected].sort(),
     [...justLanded], [...copyFeedback.keys()]]);
   if (key === lastRender) return;
   lastRender = key;
+  lastSearchQuery = q;
   if (typeof syncOpenCookies === "function") syncOpenCookies();
 
   if (running.size) {
@@ -1285,6 +1318,7 @@ function render() {
 
   const sheet = $("sheet");
   const focused = document.activeElement;
+  const focusedRecovery = focused?.id === "recovery-search-toggle" || focused?.id === "empty-show-recovery";
   const focusedProfile = focused?.dataset.selectProfile;
   const focusedViewer = focused?.dataset.viewProfile;
   const focusedRowAction = rowActionSelector(focused);
@@ -1292,22 +1326,47 @@ function render() {
   const focusedSelectAll = focused?.id === "select-page";
   const focusedPager = focused?.closest(".sheet-foot") ? focused.id : null;
   const scrollLeft = $("sheet-scroll")?.scrollLeft ?? 0;
+
+  const hint = $("search-hint");
+  if (hint) {
+    const showHint = Boolean(profiles.length && q && recoveryOnly.length > 0 && (includeRecoverySearch || primary.length > 0));
+    hint.classList.toggle("hidden", !showHint);
+    hint.classList.toggle("active", showHint && includeRecoverySearch);
+    if (showHint) {
+      hint.replaceChildren(
+        icon("mail", true),
+        h("span", { class: "search-hint-copy" }, t(includeRecoverySearch ? "search_recovery_hint_showing" : "search_recovery_hint_more", { n: recoveryOnly.length })),
+        h("button", {
+          type: "button",
+          id: "recovery-search-toggle",
+          class: "btn btn-line",
+          onclick: () => { includeRecoverySearch = !includeRecoverySearch; currentPage = 1; render(); },
+        }, includeRecoverySearch ? t("search_recovery_hide") : t("search_recovery_show", { n: recoveryOnly.length })),
+      );
+    } else {
+      hint.replaceChildren();
+    }
+  }
+
   sheet.replaceChildren();
   if (!profiles.length) {
     sheet.append(emptyState(false));
     if (focusedBulk) bulkFocusTarget(focusedBulk).focus({ preventScroll: true });
+    else if (focusedRecovery) $("search")?.focus({ preventScroll: true });
     return;
   }
   if (selected.size) sheet.append(bulkBar(shown));
   const inner = h("div", { class: "sheet-inner" });
   inner.append(headRow(pageItems));
-  if (!shown.length) inner.append(emptyState(true, q));
+  if (!shown.length) inner.append(emptyState(true, q, recoveryOnly.length));
   for (const p of pageItems) inner.append(row(p));
   const scroll = h("div", { class: "sheet-scroll", id: "sheet-scroll" }, inner);
   sheet.append(scroll);
   sheet.append(sheetFooter(shown.length, totalPages));
   scroll.scrollLeft = scrollLeft;
-  if (focusedSelectAll) {
+  if (focusedRecovery) {
+    ($("recovery-search-toggle") || $("empty-show-recovery") || $("search"))?.focus({ preventScroll: true });
+  } else if (focusedSelectAll) {
     $("select-page").focus({ preventScroll: true });
   } else if (focusedProfile !== undefined) {
     inner.querySelector(`[data-select-profile="${CSS.escape(focusedProfile)}"]`)?.focus({ preventScroll: true });
@@ -1389,6 +1448,7 @@ function setSidebarFilter(nextFilter, clearSearch = false) {
   if (clearSearch) {
     const searchEl = $("search");
     if (searchEl && searchEl.value) searchEl.value = "";
+    includeRecoverySearch = false;
   }
 }
 
@@ -1418,12 +1478,29 @@ function renderFilters() {
   }
 }
 
-function emptyState(filtered, q = "") {
+function emptyState(filtered, q = "", recoveryCount = 0) {
+  const clearBtn = () => h("button", {
+    class: "btn btn-line",
+    onclick: () => { filter = "all"; $("search").value = ""; includeRecoverySearch = false; render(); },
+  }, t("clear_filters"));
+  if (filtered && q && recoveryCount > 0 && !includeRecoverySearch) {
+    return h("div", { class: "empty" },
+      h("h2", {}, t("no_match_title")),
+      h("p", {}, t("search_recovery_empty_hint", { q, n: recoveryCount })),
+      h("div", { class: "empty-actions" },
+        h("button", {
+          type: "button",
+          id: "empty-show-recovery",
+          class: "btn btn-act",
+          onclick: () => { includeRecoverySearch = true; currentPage = 1; render(); },
+        }, t("search_recovery_show_only", { n: recoveryCount })),
+        clearBtn()));
+  }
   return h("div", { class: "empty" },
     h("h2", {}, filtered ? t("no_match_title") : t("empty_title")),
     h("p", {}, filtered ? t("no_match", { q }) : t("empty")),
     filtered
-      ? h("button", { class: "btn btn-line", onclick: () => { filter = "all"; $("search").value = ""; render(); } }, t("clear_filters"))
+      ? clearBtn()
       : h("button", { class: "btn btn-act", onclick: () => openEditor(null) }, icon("plus"), t("new_profile")));
 }
 
@@ -3456,7 +3533,14 @@ $("ext-btn").onclick = () => openExtensionsModal();
 $("cores-btn").onclick = openCores;
 $("new-btn").onclick = () => openEditor(null);
 $("mcp-btn").onclick = openMcpGuide;
-$("search").oninput = () => { currentPage = 1; render(); };
+$("search").oninput = () => {
+  const next = $("search").value.trim();
+  if (next !== lastSearchQuery || !next) {
+    includeRecoverySearch = false;
+    currentPage = 1;
+  }
+  render();
+};
 $("running-filter-btn").onclick = () => {
   filter = filter === "running" ? "all" : "running";
   currentPage = 1;

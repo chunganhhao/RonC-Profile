@@ -26,7 +26,7 @@ from ..core.strings import (
     set_language,
 )
 from ..interfaces.protocols import IBrowserLauncher, IProfileManager, IProxyService
-from ..models.profile import Profile
+from ..models.profile import Profile, split_recovery_and_notes
 from ..services.browser import fingerprint
 from ..services.profile.manager import profile_name_key
 from ..services.proxy.geo_check import (
@@ -362,6 +362,44 @@ class App:
             font_family=FONT_DATA,
             color=COLORS["text_sub"],
         )
+        self._recovery_hint_text = ft.Text(
+            "",
+            size=12.5,
+            color=COLORS["text_sub"],
+            expand=True,
+            max_lines=2,
+        )
+        self._recovery_hint_btn = ft.OutlinedButton(
+            "",
+            key="recovery_search_toggle_btn",
+            height=28,
+            style=ft.ButtonStyle(
+                shape=ft.RoundedRectangleBorder(radius=7),
+                side=ft.BorderSide(1, COLORS["rule_strong"]),
+                padding=ft.Padding.symmetric(horizontal=10, vertical=0),
+                text_style=ft.TextStyle(font_family=FONT_SEMIBOLD, size=12),
+                color=COLORS["text_main"],
+            ),
+            on_click=lambda _: self._toggle_recovery_search(),
+        )
+        self._recovery_hint_banner = ft.Container(
+            key="recovery_search_hint_banner",
+            visible=False,
+            margin=ft.Margin.only(bottom=8),
+            padding=ft.Padding.symmetric(horizontal=12, vertical=6),
+            border_radius=8,
+            bgcolor=COLORS["paper_sunk"],
+            border=ft.Border.all(1, COLORS["card_border"]),
+            content=ft.Row(
+                spacing=8,
+                vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                controls=[
+                    ft.Icon(ft.Icons.MARK_EMAIL_READ_OUTLINED, size=16, color=COLORS["accent"]),
+                    self._recovery_hint_text,
+                    self._recovery_hint_btn,
+                ],
+            ),
+        )
         toast = self._display_toast()
         self._toast_icon = ft.Icon(ft.Icons.CHECK_CIRCLE_ROUNDED, size=14, color=COLORS["live"])
         self._toast_icon_wrap = ft.Container(
@@ -495,6 +533,7 @@ class App:
             return
         set_language(code)
         self.state.search_query = ""
+        self.state.include_recovery_search = False
         self._save_preferences()
         self._build_ui()
 
@@ -795,6 +834,7 @@ class App:
             running_filter_btn=r.running_filter_btn,
             initial_table_width=initial_table_width,
             on_table_resize=self._remember_table_width,
+            search_hint_banner=self._recovery_hint_banner,
         )
         return ft.Row(
             expand=True,
@@ -811,8 +851,11 @@ class App:
             layout_bulk_bar(self.refs.bulk_bar, width)
 
     def _on_search(self, query: str) -> None:
-        self.state.search_query = query.strip()
-        self.state.current_page = 1
+        cleaned = query.strip()
+        if cleaned != self.state.search_query or not cleaned:
+            self.state.include_recovery_search = False
+            self.state.current_page = 1
+        self.state.search_query = cleaned
         seq = getattr(self, "_search_seq", 0) + 1
         self._search_seq = seq
         if isinstance(self.page, ft.Page):
@@ -834,8 +877,16 @@ class App:
         if clear_search:
             if self.state.search_query:
                 self.state.search_query = ""
+            self.state.include_recovery_search = False
             if self.refs and self.refs.search_field is not None and self.refs.search_field.value:
                 self.refs.search_field.value = ""
+        self._search_seq = getattr(self, "_search_seq", 0) + 1
+        self._refresh_profiles()
+
+    def _toggle_recovery_search(self, value: bool | None = None) -> None:
+        current = bool(getattr(self.state, "include_recovery_search", False))
+        self.state.include_recovery_search = (not current) if value is None else bool(value)
+        self.state.current_page = 1
         self._search_seq = getattr(self, "_search_seq", 0) + 1
         self._refresh_profiles()
 
@@ -884,16 +935,28 @@ class App:
         if query := self.state.search_query:
             name_query = profile_name_key(query)
             q = query.lower()
-            all_profiles = [
-                p
-                for p in all_profiles
-                if name_query in profile_name_key(p.name)
-                or q in (p.proxy or "").lower()
-                or any(q in tag.lower() for tag in p.effective_tags)
-                or q in (p.account_uid or "").lower()
-                or q in p.effective_recovery_email.lower()
-                or q in (p.notes or "").lower()
-            ]
+            primary: list = []
+            recovery_only: list = []
+            for p in all_profiles:
+                rec_email, clean_notes = split_recovery_and_notes(p.recovery_email, p.notes)
+                is_primary = (
+                    name_query in profile_name_key(p.name)
+                    or q in (p.proxy or "").lower()
+                    or any(q in tag.lower() for tag in p.effective_tags)
+                    or q in (p.account_uid or "").lower()
+                    or q in clean_notes.lower()
+                )
+                if is_primary:
+                    primary.append(p)
+                elif q in rec_email.lower():
+                    recovery_only.append(p)
+            include_recovery = bool(getattr(self.state, "include_recovery_search", False))
+            all_profiles = [*primary, *recovery_only] if include_recovery else primary
+            self._last_primary_match_count = len(primary)
+            self._last_recovery_match_count = len(recovery_only)
+        else:
+            self._last_primary_match_count = len(all_profiles)
+            self._last_recovery_match_count = 0
         page_size = max(1, int(getattr(self.state, "items_per_page", ITEMS_PER_PAGE)))
         total = max(1, (len(all_profiles) + page_size - 1) // page_size)
         self.state.current_page = max(1, min(self.state.current_page, total))
@@ -1070,6 +1133,7 @@ class App:
         self._update_stats()
         self._flush_log()
         all_profiles, page_profiles, total_pages = self._get_page_profiles(everything)
+        self._sync_recovery_hint_banner()
         page_size = max(1, int(getattr(self.state, "items_per_page", ITEMS_PER_PAGE)))
         global_positions = {profile.name: index for index, profile in enumerate(everything, 1)}
 
@@ -1338,8 +1402,62 @@ class App:
         cpu = f"{info['hardware_concurrency']} CPU"
         return f"{info['screen']} · {cpu}" if info.get("screen") else cpu
 
+    def _sync_recovery_hint_banner(self) -> None:
+        banner = getattr(self, "_recovery_hint_banner", None)
+        if banner is None:
+            return
+        query = self.state.search_query
+        include_rec = bool(getattr(self.state, "include_recovery_search", False))
+        primary_n = getattr(self, "_last_primary_match_count", 0)
+        rec_n = getattr(self, "_last_recovery_match_count", 0)
+        visible = bool(query) and rec_n > 0 and (include_rec or primary_n > 0)
+        banner.visible = visible
+        if not visible:
+            return
+        if include_rec:
+            self._recovery_hint_text.value = get_string("search_recovery_hint_showing", count=rec_n)
+            self._recovery_hint_btn.content = get_string("search_recovery_hide")
+            banner.border = ft.Border.all(1, COLORS["accent"])
+        else:
+            self._recovery_hint_text.value = get_string("search_recovery_hint_more", count=rec_n)
+            self._recovery_hint_btn.content = get_string("search_recovery_show", count=rec_n)
+            banner.border = ft.Border.all(1, COLORS["card_border"])
+
     def _build_empty_or_no_results(self) -> ft.Control:
         if self.pm.profiles:
+            rec_n = getattr(self, "_last_recovery_match_count", 0)
+            include_rec = bool(getattr(self.state, "include_recovery_search", False))
+            if self.state.search_query and rec_n > 0 and not include_rec:
+                message = get_string(
+                    "search_recovery_empty_hint",
+                    query=self.state.search_query,
+                    count=rec_n,
+                )
+                actions: ft.Control = ft.Row(
+                    tight=True,
+                    spacing=10,
+                    controls=[
+                        ft.Button(
+                            get_string("search_recovery_show_only", count=rec_n),
+                            key="empty_show_recovery_btn",
+                            on_click=lambda _: self._toggle_recovery_search(True),
+                        ),
+                        ft.OutlinedButton(
+                            get_string("clear_filters"),
+                            on_click=lambda _: self._clear_filters(),
+                        ),
+                    ],
+                )
+            else:
+                message = (
+                    get_string("no_search_results", query=self.state.search_query)
+                    if self.state.search_query
+                    else get_string("no_filter_results")
+                )
+                actions = ft.OutlinedButton(
+                    get_string("clear_filters"),
+                    on_click=lambda _: self._clear_filters(),
+                )
             return ft.Container(
                 padding=ft.Padding.symmetric(vertical=56, horizontal=24),
                 alignment=ft.Alignment(0, 0),
@@ -1349,16 +1467,11 @@ class App:
                     spacing=12,
                     controls=[
                         ft.Text(
-                            get_string("no_search_results", query=self.state.search_query)
-                            if self.state.search_query
-                            else get_string("no_filter_results"),
+                            message,
                             size=14,
                             color=COLORS["text_sub"],
                         ),
-                        ft.OutlinedButton(
-                            get_string("clear_filters"),
-                            on_click=lambda _: self._clear_filters(),
-                        ),
+                        actions,
                     ],
                 ),
             )
@@ -1367,6 +1480,7 @@ class App:
     def _clear_filters(self) -> None:
         self.filter = "all"
         self.state.search_query = ""
+        self.state.include_recovery_search = False
         self._search_seq = getattr(self, "_search_seq", 0) + 1
         if self.refs and self.refs.search_field is not None:
             self.refs.search_field.value = ""

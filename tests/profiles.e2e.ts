@@ -796,3 +796,172 @@ test('overflowing Web rail stays reachable at normal, short, and mobile viewport
     }, { tok: token, names: createdNames });
   }
 });
+
+test('recovery email search shows contextual smart hint and empty-state reveal on web', async ({ app, browser }) => {
+  const token = 'fixture-token-' + 't'.repeat(32);
+  const ownerName = 'Recovery Owner';
+  const childName = 'Linked Child';
+  const createdNames = [ownerName, childName];
+  await app.open('/');
+  await browser.locator('#token').fill(token);
+  await browser.locator('#login-form button').click();
+  await expect(browser.locator('#app')).toBeVisible();
+
+  await browser.evaluate(async ({ tok, ownerName, childName }) => {
+    const auth = { 'Content-Type': 'application/json', Authorization: `Bearer ${tok}` };
+    const fixtures = [
+      { name: ownerName, os_type: 'macos', engine: 'chrome', account_uid: 'owner-rec@example.test', recovery_email: 'backup-root@example.test' },
+      { name: childName, os_type: 'macos', engine: 'chrome', account_uid: 'child-acc@example.test', recovery_email: 'owner-rec@example.test' },
+    ];
+    for (const payload of fixtures) {
+      const res = await fetch('/api/v1/profiles', { method: 'POST', headers: auth, body: JSON.stringify(payload) });
+      if (!res.ok) throw new Error(`Could not create ${payload.name} (${res.status})`);
+    }
+  }, { tok: token, ownerName, childName });
+
+  try {
+    await browser.reload();
+    const ownerRow = browser.locator(`[data-row-profile="${ownerName}"]`);
+    const childRow = browser.locator(`[data-row-profile="${childName}"]`);
+    const search = browser.locator('#search');
+    const hint = browser.locator('#search-hint');
+    const hintToggle = browser.locator('#recovery-search-toggle');
+
+    // 1. Mixed match: default search shows primary match only and displays contextual hint banner.
+    await search.fill('owner-rec@example.test');
+    await expect(ownerRow).toBeVisible();
+    await expect(childRow).toHaveCount(0);
+    await expect(hint).toBeVisible();
+    await expect(hintToggle).toContainText('1');
+
+    // Expand to include recovery matches with primary match ranked first.
+    await hintToggle.click();
+    await expect(ownerRow).toBeVisible();
+    await expect(childRow).toBeVisible();
+    const order = await browser.evaluate(() =>
+      Array.from(document.querySelectorAll('.row.body')).map((el) => el.getAttribute('data-row-profile')),
+    );
+    expect(order).toEqual([ownerName, childName]);
+    await expect(hintToggle).toContainText('Hide');
+
+    // Trailing whitespace keeps expansion; real character change collapses it.
+    await search.fill('owner-rec@example.test ');
+    await expect(childRow).toBeVisible();
+    await expect(hintToggle).toContainText('Hide');
+    await search.fill('owner-rec@example.tes');
+    await expect(childRow).toHaveCount(0);
+    await expect(hintToggle).toContainText('Show');
+
+    await search.fill('owner-rec@example.test');
+    await expect(ownerRow).toBeVisible();
+    await expect(childRow).toHaveCount(0);
+
+    // Legacy notes-only recovery profile is treated as recovery-only, not primary.
+    const notesChild = 'Notes Linked Child';
+    createdNames.push(notesChild);
+    await browser.evaluate(async ({ tok, notesChild }) => {
+      const res = await fetch('/api/v1/profiles', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${tok}` },
+        body: JSON.stringify({
+          name: notesChild,
+          os_type: 'macos',
+          engine: 'chrome',
+          notes: 'Recovery: owner-rec@example.test',
+        }),
+      });
+      if (!res.ok) throw new Error(`Could not create ${notesChild} (${res.status})`);
+    }, { tok: token, notesChild });
+    await browser.evaluate(() => (window as unknown as { refresh: () => Promise<void> }).refresh());
+    await expect(hintToggle).toContainText('2');
+    await expect(browser.locator(`[data-row-profile="${notesChild}"]`)).toHaveCount(0);
+
+    // 2. Pure recovery-only match: keyboard Enter & changed polling refresh preserve focus.
+    await search.fill('backup-root@example.test');
+    await expect(hint).toBeHidden();
+    await expect(ownerRow).toHaveCount(0);
+    const emptyReveal = browser.locator('#empty-show-recovery');
+    await expect(emptyReveal).toBeVisible();
+
+    await browser.evaluate(() => document.getElementById('empty-show-recovery')!.focus());
+    const extraBackupChild = 'Backup Extra Child';
+    createdNames.push(extraBackupChild);
+    await browser.evaluate(async ({ tok, extraBackupChild }) => {
+      const res = await fetch('/api/v1/profiles', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${tok}` },
+        body: JSON.stringify({
+          name: extraBackupChild,
+          os_type: 'macos',
+          engine: 'chrome',
+          recovery_email: 'backup-root@example.test',
+        }),
+      });
+      if (!res.ok) throw new Error(`Could not create ${extraBackupChild} (${res.status})`);
+    }, { tok: token, extraBackupChild });
+    await browser.evaluate(() => (window as unknown as { refresh: () => Promise<void> }).refresh());
+    await expect(emptyReveal).toContainText('2');
+    expect(await browser.evaluate(() => document.activeElement?.id)).toBe('empty-show-recovery');
+
+    // Enter on #empty-show-recovery expands and moves focus to #recovery-search-toggle.
+    await browser.keyboard.press('Enter');
+    await expect(ownerRow).toBeVisible();
+    await expect(browser.locator(`[data-row-profile="${extraBackupChild}"]`)).toBeVisible();
+    await expect(hint).toBeVisible();
+    await expect(hintToggle).toContainText('Hide');
+    expect(await browser.evaluate(() => document.activeElement?.id)).toBe('recovery-search-toggle');
+
+    // Enter on #recovery-search-toggle collapses back to #empty-show-recovery and keeps focus.
+    await browser.keyboard.press('Enter');
+    await expect(ownerRow).toHaveCount(0);
+    await expect(emptyReveal).toBeVisible();
+    expect(await browser.evaluate(() => document.activeElement?.id)).toBe('empty-show-recovery');
+
+    // Unrelated focus is preserved across changed refresh.
+    await browser.evaluate(() => document.getElementById('running-filter-btn')!.focus());
+    const unrelatedChild = 'Unrelated Refresh Child';
+    createdNames.push(unrelatedChild);
+    await browser.evaluate(async ({ tok, unrelatedChild }) => {
+      const res = await fetch('/api/v1/profiles', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${tok}` },
+        body: JSON.stringify({ name: unrelatedChild, os_type: 'macos', engine: 'chrome' }),
+      });
+      if (!res.ok) throw new Error(`Could not create ${unrelatedChild} (${res.status})`);
+    }, { tok: token, unrelatedChild });
+    await browser.evaluate(() => (window as unknown as { refresh: () => Promise<void> }).refresh());
+    expect(await browser.evaluate(() => document.activeElement?.id)).toBe('running-filter-btn');
+
+    // If neither recovery control remains after refresh, focus falls back to #search.
+    await browser.evaluate(() => document.getElementById('empty-show-recovery')!.focus());
+    await browser.evaluate(async ({ tok, names }) => {
+      for (const name of names) {
+        const res = await fetch(`/api/v1/profiles/${encodeURIComponent(name)}`, {
+          method: 'DELETE',
+          headers: { Authorization: `Bearer ${tok}` },
+        });
+        if (!res.ok) throw new Error(`Could not delete ${name} (${res.status})`);
+      }
+    }, { tok: token, names: [ownerName, extraBackupChild] });
+    await browser.evaluate(() => (window as unknown as { refresh: () => Promise<void> }).refresh());
+    await expect(emptyReveal).toHaveCount(0);
+    await expect(hint).toBeHidden();
+    expect(await browser.evaluate(() => document.activeElement?.id)).toBe('search');
+
+    // 3. Re-search owner-rec@example.test (now pure-recovery after owner deletion) keeps expansion off.
+    await search.fill('owner-rec@example.test');
+    await expect(childRow).toHaveCount(0);
+    await expect(emptyReveal).toBeVisible();
+    await expect(emptyReveal).toContainText('2');
+    await expect(hint).toBeHidden();
+  } finally {
+    await browser.evaluate(async ({ tok, names }) => {
+      for (const name of names) {
+        await fetch(`/api/v1/profiles/${encodeURIComponent(name)}`, {
+          method: 'DELETE',
+          headers: { Authorization: `Bearer ${tok}` },
+        }).catch(() => {});
+      }
+    }, { tok: token, names: createdNames });
+  }
+});

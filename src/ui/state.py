@@ -19,6 +19,7 @@ class AppState:
         self.current_page: int = 1
         self.items_per_page: int = ITEMS_PER_PAGE
         self.search_query: str = ""
+        self.include_recovery_search: bool = False
         self.log_collapsed: bool = False
 
         self._log_lines: list[str] = []
