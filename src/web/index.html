@@ -645,7 +645,6 @@ input.ext-switch:checked::after { transform: translateX(16px); background: var(-
 <script>
 "use strict";
 const panelHardware = /* panel hardware */ {};
-const panelCasefold = /* panel casefold */ {};
 const I18N = {
   vi: {
     "core_applied": "Đã gán core cho lần mở sau. Dữ liệu browser giữ nguyên. Backup riêng tư: {path}",
@@ -1232,9 +1231,7 @@ const FILTERS = [
   ["chrome", "f_chrome", (p) => p.engine === "chrome"],
 ];
 function profileNameKey(name) {
-  let folded = "";
-  for (const ch of name.normalize("NFC")) folded += panelCasefold[ch] ?? ch;
-  return folded.normalize("NFC");
+  return name.normalize("NFC").toLowerCase();
 }
 
 function visible() {

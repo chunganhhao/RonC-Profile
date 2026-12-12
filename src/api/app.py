@@ -4,7 +4,6 @@ import contextlib
 import json
 import pathlib
 from collections.abc import AsyncIterator
-from functools import cache
 from typing import TYPE_CHECKING
 
 from fastapi import Depends, FastAPI, HTTPException
@@ -48,14 +47,6 @@ _PANEL = pathlib.Path(__file__).resolve().parents[1] / "web" / "index.html"
 _FONTS = pathlib.Path(__file__).resolve().parents[1] / "assets" / "fonts"
 # Served to the panel without a token: it needs them before login.
 _FONT_FILES = {f.name: f for f in _FONTS.glob("*.ttf")}
-
-
-@cache
-def _panel_casefold_json() -> str:
-    return json.dumps(
-        {ch: folded for ch in map(chr, range(0x110000)) if (folded := ch.casefold()) != ch},
-        separators=(",", ":"),
-    )
 
 
 def create_app(container: Container, self_url: str | None = None) -> FastAPI:
@@ -148,7 +139,6 @@ def create_app(container: Container, self_url: str | None = None) -> FastAPI:
     def panel() -> HTMLResponse:
         hardware = json.dumps({"macCpuCounts": MACOS_CPU_COUNTS_BY_SLOT, "seedMax": SEED_MAX})
         html = _PANEL.read_text(encoding="utf-8").replace("/* panel hardware */ {}", hardware, 1)
-        html = html.replace("/* panel casefold */ {}", _panel_casefold_json(), 1)
         return HTMLResponse(html, headers={"Cache-Control": "no-store"})
 
     @app.get("/assets/fonts/{name}", include_in_schema=False)
