@@ -645,6 +645,7 @@ input.ext-switch:checked::after { transform: translateX(16px); background: var(-
 <script>
 "use strict";
 const panelHardware = /* panel hardware */ {};
+const panelCasefold = /* panel casefold */ {};
 const I18N = {
   vi: {
     "core_applied": "Đã gán core cho lần mở sau. Dữ liệu browser giữ nguyên. Backup riêng tư: {path}",
@@ -1230,10 +1231,18 @@ const FILTERS = [
   ["direct", "f_direct", (p) => !p.proxy],
   ["chrome", "f_chrome", (p) => p.engine === "chrome"],
 ];
+function profileNameKey(name) {
+  let folded = "";
+  for (const ch of name.normalize("NFC")) folded += panelCasefold[ch] ?? ch;
+  return folded.normalize("NFC");
+}
+
 function visible() {
-  const q = $("search").value.trim().toLowerCase();
+  const query = $("search").value.trim();
+  const nameQuery = profileNameKey(query);
+  const q = query.toLowerCase();
   const pass = FILTERS.find((f) => f[0] === filter)?.[2] || ((p) => profileTags(p).includes(filter.slice(4)));
-  return profiles.filter((p) => pass(p) && (!q || [p.name, p.proxy, p.account_uid, p.recovery_email, p.notes, ...profileTags(p)].some((v) => (v || "").toLowerCase().includes(q))));
+  return profiles.filter((p) => pass(p) && (!q || profileNameKey(p.name).includes(nameQuery) || [p.proxy, p.account_uid, p.recovery_email, p.notes, ...profileTags(p)].some((v) => (v || "").toLowerCase().includes(q))));
 }
 
 let lastRender = "";

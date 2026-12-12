@@ -28,6 +28,7 @@ from ..core.strings import (
 from ..interfaces.protocols import IBrowserLauncher, IProfileManager, IProxyService
 from ..models.profile import Profile
 from ..services.browser import fingerprint
+from ..services.profile.manager import profile_name_key
 from ..services.proxy.geo_check import (
     format_proxy_geo_hint,
     lookup_proxy_geo_hint,
@@ -810,7 +811,7 @@ class App:
             layout_bulk_bar(self.refs.bulk_bar, width)
 
     def _on_search(self, query: str) -> None:
-        self.state.search_query = query.strip().lower()
+        self.state.search_query = query.strip()
         self.state.current_page = 1
         seq = getattr(self, "_search_seq", 0) + 1
         self._search_seq = seq
@@ -880,11 +881,13 @@ class App:
         else:
             test = self._filter_tests().get(self.filter, lambda p: True)
             all_profiles = [p for p in all_profiles if test(p)]
-        if q := self.state.search_query:
+        if query := self.state.search_query:
+            name_query = profile_name_key(query)
+            q = query.lower()
             all_profiles = [
                 p
                 for p in all_profiles
-                if q in p.name.lower()
+                if name_query in profile_name_key(p.name)
                 or q in (p.proxy or "").lower()
                 or any(q in tag.lower() for tag in p.effective_tags)
                 or q in (p.account_uid or "").lower()
