@@ -16,6 +16,7 @@
 
 ### Sửa
 
+- Tìm profile theo tên trên app desktop và web panel nhận các cách viết Unicode tương đương, kể cả khi khác chữ hoa/thường.
 - Sửa nút Tải lại trong trình xem để tải lại tab đang mở, giữ tiêu điểm bàn phím khi thao tác hàng loạt hoặc trên tác vụ ngâm, và dịch tên kịch bản, số bước và số hồ sơ trong hàng đợi ngâm trên desktop và web.
 - Web panel giữ tiêu điểm bàn phím trên nút sao chép, nút mở/dừng và nút sửa sau khi đổi tên profile.
 - Web panel hiển thị trạng thái ngâm tài khoản bằng ngôn ngữ đang chọn ngay cả khi chưa có kết quả đã lưu.

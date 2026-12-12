@@ -3,6 +3,7 @@
 import asyncio
 import os
 from types import SimpleNamespace
+from unicodedata import normalize
 from unittest.mock import Mock, patch
 from weakref import ref
 
@@ -36,6 +37,18 @@ def _walk(control):
     content = getattr(control, "content", None)
     if isinstance(content, ft.Control):
         yield from _walk(content)
+
+
+def test_profile_name_search_matches_canonical_unicode_and_casefolds():
+    app = App.__new__(App)
+    app.state = AppState()
+    app.filter = "all"
+    profile = Profile("Hồ sơ thử Straße")
+    other = Profile("Ho so thu")
+
+    for query in ("Hồ sơ thử", normalize("NFD", "Hồ sơ thử"), "STRASSE"):
+        app.state.search_query = query
+        assert app._get_page_profiles([profile, other]) == ([profile], [profile], 1)
 
 
 def test_disappearing_tag_filter_returns_to_first_page_of_all_profiles(tmp_path, monkeypatch):

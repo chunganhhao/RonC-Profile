@@ -1230,10 +1230,16 @@ const FILTERS = [
   ["direct", "f_direct", (p) => !p.proxy],
   ["chrome", "f_chrome", (p) => p.engine === "chrome"],
 ];
+function profileNameKey(name) {
+  return name.normalize("NFC").toLowerCase();
+}
+
 function visible() {
-  const q = $("search").value.trim().toLowerCase();
+  const query = $("search").value.trim();
+  const nameQuery = profileNameKey(query);
+  const q = query.toLowerCase();
   const pass = FILTERS.find((f) => f[0] === filter)?.[2] || ((p) => profileTags(p).includes(filter.slice(4)));
-  return profiles.filter((p) => pass(p) && (!q || [p.name, p.proxy, p.account_uid, p.recovery_email, p.notes, ...profileTags(p)].some((v) => (v || "").toLowerCase().includes(q))));
+  return profiles.filter((p) => pass(p) && (!q || profileNameKey(p.name).includes(nameQuery) || [p.proxy, p.account_uid, p.recovery_email, p.notes, ...profileTags(p)].some((v) => (v || "").toLowerCase().includes(q))));
 }
 
 let lastRender = "";

@@ -1,6 +1,40 @@
 import { test } from '@e2e-dev/web';
 import { expect } from 'e2e';
 
+test('profile name search matches canonical Unicode regardless of case', async ({ app, browser }) => {
+  const token = 'fixture-token-' + 't'.repeat(32);
+  const name = 'Hồ sơ thử tìm kiếm';
+  await app.open('/');
+  await browser.locator('#token').fill(token);
+  await browser.locator('#login-form button').click();
+  await expect(browser.locator('#app')).toBeVisible();
+  await browser.evaluate(async ({ token, name }) => {
+    const res = await fetch('/api/v1/profiles', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ name, os_type: 'macos', engine: 'chrome' }),
+    });
+    if (!res.ok) throw new Error(`Could not create search test profile (${res.status})`);
+  }, { token, name });
+  try {
+    await browser.reload();
+    const row = browser.locator(`[data-row-profile="${name}"]`);
+    await expect(row).toBeVisible();
+    for (const query of ['Hồ sơ thử', 'Hồ sơ thử'.normalize('NFD'), 'HỒ SƠ THỬ'.normalize('NFD')]) {
+      await browser.locator('#search').fill(query);
+      await expect(row).toBeVisible();
+    }
+  } finally {
+    await browser.evaluate(async ({ token, name }) => {
+      const res = await fetch('/api/v1/profiles/' + encodeURIComponent(name), {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (!res.ok) throw new Error(`Could not remove search test profile (${res.status})`);
+    }, { token, name });
+  }
+});
+
 test('keyboard bulk actions keep focus or return it to the list when the bulk bar closes', async ({ app, browser }) => {
   await browser.setViewport({ width: 1450, height: 850 });
   await app.open('/');
