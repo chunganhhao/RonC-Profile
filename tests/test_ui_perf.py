@@ -970,6 +970,16 @@ def test_recovery_search_hands_off_focus_after_render(tmp_path, monkeypatch):
     activate(app._recovery_hint_btn, empty_show)
     assert not app._recovery_hint_banner.visible
 
+    # A profile refresh must not unmount the focused empty-state button.
+    focused_reveal = empty_show()
+    assert app.pm.patch_profile("Primary QA", notes="Unrelated update")
+    app._refresh_profiles()
+    assert empty_show() is focused_reveal
+    assert app.pm.patch_profile("Primary QA", recovery_email="primary@example.test")
+    app._refresh_profiles()
+    assert empty_show() is focused_reveal
+    assert focused_reveal.content == get_string("search_recovery_show_only", count=2)
+
     previous_language = current_language()
     try:
         app._set_language("vi" if previous_language == "en" else "en")
