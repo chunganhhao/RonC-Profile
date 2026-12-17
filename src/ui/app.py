@@ -189,6 +189,7 @@ class App:
         self.warming = c.warming_scheduler
         self.state = AppState()
         self.page: ft.Page | None = None
+        self._empty_show_recovery_btn: ft.Button | None = None
         self._reconcile_started = False
         self._reconcile_task: object | None = None
         self._reconnect_nudge_task: object | None = None
@@ -889,6 +890,19 @@ class App:
         self.state.current_page = 1
         self._search_seq = getattr(self, "_search_seq", 0) + 1
         self._refresh_profiles()
+        if isinstance(self.page, ft.Page):
+            self.page.run_task(self._focus_recovery_search, self._search_seq)
+
+    async def _focus_recovery_search(self, seq: int) -> None:
+        if seq != self._search_seq or self.refs is None:
+            return
+        target = (
+            self._recovery_hint_btn
+            if self._recovery_hint_banner.visible
+            else self._empty_show_recovery_btn or self.refs.search_field
+        )
+        if target is not None:
+            await target.focus()
 
     def _toggle_running_filter(self) -> None:
         self._on_filter("all" if self.filter == "running" else "running", clear_search=False)
@@ -1178,6 +1192,7 @@ class App:
         self._set_toast_visible(now < self._toast_until and bool(self._toast_text.value))
         prev_cache: dict[str, tuple[tuple, ProfileRow]] = getattr(self, "_row_cache", {})
         new_cache: dict[str, tuple[tuple, ProfileRow]] = {}
+        self._empty_show_recovery_btn = None
         if page_profiles:
             new_controls: list[ft.Control] = []
             for p in page_profiles:
@@ -1433,15 +1448,16 @@ class App:
                     query=self.state.search_query,
                     count=rec_n,
                 )
+                self._empty_show_recovery_btn = ft.Button(
+                    get_string("search_recovery_show_only", count=rec_n),
+                    key="empty_show_recovery_btn",
+                    on_click=lambda _: self._toggle_recovery_search(True),
+                )
                 actions: ft.Control = ft.Row(
                     tight=True,
                     spacing=10,
                     controls=[
-                        ft.Button(
-                            get_string("search_recovery_show_only", count=rec_n),
-                            key="empty_show_recovery_btn",
-                            on_click=lambda _: self._toggle_recovery_search(True),
-                        ),
+                        self._empty_show_recovery_btn,
                         ft.OutlinedButton(
                             get_string("clear_filters"),
                             on_click=lambda _: self._clear_filters(),

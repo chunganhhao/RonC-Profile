@@ -14,7 +14,7 @@ from flet.messaging.protocol import configure_encode_object_for_msgpack
 
 from src.core import config as app_config
 from src.core.container import Container
-from src.core.strings import get_string
+from src.core.strings import current_language, get_string, set_language
 from src.models.profile import Profile
 from src.services.profile import manager as pm_mod
 from src.services.proxy import pool as pool_mod
@@ -909,6 +909,79 @@ def test_recovery_email_search_smart_hint_desktop_lifecycle(tmp_path, monkeypatc
     # Changing search query resets include_recovery_search back to False.
     app._on_search("owner@gmail")
     assert app.state.include_recovery_search is False
+
+
+def test_recovery_search_hands_off_focus_after_render(tmp_path, monkeypatch):
+    monkeypatch.setattr(pm_mod, "PROFILES_FILE", str(tmp_path / "profiles.json"))
+    monkeypatch.setattr(pm_mod, "DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setattr(app_config, "PROXY_POOL_FILE", str(tmp_path / "proxies.json"))
+    monkeypatch.setattr(app_config, "WARMING_FILE", str(tmp_path / "warming.json"))
+    monkeypatch.setattr(app_config, "EXTENSIONS_FILE", str(tmp_path / "extensions.json"))
+    monkeypatch.setattr(app_config, "EXTENSIONS_DIR", str(tmp_path / "extensions"))
+    app = App(Container())
+    app.preferences_file = str(tmp_path / "preferences.json")
+    assert app.pm.add_profile("Primary QA", "", "macos", engine="chrome")
+    assert app.pm.add_profile(
+        "Secondary QA", "", "macos", engine="chrome", recovery_email="primary@example.test"
+    )
+    page = SimpleNamespace(
+        window=ft.Window(width=900, height=600),
+        controls=[],
+        add=lambda control: page.controls.append(control),
+        update=lambda: None,
+    )
+    app.page = page
+    app._file_picker = None
+    app._build_ui()
+
+    focused = []
+
+    async def focus(control):
+        focused.append(control)
+
+    monkeypatch.setattr(ft.Button, "focus", focus)
+    monkeypatch.setattr(ft.OutlinedButton, "focus", focus)
+
+    def empty_show():
+        return next(
+            c for c in _walk(app.refs.profile_list_area) if c.key == "empty_show_recovery_btn"
+        )
+
+    def activate(button, expected_focus):
+        live_page = Mock(spec=ft.Page)
+        tasks = []
+
+        def run_task(handler, *args):
+            assert live_page.update.called
+            tasks.append((handler, args))
+
+        live_page.run_task = run_task
+        with patch.object(app, "page", live_page):
+            button.on_click(None)
+            assert len(tasks) == 1, "Recovery toggle did not schedule focus after rendering"
+            handler, args = tasks.pop()
+            asyncio.run(handler(*args))
+        assert len(focused) == 1
+        assert focused.pop() is expected_focus()
+
+    app._on_search("primary@example.test")
+    activate(empty_show(), lambda: app._recovery_hint_btn)
+    assert app._recovery_hint_btn.content == get_string("search_recovery_hide")
+    activate(app._recovery_hint_btn, empty_show)
+    assert not app._recovery_hint_banner.visible
+
+    previous_language = current_language()
+    try:
+        app._set_language("vi" if previous_language == "en" else "en")
+        assert not app._recovery_hint_banner.visible
+        app._on_search("primary@example.test")
+        activate(empty_show(), lambda: app._recovery_hint_btn)
+        activate(app._recovery_hint_btn, empty_show)
+        app._on_search("primary")
+        activate(app._recovery_hint_btn, lambda: app._recovery_hint_btn)
+        activate(app._recovery_hint_btn, lambda: app._recovery_hint_btn)
+    finally:
+        set_language(previous_language)
 
 
 def test_recovery_email_search_uses_cleaned_notes_before_reload(tmp_path, monkeypatch):

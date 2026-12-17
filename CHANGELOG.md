@@ -16,6 +16,7 @@
 
 ### Sửa
 
+- Giữ tiêu điểm bàn phím trên nút Hiện hoặc Ẩn khi bật hoặc tắt kết quả khớp Mail khôi phục trên app desktop.
 - Tìm profile theo tên trên app desktop và web panel nhận các cách viết Unicode tương đương, kể cả khi khác chữ hoa/thường.
 - Sửa nút Tải lại trong trình xem để tải lại tab đang mở, giữ tiêu điểm bàn phím khi thao tác hàng loạt hoặc trên tác vụ ngâm, và dịch tên kịch bản, số bước và số hồ sơ trong hàng đợi ngâm trên desktop và web.
 - Web panel giữ tiêu điểm bàn phím trên nút sao chép, nút mở/dừng và nút sửa sau khi đổi tên profile.
