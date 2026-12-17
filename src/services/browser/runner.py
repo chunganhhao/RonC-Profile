@@ -23,7 +23,6 @@ sys.path.insert(
 )
 
 from camoufox.async_api import AsyncCamoufox
-from camoufox.virtdisplay import VirtualDisplay
 
 from chrome_engine.fury import headed_window_scale, headed_window_size
 from src.core.config import (
@@ -711,6 +710,8 @@ async def run_browser(
                 await asyncio.to_thread(ensure_google_search)
         with launch_stage("virtual_display"):
             if HEADLESS == "virtual":
+                from camoufox.virtdisplay import VirtualDisplay
+
                 await asyncio.to_thread(xvfb.sweep_stale)
                 display = VirtualDisplay()
                 launch_config["headless"] = False

@@ -23,6 +23,32 @@ linux_only = pytest.mark.skipif(
 # --- runner: owns the virtual display -------------------------------------------------
 
 
+def test_chrome_runner_imports_without_legacy_virtual_display():
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-E",
+            "-c",
+            """
+import sys
+
+class MissingLegacyDisplay:
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname == "camoufox.virtdisplay":
+            raise ModuleNotFoundError(fullname)
+
+sys.meta_path.insert(0, MissingLegacyDisplay())
+import chrome_engine.runner
+""",
+        ],
+        cwd=pathlib.Path(__file__).resolve().parents[1],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
+
+
 class FakeDisplay:
     instances: list["FakeDisplay"] = []
     fail_on_init = False
@@ -52,7 +78,9 @@ def _patch_launch(monkeypatch, tmp_path, headless):
 
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(runner, "HEADLESS", headless)
-    monkeypatch.setattr(runner, "VirtualDisplay", FakeDisplay)
+    monkeypatch.setitem(
+        sys.modules, "camoufox.virtdisplay", types.SimpleNamespace(VirtualDisplay=FakeDisplay)
+    )
     monkeypatch.setattr(runner, "AsyncCamoufox", failing_camoufox)
     monkeypatch.setattr(runner, "load_or_create", lambda *_: {})
     # No network: the exit-IP lookup (when present) is not under test here.

@@ -16,6 +16,8 @@
 
 ### Sửa
 
+- Profile Chromium vẫn mở được khi thư viện không còn cung cấp mô-đun màn hình ảo của Camoufox.
+- Web panel trả tiêu điểm về nút Giao diện khi nhấn Esc, đóng danh sách ngôn ngữ cùng bảng Giao diện và giữ tiêu điểm ở nút chọn ngôn ngữ sau khi chọn.
 - Giữ tiêu điểm bàn phím trên nút Hiện kết quả Mail khôi phục khi danh sách profile trên app desktop tự cập nhật.
 - Giữ tiêu điểm bàn phím trên nút Hiện hoặc Ẩn khi bật hoặc tắt kết quả khớp Mail khôi phục trên app desktop.
 - Tìm profile theo tên trên app desktop và web panel nhận các cách viết Unicode tương đương, kể cả khi khác chữ hoa/thường.
