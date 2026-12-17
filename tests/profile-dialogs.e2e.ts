@@ -1,6 +1,72 @@
 import { test } from '@e2e-dev/web';
 import { expect } from 'e2e';
 
+for (const [option, selector] of [
+  ['language', '[data-lang="vi"]'],
+  ['theme', '[data-theme-btn="light"]'],
+  ['color', '[data-accent-btn="orange"]'],
+]) {
+  test(`Appearance Escape resets the menu and restores focus from ${option}`, async ({ app, browser }) => {
+    await app.open('/');
+    await browser.locator('#token').fill('fixture-token-' + 't'.repeat(32));
+    await browser.locator('#login-form button').click();
+    await browser.locator('#prefs-btn').click();
+    await browser.locator('#lang-select-btn').click();
+    await expect(browser.locator('#lang-menu')).toBeVisible();
+    await browser.evaluate((target) => document.querySelector<HTMLElement>(target)!.focus(), selector);
+    await expect(browser.locator(`${selector}:focus`)).toHaveCount(1);
+    await browser.keyboard.press('Escape');
+    await expect(browser.locator('#prefs-popover')).toBeHidden();
+    await expect(browser.locator('#prefs-btn')).toHaveAttribute('aria-expanded', 'false');
+    await expect(browser.locator('#lang-select-btn')).toHaveAttribute('aria-expanded', 'false');
+    await expect(browser.locator('#prefs-btn:focus')).toHaveCount(1);
+    await browser.keyboard.press('Enter');
+    await expect(browser.locator('#prefs-popover')).toBeVisible();
+    await expect(browser.locator('#lang-menu')).toBeHidden();
+  });
+}
+
+test('Appearance dismissal by outside click keeps focus on the clicked control', async ({ app, browser }) => {
+  await app.open('/');
+  await browser.locator('#token').fill('fixture-token-' + 't'.repeat(32));
+  await browser.locator('#login-form button').click();
+  await browser.locator('#prefs-btn').click();
+  await browser.locator('#lang-select-btn').click();
+  await browser.locator('#search').click();
+  await expect(browser.locator('#prefs-popover')).toBeHidden();
+  await expect(browser.locator('#prefs-btn')).toHaveAttribute('aria-expanded', 'false');
+  await expect(browser.locator('#lang-select-btn')).toHaveAttribute('aria-expanded', 'false');
+  await expect(browser.locator('#search:focus')).toHaveCount(1);
+});
+
+test('Appearance language selection keeps the popover open and restores focus to the picker', async ({ app, browser }) => {
+  await app.open('/');
+  await browser.locator('#token').fill('fixture-token-' + 't'.repeat(32));
+  await browser.locator('#login-form button').click();
+  await browser.locator('#prefs-btn').click();
+  await browser.locator('#lang-select-btn').click();
+  await browser.evaluate(() => document.querySelector<HTMLButtonElement>('[data-lang="vi"]')!.focus());
+  await browser.keyboard.press('Enter');
+  await expect(browser.locator('#prefs-popover')).toBeVisible();
+  await expect(browser.locator('#lang-menu')).toBeHidden();
+  await expect(browser.locator('#lang-select-btn')).toHaveAttribute('aria-expanded', 'false');
+  await expect(browser.locator('#lang-select-btn:focus')).toHaveCount(1);
+  await expect(browser.locator('html')).toHaveAttribute('lang', 'vi');
+});
+
+test('Appearance trigger closes its language submenu when toggled off', async ({ app, browser }) => {
+  await app.open('/');
+  await browser.locator('#token').fill('fixture-token-' + 't'.repeat(32));
+  await browser.locator('#login-form button').click();
+  await browser.locator('#prefs-btn').click();
+  await browser.locator('#lang-select-btn').click();
+  await browser.locator('#prefs-btn').click();
+  await expect(browser.locator('#prefs-popover')).toBeHidden();
+  await expect(browser.locator('#lang-select-btn')).toHaveAttribute('aria-expanded', 'false');
+  await browser.locator('#prefs-btn').click();
+  await expect(browser.locator('#lang-menu')).toBeHidden();
+});
+
 test('Manage Extensions keeps the unsaved profile editor draft', async ({ app, browser }) => {
   const name = 'Extension Draft Fixture';
   const token = 'fixture-token-' + 't'.repeat(32);
