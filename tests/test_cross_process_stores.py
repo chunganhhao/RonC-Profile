@@ -210,6 +210,19 @@ def _add_task(service, name):
     )
 
 
+def test_warming_list_reads_under_the_store_lease(tmp_path, monkeypatch):
+    service = WarmingSchedulerService(file_path=str(tmp_path / "warming.json"))
+    task = _add_task(service, "Listed")
+    read = service._read_tasks
+
+    def read_with_lease_check():
+        assert service._store_locked
+        return read()
+
+    monkeypatch.setattr(service, "_read_tasks", read_with_lease_check)
+    assert service.list_tasks() == [task]
+
+
 @pytest.mark.parametrize("action", ["list", "stop", "delete"])
 def test_warming_can_manage_tasks_created_by_a_peer(tmp_path, action):
     path = str(tmp_path / "warming.json")

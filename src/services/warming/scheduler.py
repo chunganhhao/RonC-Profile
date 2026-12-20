@@ -1272,7 +1272,8 @@ class WarmingSchedulerService:
     def list_tasks(self) -> list[WarmingTask]:
         with self._lock:
             try:
-                tasks = self._read_tasks()
+                with self._store_lease():
+                    tasks = self._read_tasks()
             except OSError as exc:
                 logger.error("Failed to load warming tasks from %s: %s", self.file_path, exc)
                 return list(self._tasks.values())
