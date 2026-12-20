@@ -1,4 +1,4 @@
-flet>=1.1.3
+flet>=1.1.4
 camoucat[geoip]==0.5.12
 playwright==1.62.0
 python-dotenv>=1.0.0
