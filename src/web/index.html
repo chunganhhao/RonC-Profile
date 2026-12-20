@@ -2747,13 +2747,12 @@ async function openExtensionsModal(onChanged) {
           onclick: async () => {
             const restore = document.activeElement === delBtn;
             const neighborId = extensions[idx + 1]?.id ?? extensions[idx - 1]?.id ?? null;
-            try { await api("DELETE", `/extensions/${enc(ext.id)}`); await refresh(); drawCards(restore ? { kind: "delete", id: neighborId } : null); }
+            try { await api("DELETE", `/extensions/${enc(ext.id)}`); await refresh(); drawCards(restore ? { kind: "switch", id: neighborId } : null); }
             catch (e) { toast(e.message, true); }
           } }, icon("trash", true));
         const cfgBtn = h("button", { type: "button", class: "icon-btn", title: t("ext_settings_title"), "aria-label": `${t("ext_settings_title")}: ${ext.name}`,
           onclick: () => openExtensionSettingsModal(ext, drawCards) }, icon("dots", true));
         focusMap.set(`switch:${ext.id}`, sw);
-        focusMap.set(`delete:${ext.id}`, delBtn);
         return h("div", { class: "ext-card" },
           h("div", { class: "ext-top" }, ico, h("span", { class: "ext-name", title: ext.name }, ext.name), sw),
           h("div", { class: "ext-desc", title: ext.description || "" }, ext.description || ext.chrome_ext_id || ext.id),
@@ -2765,7 +2764,7 @@ async function openExtensionsModal(onChanged) {
       }));
       if (focusTarget) {
         const target = (focusTarget.id && focusMap.get(`${focusTarget.kind}:${focusTarget.id}`))
-          || grid.querySelector(focusTarget.kind === "delete" ? ".ext-acts .danger" : ".ext-switch")
+          || grid.querySelector(".ext-switch")
           || $("ext-upload-btn");
         target?.focus();
       }

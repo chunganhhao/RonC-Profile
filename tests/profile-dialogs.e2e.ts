@@ -283,7 +283,8 @@ test('Extensions modal keeps keyboard focus across toggle and delete', async ({ 
     await firstDelete.focus();
     await browser.keyboard.press('Enter');
     await expect(browser.locator('#modal-root .modal .ext-card')).toHaveCount(1);
-    await expect(browser.locator('#modal-root .modal .ext-acts .danger:focus')).toHaveCount(1);
+    await expect(browser.locator('#modal-root .modal .ext-switch:focus')).toHaveCount(1);
+    await browser.locator('#modal-root .modal .ext-acts .danger').first().focus();
     await browser.keyboard.press('Enter');
     await expect(browser.locator('#modal-root .modal .ext-card')).toHaveCount(0);
     await expect(browser.locator('#ext-upload-btn:focus')).toHaveCount(1);
