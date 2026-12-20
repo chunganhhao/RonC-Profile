@@ -1,4 +1,7 @@
+import re
 from urllib.parse import quote, unquote, urlparse
+
+_SCHEME_PREFIX = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*://")
 
 
 def normalize_proxy(proxy_str: str) -> str:
@@ -9,22 +12,16 @@ def normalize_proxy(proxy_str: str) -> str:
     can decode them correctly.
     """
     proxy_str = proxy_str.strip()
-    scheme, sep, rest = proxy_str.rpartition("://")
-    if sep:
-        scheme = scheme.lower()
-        proxy_str = f"{scheme}{sep}{rest}"
+    match = _SCHEME_PREFIX.match(proxy_str)
+    prefix = match.group().lower() if match else ""
+    rest = proxy_str[match.end() :] if match else proxy_str
     parts = rest.split(":", 3)
-    # Detect host:port:user:pass: exactly 4 non-empty parts, port is all digits,
-    # and no '@' in the host (first) part.  Check this BEFORE the '@'-in-rest
-    # short-circuit so passwords containing '@' are handled correctly.
     if len(parts) == 4 and parts[1].isdigit() and all(parts) and "@" not in parts[0]:
         host, port, user, password = parts
         quoted_user = quote(user, safe="")
         quoted_pass = quote(password, safe="")
-        return f"{scheme}{sep}{quoted_user}:{quoted_pass}@{host}:{port}"
-    if "@" in rest:
-        return proxy_str
-    return proxy_str
+        return f"{prefix}{quoted_user}:{quoted_pass}@{host}:{port}"
+    return f"{prefix}{rest}"
 
 
 def parse_proxy(proxy_str: str) -> dict | None:
@@ -32,7 +29,7 @@ def parse_proxy(proxy_str: str) -> dict | None:
         return None
     try:
         proxy_str = normalize_proxy(proxy_str)
-        if "://" not in proxy_str:
+        if not _SCHEME_PREFIX.match(proxy_str):
             proxy_str = "http://" + proxy_str
         p = urlparse(proxy_str)
         if not p.hostname or not p.port:

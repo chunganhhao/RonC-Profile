@@ -23,6 +23,7 @@ from src.api.dependencies import (
 )
 from src.api.routes.profiles import router as profiles_router
 from src.api.routes.warming import router as warming_router
+from src.core import strings
 from src.models.profile import Profile
 from src.services.browser import lease
 from src.services.browser.extensions import ExtensionService
@@ -207,6 +208,55 @@ def _add_task(service, name):
     return service.add_task(
         name, ["warm"], preset="custom", custom_urls=["https://example.com/"], duration_minutes=5
     )
+
+
+@pytest.mark.parametrize("action", ["list", "stop", "delete"])
+def test_warming_can_manage_tasks_created_by_a_peer(tmp_path, action):
+    path = str(tmp_path / "warming.json")
+    desktop = WarmingSchedulerService(file_path=path)
+    server = WarmingSchedulerService(file_path=path)
+    task = _add_task(server, "New on server")
+
+    if action == "list":
+        assert [item.id for item in desktop.list_tasks()] == [task.id]
+        assert server.delete_task(task.id)
+        assert desktop.list_tasks() == []
+    elif action == "stop":
+        assert desktop.stop_task(task.id)
+        assert server.delete_task(task.id)
+        assert not desktop.stop_task(task.id)
+    else:
+        assert desktop.delete_task(task.id)
+        assert not server.delete_task(task.id)
+
+
+@pytest.mark.parametrize(
+    ("language", "detail"),
+    [
+        ("en", "Unknown warming preset"),
+        ("vi", "Mẫu ngâm tài khoản không được hỗ trợ"),
+    ],
+)
+def test_warming_api_rejects_unknown_preset_but_defaults_when_omitted(
+    tmp_path, monkeypatch, language, detail
+):
+    monkeypatch.setattr(strings, "_ACTIVE", strings.STRINGS[language])
+    service = WarmingSchedulerService(file_path=str(tmp_path / "warming.json"))
+    app = FastAPI()
+    app.include_router(warming_router, prefix="/api/v1")
+    app.dependency_overrides[get_warming_scheduler] = lambda: service
+    app.dependency_overrides[get_event_bus] = lambda: type("EB", (), {"emit": lambda *a: None})()
+    client = TestClient(app)
+    body = {"name": "Scout", "profile_names": ["warm"], "enabled": False}
+
+    response = client.post("/api/v1/warming/tasks", json={**body, "preset": "not_a_preset"})
+
+    assert response.status_code == 400
+    assert response.json()["detail"] == detail
+    assert service.list_tasks() == []
+    response = client.post("/api/v1/warming/tasks", json=body)
+    assert response.status_code == 201
+    assert response.json()["preset"] == "youtube_trust"
 
 
 def test_peer_stop_answers_504_while_the_owner_has_not_stopped(tmp_path, monkeypatch):

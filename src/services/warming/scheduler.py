@@ -1239,7 +1239,6 @@ class WarmingSchedulerService:
 
     def _save(self) -> None:
         with self._store_lease():
-            path = self.file_path
             disk = {tid: task.to_dict() for tid, task in self._read_tasks().items()}
             current = self._snapshot()
             # Persist only local changes so stale snapshots cannot undo another writer's edits.
@@ -1253,22 +1252,40 @@ class WarmingSchedulerService:
                     disk[tid].update(
                         {key: value for key, value in task.items() if value != previous[key]}
                     )
-            parent = os.path.dirname(os.path.abspath(path))
-            os.makedirs(parent, exist_ok=True)
-            fd, tmp_path = tempfile.mkstemp(dir=parent, prefix=".warming_", suffix=".tmp")
-            try:
-                with os.fdopen(fd, "w", encoding="utf-8") as f:
-                    json.dump(list(disk.values()), f, indent=2, ensure_ascii=False)
-                os.replace(tmp_path, path)
-            except Exception:
-                if os.path.exists(tmp_path):
-                    os.unlink(tmp_path)
-                raise
+            self._write_tasks(disk)
             self._saved_tasks = current
+
+    def _write_tasks(self, tasks: dict[str, dict]) -> None:
+        path = self.file_path
+        parent = os.path.dirname(os.path.abspath(path))
+        os.makedirs(parent, exist_ok=True)
+        fd, tmp_path = tempfile.mkstemp(dir=parent, prefix=".warming_", suffix=".tmp")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(list(tasks.values()), f, indent=2, ensure_ascii=False)
+            os.replace(tmp_path, path)
+        except Exception:
+            if os.path.exists(tmp_path):
+                os.unlink(tmp_path)
+            raise
 
     def list_tasks(self) -> list[WarmingTask]:
         with self._lock:
-            return list(self._tasks.values())
+            try:
+                tasks = self._read_tasks()
+            except OSError as exc:
+                logger.error("Failed to load warming tasks from %s: %s", self.file_path, exc)
+                return list(self._tasks.values())
+            for tid in tasks.keys() & self._tasks.keys():
+                task = self._tasks[tid]
+                current = task.to_dict()
+                previous = self._saved_tasks[tid]
+                changes = {key: value for key, value in current.items() if value != previous[key]}
+                if tid in self._cancel_flags:
+                    changes["status"] = task.status
+                if changes:
+                    tasks[tid] = replace(tasks[tid], **changes)
+            return list(tasks.values())
 
     def get_task(self, task_id: str) -> WarmingTask | None:
         with self._lock:
@@ -1391,15 +1408,13 @@ class WarmingSchedulerService:
 
     def delete_task(self, task_id: str) -> bool:
         with self._store_lease():
-            if task_id not in self._tasks:
+            tasks = self._read_tasks()
+            if task_id not in tasks:
                 return False
-            previous_tasks = self._tasks.copy()
-            del self._tasks[task_id]
-            try:
-                self._save()
-            except Exception:
-                self._tasks = previous_tasks
-                raise
+            del tasks[task_id]
+            self._write_tasks({tid: task.to_dict() for tid, task in tasks.items()})
+            self._tasks.pop(task_id, None)
+            self._saved_tasks.pop(task_id, None)
             cancel = self._cancel_flags.pop(task_id, None)
             self._live_progress.pop(task_id, None)
             if cancel:
@@ -1412,23 +1427,15 @@ class WarmingSchedulerService:
     def stop_task(self, task_id: str) -> bool:
         """Stop a run, waiting for the process that owns it when that is another process."""
         with self._store_lease():
-            task = self._tasks.get(task_id)
-            if not task:
+            tasks = self._read_tasks()
+            saved = tasks.get(task_id)
+            if saved is None:
                 return False
-            previous = task.status, self._saved_tasks.get(task_id)
-            saved = self._read_tasks().get(task_id)
-            if saved is not None and task_id in self._saved_tasks:
-                # Start from the shared status: this process may never have seen a peer's run start.
-                task.status = saved.status
-                self._saved_tasks[task_id] = {**self._saved_tasks[task_id], "status": saved.status}
-            task.status = "idle"
-            try:
-                self._save()
-            except Exception:
-                task.status = previous[0]
-                if previous[1] is not None:
-                    self._saved_tasks[task_id] = previous[1]
-                raise
+            saved.status = "idle"
+            self._write_tasks({tid: task.to_dict() for tid, task in tasks.items()})
+            if task := self._tasks.get(task_id):
+                task.status = "idle"
+                self._saved_tasks[task_id]["status"] = "idle"
             cancel = self._cancel_flags.get(task_id)
             if cancel:
                 cancel.set()

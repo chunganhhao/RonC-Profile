@@ -79,6 +79,17 @@ def test_parse_proxy_defaults_to_http():
     assert parse_proxy("1.2.3.4:8080") == {"server": "http://1.2.3.4:8080"}
 
 
+@pytest.mark.parametrize(("prefix", "scheme"), [("", "http"), ("SOCKS5://", "socks5")])
+def test_provider_proxy_password_can_contain_scheme_delimiter(prefix, scheme):
+    proxy = f"{prefix}192.0.2.10:1080:user:p@ss://word:tail"
+    assert validate_proxy_format(proxy)[0]
+    assert parse_proxy(proxy) == {
+        "server": f"{scheme}://192.0.2.10:1080",
+        "username": "user",
+        "password": "p@ss://word:tail",
+    }
+
+
 def test_parse_proxy_empty():
     assert parse_proxy("") is None
 

@@ -268,6 +268,7 @@ def test_due_warming_uses_shared_store_after_peer_deletes_task(tmp_path, monkeyp
     monkeypatch.setattr(writer, "_execute_task", execute)
     dt = datetime.datetime(2026, 11, 8, 14, 15, 10)
 
+    assert [t.id for t in dispatching.list_tasks()] == [added.id]
     assert dispatching.check_due_tasks(None, None, now=dt) == []
     assert not executed
     assert writer.check_due_tasks(None, None, now=dt) == [added.id]
