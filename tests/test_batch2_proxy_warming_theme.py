@@ -268,6 +268,7 @@ def test_due_warming_uses_shared_store_after_peer_deletes_task(tmp_path, monkeyp
     monkeypatch.setattr(writer, "_execute_task", execute)
     dt = datetime.datetime(2026, 11, 8, 14, 15, 10)
 
+    assert [t.id for t in dispatching.list_tasks()] == [added.id]
     assert dispatching.check_due_tasks(None, None, now=dt) == []
     assert not executed
     assert writer.check_due_tasks(None, None, now=dt) == [added.id]
@@ -288,15 +289,13 @@ def test_manual_warming_run_of_peer_deleted_task_returns_not_found(tmp_path, mon
     dispatching = container.warming_scheduler
     assert dispatching.get_task(deleted.id) is not None
     assert deleting.delete_task(deleted.id)
-    added = deleting.add_task("Peer only", ["Profile"])
     executed = []
     monkeypatch.setattr(dispatching, "_execute_task", lambda task, *_: executed.append(task.id))
 
     with TestClient(create_app(container), base_url="http://127.0.0.1") as client:
-        for task in (deleted, added):
-            res = client.post(f"/api/v1/warming/tasks/{task.id}/run")
-            assert res.status_code == 404
-            assert res.json() == {"detail": "Warming task not found"}
+        res = client.post(f"/api/v1/warming/tasks/{deleted.id}/run")
+        assert res.status_code == 404
+        assert res.json() == {"detail": "Warming task not found"}
     assert not executed
 
 
@@ -4157,10 +4156,8 @@ def test_codex_r2_3_redacts_malformed_urls_step_objects_and_url_logs(tmp_path):
     )
     assert describe_warming_step(None) == ("step", "")
 
-    pm = SimpleNamespace(
-        profiles={"log-prof": SimpleNamespace(name="log-prof")},
-        list_profiles=lambda: [SimpleNamespace(name="log-prof")],
-    )
+    profiles = {"log-prof": SimpleNamespace(name="log-prof")}
+    pm = SimpleNamespace(get_profile=profiles.get, list_profiles=lambda: list(profiles.values()))
     ws = WarmingSchedulerService(file_path=str(tmp_path / "warming.json"))
     secret_url = "https://u:SECRET_PW@good.example.test:8443/feed?tok=SECRET_Q#FRAG_SECRET"
     bad_url = "https://u:SECRET_PW@bad.example.test:8443/fail?tok=SECRET_Q#FRAG_SECRET"

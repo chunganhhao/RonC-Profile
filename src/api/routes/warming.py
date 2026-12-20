@@ -6,6 +6,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
 from ...core.logging import get_logger
+from ...core.strings import get_string
 from ...services.browser.process import host_supports_headed
 from ...services.warming.scheduler import (
     WARMING_PRESETS,
@@ -67,6 +68,8 @@ def create_warming_task(
     ws: WarmingSchedulerService = Depends(get_warming_scheduler),
     eb: EventBus = Depends(get_event_bus),
 ) -> dict:
+    if body.preset not in WARMING_PRESETS:
+        raise HTTPException(status_code=400, detail=get_string("warming_unknown_preset"))
     normalized_steps: list[dict[str, Any]] | None = None
     if body.preset == "script":
         try:

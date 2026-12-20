@@ -526,6 +526,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "warming_still_running": "[Warming] The task is still running or stopping. Try again in a moment.",
         "warming_rename_save_error": "Could not update warming tasks for the rename. Check storage and try again.",
         "warming_invalid_msg": "Please enter a valid task name, HH:MM time (if scheduled), and target profiles.",
+        "warming_unknown_preset": "Unknown warming preset",
     },
     "vi": {
         "import_profile_exists": "Profile '{name}' đã tồn tại. Vui lòng đổi tên trước khi nhập.",
@@ -1040,6 +1041,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "warming_still_running": "[Ngâm TK] Tác vụ vẫn đang chạy hoặc đang dừng. Hãy thử lại sau giây lát.",
         "warming_rename_save_error": "Không thể cập nhật tác vụ ngâm tài khoản khi đổi tên. Hãy kiểm tra nơi lưu trữ rồi thử lại.",
         "warming_invalid_msg": "Vui lòng kiểm tra tên tác vụ, định dạng giờ HH:MM và hồ sơ mục tiêu.",
+        "warming_unknown_preset": "Mẫu ngâm tài khoản không được hỗ trợ",
     },
 }
 
