@@ -643,3 +643,58 @@ def test_camoufox_import_rejects_pending_bound_mismatch_and_mixed_data(tmp_path,
         },
     )
     assert pm.import_profile(z_roundtrip, overwrite=False)[0] is True
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX symlink regression")
+def test_import_profile_does_not_follow_destination_symlinks(tmp_path, monkeypatch):
+    from src.core import config
+    from src.models.profile import Profile
+    from src.services.profile import manager as pm_mod
+
+    data = tmp_path / "data"
+    data.mkdir()
+    store = tmp_path / "profiles.json"
+    monkeypatch.setattr(pm_mod, "DATA_DIR", str(data))
+    monkeypatch.setattr(pm_mod, "PROFILES_FILE", str(store))
+    monkeypatch.setattr(config, "DATA_DIR", str(data))
+    monkeypatch.setattr(config, "PROFILES_FILE", str(store))
+    monkeypatch.setattr(pm_mod, "require_data_dir_mounted", lambda *_: None)
+
+    outside = tmp_path / "outside"
+    outside_dir = outside / "subdir"
+    outside_dir.mkdir(parents=True)
+    outside_file = outside / "victim.txt"
+    outside_file.write_text("KEEP-ME", encoding="utf-8")
+
+    pm = pm_mod.ProfileManager()
+    pm.profiles["cr"] = Profile("cr", engine="chrome")
+    pm.save_profiles(strict=True)
+    cr_dir = data / "cr"
+    cr_dir.mkdir()
+    (cr_dir / "target.txt").symlink_to(outside_file)
+    (cr_dir / "sub").symlink_to(outside_dir)
+
+    z_path = tmp_path / "cr.zip"
+    with zipfile.ZipFile(z_path, "w") as zf:
+        zf.writestr(
+            "profile.json",
+            json.dumps(
+                {
+                    "name": "cr",
+                    "engine": "chrome",
+                    "os_type": "macos",
+                    "has_data": True,
+                }
+            ),
+        )
+        zf.writestr("data/target.txt", "OVERWRITTEN")
+        zf.writestr("data/sub/planted.txt", "PLANTED")
+
+    ok, msg = pm.import_profile(z_path, overwrite=True)
+    assert ok is True, msg
+    assert outside_file.read_text(encoding="utf-8") == "KEEP-ME"
+    assert not (outside_dir / "planted.txt").exists()
+    assert not (cr_dir / "target.txt").is_symlink()
+    assert (cr_dir / "target.txt").read_text(encoding="utf-8") == "OVERWRITTEN"
+    assert not (cr_dir / "sub").is_symlink()
+    assert (cr_dir / "sub" / "planted.txt").read_text(encoding="utf-8") == "PLANTED"

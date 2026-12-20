@@ -24,6 +24,10 @@ def synthetic_bundle(tmp_path, monkeypatch):
     exe.write_bytes(b"bin")
     (tmp_path / "application.ini").write_text("[App]\nVersion=159.0-beta.48\n", encoding="utf-8")
     (tmp_path / "properties.json").write_text(json.dumps([]), encoding="utf-8")
+    for target_os in ("macos", "windows", "linux"):
+        fdir = tmp_path / "fontconfigs" / target_os
+        fdir.mkdir(parents=True, exist_ok=True)
+        (fdir / "fonts.conf").write_text("<fontconfig/>", encoding="utf-8")
     monkeypatch.setattr("camoucat.utils.has_display", lambda _env: False)
     monkeypatch.setattr(
         "camoucat.utils.host_gpu", lambda *_a, **_kw: ("Apple", "Apple M1, or similar")

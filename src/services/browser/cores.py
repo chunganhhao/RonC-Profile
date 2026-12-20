@@ -650,6 +650,12 @@ def resolve_camoufox_launch_target(
         needed = data_ver or "default"
         raise CoreError(f"Required Camoufox runtime ({needed}) is not installed")
 
+    if target_ver not in CAMOUFOX_RELEASES:
+        raise CoreError(
+            f"Unsupported Camoufox runtime version {target_ver!r}; "
+            f"expected one of {', '.join(sorted(CAMOUFOX_RELEASES))}"
+        )
+
     if data_ver is not None:
         data_nums = version_numbers(data_ver)
         target_nums = version_numbers(target_ver)
@@ -1017,7 +1023,10 @@ def backup_and_apply(
             raise CoreError(f"Profile data traversal failed: {exc.strerror or exc}") from exc
 
         _require_source_mounted()
-        root = backup_home().resolve()
+        bkp_raw = backup_home()
+        if bkp_raw.is_symlink():
+            raise CoreError("Backup directory must not be a symbolic link")
+        root = bkp_raw.resolve()
         data_root = source.parent.resolve()
         for protected in (data_root, staging_home().resolve(), fetch.engine_home().resolve()):
             if root.is_relative_to(protected) or protected.is_relative_to(root):

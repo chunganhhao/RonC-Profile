@@ -1214,6 +1214,8 @@ def _camoufox_test_env(tmp_path, monkeypatch):
     monkeypatch.setenv("FOXPROFILE_CORE_HOME", str(staging))
     monkeypatch.setenv("FOXPROFILE_CORE_BACKUP_HOME", str(backups))
     monkeypatch.setattr(cores, "_stack", lambda: dict(cores.PAIRED_STACK))
+    monkeypatch.setattr(cores, "host_platform", lambda: "macos")
+    monkeypatch.setattr(cores.platform, "machine", lambda: "arm64")
 
     def _stage_bundle(ver: str) -> Path:
         root = staging / "camoufox" / ver
@@ -1668,6 +1670,7 @@ def test_camoufox_cache_shadow_and_linux_binary_resolution(tmp_path, monkeypatch
 
     monkeypatch.delenv("CAMOUCAT_EXECUTABLE_PATH", raising=False)
     monkeypatch.delenv("CAMOUFOX_EXECUTABLE_PATH", raising=False)
+    monkeypatch.setattr(c.platform, "system", lambda: "Darwin")
 
     empty_cat = tmp_path / "camoucat"
     empty_cat.mkdir()
@@ -1870,3 +1873,49 @@ def test_pending_migration_runner_retry_and_desktop_reset_guard(tmp_path, monkey
     confirm_cb[0]()
     assert (pdir / "fingerprint.json").is_file()
     assert any("pending" in m.lower() for m in logs)
+
+
+def test_resolve_launch_target_rejects_unrecognized_version_on_new_profile(tmp_path, monkeypatch):
+    _, _, data, _, _, _, _, _ = _camoufox_test_env(tmp_path, monkeypatch)
+    new_dir = data / "brand_new"
+    new_dir.mkdir()
+    bad_exe = tmp_path / "camoucat-159.0-beta.50"
+    bad_exe.write_bytes(b"bin")
+    monkeypatch.setattr(
+        cores,
+        "resolve_camoufox_executable",
+        lambda **_kw: (bad_exe, "159.0-beta.50"),
+    )
+    with pytest.raises(cores.CoreError, match="Unsupported Camoufox runtime version"):
+        cores.resolve_camoufox_launch_target("brand_new", new_dir, "")
+
+
+def test_backup_and_apply_rejects_symlinked_backup_home(tmp_path, monkeypatch):
+    from src.models.profile import Profile
+
+    pm, bl, data, store, _, backups, _, _ = _camoufox_test_env(tmp_path, monkeypatch)
+    real_bkp = tmp_path / "real_backups"
+    real_bkp.mkdir()
+    link_bkp = tmp_path / "link_backups"
+    link_bkp.symlink_to(real_bkp)
+    monkeypatch.setenv("FOXPROFILE_CORE_BACKUP_HOME", str(link_bkp))
+
+    pm.profiles["sym"] = Profile("sym", os_type="macos", engine="camoufox", core_version=None)
+    pm.save_profiles(strict=True)
+    pdir = data / "sym"
+    pdir.mkdir()
+    (pdir / "compatibility.ini").write_text("[Compatibility]\nLastVersion=158.0.1-beta.41_1/1\n")
+
+    with pytest.raises(cores.CoreError, match="symbolic link"):
+        cores.backup_and_apply(
+            pm,
+            bl,
+            "sym",
+            "camoufox",
+            cores.CAMOUFOX_VERSION,
+            confirm_backup=True,
+            confirm_apply=True,
+        )
+    assert list(real_bkp.iterdir()) == []
+    assert not backups.exists() or list(backups.iterdir()) == []
+    assert json.loads(store.read_text())["sym"]["core_version"] is None

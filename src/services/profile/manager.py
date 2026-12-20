@@ -163,6 +163,46 @@ def _restore_chrome_persona_file(
             profile_dir.rmdir()
 
 
+def _merge_extracted_no_follow(src_root: pathlib.Path, dst_root: pathlib.Path) -> None:
+    """Merge extracted ZIP tree into staging without following destination symlinks."""
+    if dst_root.is_symlink():
+        raise ValueError("Refusing to merge into symlinked staging directory")
+    dst_root.mkdir(parents=True, exist_ok=True)
+    for base, dirs, files in os.walk(src_root, followlinks=False):
+        rel = pathlib.Path(base).relative_to(src_root)
+        target_dir = dst_root / rel
+        if target_dir.is_symlink():
+            raise ValueError("Refusing to traverse symlinked staging directory")
+        target_dir.mkdir(parents=True, exist_ok=True)
+        next_dirs: list[str] = []
+        for dname in dirs:
+            src_d = pathlib.Path(base) / dname
+            dst_d = target_dir / dname
+            if src_d.is_symlink():
+                if dst_d.is_symlink() or dst_d.is_file():
+                    dst_d.unlink()
+                elif dst_d.is_dir():
+                    shutil.rmtree(dst_d)
+                os.symlink(os.readlink(src_d), dst_d)
+                continue
+            if dst_d.is_symlink() or dst_d.is_file():
+                dst_d.unlink()
+            dst_d.mkdir(exist_ok=True)
+            next_dirs.append(dname)
+        dirs[:] = next_dirs
+        for fname in files:
+            src_f = pathlib.Path(base) / fname
+            dst_f = target_dir / fname
+            if dst_f.is_symlink() or dst_f.is_file():
+                dst_f.unlink()
+            elif dst_f.is_dir():
+                shutil.rmtree(dst_f)
+            if src_f.is_symlink():
+                os.symlink(os.readlink(src_f), dst_f)
+            else:
+                shutil.copy2(src_f, dst_f)
+
+
 class ProfileManager:
     def __init__(self, warming_scheduler: WarmingSchedulerService | None = None) -> None:
         self._lock = threading.RLock()
@@ -1696,12 +1736,7 @@ class ProfileManager:
                     extracted_dir = temporary / "extracted" / profile.name
                     if extracted_dir.is_dir():
                         pinned.verify()
-                        shutil.copytree(
-                            extracted_dir,
-                            stage / profile.name,
-                            symlinks=True,
-                            dirs_exist_ok=True,
-                        )
+                        _merge_extracted_no_follow(extracted_dir, stage / profile.name)
                     pinned.ensure_subdir((temp_name, "incoming", profile.name))
                     if pinned.exists_or_symlink(profile.name) and not (
                         existing_key is not None
