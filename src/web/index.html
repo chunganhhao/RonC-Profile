@@ -1841,7 +1841,7 @@ function openEditor(p) {
         h("option", { value: v, selected: (p ? p.engine : "camoufox") === v }, label)));
     const engineNote = h("div", { class: "note" }, icon("alert", true), h("span", {}, t("engine_note")));
     const existingFp = p?.fingerprint;
-    const needsDraftSeed = p && engine.value === "chrome" && os.value === "macos" && !existingFp?.seed;
+    const needsDraftSeed = p && engine.value === "chrome" && (os.value === "macos" || os.value === "windows") && !existingFp?.seed;
     let currentSeed = p && !needsDraftSeed
       ? (existingFp && existingFp.seed ? existingFp.seed : null)
       : Math.floor(100000000 + Math.random() * 2000000000);
@@ -1857,6 +1857,11 @@ function openEditor(p) {
         const seed = currentSeed;
         const aligned = seed % 3 === 0 ? seed : (seed <= Math.floor(seedMax / 3) ? seed * 3 : seed - seed % 3);
         choices = seed != null && macCpuCounts ? macCpuCounts[aligned % macCpuCounts.length].map(String) : [];
+      } else if (engine.value === "chrome" && os.value === "windows" && panelHardware.winCpuCounts) {
+        const { winCpuCounts, seedMax } = panelHardware;
+        const seed = currentSeed;
+        const aligned = seed % 3 === 0 ? seed : (seed <= Math.floor(seedMax / 3) ? seed * 3 : seed - seed % 3);
+        choices = seed != null ? winCpuCounts[aligned % winCpuCounts.length].map(String) : coreOptions;
       }
       const selected = choices.includes(value) ? value : "";
       coresSelect.replaceChildren(

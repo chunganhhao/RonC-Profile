@@ -71,7 +71,7 @@ def test_anti_cdp_init_script_and_webgpu_profiles():
             "device": d,
             "description": desc,
         }
-    for i in range(13):
+    for i in range(1, 14):
         v, a, d, desc = stealth._WIN_WEBGPU_TABLE[(3 * i) % 13]
         assert stealth.webgpu_profile_for("windows", 3 * i) == {
             "vendor": v,

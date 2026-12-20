@@ -9,7 +9,11 @@ from typing import TYPE_CHECKING
 from fastapi import Depends, FastAPI, HTTPException
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 
-from chrome_engine.persona import MACOS_CPU_COUNTS_BY_SLOT, SEED_MAX
+from chrome_engine.persona import (
+    MACOS_CPU_COUNTS_BY_SLOT,
+    SEED_MAX,
+    WINDOWS_CPU_COUNTS_BY_SLOT,
+)
 from chrome_engine.release import default_version, host_os
 
 from ..core.config import (
@@ -137,7 +141,13 @@ def create_app(container: Container, self_url: str | None = None) -> FastAPI:
 
     @app.get("/", include_in_schema=False)
     def panel() -> HTMLResponse:
-        hardware = json.dumps({"macCpuCounts": MACOS_CPU_COUNTS_BY_SLOT, "seedMax": SEED_MAX})
+        hardware = json.dumps(
+            {
+                "macCpuCounts": MACOS_CPU_COUNTS_BY_SLOT,
+                "winCpuCounts": WINDOWS_CPU_COUNTS_BY_SLOT,
+                "seedMax": SEED_MAX,
+            }
+        )
         html = _PANEL.read_text(encoding="utf-8").replace("/* panel hardware */ {}", hardware, 1)
         return HTMLResponse(html, headers={"Cache-Control": "no-store"})
 

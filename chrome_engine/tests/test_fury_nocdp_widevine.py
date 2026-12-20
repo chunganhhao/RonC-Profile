@@ -1899,17 +1899,144 @@ def test_native_fury_stop_sends_sigint_and_escalates_with_forced_flag(tmp_path, 
     assert eng_race.native_stop_forced is False
     assert eng_race.native_exit_code == 73
 
-    # Subcase F: Windows platform uses terminate() rather than POSIX SIGINT.
+    # Subcase F: Windows platform posts WM_CLOSE via post_close_windows before falling back to terminate().
     monkeypatch.setattr(engine_mod.sys, "platform", "win32")
+    wm_closed: list[int] = []
+
+    def _fake_post_close(pid: int) -> bool:
+        wm_closed.append(pid)
+        proc_win.returncode = 0
+        proc_win._done.set()
+        return True
+
+    monkeypatch.setattr(engine_mod, "post_close_windows", _fake_post_close)
     eng_win = ChromeEngine(
         tmp_path / "p_win", platform="macos", persona=_mac_persona(), geoip=False
     )
     proc_win = _FakeNativeProc(exit_on_sigint=0)
+    proc_win.pid = 7777  # type: ignore[attr-defined]
     eng_win._native_proc = proc_win  # type: ignore[assignment]
     asyncio.run(eng_win.stop())
-    assert proc_win.calls == ["terminate"]
+    assert wm_closed == [7777]
+    assert proc_win.calls == []
     assert eng_win.native_stop_forced is False
     assert eng_win.native_exit_code == 0
+
+    # Subcase G: Windows fallback calls terminate() when no visible window receives WM_CLOSE.
+    monkeypatch.setattr(engine_mod, "post_close_windows", lambda _pid: False)
+    eng_win_fb = ChromeEngine(
+        tmp_path / "p_win_fb", platform="macos", persona=_mac_persona(), geoip=False
+    )
+    proc_win_fb = _FakeNativeProc(exit_on_sigint=0)
+    proc_win_fb.pid = 8888  # type: ignore[attr-defined]
+    eng_win_fb._native_proc = proc_win_fb  # type: ignore[assignment]
+    asyncio.run(eng_win_fb.stop())
+    assert proc_win_fb.calls == ["terminate"]
+    assert eng_win_fb.native_stop_forced is True
+    assert eng_win_fb.native_exit_code == 0
+
+
+def _make_minimal_pe64_widevine_dll(
+    *,
+    machine: int = 0x8664,
+    characteristics: int = 0x2002,
+    opt_magic: int = 0x020B,
+    include_syms: bool = True,
+) -> bytes:
+    dos = bytearray(64)
+    dos[0:2] = b"MZ"
+    struct.pack_into("<I", dos, 0x3C, 64)
+    coff = struct.pack("<HHIIIHH", machine, 1, 0, 0, 0, 112, characteristics)
+    opt = bytearray(112)
+    struct.pack_into("<H", opt, 0, opt_magic)
+    syms = (
+        b"\x00CreateCdmInstance\x00InitializeCdmModule_4\x00" if include_syms else b"\x00nope\x00"
+    )
+    return bytes(dos) + b"PE\x00\x00" + coff + bytes(opt) + syms
+
+
+def test_windows_native_args_and_pe64_widevine_staging(tmp_path, monkeypatch):
+    win = Persona(seed=39, platform="windows", platform_version="19.0.0", hardware_concurrency=12)
+    args = fury_mod.build_native_fury_args(win, tmp_path / "prof")
+    assert "--use-mock-keychain" not in args
+    assert "--password-store=basic" not in args
+    assert "--disable-field-trial-config" not in args
+    assert "--do-not-de-elevate" in args
+    assert not any("KeychainKeyProviderUserDataDirProtection" in a for a in args)
+
+    valid_dll = tmp_path / "valid.dll"
+    valid_dll.write_bytes(_make_minimal_pe64_widevine_dll())
+    assert fury_mod._is_valid_pe64_widevine_dll(valid_dll, platform_dir="win_x64") is True
+    assert fury_mod._is_valid_pe64_widevine_dll(valid_dll, platform_dir="mac_arm64") is False
+
+    x86_dll = tmp_path / "x86.dll"
+    x86_dll.write_bytes(_make_minimal_pe64_widevine_dll(machine=0x014C))
+    assert fury_mod._is_valid_pe64_widevine_dll(x86_dll, platform_dir="win_x64") is False
+
+    exe_pe = tmp_path / "not_dll.exe"
+    exe_pe.write_bytes(_make_minimal_pe64_widevine_dll(characteristics=0x0002))
+    assert fury_mod._is_valid_pe64_widevine_dll(exe_pe, platform_dir="win_x64") is False
+
+    nosym_dll = tmp_path / "nosym.dll"
+    nosym_dll.write_bytes(_make_minimal_pe64_widevine_dll(include_syms=False))
+    assert fury_mod._is_valid_pe64_widevine_dll(nosym_dll, platform_dir="win_x64") is False
+
+    # Windows Application + User Data layouts + stage_widevine_into_profile
+    app_root = tmp_path / "ProgramFiles" / "Google" / "Chrome" / "Application"
+    wv_dir = app_root / "131.0.6778.86" / "WidevineCdm"
+    plat_dir = wv_dir / "_platform_specific" / "win_x64"
+    plat_dir.mkdir(parents=True)
+    (wv_dir / "manifest.json").write_text(
+        json.dumps(_widevine_manifest_dict("4.10.2891.0", plat="win_x64")),
+        encoding="utf-8",
+    )
+    (plat_dir / "widevinecdm.dll").write_bytes(_make_minimal_pe64_widevine_dll())
+    (plat_dir / "widevinecdm.dll.sig").write_bytes(b"SIG")
+
+    monkeypatch.setattr(fury_mod, "_verify_widevine_codesign", lambda _p: True)
+    src = fury_mod.find_system_widevine_cdm(chrome_candidates=[app_root], platform_dir="win_x64")
+    assert src is not None
+    assert src.platform_dir == "win_x64"
+    assert src.library_path.name == "widevinecdm.dll"
+    assert src.sig_path is not None and src.sig_path.name == "widevinecdm.dll.sig"
+
+    prof_dir = tmp_path / "prof-win-wv"
+    staged = fury_mod.stage_widevine_into_profile(
+        prof_dir, chrome_candidates=[app_root], platform_dir="win_x64"
+    )
+    assert staged == (
+        prof_dir
+        / "WidevineCdm"
+        / "4.10.2891.0"
+        / "_platform_specific"
+        / "win_x64"
+        / "widevinecdm.dll"
+    )
+    assert staged.is_file()
+    assert staged.with_name("widevinecdm.dll.sig").is_file()
+
+    # Conservative minimum_chrome_version gate: 159.0.0.0 rejected under Fury 158, accepted under 159.
+    m159 = _widevine_manifest_dict(
+        "4.10.2900.0", plat="win_x64", minimum_chrome_version="159.0.0.0"
+    )
+    assert fury_mod._is_compatible_widevine_manifest(m159, platform_dir="win_x64") is False
+    assert (
+        fury_mod._is_compatible_widevine_manifest(
+            m159, platform_dir="win_x64", chrome_version=FURY_158_VERSION
+        )
+        is False
+    )
+    assert (
+        fury_mod._is_compatible_widevine_manifest(
+            m159, platform_dir="win_x64", chrome_version="159.0.8154.59"
+        )
+        is True
+    )
+
+    # Host win32 always adds --do-not-de-elevate even for a macOS persona.
+    monkeypatch.setattr(fury_mod.sys, "platform", "win32")
+    mac_on_win = fury_mod.build_fury_args(_mac_persona())
+    assert "--do-not-de-elevate" in mac_on_win
 
 
 def test_chrome_runner_nocdp_distinguishes_forced_stop_from_clean_stop(

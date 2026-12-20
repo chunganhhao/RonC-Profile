@@ -112,9 +112,26 @@ def terminate(proc: subprocess.Popen, name: str, timeout: int = STOP_TIMEOUT_SEC
     if proc.poll() is not None:
         return
     try:
+        if sys.platform == "win32" and proc.stdin is not None:
+            # Close the launcher pipe first so watch_launcher triggers graceful shutdown (WM_CLOSE/Browser.close).
+            with suppress(OSError):
+                proc.stdin.close()
+            try:
+                rc = proc.wait(timeout=timeout)
+                if rc in (0, None):
+                    logger.info("Browser %s terminated gracefully via launcher pipe EOF", name)
+                else:
+                    logger.warning(
+                        "Browser %s stopped with forced or non-clean exit (code %s)", name, rc
+                    )
+                return
+            except subprocess.TimeoutExpired:
+                logger.warning("Browser %s did not exit after pipe EOF; terminating", name)
         proc.terminate()
         try:
-            rc = proc.wait(timeout=timeout)
+            rc = proc.wait(
+                timeout=1 if sys.platform == "win32" and proc.stdin is not None else timeout
+            )
             if rc in (0, None):
                 logger.info("Browser %s terminated gracefully", name)
             else:

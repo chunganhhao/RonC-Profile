@@ -458,3 +458,46 @@ def test_a_run_dir_others_can_read_is_not_trusted(monkeypatch, tmp_path):
     path.mkdir(mode=0o755)
     path.chmod(0o755)
     assert display._run_dir() is None
+
+
+def test_terminate_on_win32_closes_stdin_before_terminate(monkeypatch):
+    events = []
+
+    class FakeStdin:
+        def close(self):
+            events.append("stdin_close")
+
+    class FakeProc:
+        def __init__(self, *, timeout_on_eof=False):
+            self.stdin = FakeStdin()
+            self.pid = 4242
+            self.timeout_on_eof = timeout_on_eof
+            self._rc = None
+
+        def poll(self):
+            return self._rc
+
+        def wait(self, timeout=None):
+            events.append(("wait", timeout))
+            if self.timeout_on_eof and "terminate" not in events:
+                raise subprocess.TimeoutExpired("runner", timeout or 0)
+            self._rc = 0
+            return 0
+
+        def terminate(self):
+            events.append("terminate")
+
+        def kill(self):
+            events.append("kill")
+
+    monkeypatch.setattr(process.sys, "platform", "win32")
+    monkeypatch.setattr(process.display, "stop_for_runner", lambda _pid: False)
+
+    clean = FakeProc(timeout_on_eof=False)
+    process.terminate(clean, "win-clean", timeout=5)
+    assert events == ["stdin_close", ("wait", 5), "stdin_close"]
+
+    events.clear()
+    hung = FakeProc(timeout_on_eof=True)
+    process.terminate(hung, "win-hung", timeout=5)
+    assert events == ["stdin_close", ("wait", 5), "terminate", ("wait", 1), "stdin_close"]

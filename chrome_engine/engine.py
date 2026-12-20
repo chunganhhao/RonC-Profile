@@ -44,12 +44,16 @@ from .fury import (
     build_fury_args,
     build_fury_config,
     build_native_fury_args,
+    build_windows_cdp_fury_args,
     common_chromium_args,
     detect_cookie_key_mode,
     forget_unclean_exit,
     has_native_session,
+    has_visible_window,
     headed_window_scale,
     is_verified_fury_bundle,
+    open_windows_fury_carrier,
+    post_close_windows,
     prepare_fury_launch,
     resolve_fury_disable_features,
     stage_widevine_into_profile,
@@ -748,7 +752,9 @@ def _has_verified_native_realms(
 ) -> bool:
     """True when `executable` sits inside a verified native-realms Chromium.app or Fury.app bundle."""
     platform_name = getattr(persona, "platform", None)
-    if platform_name == "macos" and is_verified_fury_bundle(executable, cache=fury_cache):
+    if platform_name in ("macos", "windows") and is_verified_fury_bundle(
+        executable, cache=fury_cache
+    ):
         return True
     verified = _read_verified_bundle_manifest(executable, platform_name, cache=cache)
     return verified is not None and verified[1] in NATIVE_REALM_BUNDLES
@@ -812,7 +818,9 @@ def _has_verified_locale_speech_font_027(
 ) -> bool:
     """True when `executable` sits inside a pinned bundle with verified 027+028 acceptance."""
     platform_name = target if isinstance(target, str) else getattr(target, "platform", None)
-    if platform_name == "macos" and is_verified_fury_bundle(executable, cache=fury_cache):
+    if platform_name in ("macos", "windows") and is_verified_fury_bundle(
+        executable, cache=fury_cache
+    ):
         return True
     verified = _read_verified_bundle_manifest(
         executable, platform_name, require_bundle_field=True, cache=cache
@@ -974,6 +982,9 @@ class ChromeEngine:
         self.crashes: list[str] = []
         self.context: Any = None
         self._playwright: Any = None
+        self._cdp_browser: Any = None
+        self._cdp_browser_proc: asyncio.subprocess.Process | None = None
+        self._cdp_color_scheme: str | None = None
         self._native_proc: asyncio.subprocess.Process | None = None
         self._native_stop_forced: bool = False
         self._native_exit_code: int | None = None
@@ -1018,7 +1029,13 @@ class ChromeEngine:
         await self.stop()
 
     async def start(self) -> Any:
-        if self.context is not None or self._native_proc is not None or self.bridge is not None:
+        if (
+            self.context is not None
+            or self._cdp_browser is not None
+            or self._cdp_browser_proc is not None
+            or self._native_proc is not None
+            or self.bridge is not None
+        ):
             raise EngineError("The engine is already running; stop() it first")
         try:
             return await self._start()
@@ -1043,7 +1060,7 @@ class ChromeEngine:
                 cookie_key_mode = detect_cookie_key_mode(
                     self.profile_dir, extra_args=self._extra_args
                 )
-                disable_keychain = cookie_key_mode == "v10"
+                disable_keychain = (sys.platform == "darwin") and (cookie_key_mode == "v10")
                 disabled_features, filtered_extra = resolve_fury_disable_features(
                     self._extra_args,
                     disable_keychain_udir_protection=disable_keychain,
@@ -1077,7 +1094,7 @@ class ChromeEngine:
                     fury_cache=self._fury_bundle_cache,
                 )
                 if getattr(persona, "platform", None) == "macos"
-                else True
+                else False
             )
             native_027 = (
                 _has_verified_locale_speech_font_027(
@@ -1162,15 +1179,28 @@ class ChromeEngine:
         elif is_fury:
             assert fury_preflight is not None
             try:
-                self.args = build_fury_args(
-                    persona,
-                    proxy_url=self.bridge.url if self.bridge else None,
-                    headless=self.headless,
-                    extra_args=self._extra_args,
-                    extensions=self._extensions,
-                    disable_keychain_udir_protection=fury_preflight[0],
-                    prevalidated_features=fury_preflight,
-                )
+                if sys.platform == "win32":
+                    self.args = build_windows_cdp_fury_args(
+                        persona,
+                        self.profile_dir,
+                        proxy_url=self.bridge.url if self.bridge else None,
+                        headless=self.headless,
+                        extra_args=self._extra_args,
+                        extensions=self._extensions,
+                        sandbox=self.sandbox,
+                        disable_keychain_udir_protection=fury_preflight[0],
+                        prevalidated_features=fury_preflight,
+                    )
+                else:
+                    self.args = build_fury_args(
+                        persona,
+                        proxy_url=self.bridge.url if self.bridge else None,
+                        headless=self.headless,
+                        extra_args=self._extra_args,
+                        extensions=self._extensions,
+                        disable_keychain_udir_protection=fury_preflight[0],
+                        prevalidated_features=fury_preflight,
+                    )
                 fury_cfg = build_fury_config(
                     persona,
                     webrtc_policy=webrtc_policy,
@@ -1231,13 +1261,15 @@ class ChromeEngine:
             self.profile_dir.mkdir(parents=True, exist_ok=True)
             if is_fury:
                 try:
-                    staged_wv = stage_widevine_into_profile(self.profile_dir)
+                    staged_wv = stage_widevine_into_profile(
+                        self.profile_dir, chrome_version=self._target_version()
+                    )
                 except ValueError as exc:
                     raise EngineError(str(exc)) from exc
                 except OSError as exc:
                     self.warnings.append(f"Could not stage Widevine CDM: {exc}")
                 else:
-                    if staged_wv is None and sys.platform == "darwin":
+                    if staged_wv is None and sys.platform in ("darwin", "win32"):
                         self.warnings.append(
                             "Widevine CDM not found in local Google Chrome; DRM/EME checks may fail"
                         )
@@ -1251,37 +1283,44 @@ class ChromeEngine:
                 await self._start_native_fury(executable, fury_cfg, self.args)
             return None
         with launch_stage("chrome_context_start"):
-            launch_exe = executable
-            if is_fury:
-                assert fury_cfg is not None
-                self._fury_launch = prepare_fury_launch(executable, fury_cfg)
-                launch_exe = self._fury_launch.script_path
             launch_color_scheme = (
                 persona.color_scheme
                 if is_fury and persona.color_scheme in ("light", "dark")
                 else "null"
             )
-            ignored_default_args = self._ignored_default_args()
-            if (
-                is_fury
-                and sys.platform == "darwin"
-                and "--disable-component-update" not in ignored_default_args
-            ):
-                ignored_default_args = [*ignored_default_args, "--disable-component-update"]
-            try:
-                self.context = await self._playwright.chromium.launch_persistent_context(
-                    str(self.profile_dir),
-                    executable_path=str(launch_exe),
-                    headless=self.headless is True,
-                    args=self.args,
-                    ignore_default_args=ignored_default_args,
-                    no_viewport=True,
-                    color_scheme=launch_color_scheme,
-                    chromium_sandbox=self.sandbox,
-                    accept_downloads=True,
+            if is_fury and sys.platform == "win32":
+                assert fury_cfg is not None
+                self._cdp_color_scheme = (
+                    persona.color_scheme if persona.color_scheme in ("light", "dark") else None
                 )
-            finally:
-                self._cleanup_fury_launch()
+                self.context = await self._start_windows_cdp_fury(executable, fury_cfg, self.args)
+            else:
+                launch_exe = executable
+                if is_fury:
+                    assert fury_cfg is not None
+                    self._fury_launch = prepare_fury_launch(executable, fury_cfg)
+                    launch_exe = self._fury_launch.script_path
+                ignored_default_args = self._ignored_default_args()
+                if (
+                    is_fury
+                    and sys.platform == "darwin"
+                    and "--disable-component-update" not in ignored_default_args
+                ):
+                    ignored_default_args = [*ignored_default_args, "--disable-component-update"]
+                try:
+                    self.context = await self._playwright.chromium.launch_persistent_context(
+                        str(self.profile_dir),
+                        executable_path=str(launch_exe),
+                        headless=self.headless is True,
+                        args=self.args,
+                        ignore_default_args=ignored_default_args,
+                        no_viewport=True,
+                        color_scheme=launch_color_scheme,
+                        chromium_sandbox=self.sandbox,
+                        accept_downloads=True,
+                    )
+                finally:
+                    self._cleanup_fury_launch()
             await self._restore_default_downloads()
         # Neither a version/asset flag nor a sibling manifest can grant native capability.
         if self.stealth_js and not native_realms and hasattr(self.context, "add_init_script"):
@@ -1298,7 +1337,10 @@ class ChromeEngine:
                 {"latitude": self.geo.latitude, "longitude": self.geo.longitude, "accuracy": 50}
             )
         for page in self.context.pages:
-            self._watch(page, apply_locale=False)
+            self._watch(page, apply_locale=False, apply_color_scheme=False)
+            if self._cdp_color_scheme and hasattr(page, "emulate_media"):
+                with contextlib.suppress(Exception):
+                    await page.emulate_media(color_scheme=self._cdp_color_scheme)
             if self._cdp_locale_override:
                 await self._apply_page_locale(page)
         self.context.on("page", self._watch)
@@ -1320,6 +1362,78 @@ class ChromeEngine:
         except Exception:
             pass
 
+    async def _start_windows_cdp_fury(
+        self,
+        executable: Path,
+        fury_cfg: dict[str, Any],
+        cdp_args: list[str],
+    ) -> Any:
+        """Spawn Windows Fury with an inheritable config HANDLE and attach Playwright over CDP."""
+        self._native_stderr_tail.clear()
+        user_data_dir = self.profile_dir
+        for arg in cdp_args:
+            parsed = parse_chromium_switch(arg)
+            if parsed is not None and parsed[1] == "user-data-dir" and parsed[2] and parsed[3]:
+                user_data_dir = Path(parsed[3])
+        port_file = user_data_dir / "DevToolsActivePort"
+        if port_file.is_symlink():
+            raise EngineError(f"Refusing symlinked DevToolsActivePort: {port_file}")
+        with contextlib.suppress(OSError):
+            port_file.unlink(missing_ok=True)
+
+        with open_windows_fury_carrier(fury_cfg) as carrier:
+            proc = await asyncio.create_subprocess_exec(
+                str(executable),
+                carrier.switch,
+                *cdp_args,
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.PIPE,
+                startupinfo=carrier.startupinfo(),
+            )
+        self._cdp_browser_proc = proc
+        self._native_stderr_task = asyncio.create_task(self._drain_native_stderr(proc.stderr))
+
+        loop = asyncio.get_running_loop()
+        ready_deadline = loop.time() + _NATIVE_FURY_READY_TIMEOUT
+        cdp_port: int | None = None
+        while cdp_port is None:
+            if proc.returncode is not None:
+                if self._native_stderr_task is not None:
+                    with contextlib.suppress(Exception):
+                        await asyncio.wait_for(self._native_stderr_task, timeout=0.5)
+                    self._native_stderr_task = None
+                tail = " | ".join(self._native_stderr_tail)
+                raise EngineError(
+                    f"Windows Fury exited during CDP startup (code {proc.returncode})"
+                    + (f": {tail}" if tail else "")
+                )
+            with contextlib.suppress(OSError, ValueError):
+                if port_file.is_symlink():
+                    raise EngineError(f"Refusing symlinked DevToolsActivePort: {port_file}")
+                if port_file.is_file():
+                    lines = port_file.read_text(encoding="utf-8").splitlines()
+                    if lines:
+                        candidate = int(lines[0].strip())
+                        if 1 <= candidate <= 65535:
+                            cdp_port = candidate
+                            break
+            if loop.time() >= ready_deadline:
+                tail = " | ".join(self._native_stderr_tail)
+                raise EngineError(
+                    f"Windows Fury did not publish DevToolsActivePort within "
+                    f"{_NATIVE_FURY_READY_TIMEOUT:.1f}s" + (f": {tail}" if tail else "")
+                )
+            await asyncio.sleep(0.02)
+
+        self._cdp_browser = await self._playwright.chromium.connect_over_cdp(
+            f"http://127.0.0.1:{cdp_port}"
+        )
+        contexts = getattr(self._cdp_browser, "contexts", ())
+        if not contexts:
+            raise EngineError("Windows Fury CDP endpoint exposed no default browser context")
+        return contexts[0]
+
     async def _start_native_fury(
         self,
         executable: Path,
@@ -1327,6 +1441,43 @@ class ChromeEngine:
         native_args: list[str],
     ) -> None:
         self._native_stderr_tail.clear()
+        if sys.platform == "win32":
+            with open_windows_fury_carrier(fury_cfg) as carrier:
+                proc = await asyncio.create_subprocess_exec(
+                    str(executable),
+                    carrier.switch,
+                    *native_args,
+                    stdin=asyncio.subprocess.DEVNULL,
+                    stdout=asyncio.subprocess.DEVNULL,
+                    stderr=asyncio.subprocess.PIPE,
+                    startupinfo=carrier.startupinfo(),
+                )
+            self._native_proc = proc
+            self._native_stderr_task = asyncio.create_task(self._drain_native_stderr(proc.stderr))
+            loop = asyncio.get_running_loop()
+            ready_deadline = loop.time() + _NATIVE_FURY_READY_TIMEOUT
+            while True:
+                if proc.returncode is not None:
+                    if self._native_stderr_task is not None:
+                        with contextlib.suppress(Exception):
+                            await asyncio.wait_for(self._native_stderr_task, timeout=0.5)
+                        self._native_stderr_task = None
+                    tail = " | ".join(self._native_stderr_tail)
+                    raise EngineError(
+                        f"Fury exited during startup (code {proc.returncode})"
+                        + (f": {tail}" if tail else "")
+                    )
+                if has_visible_window(proc.pid):
+                    break
+                if loop.time() >= ready_deadline:
+                    tail = " | ".join(self._native_stderr_tail)
+                    raise EngineError(
+                        f"Fury did not open a visible window within {_NATIVE_FURY_READY_TIMEOUT:.1f}s"
+                        + (f": {tail}" if tail else "")
+                    )
+                await asyncio.sleep(0.02)
+            return
+
         user_data_dir = self.profile_dir
         for arg in native_args:
             parsed = parse_chromium_switch(arg)
@@ -1371,8 +1522,6 @@ class ChromeEngine:
             with contextlib.suppress(OSError):
                 if lock_path.is_symlink() and os.readlink(lock_path).endswith(f"-{proc.pid}"):
                     lock_acquired = True
-                    if sys.platform == "win32":
-                        break
                     # Chromium creates SingletonLock before installing its SIGINT handler;
                     # RunningChromeVersion appears after PostCreateMainMessageLoop().
                     cur_ver_sig = _symlink_signature(version_path)
@@ -1394,6 +1543,7 @@ class ChromeEngine:
     async def stop(self) -> None:
         self._cleanup_fury_launch()
         self._cdp_locale_override = None
+        self._cdp_color_scheme = None
         self._locale_pending.clear()
         self._locale_reschedule.clear()
         for task in list(self._locale_tasks):
@@ -1410,19 +1560,41 @@ class ChromeEngine:
             proc = self._native_proc
             self._native_proc = None
             if proc.returncode is None:
-                # Chromium maps SIGTERM to SessionEnding() on macOS/Linux (skips cookie flush); SIGINT runs AttemptExit().
+                # Chromium maps SIGTERM to SessionEnding() on macOS/Linux (skips cookie flush);
+                # SIGINT runs AttemptExit() on POSIX and WM_CLOSE runs graceful shutdown on Windows.
                 signaled = False
-                try:
-                    if sys.platform != "win32":
+                if sys.platform != "win32":
+                    try:
                         proc.send_signal(signal.SIGINT)
+                        signaled = True
+                    except ProcessLookupError:
+                        pass
+                else:
+                    signaled = post_close_windows(proc.pid)
+                if signaled:
+                    try:
+                        await asyncio.wait_for(
+                            proc.wait(), timeout=_NATIVE_FURY_GRACEFUL_STOP_TIMEOUT
+                        )
+                    except asyncio.TimeoutError:
+                        self._native_stop_forced = True
+                        with contextlib.suppress(ProcessLookupError):
+                            proc.terminate()
+                        try:
+                            await asyncio.wait_for(
+                                proc.wait(), timeout=_NATIVE_FURY_FORCE_TERM_TIMEOUT
+                            )
+                        except asyncio.TimeoutError:
+                            with contextlib.suppress(ProcessLookupError):
+                                proc.kill()
+                            with contextlib.suppress(asyncio.TimeoutError, Exception):
+                                await asyncio.wait_for(
+                                    proc.wait(), timeout=_NATIVE_FURY_FORCE_KILL_TIMEOUT
+                                )
                     else:
-                        proc.terminate()
-                    signaled = True
-                except ProcessLookupError:
-                    pass
-                try:
-                    await asyncio.wait_for(proc.wait(), timeout=_NATIVE_FURY_GRACEFUL_STOP_TIMEOUT)
-                except asyncio.TimeoutError:
+                        if proc.returncode not in (0, None):
+                            self._native_stop_forced = True
+                elif proc.returncode is None:
                     self._native_stop_forced = True
                     with contextlib.suppress(ProcessLookupError):
                         proc.terminate()
@@ -1435,10 +1607,52 @@ class ChromeEngine:
                             await asyncio.wait_for(
                                 proc.wait(), timeout=_NATIVE_FURY_FORCE_KILL_TIMEOUT
                             )
-                else:
-                    if signaled and proc.returncode not in (0, None):
-                        self._native_stop_forced = True
             self._native_exit_code = proc.returncode
+        browser_close_sent = False
+        if self._cdp_browser is not None:
+            cdp_browser = self._cdp_browser
+            self._cdp_browser = None
+            new_cdp = getattr(cdp_browser, "new_browser_cdp_session", None)
+            if callable(new_cdp):
+                session = None
+                with contextlib.suppress(Exception):
+                    session = await new_cdp()
+                    await session.send("Browser.close")
+                    browser_close_sent = True
+                if session is not None:
+                    with contextlib.suppress(Exception):
+                        await session.detach()
+            with contextlib.suppress(Exception):
+                await cdp_browser.close()
+            self.context = None
+        if self._cdp_browser_proc is not None:
+            proc = self._cdp_browser_proc
+            self._cdp_browser_proc = None
+            if proc.returncode is None:
+                if browser_close_sent:
+                    with contextlib.suppress(asyncio.TimeoutError):
+                        await asyncio.wait_for(
+                            proc.wait(), timeout=_NATIVE_FURY_GRACEFUL_STOP_TIMEOUT
+                        )
+                if proc.returncode is None:
+                    if sys.platform == "win32":
+                        post_close_windows(proc.pid)
+                    try:
+                        await asyncio.wait_for(proc.wait(), timeout=_NATIVE_FURY_FORCE_TERM_TIMEOUT)
+                    except asyncio.TimeoutError:
+                        with contextlib.suppress(ProcessLookupError):
+                            proc.terminate()
+                        try:
+                            await asyncio.wait_for(
+                                proc.wait(), timeout=_NATIVE_FURY_FORCE_TERM_TIMEOUT
+                            )
+                        except asyncio.TimeoutError:
+                            with contextlib.suppress(ProcessLookupError):
+                                proc.kill()
+                            with contextlib.suppress(asyncio.TimeoutError, Exception):
+                                await asyncio.wait_for(
+                                    proc.wait(), timeout=_NATIVE_FURY_FORCE_KILL_TIMEOUT
+                                )
         if self._native_stderr_task is not None:
             task = self._native_stderr_task
             self._native_stderr_task = None
@@ -1712,10 +1926,21 @@ class ChromeEngine:
                 self._locale_reschedule.discard(page)
                 self._schedule_page_locale(page)
 
-    def _watch(self, page: Any, *, apply_locale: bool = True) -> None:
+    def _watch(
+        self, page: Any, *, apply_locale: bool = True, apply_color_scheme: bool = True
+    ) -> None:
         page.on("crash", lambda p: self.crashes.append(p.url))
+        if apply_color_scheme and self._cdp_color_scheme and hasattr(page, "emulate_media"):
+            self._spawn_locale_task(self._apply_page_color_scheme(page))
         if self._cdp_locale_override and hasattr(page, "on"):
             page.on("close", lambda *_: self._on_page_closed(page))
             page.on("framenavigated", lambda frame: self._on_frame_navigated(page, frame))
         if apply_locale:
             self._schedule_page_locale(page)
+
+    async def _apply_page_color_scheme(self, page: Any) -> None:
+        scheme = self._cdp_color_scheme
+        if not scheme or (hasattr(page, "is_closed") and page.is_closed()):
+            return
+        with contextlib.suppress(Exception):
+            await page.emulate_media(color_scheme=scheme)

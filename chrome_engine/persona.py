@@ -38,9 +38,388 @@ _PLATFORM_VERSIONS: dict[str, list[tuple[str, float]]] = {
     "linux": [("6.8.0", 0.5), ("6.11.0", 0.3), ("6.14.0", 0.2)],
 }
 _CORES: dict[str, list[tuple[int, float]]] = {
-    "windows": [(4, 0.15), (8, 0.35), (12, 0.20), (16, 0.25), (20, 0.05)],
     "linux": [(4, 0.20), (8, 0.35), (12, 0.20), (16, 0.25)],
 }
+
+
+@dataclass(frozen=True)
+class _WindowsDisplayArchetype:
+    model: str
+    width: int
+    height: int
+    dpr: float
+    internal: bool
+    weight: float
+    cores: tuple[tuple[int, float], ...] | None = None
+
+
+@dataclass(frozen=True)
+class WindowsHardwareSlot:
+    name: str
+    webgl_vendor: str
+    webgl_renderer: str
+    webgpu_vendor: str
+    webgpu_arch: str
+    webgpu_device: str
+    webgpu_f16: bool
+    cores: list[tuple[int, float]]
+    os_versions: list[tuple[str, float]]
+    displays: list[_WindowsDisplayArchetype]
+
+
+# Coherent Windows 13-slot catalog (gcd(3, 13) == 1 so aligned seeds * 3 cover all slots).
+# PCI device IDs and js_enum_case WebGPU architecture names are verified against Dawn gpu_info.json.
+_WINDOWS_HARDWARE_SLOTS: tuple[WindowsHardwareSlot, ...] = (
+    # [0] NVIDIA GeForce RTX 4060
+    WindowsHardwareSlot(
+        name="NVIDIA GeForce RTX 4060",
+        webgl_vendor="Google Inc. (NVIDIA)",
+        webgl_renderer=(
+            "ANGLE (NVIDIA, NVIDIA GeForce RTX 4060 (0x00002882) Direct3D11 vs_5_0 ps_5_0, D3D11)"
+        ),
+        webgpu_vendor="nvidia",
+        webgpu_arch="lovelace",
+        webgpu_device="rtx-4060",
+        webgpu_f16=True,
+        cores=[(12, 0.45), (16, 0.35), (8, 0.20)],
+        os_versions=[("19.0.0", 0.55), ("15.0.0", 0.45)],
+        displays=[
+            _WindowsDisplayArchetype(
+                "Windows Desktop (RTX 4060 · 1080p)", 1920, 1080, 1.0, False, 0.50
+            ),
+            _WindowsDisplayArchetype(
+                "Windows Desktop (RTX 4060 · 1440p)", 2560, 1440, 1.0, False, 0.35
+            ),
+            _WindowsDisplayArchetype(
+                "Windows Desktop (RTX 4060 · 1440p 125%)", 2048, 1152, 1.25, False, 0.15
+            ),
+        ],
+    ),
+    # [1] Intel Iris Xe (Tiger Lake 0x9A49)
+    WindowsHardwareSlot(
+        name="Intel(R) Iris(R) Xe Graphics",
+        webgl_vendor="Google Inc. (Intel)",
+        webgl_renderer=(
+            "ANGLE (Intel, Intel(R) Iris(R) Xe Graphics (0x00009A49)"
+            " Direct3D11 vs_5_0 ps_5_0, D3D11)"
+        ),
+        webgpu_vendor="intel",
+        webgpu_arch="gen-12lp",
+        webgpu_device="iris-xe",
+        webgpu_f16=True,
+        cores=[(8, 0.65), (12, 0.35)],
+        os_versions=[("19.0.0", 0.40), ("15.0.0", 0.35), ("10.0.0", 0.25)],
+        displays=[
+            _WindowsDisplayArchetype(
+                "Windows Laptop 14 (Iris Xe · 125%)", 1536, 864, 1.25, True, 0.50
+            ),
+            _WindowsDisplayArchetype(
+                "Windows Laptop 15.6 (Iris Xe · 1080p)", 1920, 1080, 1.0, True, 0.30
+            ),
+            _WindowsDisplayArchetype(
+                "Windows Laptop 14 (Iris Xe · 16:10)", 1536, 960, 1.25, True, 0.20
+            ),
+        ],
+    ),
+    # [2] NVIDIA GeForce RTX 3060 (0x2504)
+    WindowsHardwareSlot(
+        name="NVIDIA GeForce RTX 3060",
+        webgl_vendor="Google Inc. (NVIDIA)",
+        webgl_renderer=(
+            "ANGLE (NVIDIA, NVIDIA GeForce RTX 3060 (0x00002504) Direct3D11 vs_5_0 ps_5_0, D3D11)"
+        ),
+        webgpu_vendor="nvidia",
+        webgpu_arch="ampere",
+        webgpu_device="rtx-3060",
+        webgpu_f16=True,
+        cores=[(12, 0.50), (16, 0.35), (8, 0.15)],
+        os_versions=[("19.0.0", 0.45), ("15.0.0", 0.30), ("10.0.0", 0.25)],
+        displays=[
+            _WindowsDisplayArchetype(
+                "Windows Desktop (RTX 3060 · 1080p)", 1920, 1080, 1.0, False, 0.60
+            ),
+            _WindowsDisplayArchetype(
+                "Windows Desktop (RTX 3060 · 1440p)", 2560, 1440, 1.0, False, 0.40
+            ),
+        ],
+    ),
+    # [3] Intel UHD Graphics (0x9A60)
+    WindowsHardwareSlot(
+        name="Intel(R) UHD Graphics",
+        webgl_vendor="Google Inc. (Intel)",
+        webgl_renderer=(
+            "ANGLE (Intel, Intel(R) UHD Graphics (0x00009A60) Direct3D11 vs_5_0 ps_5_0, D3D11)"
+        ),
+        webgpu_vendor="intel",
+        webgpu_arch="gen-12lp",
+        webgpu_device="uhd-graphics",
+        webgpu_f16=True,
+        cores=[(8, 0.45), (12, 0.35), (16, 0.20)],
+        os_versions=[("10.0.0", 0.40), ("15.0.0", 0.30), ("19.0.0", 0.30)],
+        displays=[
+            _WindowsDisplayArchetype(
+                "Windows Laptop 15.6 (UHD · 125%)", 1536, 864, 1.25, True, 0.50
+            ),
+            _WindowsDisplayArchetype(
+                "Windows Laptop 15.6 (UHD · 1080p)", 1920, 1080, 1.0, True, 0.30
+            ),
+            _WindowsDisplayArchetype("Windows Desktop (UHD · 1080p)", 1920, 1080, 1.0, False, 0.20),
+        ],
+    ),
+    # [4] NVIDIA GeForce RTX 3060 Laptop GPU (0x2520)
+    WindowsHardwareSlot(
+        name="NVIDIA GeForce RTX 3060 Laptop GPU",
+        webgl_vendor="Google Inc. (NVIDIA)",
+        webgl_renderer=(
+            "ANGLE (NVIDIA, NVIDIA GeForce RTX 3060 Laptop GPU (0x00002520)"
+            " Direct3D11 vs_5_0 ps_5_0, D3D11)"
+        ),
+        webgpu_vendor="nvidia",
+        webgpu_arch="ampere",
+        webgpu_device="rtx-3060-laptop",
+        webgpu_f16=True,
+        cores=[(16, 0.60), (12, 0.40)],
+        os_versions=[("19.0.0", 0.40), ("15.0.0", 0.35), ("10.0.0", 0.25)],
+        displays=[
+            _WindowsDisplayArchetype(
+                "Windows Gaming Laptop (RTX 3060 · 1080p)", 1920, 1080, 1.0, True, 0.50
+            ),
+            _WindowsDisplayArchetype(
+                "Windows Gaming Laptop (RTX 3060 · 125%)", 1536, 864, 1.25, True, 0.30
+            ),
+            _WindowsDisplayArchetype(
+                "Windows Gaming Laptop (RTX 3060 · QHD 125%)", 2048, 1152, 1.25, True, 0.20
+            ),
+        ],
+    ),
+    # [5] AMD Radeon RX 6600 (0x73FF)
+    WindowsHardwareSlot(
+        name="AMD Radeon RX 6600",
+        webgl_vendor="Google Inc. (AMD)",
+        webgl_renderer=(
+            "ANGLE (AMD, AMD Radeon RX 6600 (0x000073FF) Direct3D11 vs_5_0 ps_5_0, D3D11)"
+        ),
+        webgpu_vendor="amd",
+        webgpu_arch="rdna-2",
+        webgpu_device="rx-6600",
+        webgpu_f16=True,
+        cores=[(12, 0.60), (16, 0.25), (8, 0.15)],
+        os_versions=[("19.0.0", 0.45), ("15.0.0", 0.30), ("10.0.0", 0.25)],
+        displays=[
+            _WindowsDisplayArchetype(
+                "Windows Desktop (RX 6600 · 1080p)", 1920, 1080, 1.0, False, 0.60
+            ),
+            _WindowsDisplayArchetype(
+                "Windows Desktop (RX 6600 · 1440p)", 2560, 1440, 1.0, False, 0.40
+            ),
+        ],
+    ),
+    # [6] Intel UHD Graphics 620 (0x5917)
+    WindowsHardwareSlot(
+        name="Intel(R) UHD Graphics 620",
+        webgl_vendor="Google Inc. (Intel)",
+        webgl_renderer=(
+            "ANGLE (Intel, Intel(R) UHD Graphics 620 (0x00005917) Direct3D11 vs_5_0 ps_5_0, D3D11)"
+        ),
+        webgpu_vendor="intel",
+        webgpu_arch="gen-9",
+        webgpu_device="uhd-620",
+        webgpu_f16=False,
+        cores=[(8, 0.80), (4, 0.20)],
+        os_versions=[("10.0.0", 0.70), ("15.0.0", 0.30)],
+        displays=[
+            _WindowsDisplayArchetype(
+                "Windows Business Laptop 14 (UHD 620 · 125%)", 1536, 864, 1.25, True, 0.50
+            ),
+            _WindowsDisplayArchetype(
+                "Windows Business Laptop 14 (UHD 620 · 1080p)", 1920, 1080, 1.0, True, 0.35
+            ),
+            _WindowsDisplayArchetype(
+                "Windows Office Laptop 15 (UHD 620 · 768p)", 1366, 768, 1.0, True, 0.15
+            ),
+        ],
+    ),
+    # [7] NVIDIA GeForce GTX 1660 SUPER (0x21C4)
+    WindowsHardwareSlot(
+        name="NVIDIA GeForce GTX 1660 SUPER",
+        webgl_vendor="Google Inc. (NVIDIA)",
+        webgl_renderer=(
+            "ANGLE (NVIDIA, NVIDIA GeForce GTX 1660 SUPER (0x000021C4)"
+            " Direct3D11 vs_5_0 ps_5_0, D3D11)"
+        ),
+        webgpu_vendor="nvidia",
+        webgpu_arch="turing",
+        webgpu_device="gtx-1660-super",
+        webgpu_f16=False,
+        cores=[(12, 0.55), (8, 0.30), (6, 0.15)],
+        os_versions=[("10.0.0", 0.50), ("15.0.0", 0.25), ("19.0.0", 0.25)],
+        displays=[
+            _WindowsDisplayArchetype(
+                "Windows Desktop (GTX 1660 SUPER · 1080p)", 1920, 1080, 1.0, False, 0.70
+            ),
+            _WindowsDisplayArchetype(
+                "Windows Desktop (GTX 1660 SUPER · 1440p)", 2560, 1440, 1.0, False, 0.30
+            ),
+        ],
+    ),
+    # [8] Intel Iris Xe (Alder Lake 0x46A6)
+    WindowsHardwareSlot(
+        name="Intel(R) Iris(R) Xe Graphics",
+        webgl_vendor="Google Inc. (Intel)",
+        webgl_renderer=(
+            "ANGLE (Intel, Intel(R) Iris(R) Xe Graphics (0x000046A6)"
+            " Direct3D11 vs_5_0 ps_5_0, D3D11)"
+        ),
+        webgpu_vendor="intel",
+        webgpu_arch="gen-12lp",
+        webgpu_device="iris-xe-alder",
+        webgpu_f16=True,
+        cores=[(12, 0.45), (16, 0.40), (8, 0.15)],
+        os_versions=[("19.0.0", 0.55), ("15.0.0", 0.45)],
+        displays=[
+            _WindowsDisplayArchetype(
+                "Windows Ultrabook 14 (Iris Xe · 125%)", 1536, 864, 1.25, True, 0.45
+            ),
+            _WindowsDisplayArchetype(
+                "Windows Ultrabook 14 (Iris Xe · 16:10)", 1536, 960, 1.25, True, 0.30
+            ),
+            _WindowsDisplayArchetype(
+                "Windows Ultrabook 15.6 (Iris Xe · 1080p)", 1920, 1080, 1.0, True, 0.25
+            ),
+        ],
+    ),
+    # [9] NVIDIA GeForce RTX 3060 Ti (0x2489)
+    WindowsHardwareSlot(
+        name="NVIDIA GeForce RTX 3060 Ti",
+        webgl_vendor="Google Inc. (NVIDIA)",
+        webgl_renderer=(
+            "ANGLE (NVIDIA, NVIDIA GeForce RTX 3060 Ti (0x00002489)"
+            " Direct3D11 vs_5_0 ps_5_0, D3D11)"
+        ),
+        webgpu_vendor="nvidia",
+        webgpu_arch="ampere",
+        webgpu_device="rtx-3060-ti",
+        webgpu_f16=True,
+        cores=[(12, 0.45), (16, 0.40), (8, 0.15)],
+        os_versions=[("19.0.0", 0.55), ("15.0.0", 0.45)],
+        displays=[
+            _WindowsDisplayArchetype(
+                "Windows Desktop (RTX 3060 Ti · 1440p)", 2560, 1440, 1.0, False, 0.45
+            ),
+            _WindowsDisplayArchetype(
+                "Windows Desktop (RTX 3060 Ti · 1080p)", 1920, 1080, 1.0, False, 0.35
+            ),
+            _WindowsDisplayArchetype(
+                "Windows Desktop (RTX 3060 Ti · Ultrawide)", 3440, 1440, 1.0, False, 0.20
+            ),
+        ],
+    ),
+    # [10] AMD Radeon RX 7600 (0x7480)
+    WindowsHardwareSlot(
+        name="AMD Radeon RX 7600",
+        webgl_vendor="Google Inc. (AMD)",
+        webgl_renderer=(
+            "ANGLE (AMD, AMD Radeon RX 7600 (0x00007480) Direct3D11 vs_5_0 ps_5_0, D3D11)"
+        ),
+        webgpu_vendor="amd",
+        webgpu_arch="rdna-3",
+        webgpu_device="rx-7600",
+        webgpu_f16=True,
+        cores=[(12, 0.50), (16, 0.50)],
+        os_versions=[("19.0.0", 0.60), ("15.0.0", 0.40)],
+        displays=[
+            _WindowsDisplayArchetype(
+                "Windows Desktop (RX 7600 · 1080p)", 1920, 1080, 1.0, False, 0.55
+            ),
+            _WindowsDisplayArchetype(
+                "Windows Desktop (RX 7600 · 1440p)", 2560, 1440, 1.0, False, 0.45
+            ),
+        ],
+    ),
+    # [11] NVIDIA GeForce RTX 4060 Laptop GPU (0x28E0)
+    WindowsHardwareSlot(
+        name="NVIDIA GeForce RTX 4060 Laptop GPU",
+        webgl_vendor="Google Inc. (NVIDIA)",
+        webgl_renderer=(
+            "ANGLE (NVIDIA, NVIDIA GeForce RTX 4060 Laptop GPU (0x000028E0)"
+            " Direct3D11 vs_5_0 ps_5_0, D3D11)"
+        ),
+        webgpu_vendor="nvidia",
+        webgpu_arch="lovelace",
+        webgpu_device="rtx-4060-laptop",
+        webgpu_f16=True,
+        cores=[(16, 0.55), (12, 0.30), (20, 0.15)],
+        os_versions=[("19.0.0", 0.60), ("15.0.0", 0.40)],
+        displays=[
+            _WindowsDisplayArchetype(
+                "Windows Gaming Laptop (RTX 4060 · 1080p)", 1920, 1080, 1.0, True, 0.45
+            ),
+            _WindowsDisplayArchetype(
+                "Windows Gaming Laptop (RTX 4060 · 125%)", 1536, 864, 1.25, True, 0.30
+            ),
+            _WindowsDisplayArchetype(
+                "Windows Gaming Laptop (RTX 4060 · QHD 125%)", 2048, 1280, 1.25, True, 0.25
+            ),
+        ],
+    ),
+    # [12] AMD Radeon Graphics (0x1638, Ryzen Vega iGPU)
+    WindowsHardwareSlot(
+        name="AMD Radeon(TM) Graphics",
+        webgl_vendor="Google Inc. (AMD)",
+        webgl_renderer=(
+            "ANGLE (AMD, AMD Radeon(TM) Graphics (0x00001638) Direct3D11 vs_5_0 ps_5_0, D3D11)"
+        ),
+        webgpu_vendor="amd",
+        webgpu_arch="gcn-5",
+        webgpu_device="radeon-graphics",
+        webgpu_f16=False,
+        cores=[(12, 0.50), (16, 0.35), (8, 0.15)],
+        os_versions=[("19.0.0", 0.40), ("15.0.0", 0.35), ("10.0.0", 0.25)],
+        displays=[
+            _WindowsDisplayArchetype(
+                "Windows Ryzen Laptop 14 (Radeon · 125%)", 1536, 864, 1.25, True, 0.45
+            ),
+            _WindowsDisplayArchetype(
+                "Windows Ryzen Laptop 15.6 (Radeon · 1080p)", 1920, 1080, 1.0, True, 0.35
+            ),
+            _WindowsDisplayArchetype(
+                "Windows Ryzen Mini PC (Radeon · 1080p)", 1920, 1080, 1.0, False, 0.20
+            ),
+        ],
+    ),
+)
+
+WINDOWS_CPU_COUNTS_BY_SLOT = tuple(
+    tuple(sorted(c for c, _ in slot.cores)) for slot in _WINDOWS_HARDWARE_SLOTS
+)
+
+
+def windows_slot_for_seed(seed: int) -> WindowsHardwareSlot:
+    """Return the coherent Windows hardware slot for an aligned or raw seed."""
+    aligned = align_seed_for_device_memory(seed)
+    return _WINDOWS_HARDWARE_SLOTS[aligned % len(_WINDOWS_HARDWARE_SLOTS)]
+
+
+def windows_cpu_counts_for_seed(seed: int) -> tuple[int, ...]:
+    aligned = align_seed_for_device_memory(seed)
+    return WINDOWS_CPU_COUNTS_BY_SLOT[aligned % len(WINDOWS_CPU_COUNTS_BY_SLOT)]
+
+
+def allowed_windows_cores_for_model(
+    slot: WindowsHardwareSlot, device_model: str | None
+) -> list[tuple[int, float]]:
+    """Return weighted CPU core choices valid for `device_model` within `slot`."""
+    if device_model:
+        for display in slot.displays:
+            if display.model == device_model and display.cores is not None:
+                return list(display.cores)
+    return list(slot.cores)
+
+
+def windows_taskbar_height(platform_version: str) -> int:
+    """Return standard taskbar height: 40px on Windows 10, 48px on Windows 11."""
+    return 40 if platform_version.startswith("10.") else 48
+
 
 # Coherent Apple Silicon 13-slot catalog aligned 1:1 with Chromium
 # kMacOSWebGLConfigs[0..12] (gcd(3, 13) == 1 so every aligned seed * 3 hits all slots).
@@ -681,18 +1060,21 @@ def generate(
     if seed is None:
         seed = align_seed_for_device_memory(1 + secrets.randbelow(SEED_MAX))
     rng = Random(f"{seed}:{platform}")
-    slot = apple_silicon_slot_for_seed(seed) if platform == "macos" else None
-    if slot is not None and coherence_026:
-        display = rng.choices(slot.displays, weights=[d.weight for d in slot.displays], k=1)[0]
+    mac_slot = apple_silicon_slot_for_seed(seed) if platform == "macos" else None
+    win_slot = windows_slot_for_seed(seed) if platform == "windows" else None
+    if mac_slot is not None and coherence_026:
+        display = rng.choices(
+            mac_slot.displays, weights=[d.weight for d in mac_slot.displays], k=1
+        )[0]
         dock_height = rng.choice((0, 64, 68, 72, 76))
         avail_height = display.height - display.avail_top - dock_height
         color_scheme = rng.choices(("dark", "light"), weights=(0.65, 0.35), k=1)[0]
         return Persona(
             seed=seed,
             platform=platform,
-            platform_version=_pick(rng, slot.os_versions),
+            platform_version=_pick(rng, mac_slot.os_versions),
             brand=brand,
-            hardware_concurrency=_pick(rng, allowed_macos_cores_for_model(slot, display.model)),
+            hardware_concurrency=_pick(rng, allowed_macos_cores_for_model(mac_slot, display.model)),
             timezone=timezone,
             locale=locale,
             device_model=display.model,
@@ -706,14 +1088,60 @@ def generate(
             is_internal_display=display.internal,
             color_scheme=color_scheme,
         )
+    if win_slot is not None and coherence_026:
+        display = rng.choices(
+            win_slot.displays, weights=[d.weight for d in win_slot.displays], k=1
+        )[0]
+        plat_ver = _pick(rng, win_slot.os_versions)
+        taskbar = windows_taskbar_height(plat_ver)
+        color_scheme = rng.choices(("dark", "light"), weights=(0.55, 0.45), k=1)[0]
+        return Persona(
+            seed=seed,
+            platform=platform,
+            platform_version=plat_ver,
+            brand=brand,
+            hardware_concurrency=_pick(
+                rng, allowed_windows_cores_for_model(win_slot, display.model)
+            ),
+            timezone=timezone,
+            locale=locale,
+            device_model=display.model,
+            screen_width=display.width,
+            screen_height=display.height,
+            avail_top=0,
+            avail_height=display.height - taskbar,
+            device_scale_factor=display.dpr,
+            color_depth=24,
+            color_gamut="srgb",
+            is_internal_display=display.internal,
+            color_scheme=color_scheme,
+        )
+    if mac_slot is not None:
+        return Persona(
+            seed=seed,
+            platform=platform,
+            platform_version=_pick(rng, mac_slot.os_versions),
+            brand=brand,
+            hardware_concurrency=_pick(rng, mac_slot.cores),
+            timezone=timezone,
+            locale=locale,
+        )
+    if win_slot is not None:
+        return Persona(
+            seed=seed,
+            platform=platform,
+            platform_version=_pick(rng, win_slot.os_versions),
+            brand=brand,
+            hardware_concurrency=_pick(rng, win_slot.cores),
+            timezone=timezone,
+            locale=locale,
+        )
     return Persona(
         seed=seed,
         platform=platform,
-        platform_version=_pick(
-            rng, slot.os_versions if slot is not None else _PLATFORM_VERSIONS[platform]
-        ),
+        platform_version=_pick(rng, _PLATFORM_VERSIONS[platform]),
         brand=brand,
-        hardware_concurrency=_pick(rng, slot.cores if slot is not None else _CORES[platform]),
+        hardware_concurrency=_pick(rng, _CORES[platform]),
         timezone=timezone,
         locale=locale,
     )
@@ -729,16 +1157,21 @@ def default_cpu_for_persona(
     """Deterministic Auto CPU count matching `(platform, seed, device_model)`."""
     generated = generate(platform, seed=seed, coherence_026=coherence_026)
     if (
-        platform != "macos"
+        platform not in ("macos", "windows")
         or not coherence_026
         or not device_model
         or device_model == generated.device_model
     ):
         return generated.hardware_concurrency
-    slot = apple_silicon_slot_for_seed(generated.seed)
+    if platform == "macos":
+        slot = apple_silicon_slot_for_seed(generated.seed)
+        choices = allowed_macos_cores_for_model(slot, device_model)
+    else:
+        win_slot = windows_slot_for_seed(generated.seed)
+        choices = allowed_windows_cores_for_model(win_slot, device_model)
     return _pick(
         Random(f"{generated.seed}:{platform}:cpu:{device_model}"),
-        allowed_macos_cores_for_model(slot, device_model),
+        choices,
     )
 
 

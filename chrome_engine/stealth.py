@@ -45,19 +45,19 @@ _LINUX_WEBGPU_PROFILE: dict[str, str] = {
 }
 
 _WIN_WEBGPU_TABLE: tuple[tuple[str, str, str, str], ...] = (
-    ("intel", "gen-12lp", "uhd-graphics-770", "Intel(R) Iris(R) Xe Graphics"),
-    ("intel", "gen-12lp", "uhd-graphics-770", "Intel(R) Iris(R) Xe Graphics"),
-    ("nvidia", "ampere", "rtx-3060", "NVIDIA GeForce RTX 3060 Laptop GPU"),
-    ("intel", "gen-12lp", "uhd-graphics-770", "Intel(R) Iris(R) Xe Graphics"),
-    ("intel", "gen-12lp", "uhd-graphics-770", "Intel(R) Iris(R) Xe Graphics"),
-    ("amd", "gcn-5", "radeon-graphics", "AMD Radeon(TM) Graphics"),
-    ("intel", "gen-9", "uhd-graphics", "Intel(R) UHD Graphics"),
-    ("intel", "gen-12lp", "uhd-graphics-770", "Intel(R) Iris(R) Xe Graphics"),
-    ("intel", "xe-lpg", "arc-graphics", "Intel(R) Arc(TM) Graphics"),
-    ("intel", "gen-12lp", "uhd-graphics-770", "Intel(R) Iris(R) Xe Graphics"),
-    ("intel", "gen-9", "uhd-graphics-620", "Intel(R) UHD Graphics 620"),
-    ("nvidia", "lovelace", "rtx-4060", "NVIDIA GeForce RTX 4060 Laptop GPU"),
+    ("nvidia", "lovelace", "rtx-4060", "NVIDIA GeForce RTX 4060"),
+    ("intel", "gen-12lp", "iris-xe", "Intel(R) Iris(R) Xe Graphics"),
+    ("nvidia", "ampere", "rtx-3060", "NVIDIA GeForce RTX 3060"),
     ("intel", "gen-12lp", "uhd-graphics", "Intel(R) UHD Graphics"),
+    ("nvidia", "ampere", "rtx-3060-laptop", "NVIDIA GeForce RTX 3060 Laptop GPU"),
+    ("amd", "rdna-2", "rx-6600", "AMD Radeon RX 6600"),
+    ("intel", "gen-9", "uhd-620", "Intel(R) UHD Graphics 620"),
+    ("nvidia", "turing", "gtx-1660-super", "NVIDIA GeForce GTX 1660 SUPER"),
+    ("intel", "gen-12lp", "iris-xe-alder", "Intel(R) Iris(R) Xe Graphics"),
+    ("nvidia", "ampere", "rtx-3060-ti", "NVIDIA GeForce RTX 3060 Ti"),
+    ("amd", "rdna-3", "rx-7600", "AMD Radeon RX 7600"),
+    ("nvidia", "lovelace", "rtx-4060-laptop", "NVIDIA GeForce RTX 4060 Laptop GPU"),
+    ("amd", "gcn-5", "radeon-graphics", "AMD Radeon(TM) Graphics"),
 )
 
 
