@@ -591,14 +591,25 @@ def reset_fingerprint(
     """Discard the saved fingerprint; the next launch generates a new device."""
     require_profile(name, pm)
     _require_stopped(name, bl, "resetting the fingerprint")
+    profile_dir = os.path.join(DATA_DIR, name)
+    from pathlib import Path
+
+    from ...services.browser import cores
+    from ...services.browser.lease import profile_lease
+
     try:
-        with bl.exclusive(name):
+        with bl.exclusive(name), profile_lease(profile_dir):
+            cores.require_not_pending_camoufox_migration_by_name(
+                pm, name, Path(profile_dir), action="reset fingerprint"
+            )
             removed = fingerprint.reset(
-                os.path.join(DATA_DIR, name),
+                profile_dir,
                 profiles_file=getattr(pm, "profiles_file", None),
             )
-    except ProfileBusyError as e:
+    except (ProfileBusyError, BlockingIOError, PermissionError) as e:
         raise HTTPException(status_code=409, detail=_BUSY_DETAIL) from e
+    except cores.CoreError as e:
+        raise HTTPException(status_code=409, detail=str(e)) from e
     logger.info("API reset fingerprint for %s (existed=%s)", name, removed)
     return SuccessResponse(message=f"Fingerprint reset for '{name}'")
 

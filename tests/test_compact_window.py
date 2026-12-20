@@ -1,23 +1,42 @@
-"""Tests for compact default Camoufox headed window geometry."""
+"""Tests for compact default Camoucat headed window geometry."""
 
 import copy
+import json
 
-from camoufox import coherence
-from camoufox.fingerprints import (
+import pytest
+from camoucat import coherence
+from camoucat.addons import DefaultAddons
+from camoucat.fingerprints import (
     BASELINE_MULTI_TOUCH_POINTS,
     BASELINE_TASKBAR_HEIGHT,
     Screen,
     generate_fingerprint,
 )
-from camoufox.utils import launch_options
+from camoucat.utils import launch_options
 
 from src.services.browser.runner import _apply_compact_camoufox_window
 
 
-def _sample_fp(*, width: int = 1920, height: int = 1080, chrome_h: int = 86) -> dict:
+@pytest.fixture
+def synthetic_bundle(tmp_path, monkeypatch):
+    """Offline synthetic Camoucat bundle so launch_options() never touches GitHub API."""
+    exe = tmp_path / "camoucat-bin"
+    exe.write_bytes(b"bin")
+    (tmp_path / "application.ini").write_text("[App]\nVersion=159.0-beta.48\n", encoding="utf-8")
+    (tmp_path / "properties.json").write_text(json.dumps([]), encoding="utf-8")
+    monkeypatch.setattr("camoucat.utils.has_display", lambda _env: False)
+    monkeypatch.setattr(
+        "camoucat.utils.host_gpu", lambda *_a, **_kw: ("Apple", "Apple M1, or similar")
+    )
+    return str(exe)
+
+
+def _sample_fp(
+    *, width: int = 1920, height: int = 1080, chrome_h: int = 86, dpr: float = 2.0
+) -> dict:
     return {
         "navigator": {
-            "userAgent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:158.0) Gecko/20100101 Firefox/158.0",
+            "userAgent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:159.0) Gecko/20100101 Firefox/159.0",
             "platform": "MacIntel",
             "hardwareConcurrency": 8,
             "maxTouchPoints": 0,
@@ -27,6 +46,8 @@ def _sample_fp(*, width: int = 1920, height: int = 1080, chrome_h: int = 86) -> 
             "height": height,
             "availWidth": width,
             "availHeight": height - 25,
+            "availLeft": 0,
+            "availTop": 25,
             "colorDepth": 24,
             "pixelDepth": 24,
         },
@@ -37,14 +58,14 @@ def _sample_fp(*, width: int = 1920, height: int = 1080, chrome_h: int = 86) -> 
             "innerHeight": height - 60 - chrome_h,
             "screenX": 10,
             "screenY": 12,
-            "devicePixelRatio": 2.0,
+            "devicePixelRatio": dpr,
         },
     }
 
 
 def test_apply_compact_camoufox_window_sets_coherent_compact_bounds(monkeypatch):
     monkeypatch.delenv("FOXPROFILE_WINDOW_SCALE", raising=False)
-    monkeypatch.setattr("camoufox.utils.has_display", lambda _env: False)
+    monkeypatch.setattr("camoucat.utils.has_display", lambda _env: False)
     fp = _sample_fp()
     fp_snapshot = copy.deepcopy(fp)
     launch_config: dict = {"fingerprint": fp}
@@ -64,18 +85,47 @@ def test_apply_compact_camoufox_window_sets_coherent_compact_bounds(monkeypatch)
     assert oh - ih >= coherence.BROWSER_CHROME_HEIGHT
     assert 0 <= sx <= cfg["screen.width"] - ow
     assert 0 <= sy <= cfg["screen.height"] - oh
+    assert cfg["screen.availTop"] == 25
     assert not any(k.startswith("navigator.") for k in cfg)
 
 
-def test_apply_compact_camoufox_window_clamps_to_smaller_display_and_preserves_baseline(
-    monkeypatch,
+def test_apply_compact_camoufox_window_repairs_zoomed_dpr_without_mutating_fp(
+    monkeypatch, synthetic_bundle
 ):
     monkeypatch.delenv("FOXPROFILE_WINDOW_SCALE", raising=False)
-    monkeypatch.setattr("camoufox.utils.has_display", lambda _env: True)
-    monkeypatch.setattr(
-        "camoufox.utils.get_screen_cons", lambda _h=False: Screen(max_width=1920, max_height=1080)
+    fp = _sample_fp(width=1920, height=1080, dpr=1.25)
+    fp_snapshot = copy.deepcopy(fp)
+    launch_config: dict = {"os": "macos", "fingerprint": fp, "headless": False}
+
+    _apply_compact_camoufox_window(launch_config, fp, "zoom-mac")
+
+    assert fp == fp_snapshot
+    cfg = launch_config["config"]
+    assert cfg["screen.width"] == 2400
+    assert cfg["screen.height"] == 1350
+    assert cfg["window.devicePixelRatio"] == 1.0
+
+    opts = launch_options(
+        os="macos",
+        fingerprint=fp,
+        headless=False,
+        config=cfg,
+        i_know_what_im_doing=True,
+        executable_path=synthetic_bundle,
+        exclude_addons=[DefaultAddons.UBO],
     )
-    monkeypatch.setattr("camoufox.utils._physical_scale", lambda _c, _p=None: 1.0)
+    assert "env" in opts
+
+
+def test_apply_compact_camoufox_window_clamps_to_smaller_display_and_preserves_baseline(
+    monkeypatch, synthetic_bundle
+):
+    monkeypatch.delenv("FOXPROFILE_WINDOW_SCALE", raising=False)
+    monkeypatch.setattr("camoucat.utils.has_display", lambda _env: True)
+    monkeypatch.setattr(
+        "camoucat.utils.get_screen_cons", lambda _h=False: Screen(max_width=1920, max_height=1080)
+    )
+    monkeypatch.setattr("camoucat.utils._physical_scale", lambda _c, _p=None: 1.0)
 
     fp = generate_fingerprint(os="windows")
     fp["screen"]["width"] = 3840
@@ -103,13 +153,14 @@ def test_apply_compact_camoufox_window_clamps_to_smaller_display_and_preserves_b
     assert cfg["window.outerHeight"] <= cfg["screen.availHeight"]
     assert cfg["window.outerHeight"] - cfg["window.innerHeight"] >= coherence.BROWSER_CHROME_HEIGHT
 
-    # Verify full Camoufox launch_options() succeeds without display-overflow ValueError
     opts = launch_options(
         os="windows",
         fingerprint=fp,
         headless=False,
         config=launch_config["config"],
         i_know_what_im_doing=True,
+        executable_path=synthetic_bundle,
+        exclude_addons=[DefaultAddons.UBO],
     )
     assert "env" in opts
 
@@ -125,13 +176,15 @@ def test_apply_compact_camoufox_window_noop_at_full_scale(monkeypatch):
     assert "i_know_what_im_doing" not in launch_config
 
 
-def test_apply_compact_camoufox_window_omitted_vs_empty_config_equivalence(monkeypatch):
+def test_apply_compact_camoufox_window_omitted_vs_empty_config_equivalence(
+    monkeypatch, synthetic_bundle
+):
     monkeypatch.delenv("FOXPROFILE_WINDOW_SCALE", raising=False)
-    monkeypatch.setattr("camoufox.utils.has_display", lambda _env: True)
+    monkeypatch.setattr("camoucat.utils.has_display", lambda _env: True)
     monkeypatch.setattr(
-        "camoufox.utils.get_screen_cons", lambda _h=False: Screen(max_width=1920, max_height=1080)
+        "camoucat.utils.get_screen_cons", lambda _h=False: Screen(max_width=1920, max_height=1080)
     )
-    monkeypatch.setattr("camoufox.utils._physical_scale", lambda _c, _p=None: 1.0)
+    monkeypatch.setattr("camoucat.utils._physical_scale", lambda _c, _p=None: 1.0)
 
     fp = generate_fingerprint(os="windows")
     fp["navigator"]["hardwareConcurrency"] = 6
@@ -143,13 +196,21 @@ def test_apply_compact_camoufox_window_omitted_vs_empty_config_equivalence(monke
     _apply_compact_camoufox_window(lc_empty, fp, "win-eq")
     assert lc_omitted["config"] == lc_empty["config"]
 
-    opts_base = launch_options(os="windows", fingerprint=fp, headless=False)
+    opts_base = launch_options(
+        os="windows",
+        fingerprint=fp,
+        headless=False,
+        executable_path=synthetic_bundle,
+        exclude_addons=[DefaultAddons.UBO],
+    )
     opts_omitted = launch_options(
         os="windows",
         fingerprint=fp,
         headless=False,
         config=lc_omitted["config"],
         i_know_what_im_doing=True,
+        executable_path=synthetic_bundle,
+        exclude_addons=[DefaultAddons.UBO],
     )
     opts_empty = launch_options(
         os="windows",
@@ -157,6 +218,8 @@ def test_apply_compact_camoufox_window_omitted_vs_empty_config_equivalence(monke
         headless=False,
         config=lc_empty["config"],
         i_know_what_im_doing=True,
+        executable_path=synthetic_bundle,
+        exclude_addons=[DefaultAddons.UBO],
     )
     assert opts_omitted["env"] == opts_empty["env"]
     assert (
@@ -176,3 +239,22 @@ def test_apply_compact_camoufox_window_omitted_vs_empty_config_equivalence(monke
     _apply_compact_camoufox_window(lc_pinned, fp, "win-eq")
     assert lc_pinned["config"]["navigator.hardwareConcurrency"] == 6
     assert lc_pinned["config"]["navigator.maxTouchPoints"] == BASELINE_MULTI_TOUCH_POINTS
+
+
+def test_apply_compact_camoufox_window_preserves_nonzero_dock_offset(monkeypatch):
+    monkeypatch.delenv("FOXPROFILE_WINDOW_SCALE", raising=False)
+    monkeypatch.setattr("camoucat.utils.has_display", lambda _env: False)
+    fp = _sample_fp(width=1920, height=1080)
+    fp["navigator"]["platform"] = "Linux x86_64"
+    fp["navigator"]["userAgent"] = (
+        "Mozilla/5.0 (X11; Linux x86_64; rv:159.0) Gecko/20100101 Firefox/159.0"
+    )
+    fp["screen"]["availLeft"] = 66
+    fp["screen"]["availWidth"] = 1854
+    fp["screen"]["availTop"] = 27
+    fp["screen"]["availHeight"] = 1053
+    lc: dict = {"os": "linux", "fingerprint": fp, "headless": False}
+    _apply_compact_camoufox_window(lc, fp, "dock-linux")
+    assert lc["config"]["screen.availLeft"] == 66
+    assert lc["config"]["screen.availTop"] == 27
+    assert lc["config"]["screen.availLeft"] + lc["config"]["screen.availWidth"] <= 1920

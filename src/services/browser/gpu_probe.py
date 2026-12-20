@@ -6,9 +6,9 @@ import platform
 import subprocess
 import sys
 
-from camoufox import utils
-from camoufox.gpudisplay import GPU_PREFS
-from camoufox.host_rendering import host_gpu
+from camoucat import utils
+from camoucat.gpudisplay import GPU_PREFS
+from camoucat.host_rendering import host_gpu
 
 from .timing import launch_stage
 
@@ -45,7 +45,8 @@ def install_headless_gpu_probe() -> bool:
         return False  # Preserve another adapter, rather than stacking wrappers.
     try:
         if (
-            importlib.metadata.version("camoufox") != "0.5.9"
+            importlib.metadata.version("camoucat") != "0.5.12"
+            or importlib.metadata.version("camoucore") != "0.8.3"
             or importlib.metadata.version("playwright") != "1.62.0"
             or subprocess.check_output(
                 ["/usr/sbin/sysctl", "-n", "machdep.cpu.brand_string"], timeout=2

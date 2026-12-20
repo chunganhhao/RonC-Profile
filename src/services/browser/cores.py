@@ -8,38 +8,70 @@ from __future__ import annotations
 
 import configparser
 import contextlib
+import hashlib
 import importlib.metadata
 import json
 import os
 import platform
+import re
 import threading
+import uuid
+import zipfile
 from pathlib import Path
 
 from chrome_engine import fetch
 from chrome_engine.release import RELEASES, Asset, Release, UnsupportedPlatformError, host_platform
 
 from ...core.strings import get_string
-from .lease import profile_lease
+from .lease import _lease_key, profile_lease
 
 # Reviewed paired stack. Add candidates only after compatibility/E2E review.
-CAMOUFOX_VERSION = "158.0.1-beta.41"
-CAMOUFOX_SHA = "9038f86d666c9780b6fff199d488737b8596c01f24e3e517845a0ecfb0cf8add"
-CAMOUFOX_RELEASE = Release(
-    CAMOUFOX_VERSION,
-    {
-        "macos": Asset(
-            "https://github.com/daijro/camoufox/releases/download/v158.0.1-beta.41/camoufox-158.0.1-beta.41-mac.arm64.zip",
-            CAMOUFOX_SHA,
-            1297694189,
-            "zip",
-            "Camoufox.app/Contents/MacOS/camoufox",
-        )
-    },
-)
-PAIRED_STACK = {"camoufox": "0.5.9", "playwright": "1.62.0"}
+CAMOUFOX_LEGACY_VERSION = "158.0.1-beta.41"
+CAMOUFOX_LEGACY_SHA = "9038f86d666c9780b6fff199d488737b8596c01f24e3e517845a0ecfb0cf8add"
+CAMOUFOX_VERSION = "159.0-beta.48"
+CAMOUFOX_SHA = "262d445e35e62294f8dbd83c7f9fc61df8c388440620f84d38c2041c14162047"
+CAMOUFOX_RELEASES: dict[str, Release] = {
+    CAMOUFOX_LEGACY_VERSION: Release(
+        CAMOUFOX_LEGACY_VERSION,
+        {
+            "macos": Asset(
+                "https://github.com/daijro/camoufox/releases/download/v158.0.1-beta.41/camoufox-158.0.1-beta.41-mac.arm64.zip",
+                CAMOUFOX_LEGACY_SHA,
+                1297694189,
+                "zip",
+                "Camoufox.app/Contents/MacOS/camoufox",
+            )
+        },
+    ),
+    CAMOUFOX_VERSION: Release(
+        CAMOUFOX_VERSION,
+        {
+            "macos": Asset(
+                "https://github.com/daijro/camoucat/releases/download/v159.0-beta.48/camoucat-159.0-beta.48-mac.arm64.zip",
+                CAMOUFOX_SHA,
+                1329434980,
+                "zip",
+                "Camoucat.app/Contents/MacOS/camoucat",
+            )
+        },
+    ),
+}
+CAMOUFOX_RELEASE = CAMOUFOX_RELEASES[CAMOUFOX_VERSION]
+PAIRED_STACK = {"camoucat": "0.5.12", "camoucore": "0.8.3", "playwright": "1.62.0"}
 EXTERNAL_STORAGE_ROOT = Path("/Volumes/KINGSTON/RonC-Profile-Storage")
 _STAGE_LOCK = threading.Lock()
 _LAUNCH_BINDING_WAIT_SECONDS = 5.0
+_PERSISTENT_LOCKFILES = frozenset({".parentlock", "parent.lock"})
+_TRANSIENT_LOCKFILES = ("lock", "SingletonLock", "SingletonCookie", "SingletonSocket")
+_CAMOUFOX_SNAPSHOT_FIELDS = (
+    "archive_name",
+    "archive_sha256",
+    "profile_name",
+    "store_path",
+    "source_dir",
+    "profile_instance_id",
+    "data_sha256",
+)
 
 
 class CoreError(ValueError):
@@ -84,9 +116,23 @@ def _disk_free_bytes(path: Path) -> int | None:
         return None
 
 
+def version_numbers(text: str) -> tuple[int, ...]:
+    match = re.fullmatch(r"(\d+(?:\.\d+)+)(?:-(alpha|beta|rc)[.-]?(\d+))?", text or "")
+    if not match:
+        raise CoreError("Cannot establish current/target core version safely")
+    base = tuple(int(v) for v in match[1].split("."))
+    if len(base) > 4:
+        raise CoreError("Unknown core version format")
+    return (
+        base
+        + (0,) * (4 - len(base))
+        + ({"alpha": 0, "beta": 1, "rc": 2, None: 3}[match[2]], int(match[3] or 0))
+    )
+
+
 def approved(engine: str, version: str) -> Release:
-    if engine == "camoufox" and version == CAMOUFOX_VERSION:
-        return CAMOUFOX_RELEASE
+    if engine == "camoufox" and version in CAMOUFOX_RELEASES:
+        return CAMOUFOX_RELEASES[version]
     if engine == "chrome" and version in RELEASES:
         return RELEASES[version]
     raise CoreError(
@@ -113,57 +159,548 @@ def _stack() -> dict[str, str]:
     return {name: importlib.metadata.version(name) for name in PAIRED_STACK}
 
 
-def _camoufox_inventory() -> dict:
-    from camoufox.browser_pin import effective_pin, matches
-    from camoufox.multiversion import BROWSERS_DIR, CONFIG_FILE, INSTALL_DIR, list_installed
-    from camoufox.pkgman import build_file
+def _file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        while chunk := stream.read(1024 * 1024):
+            digest.update(chunk)
+    return digest.hexdigest()
 
-    # load_config/list_installed/effective_pin are readers. get_active_path and
-    # camoufox_path can WRITE/clean/download and must not be used in this view.
-    config = json.loads(CONFIG_FILE.read_text()) if CONFIG_FILE.exists() else {}
+
+def _tree_digest_from_hashes(file_hashes: dict[str, str]) -> str:
+    payload = json.dumps(
+        sorted((rel.replace(os.sep, "/"), sha) for rel, sha in file_hashes.items()),
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
+
+
+def _camoufox_cache_dirs() -> tuple[Path, ...]:
+    from camoucore.product import user_cache_dir
+
+    return (Path(user_cache_dir("camoucat")), Path(user_cache_dir("camoufox")))
+
+
+def _camoufox_bin_candidates(root: Path) -> list[Path]:
+    if platform.system() == "Darwin":
+        return [
+            root / "Camoucat.app/Contents/MacOS/camoucat",
+            root / "Camoufox.app/Contents/MacOS/camoufox",
+        ]
+    if os.name == "nt":
+        return [root / "camoucat.exe", root / "camoufox.exe"]
+    return [
+        root / "camoucat-bin",
+        root / "camoucat",
+        root / "camoufox-bin",
+        root / "camoufox",
+    ]
+
+
+def _find_camoufox_binary(root: Path) -> Path | None:
+    for candidate in _camoufox_bin_candidates(root):
+        if candidate.is_file() and not candidate.is_symlink():
+            return candidate
+    return None
+
+
+def _read_camoufox_app_version(exe: Path) -> str | None:
+    from camoucat.pkgman import build_file
+
+    ini = build_file(exe, "application.ini")
+    if not ini.is_file() or ini.is_symlink():
+        return None
+    parser = configparser.ConfigParser()
+    try:
+        parser.read(ini, encoding="utf-8")
+    except (configparser.Error, OSError, UnicodeDecodeError):
+        return None
+    ver = parser.get("App", "Version", fallback=None)
+    return ver.strip() if isinstance(ver, str) and ver.strip() else None
+
+
+def _camoufox_override_raw() -> str | None:
+    from camoucat.product import PRODUCT
+
+    return PRODUCT.getenv("EXECUTABLE_PATH")
+
+
+def _scan_cache_entries(
+    install_dir: Path, *, use_multiversion: bool = False
+) -> tuple[dict, list[tuple[Path, str, str]]]:
+    """Read-only scan of a camoucat/camoufox cache dir. Never mutates or downloads."""
+    config_file = install_dir / "config.json"
+    browsers_dir = install_dir / "browsers"
+    if use_multiversion:
+        from camoucat import multiversion
+
+        config_file = Path(multiversion.CONFIG_FILE)
+        browsers_dir = Path(multiversion.BROWSERS_DIR)
+        install_dir = config_file.parent
+    config: dict = {}
+    if config_file.is_file() and not config_file.is_symlink():
+        try:
+            loaded = json.loads(config_file.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                config = loaded
+        except (OSError, ValueError):
+            config = {}
+    entries: list[tuple[Path, str, str]] = []
+    if use_multiversion:
+        from camoucat.multiversion import list_installed
+
+        for item in list_installed():
+            exe = _find_camoufox_binary(Path(item.path))
+            if exe is not None:
+                entries.append(
+                    (
+                        Path(item.path),
+                        item.repo_name,
+                        f"{item.version.version or ''}-{item.version.build or ''}".strip("-"),
+                    )
+                )
+    elif browsers_dir.is_dir() and not browsers_dir.is_symlink():
+        for repo_dir in sorted(browsers_dir.iterdir()):
+            if not repo_dir.is_dir() or repo_dir.is_symlink() or repo_dir.name.startswith("."):
+                continue
+            for ver_dir in sorted(repo_dir.iterdir(), reverse=True):
+                if not ver_dir.is_dir() or ver_dir.is_symlink():
+                    continue
+                if not (ver_dir / "version.json").is_file():
+                    continue
+                exe = _find_camoufox_binary(ver_dir)
+                if exe is not None:
+                    entries.append((ver_dir, repo_dir.name, ver_dir.name))
+    return config, entries
+
+
+def _select_active_from_cache(
+    install_dir: Path,
+    config: dict,
+    entries: list[tuple[Path, str, str]],
+    *,
+    browsers_dir: Path | None = None,
+) -> Path | None:
+    from camoucat.browser_pin import effective_pin, matches
+
+    if not config and not entries:
+        return None
+    bdir = browsers_dir if browsers_dir is not None else install_dir / "browsers"
     pin = effective_pin(config)
-    installed = list_installed()
-    active = None
+    active: Path | None = None
     if pin:
-        active = next(
-            (
-                i.path
-                for i in installed
-                if matches(pin, i.repo_name, i.version.version or "", i.version.build)
-            ),
-            None,
-        )
-    elif config.get("active_version"):
-        candidate = (INSTALL_DIR / config["active_version"]).resolve()
+        for path, repo_name, _ in entries:
+            exe = _find_camoufox_binary(path)
+            app_ver = _read_camoufox_app_version(exe) if exe else None
+            if app_ver:
+                ver_part, _, build_part = app_ver.partition("-")
+                if matches(pin, repo_name, ver_part, build_part or None):
+                    active = path
+                    break
+    if active is None and config.get("active_version"):
+        candidate = (install_dir / config["active_version"]).resolve()
         if (
-            candidate.is_relative_to(BROWSERS_DIR.resolve())
+            bdir.exists()
+            and candidate.is_relative_to(bdir.resolve())
             and (candidate / "version.json").is_file()
         ):
             active = candidate
-    elif not config.get("channel") and not config.get("pinned") and installed:
-        active = installed[0].path
-    override = os.environ.get("CAMOUFOX_EXECUTABLE_PATH", "").strip()
-    exe = (
-        Path(override).absolute()
-        if override
-        else (
-            active / "Camoufox.app/Contents/MacOS/camoufox"
-            if active and platform.system() == "Darwin"
-            else active / ("camoufox.exe" if os.name == "nt" else "camoufox")
-            if active
-            else None
-        )
-    )
-    version = None
-    if exe and exe.is_file():
+    if active is None and not config.get("channel") and not config.get("pinned") and entries:
+        active = entries[0][0]
+    return _find_camoufox_binary(active) if active is not None else None
+
+
+def resolve_camoufox_executable(
+    *,
+    version: str | None = None,
+    bound_core: str | None = None,
+    use_multiversion_module: bool = False,
+) -> tuple[Path | None, str | None]:
+    """Read-only Camoucat/Camoufox binary resolver matching upstream env precedence.
+
+    Never invokes get_active_path() or camoucat_path() (no download/cleanup side effects).
+    """
+    if bound_core:
+        return bound_executable("camoufox", bound_core), bound_core
+
+    raw_override = _camoufox_override_raw()
+    if raw_override is not None:
+        override = raw_override.strip()
+        if override:
+            exe = Path(override).absolute()
+            if not exe.is_file():
+                raise CoreError(f"Configured Camoufox executable not found: {exe}")
+            app_ver = _read_camoufox_app_version(exe)
+            if version is not None and app_ver != version:
+                raise CoreError(
+                    f"Configured executable version {app_ver!r} does not match required {version!r}"
+                )
+            return exe, app_ver
+
+    cache_dirs = _camoufox_cache_dirs()
+    if version is not None:
+        # Check verified staging first if the requested release is staged.
+        stage_dir = staging_home() / "camoufox" / version
+        if stage_dir.is_dir() and not stage_dir.is_symlink():
+            staged_exe = _find_camoufox_binary(stage_dir)
+            if staged_exe is not None and _read_camoufox_app_version(staged_exe) == version:
+                return staged_exe, version
+        # Scan both camoucat and camoufox cache dirs read-only for an exact INI match.
+        for idx, cdir in enumerate(cache_dirs):
+            config, entries = _scan_cache_entries(
+                cdir, use_multiversion=(use_multiversion_module and idx == 0)
+            )
+            if config.get("active_version"):
+                bdir = cdir / "browsers"
+                if use_multiversion_module and idx == 0:
+                    from camoucat import multiversion
+
+                    bdir = Path(multiversion.BROWSERS_DIR)
+                    cdir_eff = Path(multiversion.CONFIG_FILE).parent
+                else:
+                    cdir_eff = cdir
+                candidate = (cdir_eff / config["active_version"]).resolve()
+                if (
+                    bdir.exists()
+                    and candidate.is_relative_to(bdir.resolve())
+                    and (candidate / "version.json").is_file()
+                ):
+                    exe = _find_camoufox_binary(candidate)
+                    if exe is not None and _read_camoufox_app_version(exe) == version:
+                        return exe, version
+            for path, _, _ in entries:
+                exe = _find_camoufox_binary(path)
+                if exe is not None and _read_camoufox_app_version(exe) == version:
+                    return exe, version
+        return None, None
+
+    # No specific version requested: check camoucat cache, then camoufox cache (skip empty shadow).
+    for idx, cdir in enumerate(cache_dirs):
+        use_mv = use_multiversion_module and idx == 0
+        bdir: Path | None = None
+        cdir_eff = cdir
+        if use_mv:
+            from camoucat import multiversion
+
+            bdir = Path(multiversion.BROWSERS_DIR)
+            cdir_eff = Path(multiversion.CONFIG_FILE).parent
+        config, entries = _scan_cache_entries(cdir, use_multiversion=use_mv)
+        exe = _select_active_from_cache(cdir_eff, config, entries, browsers_dir=bdir)
+        if exe is not None:
+            return exe, _read_camoufox_app_version(exe)
+    return None, None
+
+
+def inspect_camoufox_profile_version(profile_dir: Path) -> str | None:
+    """Stateless, fail-closed Camoufox on-disk version check via compatibility.ini.
+
+    Returns:
+      - None ONLY when `profile_dir` is absent, empty, or contains exclusively regular
+        non-symlink identity/session files (`IDENTITY_FILES` + `session.TABS_FILE`).
+      - Normalized release version (e.g. `"158.0.1-beta.41"` or `"159.0-beta.48"`) when
+        a regular non-symlink `compatibility.ini` carries a recognized `LastVersion`.
+    Raises ValueError for symlinks, browser data without a valid INI, unexpected files,
+    corrupt INIs, or unrecognized versions.
+    """
+    from .fingerprint import IDENTITY_FILES
+    from .session import TABS_FILE
+
+    allowed_new_files = frozenset(IDENTITY_FILES) | {TABS_FILE}
+    if profile_dir.is_symlink():
+        raise ValueError("Profile directory is a symbolic link")
+    if not profile_dir.exists():
+        return None
+    if not profile_dir.is_dir():
+        raise ValueError("Profile data path is not a directory")
+
+    entries = list(profile_dir.iterdir())
+    for entry in entries:
+        if entry.is_symlink():
+            raise ValueError(f"Profile contains symbolic link: {entry.name}")
+
+    ini = profile_dir / "compatibility.ini"
+    if ini.exists():
+        if not ini.is_file():
+            raise ValueError("compatibility.ini is not a regular file")
         parser = configparser.ConfigParser()
-        parser.read(build_file(exe, "application.ini"))
-        version = parser.get("App", "Version", fallback=None)
+        try:
+            content = ini.read_text(encoding="utf-8")
+            parser.read_string(content)
+        except (OSError, configparser.Error, UnicodeDecodeError) as exc:
+            raise ValueError(f"Unreadable compatibility.ini: {exc}") from exc
+        raw = parser.get("Compatibility", "LastVersion", fallback="").strip()
+        if not raw:
+            raise ValueError("compatibility.ini is missing Compatibility.LastVersion")
+        ver = raw.split("_", 1)[0].strip()
+        if ver not in CAMOUFOX_RELEASES:
+            raise ValueError(f"Unrecognized Camoufox profile version: {ver!r}")
+        return ver
+
+    for entry in entries:
+        if not entry.is_file() or entry.name not in allowed_new_files:
+            raise ValueError(
+                f"Profile contains browser data without a valid compatibility.ini ({entry.name})"
+            )
+    return None
+
+
+def is_pending_camoufox_migration(profile_dir: Path, bound_core: str | None) -> bool:
+    """True iff `bound_core` is set and on-disk data is a recognized older version."""
+    if not bound_core:
+        return False
+    try:
+        data_ver = inspect_camoufox_profile_version(profile_dir)
+    except ValueError:
+        return False
+    if data_ver is None:
+        return False
+    try:
+        return version_numbers(data_ver) < version_numbers(bound_core)
+    except CoreError:
+        return False
+
+
+def require_not_pending_camoufox_migration(
+    profile_dir: Path, bound_core: str | None, *, action: str = "modify"
+) -> None:
+    if is_pending_camoufox_migration(profile_dir, bound_core):
+        raise CoreError(
+            f"Cannot {action} while a Camoufox core migration is pending; "
+            "complete the first launch on the target core first"
+        )
+
+
+def require_not_pending_camoufox_migration_by_name(
+    pm, name: str, profile_dir: Path, *, action: str = "reset fingerprint"
+) -> None:
+    from ...core.config import PROFILES_FILE
+    from .lease import StoreLeaseTimeout, store_lease
+
+    path = Path(PROFILES_FILE)
+    try:
+        with store_lease(path, timeout=_LAUNCH_BINDING_WAIT_SECONDS):
+            if path.exists():
+                data = json.loads(path.read_text(encoding="utf-8"))
+                item = data.get(name)
+                if isinstance(item, dict) and item.get("engine", "camoufox") == "camoufox":
+                    bound = item.get("core_version")
+                    if isinstance(bound, str) and bound:
+                        require_not_pending_camoufox_migration(profile_dir, bound, action=action)
+                    return
+    except StoreLeaseTimeout as exc:
+        raise ProfileStoreBusyError() from exc
+    profile = pm.profiles.get(name) if pm is not None else None
+    if profile is not None and profile.engine == "camoufox":
+        require_not_pending_camoufox_migration(profile_dir, profile.core_version, action=action)
+
+
+def _compute_profile_tree_digest(source: Path) -> str:
+    """Compute deterministic SHA-256 matching backup_and_apply()'s snapshot rules."""
+    from ..profile.transfer import is_widevine_cdm_dir_name
+
+    if source.is_symlink():
+        raise CoreError("Cannot inspect a symlinked profile directory")
+    for lock in _TRANSIENT_LOCKFILES:
+        p = source / lock
+        if p.exists() or p.is_symlink():
+            raise CoreError("Browser lock artifact present; close and verify the profile first")
+    file_hashes: dict[str, str] = {}
+    if source.exists():
+        for base, dirs, names in os.walk(source, followlinks=False):
+            for item in dirs + names:
+                if (Path(base) / item).is_symlink():
+                    raise CoreError("Profile contains symbolic links; verification refused")
+            if Path(base) == source:
+                dirs[:] = [d for d in dirs if not is_widevine_cdm_dir_name(d)]
+            for item in names:
+                if Path(base) == source and item in _PERSISTENT_LOCKFILES:
+                    continue
+                p = Path(base) / item
+                if not p.is_file():
+                    raise CoreError("Profile contains non-regular files")
+                rel = str(p.relative_to(source))
+                file_hashes[rel] = _file_sha256(p)
+    return _tree_digest_from_hashes(file_hashes)
+
+
+def _validate_archive_in_snapshot(entry: Path, meta: dict) -> Path | None:
+    archive_name = meta.get("archive_name")
+    archive_sha = meta.get("archive_sha256")
+    if (
+        not isinstance(archive_name, str)
+        or not archive_name
+        or Path(archive_name).name != archive_name
+        or not archive_name.endswith(".zip")
+        or not isinstance(archive_sha, str)
+        or len(archive_sha) != 64
+    ):
+        return None
+    zips = [z for z in entry.glob("*.zip") if z.is_file() and not z.is_symlink()]
+    if len(zips) != 1 or zips[0].name != archive_name:
+        return None
+    zip_path = zips[0]
+    try:
+        if _file_sha256(zip_path) != archive_sha:
+            return None
+        with zipfile.ZipFile(zip_path) as zf:
+            if zf.testzip() is not None:
+                return None
+    except (OSError, zipfile.BadZipFile):
+        return None
+    return zip_path
+
+
+def verify_pending_camoufox_migration(
+    name: str, profile_dir: Path, data_ver: str, target_ver: str
+) -> None:
+    """Authorize a one-time 158->159 launch via split store_lease acquisitions.
+
+    Caller MUST hold `profile_lease(profile_dir)`. Holds `store_lease` only for
+    two brief reads/rechecks so large-profile hashing never blocks unrelated launches.
+    """
+    from ...core.config import PROFILES_FILE
+    from .lease import StoreLeaseTimeout, store_lease
+
+    store_path = Path(PROFILES_FILE)
+
+    def _read_store_row() -> tuple[str, str]:
+        try:
+            with store_lease(store_path, timeout=_LAUNCH_BINDING_WAIT_SECONDS):
+                if not store_path.exists():
+                    raise CoreError("Profile store missing; cannot verify pending migration")
+                data = json.loads(store_path.read_text(encoding="utf-8"))
+                item = data.get(name)
+                if not isinstance(item, dict) or item.get("engine", "camoufox") != "camoufox":
+                    raise CoreError("Profile removed or engine changed; refusing migration launch")
+                core_ver = item.get("core_version")
+                inst_id = item.get("_instance_id")
+                if core_ver != target_ver:
+                    raise CoreError(
+                        f"Stored core binding {core_ver!r} does not match target {target_ver!r}"
+                    )
+                if not isinstance(inst_id, str) or not inst_id:
+                    raise CoreError("Missing profile instance ID; cannot verify pending migration")
+                return core_ver, inst_id
+        except StoreLeaseTimeout as exc:
+            raise ProfileStoreBusyError() from exc
+
+    _, initial_inst_id = _read_store_row()
+    expected_store = _lease_key(store_path)
+    expected_source = _lease_key(profile_dir)
+    current_tree_sha = _compute_profile_tree_digest(profile_dir)
+
+    bkp_root = backup_home()
+    matched = False
+    if bkp_root.is_dir() and not bkp_root.is_symlink():
+        for entry in sorted(bkp_root.iterdir()):
+            if not entry.name.startswith("core-") or entry.is_symlink() or not entry.is_dir():
+                continue
+            manifest = entry / "recovery.json"
+            if not manifest.is_file() or manifest.is_symlink():
+                continue
+            try:
+                meta = json.loads(manifest.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if not isinstance(meta, dict):
+                continue
+            if (
+                meta.get("engine") == "camoufox"
+                and meta.get("profile_name") == name
+                and meta.get("store_path") == expected_store
+                and meta.get("source_dir") == expected_source
+                and meta.get("profile_instance_id") == initial_inst_id
+                and meta.get("previous_core") == data_ver
+                and meta.get("target_core") == target_ver
+                and meta.get("data_sha256") == current_tree_sha
+                and _validate_archive_in_snapshot(entry, meta) is not None
+            ):
+                matched = True
+                break
+
+    if not matched:
+        raise CoreError(
+            "No matching verified pre-upgrade backup snapshot found for pending "
+            f"{data_ver} -> {target_ver} migration"
+        )
+
+    _, rechecked_inst_id = _read_store_row()
+    if rechecked_inst_id != initial_inst_id:
+        raise CoreError("Profile identity changed during migration verification; refusing launch")
+
+
+def resolve_camoufox_launch_target(
+    name: str, profile_dir: Path, bound_core: str
+) -> tuple[Path, bool]:
+    """Resolve Camoufox executable and enforce data-vs-target check before writes.
+
+    Returns `(executable_path, pending_migration)`. Caller MUST hold `profile_lease`.
+    """
+    try:
+        data_ver = inspect_camoufox_profile_version(profile_dir)
+    except ValueError as exc:
+        raise CoreError(f"Unknown or corrupt Camoufox profile version: {exc}") from exc
+
+    if bound_core:
+        exe = bound_executable("camoufox", bound_core)
+        target_ver = bound_core
+    else:
+        exe, target_ver = resolve_camoufox_executable(version=data_ver)
+    if exe is None or not target_ver:
+        needed = data_ver or "default"
+        raise CoreError(f"Required Camoufox runtime ({needed}) is not installed")
+
+    if data_ver is not None:
+        data_nums = version_numbers(data_ver)
+        target_nums = version_numbers(target_ver)
+        if data_nums > target_nums:
+            raise CoreError(
+                f"Refusing downgrade: profile data is {data_ver}, target runtime is {target_ver}"
+            )
+        if data_nums < target_nums:
+            if bound_core != target_ver:
+                raise CoreError(
+                    f"Refusing unbacked upgrade from {data_ver} to {target_ver}; "
+                    "use backed-up Core Manager activation"
+                )
+            verify_pending_camoufox_migration(name, profile_dir, data_ver, target_ver)
+            return exe, True
+    return exe, False
+
+
+def find_legacy_camoufox_snapshots(backup_root: Path) -> list[Path]:
+    """Return pre-0.5.12 Camoufox snapshots lacking the new integrity/identity fields."""
+    legacy: list[Path] = []
+    if not backup_root.is_dir() or backup_root.is_symlink():
+        return legacy
+    for entry in sorted(backup_root.iterdir()):
+        if not entry.name.startswith("core-") or entry.is_symlink() or not entry.is_dir():
+            continue
+        manifest = entry / "recovery.json"
+        if not manifest.is_file() or manifest.is_symlink():
+            continue
+        try:
+            meta = json.loads(manifest.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if (
+            isinstance(meta, dict)
+            and meta.get("engine") == "camoufox"
+            and any(field not in meta for field in _CAMOUFOX_SNAPSHOT_FIELDS)
+        ):
+            legacy.append(entry)
+    return legacy
+
+
+def _camoufox_inventory() -> dict:
+    raw_override = _camoufox_override_raw()
+    override = bool((raw_override or "").strip())
+    exe, version = resolve_camoufox_executable(use_multiversion_module=True)
     return {
         "engine": "camoufox",
         "selected_version": version,
         "installed": bool(exe and exe.is_file()),
-        "override": bool(override),
+        "override": override,
         "source": "binary metadata (not attached live browser)",
         "executable": str(exe) if exe and exe.is_file() else None,
     }
@@ -231,9 +768,12 @@ def inventory() -> dict:
 def stage(engine: str, version: str, *, confirm_download: bool = False) -> dict:
     if not confirm_download:
         raise CoreError("Explicit download confirmation is required")
+    if engine == "camoufox" and version == CAMOUFOX_LEGACY_VERSION:
+        raise CoreError(
+            f"Only Camoufox {CAMOUFOX_VERSION} is approved for new staging; {version!r} is recovery-only"
+        )
     release = approved(engine, version)
     asset = _host_asset(engine, release)
-    from camoufox.pkgman import INSTALL_DIR
 
     from ...core.config import DATA_DIR
 
@@ -244,7 +784,7 @@ def stage(engine: str, version: str, *, confirm_download: bool = False) -> dict:
     for protected in (
         Path(DATA_DIR).resolve(),
         fetch.engine_home().resolve(),
-        INSTALL_DIR.resolve(),
+        *(p.resolve() for p in _camoufox_cache_dirs()),
     ):
         if home.is_relative_to(protected) or protected.is_relative_to(home):
             raise CoreError(
@@ -261,7 +801,7 @@ def stage(engine: str, version: str, *, confirm_download: bool = False) -> dict:
     try:
 
         def prepare_camoufox(root, executable):
-            # Camoufox's own installer grants execute bits to bundled helpers;
+            # Camoucat's own installer grants execute bits to bundled helpers;
             # ZipFile does not preserve them. Only touch this unactivated tree.
             for file in root.rglob("*"):
                 if file.is_file():
@@ -301,6 +841,12 @@ def bound_executable(engine: str, version: str, *, allow_unreleased: bool = Fals
             verify_release_executable(release, exe, expected_root=stage_root / release.version)
         except (OSError, ValueError, RuntimeError) as exc:
             raise CoreError(str(exc)) from exc
+    elif engine == "camoufox":
+        app_ver = _read_camoufox_app_version(exe)
+        if app_ver != release.version:
+            raise CoreError(
+                f"Staged Camoufox binary version {app_ver!r} does not match expected {release.version!r}"
+            )
     return exe
 
 
@@ -332,21 +878,22 @@ def backup_and_apply(
     Never opens a browser, rewrites browser storage, restores data, or downgrades.
     Backup is local/private and contains credentials; no cloud/Git upload.
     """
-    import hashlib
-    import re
     import shutil
     import tempfile
-    import zipfile
     from datetime import datetime, timezone
 
     from ..profile.transfer import export_to_zip, is_widevine_cdm_dir_name
-    from .lease import native_profile_guard, profile_lease, store_lease
+    from .lease import native_profile_guard, store_lease
 
     if not (confirm_backup and confirm_apply):
         raise CoreError("Separate backup and apply confirmations are required")
     if os.name == "nt":
         raise CoreError(
             "Core apply on Windows is blocked until private backup ACL verification is supported; staging is available"
+        )
+    if engine == "camoufox" and version == CAMOUFOX_LEGACY_VERSION:
+        raise CoreError(
+            f"Only Camoufox {CAMOUFOX_VERSION} is approved for activation; {version!r} is recovery-only"
         )
     blocked = (
         RELEASES[version].activation_blocked_reason
@@ -382,9 +929,9 @@ def backup_and_apply(
         current = profile.core_version
         previous_exe = _resolve_bound(current) if current else None
         if current is None:
-            selected = next(c for c in inventory()["cores"] if c["engine"] == engine)
-            default_ver = selected["selected_version"]
             if engine == "chrome":
+                selected = next(c for c in inventory()["cores"] if c["engine"] == engine)
+                default_ver = selected["selected_version"]
                 from chrome_engine.fury import verify_release_executable
                 from chrome_engine.release import get_release, infer_unbound_chrome_version
 
@@ -420,24 +967,19 @@ def backup_and_apply(
                                 f"Previous default core binary failed verification: {exc}"
                             ) from exc
             else:
-                current = default_ver
-                if selected.get("executable"):
-                    previous_exe = Path(selected["executable"])
+                try:
+                    disk_ver = inspect_camoufox_profile_version(source)
+                except ValueError as exc:
+                    raise CoreError(
+                        f"Cannot establish current Camoufox profile version: {exc}"
+                    ) from exc
+                if disk_ver is not None:
+                    current = disk_ver
+                    previous_exe, _ = resolve_camoufox_executable(version=current)
+                else:
+                    previous_exe, current = resolve_camoufox_executable()
 
-        def numbers(text):
-            match = re.fullmatch(r"(\d+(?:\.\d+)+)(?:-(alpha|beta|rc)[.-]?(\d+))?", text or "")
-            if not match:
-                raise CoreError("Cannot establish current/target core version safely")
-            base = tuple(int(v) for v in match[1].split("."))
-            if len(base) > 4:
-                raise CoreError("Unknown core version format")
-            return (
-                base
-                + (0,) * (4 - len(base))
-                + ({"alpha": 0, "beta": 1, "rc": 2, None: 3}[match[2]], int(match[3] or 0))
-            )
-
-        if numbers(version) < numbers(current):
+        if version_numbers(version) < version_numbers(current):
             raise CoreError(
                 "Core downgrade is blocked; use a separately reviewed snapshot recovery"
             )
@@ -480,12 +1022,10 @@ def backup_and_apply(
         for protected in (data_root, staging_home().resolve(), fetch.engine_home().resolve()):
             if root.is_relative_to(protected) or protected.is_relative_to(root):
                 raise CoreError("Backup must be separate from profile data and core caches")
-        locks = ("lock", "SingletonLock", "SingletonCookie", "SingletonSocket")
-        persistent_locks = frozenset({".parentlock", "parent.lock"})
 
         def snapshot():
             _require_source_mounted()
-            for lock in locks:
+            for lock in _TRANSIENT_LOCKFILES:
                 p = source / lock
                 if p.exists() or p.is_symlink():
                     raise CoreError(
@@ -502,7 +1042,7 @@ def backup_and_apply(
                     if Path(base) == source:
                         dirs[:] = [d for d in dirs if not is_widevine_cdm_dir_name(d)]
                     for item in names:
-                        if Path(base) == source and item in persistent_locks:
+                        if Path(base) == source and item in _PERSISTENT_LOCKFILES:
                             continue
                         p = Path(base) / item
                         try:
@@ -536,7 +1076,7 @@ def backup_and_apply(
                     str(source),
                     str(directory),
                     include_data=True,
-                    exclude_files=persistent_locks,
+                    exclude_files=_PERSISTENT_LOCKFILES,
                     expected_root_identity=root_identity,
                     known_profiles=known_names,
                     profiles_file=getattr(pm, "profiles_file", None),
@@ -545,6 +1085,7 @@ def backup_and_apply(
                     raise CoreError("Backup failed; core binding was not changed")
                 archive = Path(archive)
                 archive.chmod(0o600)
+                file_hashes: dict[str, str] = {}
                 with zipfile.ZipFile(archive) as z:
                     if z.testzip() is not None:
                         raise CoreError("Backup verification failed; binding unchanged")
@@ -565,8 +1106,11 @@ def backup_and_apply(
                                 (source / relative).open("rb") as original,
                                 z.open("data/" + relative.replace(os.sep, "/")) as saved,
                             ):
-                                if digest(original) != digest(saved):
+                                orig_hash = digest(original)
+                                saved_hash = digest(saved)
+                                if orig_hash != saved_hash:
                                     raise CoreError("Backup content mismatch; binding unchanged")
+                                file_hashes[relative] = orig_hash
                         except OSError as exc:
                             raise CoreError(
                                 f"Profile data became unavailable during verification: "
@@ -574,23 +1118,32 @@ def backup_and_apply(
                             ) from exc
                 if snapshot() != before:
                     raise CoreError("Profile data changed during backup; binding unchanged")
+                archive_sha256 = _file_sha256(archive)
+                data_sha256 = _tree_digest_from_hashes(file_hashes)
+                with pm._session_lock:
+                    prev_inst_id = pm._profile_instance_id.get(name)
+                    inst_id = prev_inst_id or uuid.uuid4().hex
+                    pm._profile_instance_id[name] = inst_id
                 manifest = directory / "recovery.json"
-                manifest.write_text(
-                    json.dumps(
-                        {
-                            "engine": engine,
-                            "previous_core": current,
-                            "target_core": version,
-                            "previous_binding": profile.core_version,
-                            "excluded_native_lockfiles": list(persistent_locks),
-                            "previous_executable": str(previous_exe) if previous_exe else None,
-                            "libraries": _stack(),
-                            "created_at": datetime.now(timezone.utc).isoformat(),
-                            "warning": "Restore requires matching old data snapshot AND old runtime; never open migrated data with old core.",
-                        },
-                        indent=2,
-                    )
-                )
+                manifest_payload = {
+                    "engine": engine,
+                    "profile_name": name,
+                    "store_path": _lease_key(PROFILES_FILE),
+                    "source_dir": _lease_key(source),
+                    "profile_instance_id": inst_id,
+                    "archive_name": archive.name,
+                    "archive_sha256": archive_sha256,
+                    "data_sha256": data_sha256,
+                    "previous_core": current,
+                    "target_core": version,
+                    "previous_binding": profile.core_version,
+                    "excluded_native_lockfiles": list(_PERSISTENT_LOCKFILES),
+                    "previous_executable": str(previous_exe) if previous_exe else None,
+                    "libraries": _stack(),
+                    "created_at": datetime.now(timezone.utc).isoformat(),
+                    "warning": "Restore requires matching old data snapshot AND old runtime; never open migrated data with old core.",
+                }
+                manifest.write_text(json.dumps(manifest_payload, indent=2), encoding="utf-8")
                 manifest.chmod(0o600)
                 _require_source_mounted()
                 verified = True
@@ -600,11 +1153,17 @@ def backup_and_apply(
                     pm.save_profiles(strict=True)
                 except Exception:
                     profile.core_version = previous
+                    with pm._session_lock:
+                        if prev_inst_id is None:
+                            pm._profile_instance_id.pop(name, None)
+                        else:
+                            pm._profile_instance_id[name] = prev_inst_id
                     raise
                 return {
                     "applied": True,
                     "version": version,
                     "backup_path": str(archive),
+                    "recovery_manifest": str(manifest),
                     "browser_started": False,
                     "profile_data_changed": False,
                 }
@@ -613,7 +1172,9 @@ def backup_and_apply(
                     shutil.rmtree(directory, ignore_errors=True)
 
 
-def launch_binding(name: str, engine: str, requested: str = "") -> str:
+def launch_binding(
+    name: str, engine: str, requested: str = "", *, require_store: bool = False
+) -> str:
     """Resolve persisted binding under store lease; refuse corrupt/stale launch data."""
     from ...core.config import PROFILES_FILE
     from .lease import StoreLeaseTimeout, store_lease
@@ -625,6 +1186,8 @@ def launch_binding(name: str, engine: str, requested: str = "") -> str:
         except StoreLeaseTimeout as exc:
             raise ProfileStoreBusyError() from exc
         if not path.exists():
+            if require_store:
+                raise CoreError("Profile store is missing; refusing launch")
             return requested  # Standalone runner with no managed profile store.
         data = json.loads(path.read_text(encoding="utf-8"))
         item = data.get(name)
@@ -647,10 +1210,27 @@ def _tree_size(path: Path) -> int:
     return total
 
 
+def _staged_core_for_executable(
+    exe_path: str | None, stage_resolved: Path
+) -> tuple[str, str] | None:
+    if not exe_path:
+        return None
+    try:
+        resolved = Path(exe_path).resolve()
+    except OSError:
+        return None
+    for engine in ("camoufox", "chrome"):
+        edir = stage_resolved / engine
+        if edir.is_dir() and resolved.is_relative_to(edir):
+            rel = resolved.relative_to(edir)
+            if rel.parts:
+                return (engine, rel.parts[0])
+    return None
+
+
 def prune_unused(pm, bl, *, confirm_prune: bool = False) -> dict:
     """Remove unbound staged cores and superseded/orphaned backup snapshots."""
     import shutil
-    import zipfile
 
     from ...core.config import DATA_DIR, PROFILES_FILE
     from .lease import store_lease
@@ -664,8 +1244,6 @@ def prune_unused(pm, bl, *, confirm_prune: bool = False) -> dict:
     if not _STAGE_LOCK.acquire(blocking=False):
         raise CoreError("Another core operation is already running; refresh before retrying")
     try:
-        from camoufox.pkgman import INSTALL_DIR
-
         stage_root = staging_home()
         bkp_root = backup_home()
         if stage_root.is_symlink() or bkp_root.is_symlink():
@@ -679,20 +1257,40 @@ def prune_unused(pm, bl, *, confirm_prune: bool = False) -> dict:
         for protected in (
             Path(DATA_DIR).resolve(),
             fetch.engine_home().resolve(),
-            INSTALL_DIR.resolve(),
+            *(p.resolve() for p in _camoufox_cache_dirs()),
         ):
             for candidate in (stage_resolved, bkp_resolved):
                 if candidate.is_relative_to(protected) or protected.is_relative_to(candidate):
                     raise CoreError(
                         "Storage roots must be separate from profile data and active caches"
                     )
-        with profile_lease(stage_resolved), pm._lock, store_lease(PROFILES_FILE):
+        with (
+            profile_lease(stage_resolved),
+            pm._lock,
+            store_lease(PROFILES_FILE),
+            contextlib.ExitStack() as prof_leases,
+        ):
             pm._check_store_current()
             if bl and (bl.running_profile_names() or getattr(bl, "_busy", None)):
                 raise CoreError("Stop all running profiles before pruning cores or backups")
+            for p_name in sorted(pm.profiles):
+                try:
+                    prof_leases.enter_context(profile_lease(Path(pm._data_path(p_name))))
+                except (BlockingIOError, PermissionError) as exc:
+                    raise CoreError(
+                        f"Profile {p_name!r} is busy in another process; stop all operations before pruning"
+                    ) from exc
+
             protected_cores = {
                 (p.engine, p.core_version) for p in pm.profiles.values() if p.core_version
             }
+            # Protect any staged Camoufox core referenced by EXECUTABLE_PATH override.
+            raw_override = _camoufox_override_raw()
+            if raw_override and raw_override.strip():
+                ref = _staged_core_for_executable(raw_override.strip(), stage_resolved)
+                if ref is not None:
+                    protected_cores.add(ref)
+
             unbound_chrome = [
                 p for p in pm.profiles.values() if p.engine == "chrome" and not p.core_version
             ]
@@ -719,9 +1317,44 @@ def prune_unused(pm, bl, *, confirm_prune: bool = False) -> dict:
                         exe = resolve_legacy_unbound_chrome_executable(eff_ver)
                         if exe is not None and exe.resolve().is_relative_to(stage_resolved):
                             protected_cores.add(("chrome", eff_ver))
+
+            unbound_camoufox = [
+                p for p in pm.profiles.values() if p.engine == "camoufox" and not p.core_version
+            ]
+            if unbound_camoufox:
+                from ...core.config import StorageVolumeUnmountedError, require_data_dir_mounted
+
+                try:
+                    require_data_dir_mounted(Path(pm._data_path(unbound_camoufox[0].name)).parent)
+                except StorageVolumeUnmountedError as exc:
+                    raise CoreError(str(exc)) from exc
+                for p in unbound_camoufox:
+                    try:
+                        eff_ver = inspect_camoufox_profile_version(Path(pm._data_path(p.name)))
+                    except ValueError as exc:
+                        raise CoreError(
+                            f"Cannot determine effective core for unbound profile {p.name!r}: {exc}; inspect before pruning"
+                        ) from exc
+                    exe, _ = resolve_camoufox_executable(version=eff_ver)
+                    if exe is not None:
+                        ref = _staged_core_for_executable(str(exe), stage_resolved)
+                        if ref is not None:
+                            protected_cores.add(ref)
+
             to_delete_backups: list[Path] = []
             if bkp_resolved.is_dir():
-                grouped: dict[str, list[tuple[str, int, str, Path, tuple[str, str] | None]]] = {}
+                legacy_camoufox = find_legacy_camoufox_snapshots(bkp_resolved)
+                if legacy_camoufox:
+                    names = ", ".join(p.name for p in legacy_camoufox)
+                    raise CoreError(
+                        f"Legacy pre-0.5.12 Camoufox snapshots detected ({names}); "
+                        "move these folders and verified copies of their referenced runtimes "
+                        "outside backup_home and staging_home before pruning (never backfill archive_sha256)"
+                    )
+
+                grouped: dict[
+                    tuple, list[tuple[str, int, str, Path, tuple[str, str] | None, str | None]]
+                ] = {}
                 for entry in sorted(bkp_resolved.iterdir()):
                     if not entry.name.startswith("core-"):
                         continue
@@ -729,9 +1362,11 @@ def prune_unused(pm, bl, *, confirm_prune: bool = False) -> dict:
                         raise CoreError("Backup directory contains an invalid core snapshot entry")
                     zips = [z for z in entry.glob("*.zip") if z.is_file() and not z.is_symlink()]
                     manifest = entry / "recovery.json"
-                    prof_name = None
+                    group_key: tuple | None = None
                     created_at = ""
                     prev_core_pair: tuple[str, str] | None = None
+                    prev_exe_str: str | None = None
+                    valid = False
                     if len(zips) == 1 and manifest.is_file() and not manifest.is_symlink():
                         try:
                             meta = json.loads(manifest.read_text(encoding="utf-8"))
@@ -739,14 +1374,92 @@ def prune_unused(pm, bl, *, confirm_prune: bool = False) -> dict:
                                 created_at = str(meta.get("created_at") or "")
                                 eng = meta.get("engine")
                                 prev_ver = meta.get("previous_core")
-                                if isinstance(eng, str) and isinstance(prev_ver, str) and prev_ver:
-                                    prev_core_pair = (eng, prev_ver)
-                            with zipfile.ZipFile(zips[0]) as zf:
-                                if zf.testzip() is not None:
-                                    raise CoreError("Backup payload verification failed")
-                                pdata = json.loads(zf.read("profile.json").decode("utf-8"))
-                                if isinstance(pdata, dict):
-                                    prof_name = pdata.get("name")
+                                raw_prev_exe = meta.get("previous_executable")
+                                if eng == "camoufox":
+                                    req_strs = (
+                                        "store_path",
+                                        "source_dir",
+                                        "profile_instance_id",
+                                        "profile_name",
+                                        "data_sha256",
+                                        "previous_core",
+                                        "target_core",
+                                        "archive_name",
+                                        "archive_sha256",
+                                    )
+                                    has_req = all(
+                                        isinstance(meta.get(k), str) and bool(meta.get(k))
+                                        for k in req_strs
+                                    )
+                                    opt_ok = (
+                                        "previous_binding" in meta
+                                        and (
+                                            meta["previous_binding"] is None
+                                            or isinstance(meta["previous_binding"], str)
+                                        )
+                                        and "previous_executable" in meta
+                                        and (raw_prev_exe is None or isinstance(raw_prev_exe, str))
+                                    )
+                                    if (
+                                        has_req
+                                        and opt_ok
+                                        and _validate_archive_in_snapshot(entry, meta) is not None
+                                    ):
+                                        with zipfile.ZipFile(zips[0]) as zf:
+                                            pdata = json.loads(
+                                                zf.read("profile.json").decode("utf-8")
+                                            )
+                                        if (
+                                            isinstance(pdata, dict)
+                                            and pdata.get("name") == meta["profile_name"]
+                                        ):
+                                            prev_core_pair = (eng, prev_ver)
+                                            prev_exe_str = raw_prev_exe
+                                            group_key = (
+                                                "camoufox-exact",
+                                                meta["store_path"],
+                                                eng,
+                                                meta["profile_instance_id"],
+                                                meta["profile_name"],
+                                                meta["source_dir"],
+                                                meta["archive_sha256"],
+                                                meta["data_sha256"],
+                                                meta["previous_core"],
+                                                meta["target_core"],
+                                                meta["previous_binding"],
+                                                meta["previous_executable"],
+                                            )
+                                            valid = True
+                                elif (
+                                    isinstance(eng, str) and isinstance(prev_ver, str) and prev_ver
+                                ):
+                                    # Chrome snapshot: keep name-based grouping; verify archive hash if present.
+                                    archive_ok = True
+                                    if "archive_name" in meta or "archive_sha256" in meta:
+                                        archive_ok = (
+                                            _validate_archive_in_snapshot(entry, meta) is not None
+                                        )
+                                    if archive_ok:
+                                        with zipfile.ZipFile(zips[0]) as zf:
+                                            if zf.testzip() is not None:
+                                                raise CoreError(
+                                                    "Backup payload verification failed"
+                                                )
+                                            pdata = json.loads(
+                                                zf.read("profile.json").decode("utf-8")
+                                            )
+                                        prof_name = (
+                                            pdata.get("name") if isinstance(pdata, dict) else None
+                                        )
+                                        if isinstance(prof_name, str) and prof_name:
+                                            prev_core_pair = (eng, prev_ver)
+                                            prev_exe_str = (
+                                                raw_prev_exe
+                                                if isinstance(raw_prev_exe, str)
+                                                else None
+                                            )
+                                            group_key = ("chrome-name", prof_name)
+                                            valid = True
                         except (
                             OSError,
                             ValueError,
@@ -755,24 +1468,29 @@ def prune_unused(pm, bl, *, confirm_prune: bool = False) -> dict:
                             AttributeError,
                             zipfile.BadZipFile,
                         ):
-                            prof_name = None
-                    if not isinstance(prof_name, str) or not prof_name or prev_core_pair is None:
+                            valid = False
+                    if not valid or group_key is None or prev_core_pair is None:
                         raise CoreError(
                             "Backup directory contains an unreadable snapshot; inspect before pruning"
                         )
-                    grouped.setdefault(prof_name, []).append(
+                    grouped.setdefault(group_key, []).append(
                         (
                             created_at,
                             entry.stat().st_mtime_ns,
                             entry.name,
                             entry,
                             prev_core_pair,
+                            prev_exe_str,
                         )
                     )
                 for items in grouped.values():
                     items.sort(key=lambda t: (t[0], t[1], t[2]))
-                    if items[-1][4] is not None:
-                        protected_cores.add(items[-1][4])
+                    survivor = items[-1]
+                    if survivor[4] is not None:
+                        protected_cores.add(survivor[4])
+                    exe_ref = _staged_core_for_executable(survivor[5], stage_resolved)
+                    if exe_ref is not None:
+                        protected_cores.add(exe_ref)
                     to_delete_backups.extend(item[3] for item in items[:-1])
             to_delete_parts: list[Path] = []
             to_delete_cores: list[tuple[str, Path]] = []

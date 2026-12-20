@@ -80,10 +80,10 @@ python -m venv .venv
 source .venv/bin/activate       # Linux/macOS
 
 pip install -r requirements.txt
-python -m camoufox fetch
+python -m camoucat fetch
 ```
 
-`camoufox fetch` downloads the Camoufox browser (a few hundred MB) from the Camoufox GitHub releases. The first profile launch also downloads a GeoIP database (~50 MB).
+`camoucat fetch` downloads the Camoucat browser (a few hundred MB) from the Camoucat GitHub releases. The first profile launch also downloads a GeoIP database (~50 MB).
 
 Run the app:
 

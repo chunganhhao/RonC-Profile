@@ -678,7 +678,7 @@ def test_relaunch_failing_inside_runner_lease_keeps_previous_stop(tmp_path, monk
     failed_child = (
         "import runpy, sys\n"
         "from src.services.browser import cores\n"
-        "def fail_binding(*args):\n"
+        "def fail_binding(*args, **kwargs):\n"
         "    raise ValueError('intentional launch binding failure')\n"
         "cores.launch_binding = fail_binding\n"
         "module = sys.argv.pop(1)\n"

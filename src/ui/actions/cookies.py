@@ -84,13 +84,19 @@ def manage_cookies(
 
     def on_reset_fingerprint() -> None:
         def _do_reset() -> None:
+            from ...services.browser import cores
+            from ...services.browser.lease import profile_lease
+
             try:
-                with bl.exclusive(name):
+                with bl.exclusive(name), profile_lease(profile_dir):
+                    cores.require_not_pending_camoufox_migration_by_name(
+                        pm, name, pathlib.Path(profile_dir), action="reset fingerprint"
+                    )
                     fingerprint.reset(profile_dir, profiles_file=getattr(pm, "profiles_file", None))
-            except ProfileBusyError:
+            except (ProfileBusyError, BlockingIOError, PermissionError):
                 log(get_string("profile_busy", name=name))
                 return
-            except OSError as exc:
+            except (cores.CoreError, OSError) as exc:
                 log(str(exc))
                 return
             log(get_string("fingerprint_was_reset", name=name))

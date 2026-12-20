@@ -14,15 +14,13 @@ import asyncio
 import json
 import os
 import sys
-from contextlib import nullcontext
+from pathlib import Path
 from typing import Any
 
 sys.path.insert(
     0,
     os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
 )
-
-from camoufox.async_api import AsyncCamoufox
 
 from src.core.config import (
     DATA_DIR,
@@ -33,16 +31,34 @@ from src.core.config import (
     storage_root_identity,
 )
 from src.models.profile import ENGINES
-from src.services.browser.cores import ProfileStoreBusyError
-from src.services.browser.fingerprint import load_or_create
+from src.services.browser.cores import (
+    ProfileStoreBusyError,
+    resolve_camoufox_launch_target,
+)
+from src.services.browser.fingerprint import (
+    fingerprint_path,
+    load_or_create,
+    save_fingerprint,
+)
 from src.services.browser.lease import profile_lease
 from src.utils.validation import validate_profile_name
 
 
-def _open(profile_dir: str, os_type: str, engine: str) -> Any:
-    if engine == "chrome":
-        from pathlib import Path
+def _async_camoucat(**kwargs: Any) -> Any:
+    from camoucat.async_api import AsyncCamoucat
 
+    return AsyncCamoucat(**kwargs)
+
+
+def _open(
+    profile_dir: str,
+    os_type: str,
+    engine: str,
+    *,
+    executable: Path | None = None,
+    fp: dict[str, Any] | None = None,
+) -> Any:
+    if engine == "chrome":
         from chrome_engine import ChromeEngine
         from chrome_engine.release import default_version, infer_unbound_chrome_version
         from src.services.browser.cores import (
@@ -51,7 +67,7 @@ def _open(profile_dir: str, os_type: str, engine: str) -> Any:
             resolve_legacy_unbound_chrome_executable,
         )
 
-        version = launch_binding(os.path.basename(profile_dir), "chrome")
+        version = launch_binding(os.path.basename(profile_dir), "chrome", require_store=True)
         effective_version = version or infer_unbound_chrome_version(Path(profile_dir))
         kwargs: dict[str, Any] = {"version": effective_version}
         if version:
@@ -62,12 +78,23 @@ def _open(profile_dir: str, os_type: str, engine: str) -> Any:
                 kwargs["executable"] = legacy_exe
         # No proxy: cookies need no network, and no exit-IP lookup is made.
         return ChromeEngine(profile_dir, platform=os_type, headless=True, **kwargs)
-    return AsyncCamoufox(
+    if executable is None:
+        from src.services.browser.cores import launch_binding
+
+        version = launch_binding(os.path.basename(profile_dir), "camoufox", require_store=True)
+        executable, _ = resolve_camoufox_launch_target(
+            os.path.basename(profile_dir), Path(profile_dir), version
+        )
+    if fp is None:
+        fp = load_or_create(profile_dir, os_type)
+    return _async_camoucat(
         headless=True,
         os=os_type,
-        fingerprint=load_or_create(profile_dir, os_type),
+        fingerprint=fp,
         user_data_dir=profile_dir,
         persistent_context=True,
+        executable_path=str(executable),
+        telemetry=False,
     )
 
 
@@ -88,7 +115,10 @@ async def _run(
         ) as pinned:
             pinned.clear_resolved_import_journals((profile_name,), strict=True)
 
-    with profile_lease(profile_dir) if engine == "chrome" else nullcontext():
+    with profile_lease(profile_dir):
+        pending_migration = False
+        had_fp = False
+        fp: dict[str, Any] | None = None
         if engine == "chrome":
             ctx_mgr = _open(profile_dir, os_type, engine)
             if hasattr(ctx_mgr, "_before_profile_access"):
@@ -96,9 +126,19 @@ async def _run(
             else:
                 _prepare_storage()
         else:
+            from src.services.browser.cores import launch_binding
+
+            version = launch_binding(profile_name, "camoufox", require_store=True)
+            executable, pending_migration = resolve_camoufox_launch_target(
+                profile_name, Path(profile_dir), version
+            )
+            had_fp = Path(fingerprint_path(profile_dir)).exists()
             _prepare_storage()
-            ctx_mgr = _open(profile_dir, os_type, engine)
+            fp = load_or_create(profile_dir, os_type, persist=not pending_migration)
+            ctx_mgr = _open(profile_dir, os_type, engine, executable=executable, fp=fp)
         async with ctx_mgr as context:
+            if pending_migration and not had_fp and isinstance(fp, dict):
+                save_fingerprint(profile_dir, os_type, fp)
             if action == "export":
                 return {"cookies": await context.cookies()}
             await context.add_cookies(payload)

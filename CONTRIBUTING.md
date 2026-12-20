@@ -26,7 +26,7 @@ Cảm ơn bạn đã muốn đóng góp! Mọi đóng góp đều được chào
    .venv\Scripts\activate          # Windows
    source .venv/bin/activate       # Linux/macOS
    pip install -r requirements-dev.txt
-   python -m camoufox fetch        # chỉ cần nếu muốn chạy thử app
+   python -m camoucat fetch        # chỉ cần nếu muốn chạy thử app
    ```
 4. **Viết code và test.** Sửa lỗi thì thêm test tái hiện lỗi đó. Thêm tính năng thì thêm test cho phần logic.
 5. **Kiểm tra trước khi đẩy lên:**

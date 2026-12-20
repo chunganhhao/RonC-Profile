@@ -30,14 +30,20 @@ def test_stage_reports_failure_without_suppressing_or_logging_error(monkeypatch,
 def test_runner_times_startup_only_and_preserves_ready_protocol(monkeypatch, tmp_path, capsys):
     monkeypatch.chdir(tmp_path)
     profile_dir = tmp_path / "fixture"
+    fake_exe = tmp_path / "camoucat"
+    fake_exe.write_bytes(b"bin")
     monkeypatch.setattr(runner, "DATA_DIR", str(tmp_path))
     monkeypatch.setenv(LEASE_OWNER_ENV, "ready")
     write_lease_owner(profile_dir, "previous")
     monkeypatch.setattr(runner, "_read_profile_extra", lambda _: {})
-    monkeypatch.setattr(runner, "load_or_create", lambda *_: {})
+    monkeypatch.setattr(
+        "src.services.browser.cores.resolve_camoufox_launch_target",
+        lambda *_a, **_kw: (fake_exe, False),
+    )
+    monkeypatch.setattr(runner, "load_or_create", lambda *_, persist=True: {})
     monkeypatch.setattr(runner, "exit_ip", lambda *_: "198.51.100.1")
     monkeypatch.setattr(runner, "pin_geoip_locale", lambda _: None)
-    monkeypatch.setattr(runner, "ensure_google_search", lambda: None)
+    monkeypatch.setattr(runner, "ensure_google_search", lambda executable="": None)
     monkeypatch.setattr(runner, "HEADLESS", True)
     monkeypatch.setattr(runner, "RESTORE_TABS", False)
     page = SimpleNamespace(on=lambda *_: None, is_closed=lambda: False)
@@ -51,7 +57,7 @@ def test_runner_times_startup_only_and_preserves_ready_protocol(monkeypatch, tmp
         async def __aexit__(self, *_):
             closed.append(True)
 
-    monkeypatch.setattr(runner, "AsyncCamoufox", lambda **_: Browser())
+    monkeypatch.setattr(runner, "_async_camoucat", lambda **_: Browser())
 
     async def cleanup():
         pass
@@ -69,6 +75,7 @@ def test_runner_times_startup_only_and_preserves_ready_protocol(monkeypatch, tmp
     stages = [line.split()[1] for line in lines if line.startswith("LAUNCH_TIMING ")]
     assert stages == [
         "profile_metadata",
+        "core_resolve",
         "fingerprint",
         "exit_ip",
         "geo_locale",

@@ -5,16 +5,18 @@ import os
 import tempfile
 from pathlib import Path
 
-from camoufox.pkgman import build_file, get_path
-
 
 def ensure_google_search(executable: str = "") -> bool:
-    executable = executable or os.environ.get("CAMOUFOX_EXECUTABLE_PATH", "").strip()
-    path = (
-        build_file(Path(executable).absolute(), "distribution/policies.json")
-        if executable
-        else Path(get_path("distribution/policies.json"))
-    )
+    from camoucat.pkgman import build_file
+
+    if not executable:
+        from .cores import resolve_camoufox_executable
+
+        resolved, _ = resolve_camoufox_executable()
+        if resolved is None:
+            return False
+        executable = str(resolved)
+    path = build_file(Path(executable).absolute(), "distribution/policies.json")
     if not path.exists():
         return False
     data = json.loads(path.read_text(encoding="utf-8"))

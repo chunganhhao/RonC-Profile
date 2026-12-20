@@ -31,8 +31,8 @@ class ExitGeo:
 
 def lookup(proxy_url: str | None) -> ExitGeo:
     """Exit IP and its geo, through `proxy_url` (None: this machine's own IP)."""
-    from camoufox.geolocation import get_geolocation
-    from camoufox.ip import public_ip
+    from camoucore.geolocation import get_geolocation
+    from camoucore.ip import public_ip
 
     # public_ip is lru_cached for the whole process; a launch must see the current exit.
     fetch_ip = getattr(public_ip, "__wrapped__", public_ip)
@@ -62,7 +62,9 @@ def kept_locale(profile_dir: str | Path, country: str | None) -> str | None:
     return None
 
 
-def remembered_locale(profile_dir: str | Path, country: str | None, locale: str) -> str:
+def remembered_locale(
+    profile_dir: str | Path, country: str | None, locale: str, *, persist: bool = True
+) -> str:
     """The locale the profile showed before in `country`, else `locale` (then remembered).
 
     Camoufox's GeoIP picks the language for a country at random, weighted by how
@@ -75,6 +77,8 @@ def remembered_locale(profile_dir: str | Path, country: str | None, locale: str)
     kept = kept_locale(profile_dir, country)
     if kept:
         return kept
+    if not persist:
+        return locale
     path = Path(profile_dir) / GEO_LOCALE_FILE
     try:
         path.parent.mkdir(parents=True, exist_ok=True)

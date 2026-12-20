@@ -79,7 +79,7 @@ def requests_proxy_url(proxy: str | None) -> str | None:
     cfg = require_proxy(proxy)
     if not cfg:
         return None
-    from camoufox.ip import Proxy
+    from camoucore.ip import Proxy
 
     url = Proxy(**cfg).as_string()
     scheme, sep, rest = url.partition("://")
@@ -101,7 +101,7 @@ def _get(url: str, proxies: dict[str, str] | None) -> Any:
 
 def _exit_ip(proxy: str | None) -> str:
     """The exit IP exactly as the runner resolves it at launch (IPv4 preferred)."""
-    from camoufox.ip import public_ip
+    from camoucore.ip import public_ip
 
     # public_ip is lru_cached for the whole process; a check must be fresh.
     lookup = getattr(public_ip, "__wrapped__", public_ip)
@@ -109,7 +109,7 @@ def _exit_ip(proxy: str | None) -> str:
 
 
 def _locale_for_country(country: str, fallback: str = "") -> str:
-    from camoufox.locales import SELECTOR, normalize_locale
+    from camoucore.locales import SELECTOR, normalize_locale
 
     if not country:
         return fallback
@@ -124,7 +124,7 @@ def _locale_for_country(country: str, fallback: str = "") -> str:
 
 def _camoufox_geo(ip: str) -> tuple[str, str, str]:
     """(country, timezone, most likely locale) from Camoufox's database."""
-    from camoufox.geolocation import get_geolocation
+    from camoucore.geolocation import get_geolocation
 
     geo = get_geolocation(ip)
     country = geo.locale.region or ""
@@ -132,7 +132,7 @@ def _camoufox_geo(ip: str) -> tuple[str, str, str]:
 
 
 def _extract_city(resp: dict[str, Any], paths: dict[str, Any]) -> str:
-    from camoufox.geolocation import _find_in
+    from camoucore.geolocation import _find_in
 
     city_path = paths.get("city")
     raw = _find_in(resp, city_path) if isinstance(city_path, str) and city_path else None
@@ -152,7 +152,7 @@ def _extract_city(resp: dict[str, Any], paths: dict[str, Any]) -> str:
 def _camoufox_geo_cached(ip: str) -> tuple[str, str, str, str] | None:
     """Read (country, timezone, locale, city) from local MMDB only; never downloads."""
     import maxminddb
-    from camoufox.geolocation import _find_in, get_mmdb_path, load_geoip_config
+    from camoucore.geolocation import _find_in, get_mmdb_path, load_geoip_config
 
     config = load_geoip_config()
     ip_version = "ipv6" if ":" in ip else "ipv4"

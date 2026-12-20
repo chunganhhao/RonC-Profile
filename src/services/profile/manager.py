@@ -980,6 +980,14 @@ class ProfileManager:
                 or isinstance(initial_fingerprint, dict)
                 or new_os != current.os_type
             )
+            if touches_data and current.engine == "camoufox":
+                from ..browser import cores as cores_mod
+
+                cores_mod.require_not_pending_camoufox_migration(
+                    pathlib.Path(self._data_path(original_name)),
+                    current.core_version,
+                    action="rename or modify hardware/OS",
+                )
             with contextlib.ExitStack() as pin_stack:
                 pinned: PinnedStorageRoot | None = None
                 known_names = tuple(self.profiles.keys())
@@ -1585,12 +1593,89 @@ class ProfileManager:
                     temporary = pinned.mkdir_child(temp_name, mode=0o700)
                     cleanup.callback(pinned.remove_child_tree, temp_name, ignore_errors=True)
                     stage = pinned.ensure_subdir((temp_name, "incoming"), mode=0o700)
+                    extracted = pinned.ensure_subdir((temp_name, "extracted"), mode=0o700)
                     old_dir = pathlib.Path(self._data_path(existing_key)) if existing_key else None
                     has_old = existing_key is not None and pinned.exists(existing_key)
                     if old_dir is not None and has_old:
                         guards.enter_context(
                             native_profile_guard(old_dir, self.profiles[existing_key].engine)
                         )
+                    pinned.verify()
+                    if import_from_zip is _ORIG_IMPORT_FROM_ZIP:
+                        success, result = import_from_zip(
+                            zip_path,
+                            str(extracted),
+                            pinned=pinned,
+                            base_rel_parts=(temp_name, "extracted"),
+                        )
+                    else:
+                        success, result = import_from_zip(zip_path, str(extracted))
+                    if not success:
+                        return False, result
+                    profile = result
+                    expected_engine = (
+                        meta.get("engine") if meta.get("engine") in ENGINES else "camoufox"
+                    )
+                    if profile.name != name or profile.engine != expected_engine:
+                        return False, "Profile archive changed during import"
+                    if (
+                        existing_key is not None
+                        and profile.core_version != self.profiles[existing_key].core_version
+                    ):
+                        return False, "Profile core binding changed during import"
+                    if existing_key is None and profile.core_version:
+                        return False, "Profile core binding changed during import"
+                    if profile.engine == "camoufox":
+                        from ..browser import cores as cores_mod
+
+                        extracted_profile_dir = temporary / "extracted" / profile.name
+                        try:
+                            incoming_ver = cores_mod.inspect_camoufox_profile_version(
+                                extracted_profile_dir
+                            )
+                        except ValueError as exc:
+                            return False, f"Invalid incoming Camoufox profile data: {exc}"
+                        if existing_key is not None:
+                            bound_core = self.profiles[existing_key].core_version
+                            old_ver: str | None = None
+                            if has_old and self.profiles[existing_key].engine == "camoufox":
+                                try:
+                                    old_ver = cores_mod.inspect_camoufox_profile_version(old_dir)
+                                except ValueError as exc:
+                                    return (
+                                        False,
+                                        f"Existing Camoufox profile data is unreadable: {exc}",
+                                    )
+                            if (
+                                bound_core
+                                and old_ver is not None
+                                and cores_mod.version_numbers(old_ver)
+                                < cores_mod.version_numbers(bound_core)
+                            ):
+                                return (
+                                    False,
+                                    "Cannot overwrite profile while a Camoufox core migration is pending",
+                                )
+                            if (
+                                bound_core
+                                and incoming_ver is not None
+                                and incoming_ver != bound_core
+                            ):
+                                return (
+                                    False,
+                                    f"Incoming Camoufox data version ({incoming_ver}) does not match "
+                                    f"target core binding ({bound_core})",
+                                )
+                            if (
+                                old_ver is not None
+                                and incoming_ver is not None
+                                and old_ver != incoming_ver
+                            ):
+                                return (
+                                    False,
+                                    f"Incoming Camoufox data version ({incoming_ver}) conflicts with "
+                                    f"existing profile data ({old_ver})",
+                                )
                     if (
                         old_dir is not None
                         and has_old
@@ -1608,31 +1693,15 @@ class ProfileManager:
                         pinned.copy_child_tree(
                             existing_key, (temp_name, "incoming", name), ignore_top=lock_files
                         )
-                    pinned.verify()
-                    if import_from_zip is _ORIG_IMPORT_FROM_ZIP:
-                        success, result = import_from_zip(
-                            zip_path,
-                            str(stage),
-                            pinned=pinned,
-                            base_rel_parts=(temp_name, "incoming"),
+                    extracted_dir = temporary / "extracted" / profile.name
+                    if extracted_dir.is_dir():
+                        pinned.verify()
+                        shutil.copytree(
+                            extracted_dir,
+                            stage / profile.name,
+                            symlinks=True,
+                            dirs_exist_ok=True,
                         )
-                    else:
-                        success, result = import_from_zip(zip_path, str(stage))
-                    if not success:
-                        return False, result
-                    profile = result
-                    expected_engine = (
-                        meta.get("engine") if meta.get("engine") in ENGINES else "camoufox"
-                    )
-                    if profile.name != name or profile.engine != expected_engine:
-                        return False, "Profile archive changed during import"
-                    if (
-                        existing_key is not None
-                        and profile.core_version != self.profiles[existing_key].core_version
-                    ):
-                        return False, "Profile core binding changed during import"
-                    if existing_key is None and profile.core_version:
-                        return False, "Profile core binding changed during import"
                     pinned.ensure_subdir((temp_name, "incoming", profile.name))
                     if pinned.exists_or_symlink(profile.name) and not (
                         existing_key is not None

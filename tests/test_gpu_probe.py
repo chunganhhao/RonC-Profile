@@ -76,7 +76,7 @@ def test_install_is_scoped_and_idempotent(monkeypatch, unsupported):
         lambda name: (
             "bad"
             if unsupported == "library"
-            else {"camoufox": "0.5.9", "playwright": "1.62.0"}[name]
+            else {"camoucat": "0.5.12", "camoucore": "0.8.3", "playwright": "1.62.0"}[name]
         ),
     )
     monkeypatch.setattr(

@@ -158,11 +158,31 @@ def _extract_chrome_summary(
     return fp_service.extract_chrome_details(persona, os_val)
 
 
+def _resolve_camoufox_display_version(
+    bound_core: str | None,
+    prof_dir: str | None,
+    installed_ver: str | None,
+) -> str | None:
+    if bound_core:
+        return bound_core
+    if prof_dir is not None:
+        with contextlib.suppress(Exception):
+            from ...services.browser.cores import inspect_camoufox_profile_version
+
+            try:
+                disk_ver = inspect_camoufox_profile_version(pathlib.Path(prof_dir))
+            except ValueError:
+                return None
+            if disk_ver is not None:
+                return disk_ver
+    return installed_ver
+
+
 def _browser_version_summary(
     is_chrome_mode: bool,
     bound_core: str | None,
     prof_dir: str | None,
-    camoufox_ver: str,
+    camoufox_ver: str | None,
 ) -> str:
     if is_chrome_mode:
         ver: str | None = bound_core
@@ -177,8 +197,10 @@ def _browser_version_summary(
         if ver:
             return f"Chrome (Chromium) · v{ver}"
         return f"Chrome (Chromium) · {get_string('browser_version_unknown')}"
-    ver = bound_core or camoufox_ver
-    return f"Camoufox (Firefox) · v{ver}"
+    ver = _resolve_camoufox_display_version(bound_core, prof_dir, camoufox_ver)
+    if ver:
+        return f"Camoufox (Firefox) · v{ver}"
+    return f"Camoufox (Firefox) · {get_string('browser_version_unknown')}"
 
 
 def open_profile_dialog(
@@ -688,6 +710,11 @@ def open_profile_dialog(
     def _render_fp_summary() -> None:
         os_val = os_dropdown.value or "windows"
         is_chrome_mode = engine_dropdown.value == "chrome"
+        resolved_camoufox_ver = (
+            None
+            if is_chrome_mode
+            else _resolve_camoufox_display_version(bound_core, prof_dir, camoufox_ver)
+        )
         info = (
             _extract_chrome_summary(
                 chrome_state["persona"],
@@ -696,7 +723,9 @@ def open_profile_dialog(
                 prof_dir,
             )
             if is_chrome_mode
-            else fp_service.extract_details(fp_state["fp"], os_val)
+            else fp_service.extract_details(
+                fp_state["fp"], os_val, runtime_ff_version=resolved_camoufox_ver
+            )
         )
         # Chrome's native GPU follows its saved seed, not the Camoufox GPU catalog.
         vendor, renderer = info.get("gpu_vendor") or "", info.get("gpu_renderer") or ""
@@ -708,7 +737,16 @@ def open_profile_dialog(
         )
         valid_keys = {option.key for option in gpu_dropdown.options}
         gpu_dropdown.value = gpu_key if gpu_key in valid_keys else gpu_dropdown.options[0].key
-        ua = info.get("user_agent") or "Mozilla/5.0 (Firefox/158.0)"
+        fallback_ff = (
+            fp_service._ff_major_minor(resolved_camoufox_ver)
+            if not is_chrome_mode and resolved_camoufox_ver
+            else None
+        )
+        ua = info.get("user_agent") or (
+            f"Mozilla/5.0 (Firefox/{fallback_ff})"
+            if fallback_ff
+            else get_string("browser_version_unknown")
+        )
         ua_short = ua[:59] + "..." if len(ua) > 62 else ua
 
         def _kv(k: str, v: str, *, value_key: str | None = None) -> ft.Row:
@@ -1242,7 +1280,24 @@ def open_profile_dialog(
 
         is_chrome = engine == "chrome"
         default_canvas = profile.canvas_mode if profile is not None else "auto"
-        if is_edit and not hw_changed["value"] and (is_chrome or has_saved_fp):
+        is_pending_camoufox = False
+        if is_edit and not is_chrome and profile is not None and prof_dir is not None:
+            from ...services.browser.cores import is_pending_camoufox_migration
+
+            live_prof = (
+                profile_manager.get_profile(profile.name)
+                if profile_manager is not None and hasattr(profile_manager, "get_profile")
+                else None
+            )
+            live_bound = (
+                getattr(live_prof, "core_version", None) if live_prof is not None else bound_core
+            )
+            is_pending_camoufox = is_pending_camoufox_migration(pathlib.Path(prof_dir), live_bound)
+        if (
+            is_edit
+            and not hw_changed["value"]
+            and (is_chrome or has_saved_fp or is_pending_camoufox)
+        ):
             initial_fp: dict[str, Any] | None = None
         elif is_chrome and not chrome_rolled["value"]:
             raw_cores = cores_dropdown.value or ""

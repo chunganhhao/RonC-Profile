@@ -9,7 +9,7 @@ from src.services.browser import fingerprint
 
 @pytest.fixture
 def fake_generator(monkeypatch):
-    """Replace camoufox's generator so tests need no browser or model download."""
+    """Replace camoucat's generator so tests need no browser or model download."""
     calls = []
 
     def generate_fingerprint(os=None):
@@ -19,9 +19,9 @@ def fake_generator(monkeypatch):
             "screen": {"width": 1920, "height": 1080},
         }
 
-    module = types.ModuleType("camoufox.fingerprints")
+    module = types.ModuleType("camoucat.fingerprints")
     module.generate_fingerprint = generate_fingerprint
-    monkeypatch.setitem(sys.modules, "camoufox.fingerprints", module)
+    monkeypatch.setitem(sys.modules, "camoucat.fingerprints", module)
     return calls
 
 

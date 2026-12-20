@@ -452,3 +452,78 @@ def test_cookie_route_valid_import(cookie_client, monkeypatch):
     )
     assert response.status_code == 200
     assert response.json() == {"success": True, "imported": 1, "error": None}
+
+
+def test_cookie_tool_camoufox_lease_require_store_and_telemetry(monkeypatch, tmp_path):
+    from src.core import config
+    from src.services.browser import cookie_tool, cores
+    from src.services.browser.lease import profile_lease
+
+    monkeypatch.chdir(tmp_path)
+    data_dir = tmp_path / "data"
+    pdir = data_dir / "p"
+    pdir.mkdir(parents=True)
+    store = tmp_path / "profiles.json"
+    monkeypatch.setattr(cookie_tool, "DATA_DIR", str(data_dir))
+    monkeypatch.setattr(config, "DATA_DIR", str(data_dir))
+    monkeypatch.setattr(config, "PROFILES_FILE", str(store))
+
+    # Missing PROFILES_FILE fails closed for BOTH chrome and camoufox.
+    for eng in ("chrome", "camoufox"):
+        with pytest.raises(cores.CoreError, match="missing"):
+            asyncio.run(cookie_tool._run("export", "p", "macos", [], eng))
+
+    # Second-process / held lease blocks camoufox cookie tool before browser start.
+    store.write_text(json.dumps({"p": {"engine": "camoufox", "core_version": None}}))
+    with profile_lease(pdir), pytest.raises((BlockingIOError, PermissionError)):
+        asyncio.run(cookie_tool._run("export", "p", "macos", [], "camoufox"))
+
+    # Pending migration passes persist=False until browser enters, and telemetry=False.
+    exe = tmp_path / "camoucat"
+    exe.write_bytes(b"bin")
+    captured = {}
+
+    class FakeCtx:
+        async def __aenter__(self):
+            assert not (pdir / "fingerprint.json").exists()
+            return self
+
+        async def __aexit__(self, *_):
+            return False
+
+        async def cookies(self):
+            return [{"name": "a", "value": "1"}]
+
+    def fake_camoucat(**kwargs):
+        captured.update(kwargs)
+        return FakeCtx()
+
+    monkeypatch.setattr(cookie_tool, "_async_camoucat", fake_camoucat)
+    monkeypatch.setattr(
+        cookie_tool, "resolve_camoufox_launch_target", lambda *_a, **_kw: (exe, True)
+    )
+    monkeypatch.setattr(
+        cookie_tool,
+        "load_or_create",
+        lambda pd, os_t, persist=True: (
+            captured.setdefault("persist", persist) and {"navigator": {}} or {"navigator": {}}
+        ),
+    )
+    res = asyncio.run(cookie_tool._run("export", "p", "macos", [], "camoufox"))
+    assert res == {"cookies": [{"name": "a", "value": "1"}]}
+    assert captured["telemetry"] is False
+    assert captured["executable_path"] == str(exe)
+    assert captured["persist"] is False
+    assert (pdir / "fingerprint.json").exists()
+
+    # Refusal happens before _prepare_storage() / load_or_create().
+    monkeypatch.setattr(
+        cookie_tool,
+        "resolve_camoufox_launch_target",
+        Mock(side_effect=cores.CoreError("sibling zip mismatch")),
+    )
+    monkeypatch.setattr(
+        cookie_tool, "load_or_create", lambda *_a, **_kw: pytest.fail("must not write fp")
+    )
+    with pytest.raises(cores.CoreError, match="sibling zip mismatch"):
+        asyncio.run(cookie_tool._run("export", "p", "macos", [], "camoufox"))
