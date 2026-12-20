@@ -1169,6 +1169,7 @@ class WarmingSchedulerService:
         self._lease_lock = threading.RLock()
         self._tasks: dict[str, WarmingTask] = {}
         self._saved_tasks: dict[str, dict] = {}
+        self._manual_peer_tasks: set[str] = set()
         self._cancel_flags: dict[str, threading.Event] = {}
         self._live_progress: dict[str, str] = {}
         self._profile_active_users: dict[str, int] = {}
@@ -1420,6 +1421,7 @@ class WarmingSchedulerService:
             self._write_tasks({tid: task.to_dict() for tid, task in tasks.items()})
             self._tasks.pop(task_id, None)
             self._saved_tasks.pop(task_id, None)
+            self._manual_peer_tasks.discard(task_id)
             cancel = self._cancel_flags.pop(task_id, None)
             self._live_progress.pop(task_id, None)
             if cancel:
@@ -1465,10 +1467,21 @@ class WarmingSchedulerService:
     ) -> bool:
         """Run the task while holding its cross-process run lease, released after the result is saved."""
         with run_lease:
-            threading.Thread(
-                target=self._watch_shared_stop, args=(task.id, cancel_ev), daemon=True
-            ).start()
-            return self._execute_task(task, cancel_ev, *args)
+            try:
+                threading.Thread(
+                    target=self._watch_shared_stop, args=(task.id, cancel_ev), daemon=True
+                ).start()
+                return self._execute_task(task, cancel_ev, *args)
+            finally:
+                with self._lock:
+                    self._forget_manual_peer_task(task.id)
+
+    def _forget_manual_peer_task(self, task_id: str) -> None:
+        if task_id in self._manual_peer_tasks:
+            self._manual_peer_tasks.remove(task_id)
+            self._tasks.pop(task_id, None)
+            self._saved_tasks.pop(task_id, None)
+            self._cancel_flags.pop(task_id, None)
 
     def _watch_shared_stop(self, task_id: str, cancel_ev: threading.Event) -> None:
         """Carry a Stop or Delete that a peer process wrote to the shared file to this run."""
@@ -1507,11 +1520,14 @@ class WarmingSchedulerService:
         self, task_id: str, *, scheduled_slot: str | None = None, require_exists: bool = False
     ) -> tuple[WarmingTask, threading.Event, tuple[str, str], contextlib.ExitStack] | None:
         task = self._tasks.get(task_id)
-        if task is None or task_id not in self._read_tasks():
+        saved = self._read_tasks().get(task_id)
+        if saved is None or (
+            scheduled_slot is not None and (task is None or task_id in self._manual_peer_tasks)
+        ):
             if require_exists:
                 raise WarmingTaskNotFound(task_id)
             return None
-        if task.status == "running":
+        if task is not None and task.status == "running":
             return None
         run_lease = contextlib.ExitStack()
         try:
@@ -1519,6 +1535,11 @@ class WarmingSchedulerService:
         # Another process is running this task: it owns the result.
         except (BlockingIOError, PermissionError):
             return None
+        if task is None:
+            task = saved
+            self._saved_tasks[task_id] = task.to_dict()
+            self._tasks[task_id] = task
+            self._manual_peer_tasks.add(task_id)
         previous_state = task.status, task.last_triggered_slot
         task.status = "running"
         if scheduled_slot is not None:
@@ -1530,6 +1551,7 @@ class WarmingSchedulerService:
         except Exception:
             task.status, task.last_triggered_slot = previous_state
             self._cancel_flags.pop(task_id, None)
+            self._forget_manual_peer_task(task_id)
             run_lease.close()
             raise
         return replace(task), cancel_ev, previous_state, run_lease
@@ -2633,8 +2655,11 @@ class WarmingSchedulerService:
                 current = self._tasks[task_id]
                 current.status, current.last_triggered_slot = previous_state
                 self._cancel_flags.pop(task_id, None)
-                run_lease.close()
-                self._save()
+                try:
+                    self._save()
+                finally:
+                    self._forget_manual_peer_task(task_id)
+                    run_lease.close()
                 raise
         return True
 
@@ -2657,6 +2682,7 @@ class WarmingSchedulerService:
                 saved = latest.get(task.id)
                 if (
                     saved is None
+                    or task.id in self._manual_peer_tasks
                     or not task.enabled
                     or not saved.enabled
                     or task.schedule_time != hhmm

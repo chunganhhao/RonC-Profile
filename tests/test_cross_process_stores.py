@@ -1,6 +1,7 @@
 """Two app processes share one store: each write and lookup must see the other's changes."""
 
 import contextlib
+import datetime
 import io
 import json
 import subprocess
@@ -241,6 +242,49 @@ def test_warming_can_manage_tasks_created_by_a_peer(tmp_path, action):
     else:
         assert desktop.delete_task(task.id)
         assert not server.delete_task(task.id)
+
+
+@pytest.mark.parametrize("via_api", [False, True], ids=["desktop", "api"])
+def test_warming_manual_run_does_not_enroll_peer_task_for_dispatch(tmp_path, via_api):
+    path = str(tmp_path / "warming.json")
+    desktop = WarmingSchedulerService(file_path=path)
+    server = WarmingSchedulerService(file_path=path)
+    task = server.add_task(
+        "Scheduled on server",
+        ["warm"],
+        preset="custom",
+        custom_urls=["https://example.com/"],
+        schedule_time="14:15",
+    )
+    now = datetime.datetime(2026, 11, 8, 14, 15)
+    launcher = _Launcher()
+    assert desktop.list_tasks() == [task]
+    assert desktop.check_due_tasks(_Profiles(), launcher, now=now) == []
+
+    if via_api:
+        app = FastAPI()
+        app.include_router(warming_router, prefix="/api/v1")
+        app.dependency_overrides[get_warming_scheduler] = lambda: desktop
+        app.dependency_overrides[get_profile_manager] = _Profiles
+        app.dependency_overrides[get_browser_launcher] = lambda: launcher
+        app.dependency_overrides[get_event_bus] = lambda: type(
+            "EB", (), {"emit": lambda *a: None}
+        )()
+        response = TestClient(app).post(f"/api/v1/warming/tasks/{task.id}/run")
+        assert response.status_code == 200
+        assert response.json()["started"] is True
+    else:
+        assert desktop.run_task_async(task.id, _Profiles(), launcher)
+
+    try:
+        assert launcher.visited.wait(10)
+        assert _shared(path, task.id)["status"] == "running"
+        assert not server.run_task_async(task.id, _Profiles(), _Launcher())
+    finally:
+        assert server.stop_task(task.id)
+
+    assert _shared(path, task.id)["last_result"] == "Stopped (1/1)"
+    assert desktop.check_due_tasks(_Profiles(), launcher, now=now) == []
 
 
 @pytest.mark.parametrize("action", ["list", "stop"])

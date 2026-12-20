@@ -289,15 +289,13 @@ def test_manual_warming_run_of_peer_deleted_task_returns_not_found(tmp_path, mon
     dispatching = container.warming_scheduler
     assert dispatching.get_task(deleted.id) is not None
     assert deleting.delete_task(deleted.id)
-    added = deleting.add_task("Peer only", ["Profile"])
     executed = []
     monkeypatch.setattr(dispatching, "_execute_task", lambda task, *_: executed.append(task.id))
 
     with TestClient(create_app(container), base_url="http://127.0.0.1") as client:
-        for task in (deleted, added):
-            res = client.post(f"/api/v1/warming/tasks/{task.id}/run")
-            assert res.status_code == 404
-            assert res.json() == {"detail": "Warming task not found"}
+        res = client.post(f"/api/v1/warming/tasks/{deleted.id}/run")
+        assert res.status_code == 404
+        assert res.json() == {"detail": "Warming task not found"}
     assert not executed
 
 
