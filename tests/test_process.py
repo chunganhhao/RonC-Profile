@@ -501,3 +501,47 @@ def test_terminate_on_win32_closes_stdin_before_terminate(monkeypatch):
     hung = FakeProc(timeout_on_eof=True)
     process.terminate(hung, "win-hung", timeout=5)
     assert events == ["stdin_close", ("wait", 5), "terminate", ("wait", 1), "stdin_close"]
+
+
+def test_windows_terminate_handles_proc_without_stdin(monkeypatch):
+    events = []
+
+    class NoStdinProc:
+        pid = 4243
+
+        def poll(self):
+            return 0 if "terminated" in events else None
+
+        def terminate(self):
+            events.append("terminated")
+
+        def wait(self, timeout=None):
+            events.append(("wait", timeout))
+            return 0
+
+    monkeypatch.setattr(process.sys, "platform", "win32")
+    monkeypatch.setattr(process.display, "stop_for_runner", lambda _pid: False)
+    process.terminate(NoStdinProc(), "no-stdin", timeout=5)
+    assert events == ["terminated", ("wait", 5)]
+
+
+def test_profile_lease_maps_windows_permission_error_to_blocking_io(monkeypatch, tmp_path):
+    import sys
+    import types
+
+    from src.services.browser import lease as lease_mod
+
+    fake_msvcrt = types.SimpleNamespace(
+        LK_NBLCK=1,
+        LK_UNLCK=2,
+        locking=lambda _fd, _mode, _nbytes: (_ for _ in ()).throw(
+            PermissionError(13, "Permission denied")
+        ),
+    )
+    lease_file = tmp_path / "leases" / "test.lock"
+    lease_file.parent.mkdir()
+    monkeypatch.setattr(lease_mod, "_lease_file", lambda _profile_dir: lease_file)
+    monkeypatch.setattr(lease_mod.os, "name", "nt")
+    monkeypatch.setitem(sys.modules, "msvcrt", fake_msvcrt)
+    with pytest.raises(BlockingIOError), profile_lease(tmp_path / "prof"):
+        pass

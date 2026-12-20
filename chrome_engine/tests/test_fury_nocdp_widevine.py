@@ -1266,6 +1266,7 @@ sys.exit(runner_mod.main())
             "FOXPROFILE_CHROME_HOME": str(chrome_home),
             "FOXPROFILE_HEADLESS": "false",
             "FOXPROFILE_RESTORE_TABS": "false",
+            "FOXPROFILE_LAUNCHER_PIPE": "1",
             "RONC_NO_CDP": "1",
             "PYTHONPATH": str(root),
         }
@@ -1407,6 +1408,7 @@ sys.exit(runner_mod.main())
             "FOXPROFILE_CHROME_HOME": str(chrome_home),
             "FOXPROFILE_HEADLESS": "false",
             "FOXPROFILE_RESTORE_TABS": "false",
+            "FOXPROFILE_LAUNCHER_PIPE": "1",
             "RONC_NO_CDP": "1",
             "PYTHONPATH": str(root),
         }
@@ -1524,6 +1526,7 @@ sys.exit(runner_mod.main())
         "FOXPROFILE_CHROME_HOME": str(chrome_home),
         "FOXPROFILE_HEADLESS": "false",
         "FOXPROFILE_RESTORE_TABS": "false",
+        "FOXPROFILE_LAUNCHER_PIPE": "1",
         "RONC_NO_CDP": "1",
         "PYTHONPATH": str(root),
     }
@@ -3591,3 +3594,84 @@ def test_live_fury_immediate_stop_after_ready_exits_cleanly(chrome_exe, tmp_path
         finally:
             if proc.poll() is None:
                 proc_mod.terminate(proc, "alice")
+
+
+def test_cancellable_socket_aborts_header_stall_and_downloads_normally():
+    import http.client
+    import socket
+
+    from chrome_engine import fetch as fetch_mod
+
+    req_seen = threading.Event()
+    release_stall = threading.Event()
+
+    payload = b"hello-cancellable-socket-" * 4096  # > 8192B buffer to test close-before-body-read
+
+    class _Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path == "/stall":
+                req_seen.set()
+                release_stall.wait(timeout=10.0)
+                return
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(payload)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, *_a):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    srv_thread = threading.Thread(target=server.serve_forever, daemon=True)
+    srv_thread.start()
+    try:
+        port = server.server_address[1]
+
+        # Normal download > 8192B with Connection: close (mirrors urllib's getresponse()->close()).
+        ev_ok = threading.Event()
+        conn_ok = http.client.HTTPConnection("127.0.0.1", port, timeout=5.0)
+        raw_ok = socket.create_connection(("127.0.0.1", port), timeout=5.0)
+        wrapper_ok = fetch_mod._CancellableSocket(raw_ok, ev_ok, 5.0)
+        conn_ok.sock = wrapper_ok
+        try:
+            conn_ok.request("GET", "/ok", headers={"Connection": "close"})
+            resp = conn_ok.getresponse()
+            assert resp.status == 200
+            assert conn_ok.sock is None  # HTTPConnection already closed its ref after headers.
+            assert resp.read() == payload
+            resp.close()
+            assert raw_ok.fileno() == -1
+        finally:
+            conn_ok.close()
+
+        # Header stall aborts promptly when cancel_event is set (even without shutdown/close).
+        ev_cancel = threading.Event()
+        err: list[BaseException] = []
+
+        def _fetch_stall():
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10.0)
+            raw = socket.create_connection(("127.0.0.1", port), timeout=10.0)
+            conn.sock = fetch_mod._CancellableSocket(raw, ev_cancel, 10.0)
+            try:
+                conn.request("GET", "/stall")
+                conn.getresponse()
+            except BaseException as exc:
+                err.append(exc)
+            finally:
+                conn.close()
+
+        t = threading.Thread(target=_fetch_stall, daemon=True)
+        t.start()
+        assert req_seen.wait(timeout=5.0)
+        t0 = time.monotonic()
+        ev_cancel.set()
+        t.join(timeout=2.0)
+        elapsed = time.monotonic() - t0
+        assert not t.is_alive()
+        assert elapsed < 1.0, f"cancel took too long: {elapsed:.2f}s"
+        assert len(err) == 1 and isinstance(err[0], fetch_mod.InstallCancelled), err
+    finally:
+        release_stall.set()
+        server.shutdown()
+        server.server_close()

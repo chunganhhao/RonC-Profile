@@ -111,11 +111,12 @@ def terminate(proc: subprocess.Popen, name: str, timeout: int = STOP_TIMEOUT_SEC
     """Gracefully terminate a browser process, force-kill on timeout."""
     if proc.poll() is not None:
         return
+    stdin = getattr(proc, "stdin", None)
     try:
-        if sys.platform == "win32" and proc.stdin is not None:
+        if sys.platform == "win32" and stdin is not None:
             # Close the launcher pipe first so watch_launcher triggers graceful shutdown (WM_CLOSE/Browser.close).
             with suppress(OSError):
-                proc.stdin.close()
+                stdin.close()
             try:
                 rc = proc.wait(timeout=timeout)
                 if rc in (0, None):
@@ -130,7 +131,7 @@ def terminate(proc: subprocess.Popen, name: str, timeout: int = STOP_TIMEOUT_SEC
         proc.terminate()
         try:
             rc = proc.wait(
-                timeout=1 if sys.platform == "win32" and proc.stdin is not None else timeout
+                timeout=1 if sys.platform == "win32" and stdin is not None else timeout
             )
             if rc in (0, None):
                 logger.info("Browser %s terminated gracefully", name)
@@ -151,8 +152,10 @@ def terminate(proc: subprocess.Popen, name: str, timeout: int = STOP_TIMEOUT_SEC
 def cleanup(proc: subprocess.Popen) -> None:
     """Release the launcher pipe and any leftover Xvfb after runner exit."""
     if proc.poll() is not None:
-        if proc.stdin is not None:
-            proc.stdin.close()
+        stdin = getattr(proc, "stdin", None)
+        if stdin is not None:
+            with suppress(OSError):
+                stdin.close()
         display.stop_for_runner(proc.pid)
 
 

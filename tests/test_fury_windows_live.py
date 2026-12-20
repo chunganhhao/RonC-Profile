@@ -93,15 +93,41 @@ window.__collectAll = async () => {
     sw.port.onmessage = (ev) => resolve(ev.data);
     sw.port.start();
   });
-  const fontChecks = {};
-  for (const name of ["Segoe UI", "Segoe UI Variable", "Calibri", "Helvetica Neue", "PingFang SC"]) {
-    try {
-      await document.fonts.load(`16px "${name}"`);
-      fontChecks[name] = document.fonts.check(`16px "${name}"`);
-    } catch (e) {
-      fontChecks[name] = null;
+  const fontChecks = (() => {
+    const canvas = document.createElement("canvas");
+    const ctx = canvas.getContext("2d");
+    const sample = "mmmmmmmmmmlliWWWM0123456789@#%&";
+    const bases = ["monospace", "sans-serif", "serif"];
+    const measure = (fontSpec) => {
+      ctx.font = fontSpec;
+      const m = ctx.measureText(sample);
+      return [
+        m.width,
+        m.actualBoundingBoxAscent || 0,
+        m.actualBoundingBoxDescent || 0,
+      ];
+    };
+    const baseMetrics = Object.fromEntries(bases.map((b) => [b, measure(`72px ${b}`)]));
+    const isInstalled = (name) => {
+      for (const base of bases) {
+        const cur = measure(`72px "${name}", ${base}`);
+        const ref = baseMetrics[base];
+        if (
+          Math.abs(cur[0] - ref[0]) > 0.5 ||
+          Math.abs(cur[1] - ref[1]) > 0.5 ||
+          Math.abs(cur[2] - ref[2]) > 0.5
+        ) {
+          return true;
+        }
+      }
+      return false;
+    };
+    const out = {};
+    for (const name of ["Segoe UI", "Segoe UI Variable", "Calibri", "Helvetica Neue", "PingFang SC"]) {
+      out[name] = isInstalled(name);
     }
-  }
+    return out;
+  })();
   return { main, iframe: iframeData, worker: dedicatedData, sharedWorker: sharedData, fontChecks };
 };
 </script>
@@ -228,6 +254,14 @@ def _start_probe_server() -> tuple[http.server.ThreadingHTTPServer, str]:
     thread.start()
     host, port = srv.server_address
     return srv, f"http://{host}:{port}"
+
+
+def _host_has_font_prefix(prefix: str) -> bool:
+    fonts_dir = Path(os.environ.get("WINDIR", r"C:\Windows")) / "Fonts"
+    if not fonts_dir.is_dir():
+        return False
+    low = prefix.lower()
+    return any(p.name.lower().startswith(low) for p in fonts_dir.iterdir())
 
 
 def _win32_process_cmdlines(pid: int) -> list[str]:
@@ -372,12 +406,19 @@ def test_live_windows_fury_159_four_realm_spoofing_and_zero_cmdline_leak(
                     assert scr["availHeight"] == persona.avail_height
                     assert scr["availTop"] == 0
                     assert scr["dpr"] == persona.device_scale_factor
-                    assert report["fontChecks"]["Helvetica Neue"] is False
-                    assert report["fontChecks"]["PingFang SC"] is False
+                    assert report["fontChecks"]["Segoe UI"] is True, report["fontChecks"]
+                    if _host_has_font_prefix("calibri"):
+                        assert report["fontChecks"]["Calibri"] is True, report["fontChecks"]
+                    assert report["fontChecks"]["Helvetica Neue"] is False, report["fontChecks"]
+                    assert report["fontChecks"]["PingFang SC"] is False, report["fontChecks"]
                     if persona.platform_version.startswith("10."):
-                        assert report["fontChecks"]["Segoe UI Variable"] is False
-                    else:
-                        assert report["fontChecks"]["Segoe UI Variable"] is True
+                        assert report["fontChecks"]["Segoe UI Variable"] is False, report[
+                            "fontChecks"
+                        ]
+                    elif _host_has_font_prefix("seguivar"):
+                        assert report["fontChecks"]["Segoe UI Variable"] is True, report[
+                            "fontChecks"
+                        ]
                 finally:
                     await eng.stop()
 
