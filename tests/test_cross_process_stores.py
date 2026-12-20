@@ -133,6 +133,9 @@ class _Launcher:
 class _Profiles:
     profiles = {"warm": Profile(name="warm", engine="chrome")}
 
+    def get_profile(self, name):
+        return self.profiles.get(name)
+
 
 def test_assigning_an_extension_lets_other_threads_write_the_profile_store(tmp_path, monkeypatch):
     ext = ExtensionService(str(tmp_path / "extensions.json"), str(tmp_path / "extensions"))
@@ -285,6 +288,22 @@ def test_warming_manual_run_does_not_enroll_peer_task_for_dispatch(tmp_path, via
 
     assert _shared(path, task.id)["last_result"] == "Stopped (1/1)"
     assert desktop.check_due_tasks(_Profiles(), launcher, now=now) == []
+
+
+def test_warming_runs_with_profile_created_by_peer(tmp_path, monkeypatch):
+    monkeypatch.setattr(manager, "PROFILES_FILE", str(tmp_path / "profiles.json"))
+    monkeypatch.setattr(manager, "DATA_DIR", str(tmp_path / "data"))
+    desktop = manager.ProfileManager()
+    server = manager.ProfileManager()
+    warming = WarmingSchedulerService(file_path=str(tmp_path / "warming.json"))
+    task = _add_task(warming, "Warming a peer profile")
+    assert server.add_profile("warm", "", "macos")
+    assert "warm" not in desktop.profiles
+
+    launcher = _Launcher()
+    assert warming.execute_task_sync(task.id, desktop, launcher, step_dwell_seconds=0)
+    assert launcher.visits == task.custom_urls
+    assert task.status == "completed"
 
 
 @pytest.mark.parametrize("action", ["list", "stop"])

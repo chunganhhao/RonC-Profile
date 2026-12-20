@@ -4156,10 +4156,8 @@ def test_codex_r2_3_redacts_malformed_urls_step_objects_and_url_logs(tmp_path):
     )
     assert describe_warming_step(None) == ("step", "")
 
-    pm = SimpleNamespace(
-        profiles={"log-prof": SimpleNamespace(name="log-prof")},
-        list_profiles=lambda: [SimpleNamespace(name="log-prof")],
-    )
+    profiles = {"log-prof": SimpleNamespace(name="log-prof")}
+    pm = SimpleNamespace(get_profile=profiles.get, list_profiles=lambda: list(profiles.values()))
     ws = WarmingSchedulerService(file_path=str(tmp_path / "warming.json"))
     secret_url = "https://u:SECRET_PW@good.example.test:8443/feed?tok=SECRET_Q#FRAG_SECRET"
     bad_url = "https://u:SECRET_PW@bad.example.test:8443/fail?tok=SECRET_Q#FRAG_SECRET"

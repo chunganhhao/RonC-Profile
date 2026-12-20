@@ -2198,7 +2198,7 @@ class WarmingSchedulerService:
                 if on_update:
                     with contextlib.suppress(Exception):
                         on_update()
-                prof = pm.profiles.get(prof_name)
+                prof = pm.get_profile(prof_name)
                 if not prof:
                     log(f"[Warming] Skipped missing profile '{prof_name}'")
                     continue
