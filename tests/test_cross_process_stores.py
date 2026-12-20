@@ -230,6 +230,29 @@ def test_warming_can_manage_tasks_created_by_a_peer(tmp_path, action):
         assert not server.delete_task(task.id)
 
 
+@pytest.mark.parametrize("action", ["list", "stop"])
+def test_warming_can_manage_tasks_after_snapshot_failure(tmp_path, monkeypatch, action):
+    path = str(tmp_path / "warming.json")
+    desktop = WarmingSchedulerService(file_path=path)
+    server = WarmingSchedulerService(file_path=path)
+    task = _add_task(server, "New on server")
+
+    def fail_snapshot():
+        raise MemoryError
+
+    with monkeypatch.context() as patch:
+        patch.setattr(desktop, "_snapshot", fail_snapshot)
+        with pytest.raises(MemoryError), desktop.retarget_profile("warm", "renamed"):
+            pytest.fail("Retargeting should not proceed after a snapshot failure")
+
+    assert desktop.get_task(task.id) is not None
+    if action == "list":
+        assert desktop.list_tasks() == [task]
+    else:
+        assert desktop.stop_task(task.id)
+        assert _shared(path, task.id)["status"] == "idle"
+
+
 @pytest.mark.parametrize(
     ("language", "detail"),
     [

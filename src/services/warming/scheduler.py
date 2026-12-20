@@ -1278,9 +1278,13 @@ class WarmingSchedulerService:
                 return list(self._tasks.values())
             for tid in tasks.keys() & self._tasks.keys():
                 task = self._tasks[tid]
-                current = task.to_dict()
-                previous = self._saved_tasks[tid]
-                changes = {key: value for key, value in current.items() if value != previous[key]}
+                changes = {}
+                if (previous := self._saved_tasks.get(tid)) is not None:
+                    changes = {
+                        key: value
+                        for key, value in task.to_dict().items()
+                        if value != previous[key]
+                    }
                 if tid in self._cancel_flags:
                     changes["status"] = task.status
                 if changes:
@@ -1435,7 +1439,8 @@ class WarmingSchedulerService:
             self._write_tasks({tid: task.to_dict() for tid, task in tasks.items()})
             if task := self._tasks.get(task_id):
                 task.status = "idle"
-                self._saved_tasks[task_id]["status"] = "idle"
+                if (previous := self._saved_tasks.get(task_id)) is not None:
+                    previous["status"] = "idle"
             cancel = self._cancel_flags.get(task_id)
             if cancel:
                 cancel.set()
