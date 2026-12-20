@@ -1616,8 +1616,19 @@ function openFieldEditor(p, key) {
     if (isTextarea) input.value = isBackup ? "" : (p[key] || "");
     const chips = h("div", {class:"tag-list"});
     const tagInput = h("input", {id:"tag-input", placeholder:t("tag_input"), "aria-label":t("tag_input"), maxlength:64, list:"known-tags"});
-    const drawTags = () => chips.replaceChildren(...tags.map((tag) => h("span", {class:"tag"}, tag,
-      h("button", {type:"button", class:"icon-btn", "aria-label":t("remove_tag", {tag}), onclick:() => {tags = tags.filter((v) => v !== tag); drawTags();}}, icon("x", true)))));
+    const drawTags = (focusIndex = null) => {
+      chips.replaceChildren(...tags.map((tag, idx) => h("span", {class:"tag"}, tag,
+        h("button", {type:"button", class:"icon-btn", "aria-label":t("remove_tag", {tag}), onclick:() => {
+          const restore = chips.contains(document.activeElement);
+          tags = tags.filter((v) => v !== tag);
+          drawTags(restore ? idx : null);
+        }}, icon("x", true)))));
+      if (focusIndex !== null) {
+        const buttons = chips.querySelectorAll("button");
+        if (buttons.length) buttons[Math.min(focusIndex, buttons.length - 1)].focus();
+        else tagInput.focus();
+      }
+    };
     const add = () => { const tag = tagInput.value.trim(); if (!tag) return;
       if (tag.length > 64 || (!tags.includes(tag) && tags.length >= 20)) {msg.textContent=t("tag_limit"); return;}
       if (!tags.includes(tag)) tags.push(tag); tagInput.value=""; msg.textContent=""; drawTags(); tagInput.focus(); };
@@ -1761,9 +1772,10 @@ async function toggle(p, { quiet = false, refreshAfter = true } = {}) {
   if (refreshAfter) await refresh();
 }
 
-function modal(build, { wide = false, onDismiss = null } = {}) {
+const pendingModals = new Set();
+function modal(build, { wide = false, onDismiss = null, opener: customOpener = null } = {}) {
   const root = $("modal-root");
-  const opener = document.activeElement;
+  const opener = customOpener ?? document.activeElement;
   const openerSelector = rowActionSelector(opener);
   const openerBulk = opener?.dataset.bulkAction;
   const close = ({ rowProfile } = {}) => {
@@ -2278,9 +2290,16 @@ async function copyText(text) {
 }
 
 async function openMcpGuide() {
+  if (pendingModals.has("mcp")) return;
+  const opener = document.activeElement;
+  const parent = $("modal-root").lastElementChild;
+  const epoch = authEpoch;
+  pendingModals.add("mcp");
   let setup;
   try { setup = await api("GET", `/mcp/setup?base_url=${enc(location.origin)}`); }
   catch (e) { return toast(e.message, true); }
+  finally { pendingModals.delete("mcp"); }
+  if (epoch !== authEpoch || parent !== $("modal-root").lastElementChild) return;
   const state = { client: "claude-code", insertToken: false };
   const sample = (profiles[0] && profiles[0].name) || "shop-facebook-01";
   modal((close) => {
@@ -2295,9 +2314,11 @@ async function openMcpGuide() {
     const example = t("mcp_example", { name: sample });
     const fill = (text) => (state.insertToken && token ? text.split(setup.token_placeholder).join(token) : text);
     function draw() {
+      const keepChipFocus = chips.contains(document.activeElement);
       const cfg = setup.configs.find((c) => c.id === state.client);
       chips.replaceChildren(...setup.configs.map((c) => h("button", { type: "button", class: c.id === state.client ? "active" : "",
         onclick: () => { state.client = c.id; draw(); } }, c.name)));
+      if (keepChipFocus) chips.querySelector("button.active")?.focus();
       where.textContent = t("mcp_paste", { where: cfg.where });
       code.textContent = fill(cfg.code);
       note.replaceChildren(cfg.id === "claude-desktop" ? h("div", { class: "note calm" }, icon("alert", true), h("span", {}, t("mcp_remote_note"))) : "");
@@ -2322,7 +2343,7 @@ async function openMcpGuide() {
         h("div", { class: "note calm" }, icon("alert", true), h("span", {}, t("mcp_security"))),
         status),
       h("div", { class: "modal-foot" }, h("button", { type: "button", class: "btn btn-line", onclick: close }, t("close"))));
-  }, { wide: true });
+  }, { wide: true, opener });
 }
 
 // --- Remote viewer -----------------------------------------------------------
@@ -2525,9 +2546,18 @@ $("login-form").onsubmit = async (e) => {
 };
 $("logout-btn").onclick = () => { loginSeq += 1; token = ""; store.set("foxprofile.token", null); showLogin(); };
 async function openCores() {
+  if (pendingModals.has("cores")) return;
+  const opener = document.activeElement;
+  const parent = $("modal-root").lastElementChild;
+  const epoch = authEpoch;
+  pendingModals.add("cores");
+  let data, list;
   try {
-    const [data, list] = await Promise.all([api("GET", "/cores"), api("GET", "/profiles")]);
-    modal((close) => {
+    [data, list] = await Promise.all([api("GET", "/cores"), api("GET", "/profiles")]);
+  } catch (e) { return toast(e.message, true); }
+  finally { pendingModals.delete("cores"); }
+  if (epoch !== authEpoch || parent !== $("modal-root").lastElementChild) return;
+  modal((close) => {
       const result = h("p", {role: "status", id: "core-result"});
       const candidates = new Map(data.candidates.map(c => [c.engine + ":" + c.version, c]));
       const optionLabel = (c) => {
@@ -2604,8 +2634,7 @@ async function openCores() {
           h("label", {class:"check"}, pruneAck, t("core_prune_confirm")), pruneBtn,
           h("p", {}, data.activation_blocked_reason || t("core_apply_blocked")),result),
         h("div", {class: "modal-foot"}, h("button", {class: "btn btn-line", onclick: close}, t("close"))));
-    });
-  } catch (e) { toast(e.message, true); }
+  }, { opener });
 }
 function openExtensionSettingsModal(extEntry, onSaved) {
   modal((close) => {
@@ -2665,9 +2694,13 @@ function openExtensionSettingsModal(extEntry, onSaved) {
 }
 
 async function openExtensionsModal(onChanged) {
+  if (pendingModals.has("extensions")) return;
+  const opener = document.activeElement;
   const parent = $("modal-root").lastElementChild;
   const epoch = authEpoch;
-  await refresh();
+  pendingModals.add("extensions");
+  try { await refresh(); }
+  finally { pendingModals.delete("extensions"); }
   if (epoch !== authEpoch || parent !== $("modal-root").lastElementChild) return;
   modal((close) => {
     const sub = h("p", { style: "margin:4px 0 0;color:var(--ink-2);font-size:13.5px" });
@@ -2691,17 +2724,20 @@ async function openExtensionsModal(onChanged) {
       drawCards();
     } });
 
-    const drawCards = () => {
+    const drawCards = (focusTarget = null) => {
       onChanged?.();
       sub.textContent = t("ext_dialog_subtitle", { n: extensions.length });
       if (!extensions.length) {
         grid.replaceChildren(h("div", { class: "note calm", style: "grid-column:1/-1" }, icon("ext", true), h("span", {}, t("ext_empty_hint"))));
+        if (focusTarget) $("ext-upload-btn")?.focus();
         return;
       }
-      grid.replaceChildren(...extensions.map((ext) => {
+      const focusMap = new Map();
+      grid.replaceChildren(...extensions.map((ext, idx) => {
         const sw = h("input", { type: "checkbox", class: "ext-switch", checked: Boolean(ext.enabled), "aria-label": ext.name,
           onchange: async (ev) => {
-            try { await api("PATCH", `/extensions/${enc(ext.id)}`, { enabled: ev.target.checked }); await refresh(); drawCards(); }
+            const restore = document.activeElement === sw;
+            try { await api("PATCH", `/extensions/${enc(ext.id)}`, { enabled: ev.target.checked }); await refresh(); drawCards(restore ? { kind: "switch", id: ext.id } : null); }
             catch (e) { toast(e.message, true); }
           } });
         const ico = ext.has_icon
@@ -2709,11 +2745,15 @@ async function openExtensionsModal(onChanged) {
           : h("span", { class: "ext-ico" }, icon("ext"));
         const delBtn = h("button", { type: "button", class: "icon-btn danger", title: t("delete"), "aria-label": `${t("delete")}: ${ext.name}`,
           onclick: async () => {
-            try { await api("DELETE", `/extensions/${enc(ext.id)}`); await refresh(); drawCards(); }
+            const restore = document.activeElement === delBtn;
+            const neighborId = extensions[idx + 1]?.id ?? extensions[idx - 1]?.id ?? null;
+            try { await api("DELETE", `/extensions/${enc(ext.id)}`); await refresh(); drawCards(restore ? { kind: "delete", id: neighborId } : null); }
             catch (e) { toast(e.message, true); }
           } }, icon("trash", true));
         const cfgBtn = h("button", { type: "button", class: "icon-btn", title: t("ext_settings_title"), "aria-label": `${t("ext_settings_title")}: ${ext.name}`,
           onclick: () => openExtensionSettingsModal(ext, drawCards) }, icon("dots", true));
+        focusMap.set(`switch:${ext.id}`, sw);
+        focusMap.set(`delete:${ext.id}`, delBtn);
         return h("div", { class: "ext-card" },
           h("div", { class: "ext-top" }, ico, h("span", { class: "ext-name", title: ext.name }, ext.name), sw),
           h("div", { class: "ext-desc", title: ext.description || "" }, ext.description || ext.chrome_ext_id || ext.id),
@@ -2723,6 +2763,12 @@ async function openExtensionsModal(onChanged) {
               h("span", { class: "ext-local" }, t("ext_local_badge"), icon("docs", true))),
             h("div", { class: "ext-acts" }, delBtn, cfgBtn)));
       }));
+      if (focusTarget) {
+        const target = (focusTarget.id && focusMap.get(`${focusTarget.kind}:${focusTarget.id}`))
+          || grid.querySelector(focusTarget.kind === "delete" ? ".ext-acts .danger" : ".ext-switch")
+          || $("ext-upload-btn");
+        target?.focus();
+      }
     };
     drawCards();
 
@@ -2737,7 +2783,7 @@ async function openExtensionsModal(onChanged) {
         fileInput,
         grid),
       h("div", { class: "modal-foot" }, h("button", { type: "button", class: "btn btn-line", onclick: close }, t("close"))));
-  }, { wide: true });
+  }, { wide: true, opener });
 }
 
 function parseWarmingUrlsWeb(rawText) {
