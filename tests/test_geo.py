@@ -263,7 +263,7 @@ def test_lookups_resolve_dns_through_the_proxy(proxy, expected):
 
 
 def test_runner_looks_up_the_exit_ip_with_remote_dns(monkeypatch):
-    from camoufox import ip
+    from camoucore import ip
 
     from src.services.browser import runner
 
@@ -275,20 +275,30 @@ def test_runner_looks_up_the_exit_ip_with_remote_dns(monkeypatch):
 
 
 def _fake_launch(monkeypatch, tmp_path, public_ip):
-    from camoufox import ip
+    from camoucore import ip
 
     from src.services.browser import runner
 
     seen = {}
+    fake_exe = tmp_path / "camoucat"
+    fake_exe.write_bytes(b"bin")
 
-    def camoufox(**config):
+    def camoucat(**config):
         seen.update(config)
         raise RuntimeError("stop after the launch options")
 
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(ip, "public_ip", public_ip)
-    monkeypatch.setattr(runner, "AsyncCamoufox", camoufox)
-    monkeypatch.setattr(runner, "load_or_create", lambda *_: {})
+    monkeypatch.setattr(
+        "src.services.browser.cores.resolve_camoufox_launch_target",
+        lambda *_a, **_kw: (fake_exe, False),
+    )
+    monkeypatch.setattr(runner, "_async_camoucat", camoucat)
+    monkeypatch.setattr(runner, "load_or_create", lambda *_, persist=True: {})
+    monkeypatch.setattr(
+        runner, "_stable_locale_with_region", lambda *_, persist=True: ("en-US", "US")
+    )
+    monkeypatch.setattr(runner, "pin_geoip_locale", lambda _: None)
     # A deploy's .env may set HEADLESS=virtual; these tests must not start Xvfb.
     monkeypatch.setattr(runner, "HEADLESS", False)
     return runner, seen
@@ -307,7 +317,7 @@ def test_runner_passes_the_looked_up_exit_ip_as_geoip(monkeypatch, tmp_path):
 
 
 def test_dead_proxy_reports_launch_failed(monkeypatch, tmp_path, capsys):
-    from camoufox.exceptions import InvalidIP
+    from camoucore.exceptions import InvalidIP
 
     def public_ip(proxy=None):
         raise InvalidIP("Failed to get IP address")
@@ -323,8 +333,8 @@ def test_dead_proxy_reports_launch_failed(monkeypatch, tmp_path, capsys):
 
 
 def test_camoufox_runner_keeps_the_locale(tmp_path, monkeypatch):
-    import camoufox.geolocation as cg
-    from camoufox.locales import Locale
+    import camoucore.geolocation as cg
+    from camoucore.locales import Locale
 
     from src.services.browser.runner import stable_locale
 
@@ -338,7 +348,7 @@ def test_camoufox_runner_keeps_the_locale(tmp_path, monkeypatch):
 
 def test_geoip_draw_cannot_change_the_kept_locale(monkeypatch):
     """A random draw with a script (en-Latn-HK) must not leak into a kept zh-HK."""
-    from camoufox.locales import SELECTOR
+    from camoucore.locales import SELECTOR
 
     from src.services.browser.runner import pin_geoip_locale
 
@@ -400,7 +410,7 @@ def test_geo_source_parsers_ignore_non_string_fields_and_non_dict_json(monkeypat
 
 def test_lookup_proxy_geo_hint_is_cache_only_and_skips_non_global_ips(tmp_path, monkeypatch):
     import maxminddb
-    from camoufox import geolocation as cam_geo
+    from camoucore import geolocation as cam_geo
 
     from src.core.strings import current_language, set_language
 

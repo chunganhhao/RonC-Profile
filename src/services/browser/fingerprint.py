@@ -42,9 +42,9 @@ def fingerprint_path(profile_dir: str) -> str:
 def available_gpus(os_type: str) -> list[tuple[str, str]]:
     """Return sorted, non-software, OS-coherent (vendor, renderer) GPU pairs for `os_type`."""
     try:
-        from camoufox import coherence
-        from camoufox.fingerprints import is_software_renderer
-        from camoufox.webgl import _RFP_RENDERER, firefox_gpus
+        from camoucat import coherence
+        from camoucat.fingerprints import is_software_renderer
+        from camoucat.webgl import _RFP_RENDERER, firefox_gpus
 
         target_os = _OS_KEY_MAP.get(os_type, "win")
         filtered = [
@@ -66,10 +66,10 @@ def available_gpus(os_type: str) -> list[tuple[str, str]]:
 
 
 def available_cores(os_type: str, gpu_renderer: str = "") -> list[int]:
-    """Return valid CPU core counts for `os_type` and `gpu_renderer` per camoufox.coherence."""
+    """Return valid CPU core counts for `os_type` and `gpu_renderer` per camoucat.coherence."""
     try:
-        from camoufox import coherence
-        from camoufox.fingerprints import PLAUSIBLE_CORE_COUNTS
+        from camoucat import coherence
+        from camoucat.fingerprints import PLAUSIBLE_CORE_COUNTS
 
         if os_type == "macos":
             if "Apple" in gpu_renderer or not gpu_renderer:
@@ -90,8 +90,8 @@ def generate_coherent_fingerprint(
     base_fp: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Generate or customize a fingerprint and validate it through Camoufox's coherence rules."""
-    from camoufox import coherence
-    from camoufox.fingerprints import (
+    from camoucat import coherence
+    from camoucat.fingerprints import (
         Screen,
         clamp_window_dimensions,
         clamp_window_position,
@@ -131,6 +131,8 @@ def generate_coherent_fingerprint(
             scr["height"] = h
             scr["availWidth"] = w
             scr["availHeight"] = max(600, h - 48)
+            scr["availLeft"] = 0
+            scr["availTop"] = 0
             win["outerWidth"] = min(w, win.get("outerWidth") or w)
             win["outerHeight"] = min(scr["availHeight"], max(600, h - 48))
             win["innerWidth"] = min(win["outerWidth"], win.get("innerWidth") or win["outerWidth"])
@@ -202,7 +204,7 @@ def generate_coherent_fingerprint(
 
     # Run Camoufox's whole-identity coherence repair on a temporary config projection
     try:
-        cfg = from_fpgen(fp, "158")
+        cfg = from_fpgen(fp, "159")
         if webgl.get("vendor"):
             cfg["webGl:vendor"] = webgl["vendor"]
         if webgl.get("renderer"):
@@ -233,6 +235,10 @@ def generate_coherent_fingerprint(
         if cfg.get("screen.availWidth") and cfg.get("screen.availHeight"):
             scr["availWidth"] = int(cfg["screen.availWidth"])
             scr["availHeight"] = int(cfg["screen.availHeight"])
+        if cfg.get("screen.availLeft") is not None:
+            scr["availLeft"] = int(cfg["screen.availLeft"])
+        if cfg.get("screen.availTop") is not None:
+            scr["availTop"] = int(cfg["screen.availTop"])
         if cfg.get("screen.colorDepth"):
             scr["colorDepth"] = int(cfg["screen.colorDepth"])
             scr["pixelDepth"] = int(cfg.get("screen.pixelDepth") or cfg["screen.colorDepth"])
@@ -270,11 +276,13 @@ def save_fingerprint(
         pinned.write_file_atomic(rel_dir, FINGERPRINT_FILE, payload)
     else:
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(payload)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_bytes(payload)
+        os.replace(tmp, path)
     _summary_cache.pop(str(path), None)
 
 
-def load_or_create(profile_dir: str, os_type: str) -> dict[str, Any]:
+def load_or_create(profile_dir: str, os_type: str, *, persist: bool = True) -> dict[str, Any]:
     """Return the profile's saved fingerprint, generating it on first use."""
     path = pathlib.Path(fingerprint_path(profile_dir))
     if path.exists():
@@ -286,15 +294,16 @@ def load_or_create(profile_dir: str, os_type: str) -> dict[str, Any]:
         except (OSError, ValueError) as e:
             logger.warning("Unreadable fingerprint in %s (%s), regenerating", path, e)
 
-    from camoufox.fingerprints import generate_fingerprint
+    from camoucat.fingerprints import generate_fingerprint
 
     fingerprint = generate_fingerprint(os=os_type)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(
-        json.dumps({"os": os_type, "fingerprint": fingerprint}),
-        encoding="utf-8",
-    )
-    logger.info("Generated fingerprint for %s (%s)", profile_dir, os_type)
+    if persist:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            json.dumps({"os": os_type, "fingerprint": fingerprint}),
+            encoding="utf-8",
+        )
+        logger.info("Generated fingerprint for %s (%s)", profile_dir, os_type)
     return fingerprint
 
 
@@ -368,20 +377,40 @@ def summary(profile_dir: str) -> dict[str, Any] | None:
     return result
 
 
-_RUNTIME_FF_VERSION = "158.0"
+_RUNTIME_FF_VERSION = "159.0"
+_UNSET: Any = object()
 
 
-def _normalize_runtime_ua(raw_ua: str) -> str:
-    """Align the preview User-Agent version with the Camoufox C++ runtime rewrite."""
-    if not raw_ua:
-        return ""
+def _ff_major_minor(version: str | None) -> str | None:
+    if not version:
+        return None
     import re
 
-    ua = re.sub(r"\brv:\d+(?:\.\d+)?", f"rv:{_RUNTIME_FF_VERSION}", raw_ua)
-    return re.sub(r"\bFirefox/\d+(?:\.\d+)?", f"Firefox/{_RUNTIME_FF_VERSION}", ua)
+    match = re.match(r"(\d+\.\d+)", str(version).strip())
+    return match.group(1) if match else None
 
 
-def extract_details(fp: dict[str, Any], os_type: str = "windows") -> dict[str, Any]:
+def _normalize_runtime_ua(raw_ua: str, runtime_ff_version: str | None = _UNSET) -> str:
+    """Align the preview User-Agent version with the Camoucat C++ runtime rewrite."""
+    if not raw_ua:
+        return ""
+    target = (
+        _RUNTIME_FF_VERSION if runtime_ff_version is _UNSET else _ff_major_minor(runtime_ff_version)
+    )
+    if not target:
+        return raw_ua
+    import re
+
+    ua = re.sub(r"\brv:\d+(?:\.\d+)?", f"rv:{target}", raw_ua)
+    return re.sub(r"\bFirefox/\d+(?:\.\d+)?", f"Firefox/{target}", ua)
+
+
+def extract_details(
+    fp: dict[str, Any],
+    os_type: str = "windows",
+    *,
+    runtime_ff_version: str | None = _UNSET,
+) -> dict[str, Any]:
     """Extract rich hardware details from an in-memory Camoufox fingerprint dict."""
     import hashlib
 
@@ -419,7 +448,9 @@ def extract_details(fp: dict[str, Any], os_type: str = "windows") -> dict[str, A
         "os": os_type,
         "platform": navigator.get("platform") or _NAVIGATOR_PLATFORM.get(os_type, ""),
         "oscpu": navigator.get("oscpu") or "",
-        "user_agent": _normalize_runtime_ua(navigator.get("userAgent") or ""),
+        "user_agent": _normalize_runtime_ua(
+            navigator.get("userAgent") or "", runtime_ff_version=runtime_ff_version
+        ),
         "screen": f"{w}x{h}" if w and h else None,
         "window_inner": f"{iw}x{ih}" if iw and ih else None,
         "color_depth": screen.get("colorDepth") or 24,

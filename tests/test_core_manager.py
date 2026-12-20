@@ -132,16 +132,19 @@ def test_marker_escape_or_wrong_hash_is_not_installed(tmp_path, fixture_core):
 
 
 def test_camoufox_inventory_does_not_use_mutable_resolver(tmp_path, monkeypatch):
-    from camoufox import multiversion, pkgman
+    from camoucat import multiversion, pkgman
 
     config = tmp_path / "config.json"
     config.write_text("{}")
     monkeypatch.setattr(multiversion, "CONFIG_FILE", config)
+    monkeypatch.setattr(multiversion, "BROWSERS_DIR", tmp_path / "browsers")
     monkeypatch.setattr(multiversion, "list_installed", lambda: [])
     monkeypatch.setattr(multiversion, "get_active_path", lambda: pytest.fail("mutable resolver"))
     monkeypatch.setattr(
-        pkgman, "camoufox_path", lambda *_: pytest.fail("download/cleanup resolver")
+        pkgman, "camoucat_path", lambda *_: pytest.fail("download/cleanup resolver")
     )
+    monkeypatch.setattr(cores, "_camoufox_cache_dirs", lambda: (tmp_path, tmp_path / "legacy"))
+    monkeypatch.delenv("CAMOUCAT_EXECUTABLE_PATH", raising=False)
     monkeypatch.delenv("CAMOUFOX_EXECUTABLE_PATH", raising=False)
     before = config.stat().st_mtime_ns
     assert cores._camoufox_inventory()["installed"] is False
@@ -443,7 +446,9 @@ def test_missing_bound_core_does_not_touch_fingerprint_or_download(tmp_path, mon
 
     monkeypatch.setenv("FOXPROFILE_CORE_HOME", str(tmp_path / "missing"))
     monkeypatch.setattr(
-        runner, "load_or_create", lambda *_: pytest.fail("identity mutation before validation")
+        runner,
+        "load_or_create",
+        lambda *_, **__: pytest.fail("identity mutation before validation"),
     )
     monkeypatch.setattr(fetch, "install", lambda *_: pytest.fail("silent core fallback/download"))
     assert (
@@ -612,7 +617,7 @@ def test_corrupt_existing_binding_store_fails_before_browser_mutation(tmp_path, 
     monkeypatch.setattr(config, "PROFILES_FILE", str(store))
     monkeypatch.setattr(runner, "DATA_DIR", str(tmp_path / "data"))
     monkeypatch.setattr(chrome_runner, "DATA_DIR", str(tmp_path / "data"))
-    monkeypatch.setattr(runner, "load_or_create", lambda *_: pytest.fail("identity mutation"))
+    monkeypatch.setattr(runner, "load_or_create", lambda *_, **__: pytest.fail("identity mutation"))
     monkeypatch.setattr(fetch, "install", lambda *_: pytest.fail("fallback download"))
     monkeypatch.setattr(runner, "_setup_signals", lambda *_: None)
     monkeypatch.setattr("sys.argv", ["runner", "qa", "None", "macos"])
@@ -645,19 +650,16 @@ def test_backup_excludes_persistent_native_lock_without_removing_it(
 ):
     pm, bl, source, release = apply_fixture
     pm.profiles["qa"].engine = "camoufox"
+    (source / "compatibility.ini").write_text(
+        "[Compatibility]\nLastVersion=158.0.1-beta.41_1/1\n", encoding="utf-8"
+    )
+    old_browser = tmp_path / "old-browser"
+    old_browser.write_bytes(b"old-bin")
     monkeypatch.setattr(cores, "approved", lambda *_: release)
     monkeypatch.setattr(
         cores,
-        "inventory",
-        lambda: {
-            "cores": [
-                {
-                    "engine": "camoufox",
-                    "selected_version": "148.0.0",
-                    "executable": str(tmp_path / "old-browser"),
-                }
-            ]
-        },
+        "resolve_camoufox_executable",
+        lambda **_kw: (old_browser, "158.0.1-beta.41"),
     )
     original = cores.bound_executable("chrome", release.version)
     monkeypatch.setattr(cores, "bound_executable", lambda *_: original)
@@ -1193,3 +1195,728 @@ def test_prune_unused_protects_staged_legacy_148_for_unbound_profile_without_bac
     with pytest.raises(cores.CoreError, match="Cannot determine effective core"):
         cores.prune_unused(pm, bl, confirm_prune=True)
     assert (staging / "chrome" / "148.0.7778.215").is_dir()
+
+
+def _camoufox_test_env(tmp_path, monkeypatch):
+    from src.core import config
+    from src.services.browser.launcher import BrowserLauncher
+    from src.services.profile import manager
+
+    data = tmp_path / "data"
+    store = tmp_path / "profiles.json"
+    staging = tmp_path / "staging"
+    backups = tmp_path / "backups"
+    data.mkdir(exist_ok=True)
+    monkeypatch.setattr(manager, "DATA_DIR", str(data))
+    monkeypatch.setattr(manager, "PROFILES_FILE", str(store))
+    monkeypatch.setattr(config, "DATA_DIR", str(data))
+    monkeypatch.setattr(config, "PROFILES_FILE", str(store))
+    monkeypatch.setenv("FOXPROFILE_CORE_HOME", str(staging))
+    monkeypatch.setenv("FOXPROFILE_CORE_BACKUP_HOME", str(backups))
+    monkeypatch.setattr(cores, "_stack", lambda: dict(cores.PAIRED_STACK))
+    monkeypatch.setattr(cores, "host_platform", lambda: "macos")
+    monkeypatch.setattr(cores.platform, "machine", lambda: "arm64")
+    monkeypatch.setattr(cores.platform, "system", lambda: "Darwin")
+
+    def _stage_bundle(ver: str) -> Path:
+        root = staging / "camoufox" / ver
+        exe = root / "Camoucat.app" / "Contents" / "MacOS" / "camoucat"
+        res = root / "Camoucat.app" / "Contents" / "Resources"
+        exe.parent.mkdir(parents=True, exist_ok=True)
+        res.mkdir(parents=True, exist_ok=True)
+        exe.write_bytes(f"bin-{ver}".encode())
+        (res / "application.ini").write_text(f"[App]\nVersion={ver}\n", encoding="utf-8")
+        marker = root / ".ronc-core.json"
+        rel = cores.CAMOUFOX_RELEASES[ver]
+        marker.write_text(
+            json.dumps(
+                {
+                    "version": ver,
+                    "sha256": rel.asset_for("macos").sha256,
+                    "executable": "Camoucat.app/Contents/MacOS/camoucat",
+                }
+            )
+        )
+        return exe
+
+    exe_158 = _stage_bundle(cores.CAMOUFOX_LEGACY_VERSION)
+    exe_159 = _stage_bundle(cores.CAMOUFOX_VERSION)
+    monkeypatch.setattr(
+        cores,
+        "fetch",
+        type(
+            "F",
+            (),
+            {
+                "engine_home": staticmethod(lambda: tmp_path / "chrome_home"),
+                "installed_executable": staticmethod(lambda ver=None: None),
+                "installed_release": staticmethod(
+                    lambda rel, sroot: (
+                        (sroot / rel.version / "Camoucat.app/Contents/MacOS/camoucat")
+                        if (sroot / rel.version / ".ronc-core.json").is_file()
+                        else None
+                    )
+                ),
+            },
+        ),
+    )
+    monkeypatch.setattr(
+        cores, "_camoufox_cache_dirs", lambda: (tmp_path / "cc_empty", tmp_path / "cf_empty")
+    )
+    return (
+        manager.ProfileManager(),
+        BrowserLauncher(),
+        data,
+        store,
+        staging,
+        backups,
+        exe_158,
+        exe_159,
+    )
+
+
+def test_camoufox_strict_provenance_and_stage_marker_mismatch(tmp_path, monkeypatch):
+    _, _, _, _, staging, _, _, exe_159 = _camoufox_test_env(tmp_path, monkeypatch)
+
+    # New / IDENTITY_FILES + tabs.json only => None.
+    d_new = tmp_path / "newp"
+    assert cores.inspect_camoufox_profile_version(d_new) is None
+    d_new.mkdir()
+    for name in ("fingerprint.json", "chrome_persona.json", "geo_locale.json", "tabs.json"):
+        (d_new / name).write_text("{}")
+    assert cores.inspect_camoufox_profile_version(d_new) is None
+
+    # Recognized INI => exact version.
+    d_158 = tmp_path / "p158"
+    d_158.mkdir()
+    (d_158 / "compatibility.ini").write_text("[Compatibility]\nLastVersion=158.0.1-beta.41_1/1\n")
+    assert cores.inspect_camoufox_profile_version(d_158) == cores.CAMOUFOX_LEGACY_VERSION
+
+    # Browser data without INI, tabs.json + native data, unexpected file, corrupt/symlink INI => fail closed.
+    for idx, setup in enumerate(
+        (
+            lambda p: (p / "places.sqlite").write_bytes(b"db"),
+            lambda p: (
+                (p / "tabs.json").write_text("[]"),
+                (p / "cookies.sqlite").write_bytes(b"c"),
+            ),
+            lambda p: (p / "session.json").write_text("{}"),
+            lambda p: (p / "compatibility.ini").write_text("[broken"),
+            lambda p: (p / "compatibility.ini").write_text(
+                "[Compatibility]\nLastVersion=999.0_1/1\n"
+            ),
+        )
+    ):
+        bad = tmp_path / f"bad-{idx}"
+        bad.mkdir()
+        setup(bad)
+        with pytest.raises(ValueError):
+            cores.inspect_camoufox_profile_version(bad)
+
+    # Symlinked INI rejected.
+    sym_dir = tmp_path / "sym"
+    sym_dir.mkdir()
+    (sym_dir / "compatibility.ini").symlink_to(d_158 / "compatibility.ini")
+    with pytest.raises(ValueError):
+        cores.inspect_camoufox_profile_version(sym_dir)
+
+    # Stage marker claiming 159 while application.ini says 158 must fail closed.
+    ini = exe_159.parent.parent / "Resources" / "application.ini"
+    ini.write_text("[App]\nVersion=158.0.1-beta.41\n")
+    with pytest.raises(cores.CoreError, match="does not match expected"):
+        cores.bound_executable("camoufox", cores.CAMOUFOX_VERSION)
+
+
+def test_camoufox_apply_receipt_prune_11tuple_retry_and_cutover(tmp_path, monkeypatch):
+    import shutil
+
+    from src.models.profile import Profile
+
+    pm, bl, data, store, staging, backups, exe_158, exe_159 = _camoufox_test_env(
+        tmp_path, monkeypatch
+    )
+    ini_158 = "[Compatibility]\nLastVersion=158.0.1-beta.41_1/1\n"
+    ini_159 = "[Compatibility]\nLastVersion=159.0-beta.48_1/1\n"
+
+    # Legacy 158 is rejected by both stage() and backup_and_apply().
+    with pytest.raises(cores.CoreError, match="recovery-only"):
+        cores.stage("camoufox", cores.CAMOUFOX_LEGACY_VERSION, confirm_download=True)
+    with pytest.raises(cores.CoreError, match="recovery-only"):
+        cores.backup_and_apply(
+            pm,
+            bl,
+            "alice",
+            "camoufox",
+            cores.CAMOUFOX_LEGACY_VERSION,
+            confirm_backup=True,
+            confirm_apply=True,
+        )
+
+    # Setup unbound 158 profile + global 159 override: apply must still infer previous=158!
+    monkeypatch.setenv("CAMOUCAT_EXECUTABLE_PATH", str(exe_159))
+    monkeypatch.delenv("CAMOUFOX_EXECUTABLE_PATH", raising=False)
+    pm.profiles["alice"] = Profile("alice", os_type="macos", engine="camoufox", core_version=None)
+    pm._profile_instance_id["alice"] = "inst-alice"
+    pm.save_profiles(strict=True)
+    alice = data / "alice"
+    alice.mkdir()
+    (alice / "compatibility.ini").write_text(ini_158)
+    (alice / "prefs.js").write_text("v1")
+
+    # Apply 159 fails with injected CAMOUCAT_EXECUTABLE_PATH=159 mismatch for version=158!
+    with pytest.raises(cores.CoreError, match="does not match required"):
+        cores.backup_and_apply(
+            pm,
+            bl,
+            "alice",
+            "camoufox",
+            cores.CAMOUFOX_VERSION,
+            confirm_backup=True,
+            confirm_apply=True,
+        )
+
+    # Clear override: resolve_camoufox_executable(version="158.0.1-beta.41") picks staged 158.
+    monkeypatch.delenv("CAMOUCAT_EXECUTABLE_PATH", raising=False)
+    orig_save = pm.save_profiles
+
+    # 1. Fail first store save -> edit 158 data -> retry on SAME _instance_id.
+    def fail_once(*a, **kw):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(pm, "save_profiles", fail_once)
+    with pytest.raises(OSError, match="disk full"):
+        cores.backup_and_apply(
+            pm,
+            bl,
+            "alice",
+            "camoufox",
+            cores.CAMOUFOX_VERSION,
+            confirm_backup=True,
+            confirm_apply=True,
+        )
+    assert pm.profiles["alice"].core_version is None
+    assert pm._profile_instance_id["alice"] == "inst-alice"
+
+    (alice / "prefs.js").write_text("last-edit")
+    monkeypatch.setattr(pm, "save_profiles", orig_save)
+    res = cores.backup_and_apply(
+        pm, bl, "alice", "camoufox", cores.CAMOUFOX_VERSION, confirm_backup=True, confirm_apply=True
+    )
+    assert res["applied"] is True
+    assert Path(res["recovery_manifest"]).is_file()
+    receipt = json.loads(Path(res["recovery_manifest"]).read_text())
+    assert receipt["previous_core"] == cores.CAMOUFOX_LEGACY_VERSION
+    assert receipt["target_core"] == cores.CAMOUFOX_VERSION
+    assert receipt["previous_executable"] == str(exe_158)
+    assert receipt["profile_instance_id"] == "inst-alice"
+    assert receipt["archive_name"] == Path(res["backup_path"]).name
+
+    # Exact-copy duplicate created; prune removes redundant copy while keeping both DISTINCT edits.
+    dup_dir = backups / "core-zz-dup"
+    shutil.copytree(Path(res["recovery_manifest"]).parent, dup_dir)
+    # Pending verification succeeds even though earlier failed-save snapshot exists.
+    from src.services.browser.lease import profile_lease
+
+    with profile_lease(alice):
+        cores.verify_pending_camoufox_migration(
+            "alice", alice, cores.CAMOUFOX_LEGACY_VERSION, cores.CAMOUFOX_VERSION
+        )
+
+    # Pending guard blocks rename / OS change / initial_fingerprint while metadata edit works.
+    assert pm.update_profile("alice", "alice", "", "macos", notes="ok-meta")
+    with pytest.raises(cores.CoreError, match="pending"):
+        pm.update_profile("alice", "alice-renamed", "", "macos")
+    with pytest.raises(cores.CoreError, match="pending"):
+        pm.update_profile("alice", "alice", "", "linux")
+    with pytest.raises(cores.CoreError, match="pending"):
+        pm.update_profile("alice", "alice", "", "macos", initial_fingerprint={"navigator": {}})
+
+    # Prune removes only the 1 byte-identical duplicate, retaining BOTH distinct snapshots + 158 runtime.
+    pruned = cores.prune_unused(pm, bl, confirm_prune=True)
+    assert pruned["removed_backups"] == 1
+    assert len(list(backups.glob("core-*"))) == 2
+    assert (staging / "camoufox" / cores.CAMOUFOX_LEGACY_VERSION).is_dir()
+
+    # Sibling valid ZIP swap (clean CRC, different content) is refused by verify_pending_camoufox_migration.
+    # Scan surviving backup whose archive matches the receipt.
+    surviving_matches = [
+        p
+        for p in sorted(backups.glob("core-*"))
+        if json.loads((p / "recovery.json").read_text())["data_sha256"] == receipt["data_sha256"]
+    ]
+    assert len(surviving_matches) == 1
+    orig_bkp = surviving_matches[0] / receipt["archive_name"]
+    saved_zip_bytes = orig_bkp.read_bytes()
+    with zipfile.ZipFile(orig_bkp, "w") as zf:
+        zf.writestr("profile.json", json.dumps({"name": "alice"}))
+        zf.writestr("data/prefs.js", "tampered")
+    with profile_lease(alice), pytest.raises(cores.CoreError, match="No matching verified"):
+        cores.verify_pending_camoufox_migration(
+            "alice", alice, cores.CAMOUFOX_LEGACY_VERSION, cores.CAMOUFOX_VERSION
+        )
+    orig_bkp.write_bytes(saved_zip_bytes)
+
+    # Legacy 0.5.9 snapshot blocks prune with ZERO deletions until moved out.
+    leg_snap = backups / "core-legacy059"
+    leg_snap.mkdir()
+    (leg_snap / "recovery.json").write_text(
+        json.dumps({"engine": "camoufox", "previous_core": "158.0.1-beta.41"})
+    )
+    with pytest.raises(cores.CoreError, match="Legacy pre-0.5.12"):
+        cores.prune_unused(pm, bl, confirm_prune=True)
+    assert len(list(backups.glob("core-*"))) == 3
+    shutil.move(str(leg_snap), str(tmp_path / "archived-legacy059"))
+
+    # Copied _instance_id across two distinct profile rows + rename -> name reuse retain all distinct backups.
+    pm.profiles["p2"] = Profile("p2", os_type="macos", engine="camoufox", core_version=None)
+    pm._profile_instance_id["p2"] = "inst-alice"  # Copied ID!
+    pm.save_profiles(strict=True)
+    p2_dir = data / "p2"
+    p2_dir.mkdir()
+    (p2_dir / "compatibility.ini").write_text(ini_158)
+    (p2_dir / "prefs.js").write_text("p2-data")
+    cores.backup_and_apply(
+        pm, bl, "p2", "camoufox", cores.CAMOUFOX_VERSION, confirm_backup=True, confirm_apply=True
+    )
+    assert pm._profile_instance_id["alice"] == "inst-alice"
+    assert pm._profile_instance_id["p2"] == "inst-alice"
+    pruned2 = cores.prune_unused(pm, bl, confirm_prune=True)
+    assert pruned2["removed_backups"] == 0
+    assert len(list(backups.glob("core-*"))) == 3
+
+    # After simulated 159 launch, pending guard unlocks rename/edits.
+    (alice / "compatibility.ini").write_text(ini_159)
+    assert cores.is_pending_camoufox_migration(alice, cores.CAMOUFOX_VERSION) is False
+    assert pm.update_profile("alice", "alice-moved", "", "macos")
+
+
+def test_camoufox_unchanged_data_changed_override_11field_key(tmp_path, monkeypatch):
+    from src.models.profile import Profile
+
+    pm, bl, data, store, staging, backups, exe_158, _ = _camoufox_test_env(tmp_path, monkeypatch)
+    priv_root = tmp_path / "priv158"
+    priv_exe = priv_root / "Camoufox.app" / "Contents" / "MacOS" / "camoufox"
+    priv_res = priv_root / "Camoufox.app" / "Contents" / "Resources"
+    priv_exe.parent.mkdir(parents=True)
+    priv_res.mkdir(parents=True)
+    priv_exe.write_bytes(b"priv-158")
+    (priv_res / "application.ini").write_text("[App]\nVersion=158.0.1-beta.41\n")
+
+    pm.profiles["u"] = Profile("u", os_type="macos", engine="camoufox", core_version=None)
+    pm._profile_instance_id["u"] = "inst-u"
+    pm.save_profiles(strict=True)
+    udir = data / "u"
+    udir.mkdir()
+    (udir / "compatibility.ini").write_text("[Compatibility]\nLastVersion=158.0.1-beta.41_1/1\n")
+    (udir / "prefs.js").write_text("same-data")
+
+    orig_save = pm.save_profiles
+    monkeypatch.setattr(
+        pm, "save_profiles", lambda *a, **kw: (_ for _ in ()).throw(OSError("fail"))
+    )
+    with pytest.raises(OSError, match="fail"):
+        cores.backup_and_apply(
+            pm, bl, "u", "camoufox", cores.CAMOUFOX_VERSION, confirm_backup=True, confirm_apply=True
+        )
+
+    # Switch unbound override to private copy and retry WITHOUT editing profile data.
+    monkeypatch.setenv("CAMOUFOX_EXECUTABLE_PATH", str(priv_exe))
+    monkeypatch.setattr(pm, "save_profiles", orig_save)
+    res = cores.backup_and_apply(
+        pm, bl, "u", "camoufox", cores.CAMOUFOX_VERSION, confirm_backup=True, confirm_apply=True
+    )
+    receipt = json.loads(Path(res["recovery_manifest"]).read_text())
+    manifests = [json.loads(p.read_text()) for p in sorted(backups.glob("core-*/recovery.json"))]
+    assert len(manifests) == 2
+    fields_7 = (
+        "profile_name",
+        "profile_instance_id",
+        "archive_sha256",
+        "data_sha256",
+        "previous_core",
+        "target_core",
+        "previous_binding",
+    )
+    fields_11 = fields_7 + ("store_path", "engine", "source_dir", "previous_executable")
+    assert sum(all(m[k] == receipt[k] for k in fields_7) for m in manifests) == 2
+    matches_11 = [m for m in manifests if all(m[k] == receipt[k] for k in fields_11)]
+    assert len(matches_11) == 1
+    assert matches_11[0]["previous_executable"] == str(priv_exe)
+    assert cores.prune_unused(pm, bl, confirm_prune=True)["removed_backups"] == 0
+
+
+def test_lease_dir_shared_across_split_tmpdir_and_validation(tmp_path, monkeypatch):
+    import subprocess
+    import sys
+
+    from src.services.browser import lease
+
+    monkeypatch.setenv("FOXPROFILE_LEASE_DIR", "relative/path")
+    with pytest.raises(RuntimeError, match="Unsafe core lease directory"):
+        lease._lease_file(tmp_path / "p")
+
+    shared = tmp_path / "shared-leases"
+    monkeypatch.setenv("FOXPROFILE_LEASE_DIR", str(shared))
+    target = tmp_path / "profile"
+    code = (
+        "import os, sys; from src.services.browser import lease; "
+        "os.environ['TMPDIR'] = sys.argv[1]; "
+        "print(lease._lease_file(sys.argv[2]))"
+    )
+    out_a = subprocess.check_output(
+        [sys.executable, "-c", code, str(tmp_path / "t_a"), str(target)], text=True
+    ).strip()
+    out_b = subprocess.check_output(
+        [sys.executable, "-c", code, str(tmp_path / "t_b"), str(target)], text=True
+    ).strip()
+    assert out_a == out_b
+
+    # Same check with FOXPROFILE_LEASE_DIR unset (POSIX /tmp realpath private root).
+    env_no_override = {
+        k: v for k, v in __import__("os").environ.items() if k != "FOXPROFILE_LEASE_DIR"
+    }
+    out_c = subprocess.check_output(
+        [sys.executable, "-c", code, str(tmp_path / "t_a"), str(target)],
+        text=True,
+        env=env_no_override,
+    ).strip()
+    out_d = subprocess.check_output(
+        [sys.executable, "-c", code, str(tmp_path / "t_b"), str(target)],
+        text=True,
+        env=env_no_override,
+    ).strip()
+    assert out_c == out_d
+
+
+def test_camoufox_prune_refuses_while_profile_lease_held(tmp_path, monkeypatch):
+    from src.models.profile import Profile
+    from src.services.browser.lease import profile_lease
+
+    pm, bl, data, _, staging, _, _, _ = _camoufox_test_env(tmp_path, monkeypatch)
+    pm.profiles["busy"] = Profile("busy", os_type="macos", engine="camoufox", core_version=None)
+    pm.save_profiles(strict=True)
+    bdir = data / "busy"
+    bdir.mkdir()
+    with profile_lease(bdir), pytest.raises(cores.CoreError, match="busy in another process"):
+        cores.prune_unused(pm, bl, confirm_prune=True)
+    assert (staging / "camoufox" / cores.CAMOUFOX_LEGACY_VERSION).is_dir()
+
+
+def test_split_store_lease_allows_unrelated_launch_and_rechecks_mutation(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from src.models.profile import Profile
+    from src.services.browser import lease
+
+    pm, bl, data, store, _, backups, _, _ = _camoufox_test_env(tmp_path, monkeypatch)
+    pm.profiles["a"] = Profile("a", os_type="macos", engine="camoufox", core_version=None)
+    pm.profiles["b"] = Profile("b", os_type="macos", engine="camoufox", core_version=None)
+    pm._profile_instance_id["a"] = "inst-a"
+    pm.save_profiles(strict=True)
+    adir = data / "a"
+    adir.mkdir()
+    (adir / "compatibility.ini").write_text("[Compatibility]\nLastVersion=158.0.1-beta.41_1/1\n")
+    (adir / "prefs.js").write_text("data-a")
+    cores.backup_and_apply(
+        pm, bl, "a", "camoufox", cores.CAMOUFOX_VERSION, confirm_backup=True, confirm_apply=True
+    )
+
+    real_digest = cores._compute_profile_tree_digest
+    seen_b = []
+
+    def _paused_digest(src):
+        # While A hashes its tree, unrelated B must acquire store_lease immediately!
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            seen_b.append(
+                pool.submit(lambda: cores.launch_binding("b", "camoufox")).result(timeout=2)
+            )
+        # Mutate A's instance ID in store mid-verification => recheck must fail!
+        raw = json.loads(store.read_text())
+        raw["a"]["_instance_id"] = "inst-mutated"
+        store.write_text(json.dumps(raw))
+        return real_digest(src)
+
+    monkeypatch.setattr(cores, "_compute_profile_tree_digest", _paused_digest)
+    with lease.profile_lease(adir), pytest.raises(cores.CoreError, match="identity changed"):
+        cores.verify_pending_camoufox_migration(
+            "a", adir, cores.CAMOUFOX_LEGACY_VERSION, cores.CAMOUFOX_VERSION
+        )
+    assert seen_b == [""]
+
+
+def test_managed_runners_fail_closed_on_missing_store(tmp_path, monkeypatch):
+    import asyncio
+
+    from chrome_engine import runner as chrome_runner
+    from src.core import config
+    from src.services.browser import runner
+
+    missing = tmp_path / "no-profiles.json"
+    monkeypatch.setattr(config, "PROFILES_FILE", str(missing))
+    monkeypatch.setattr(runner, "DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setattr(chrome_runner, "DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setattr(runner, "watch_launcher", lambda *_: True)
+    monkeypatch.setattr(chrome_runner, "watch_launcher", lambda *_: True)
+    monkeypatch.setattr(runner, "_setup_signals", lambda *_: None)
+    monkeypatch.setattr("sys.argv", ["runner", "qa", "None", "macos", "", "", "159.0-beta.48"])
+    assert asyncio.run(runner._async_main()) == 1
+    assert (
+        asyncio.run(chrome_runner._async_main(["qa", "None", "macos", "", "", "158.0.8127.89"]))
+        == 1
+    )
+
+
+def test_camoufox_cache_shadow_and_linux_binary_resolution(tmp_path, monkeypatch):
+    from src.services.browser import cores as c
+
+    monkeypatch.delenv("CAMOUCAT_EXECUTABLE_PATH", raising=False)
+    monkeypatch.delenv("CAMOUFOX_EXECUTABLE_PATH", raising=False)
+    monkeypatch.setattr(c.platform, "system", lambda: "Darwin")
+
+    empty_cat = tmp_path / "camoucat"
+    empty_cat.mkdir()
+    fox = tmp_path / "camoufox"
+    ver_dir = fox / "browsers" / "official" / "158.0.1-beta.41-9038f86d"
+    exe_158 = ver_dir / "Camoufox.app" / "Contents" / "MacOS" / "camoufox"
+    res_158 = ver_dir / "Camoufox.app" / "Contents" / "Resources"
+    exe_158.parent.mkdir(parents=True)
+    res_158.mkdir(parents=True)
+    exe_158.write_bytes(b"158")
+    (ver_dir / "version.json").write_text('{"version": "158.0.1", "build": "beta.41"}')
+    (res_158 / "application.ini").write_text("[App]\nVersion=158.0.1-beta.41\n")
+    (fox / "config.json").write_text(
+        json.dumps({"active_version": "browsers/official/158.0.1-beta.41-9038f86d"})
+    )
+
+    monkeypatch.setattr(c, "_camoufox_cache_dirs", lambda: (empty_cat, fox))
+    # Empty camoucat shadow dir MUST NOT hide populated camoufox 158 cache!
+    resolved, ver = c.resolve_camoufox_executable()
+    assert resolved == exe_158
+    assert ver == "158.0.1-beta.41"
+    resolved_158, ver_158 = c.resolve_camoufox_executable(version="158.0.1-beta.41")
+    assert resolved_158 == exe_158 and ver_158 == "158.0.1-beta.41"
+    assert c.resolve_camoufox_executable(version="159.0-beta.48") == (None, None)
+
+    # Linux binary names check.
+    monkeypatch.setattr(c.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(c.os, "name", "posix")
+    lin_root = tmp_path / "lin"
+    lin_root.mkdir()
+    for bin_name in ("camoucat-bin", "camoufox-bin"):
+        p = lin_root / bin_name
+        p.write_bytes(b"elf")
+        assert c._find_camoufox_binary(lin_root) in {
+            lin_root / "camoucat-bin",
+            lin_root / "camoufox-bin",
+        }
+        p.unlink()
+
+
+def test_pending_migration_blocks_api_reset_fingerprint_and_activate_158(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from src.api import app, auth
+    from src.api.routes import profiles as profiles_route
+    from src.models.profile import Profile
+
+    pm, bl, data, _, _, _, _, _ = _camoufox_test_env(tmp_path, monkeypatch)
+    monkeypatch.setattr(profiles_route, "DATA_DIR", str(data))
+    pm.profiles["pend"] = Profile("pend", os_type="macos", engine="camoufox", core_version=None)
+    pm.save_profiles(strict=True)
+    pdir = data / "pend"
+    pdir.mkdir()
+    (pdir / "compatibility.ini").write_text("[Compatibility]\nLastVersion=158.0.1-beta.41_1/1\n")
+    (pdir / "fingerprint.json").write_text('{"os": "macos", "fingerprint": {}}')
+    cores.backup_and_apply(
+        pm, bl, "pend", "camoufox", cores.CAMOUFOX_VERSION, confirm_backup=True, confirm_apply=True
+    )
+
+    token = "y" * 32
+    monkeypatch.setattr(app, "API_TOKEN", token)
+    monkeypatch.setattr(auth, "API_TOKEN", token)
+    c = SimpleNamespace(profile_manager=pm, browser_launcher=bl)
+    client = TestClient(app.create_app(c))
+    headers = {"Authorization": f"Bearer {token}"}
+
+    # API reset_fingerprint returns 409 and preserves fingerprint.json while pending.
+    r_reset = client.delete("/api/v1/profiles/pend/fingerprint", headers=headers)
+    assert r_reset.status_code == 409
+    assert (pdir / "fingerprint.json").exists()
+
+    # Direct POST /api/v1/cores/activate rejects already-staged legacy 158.
+    r_act = client.post(
+        "/api/v1/cores/activate",
+        headers=headers,
+        json={
+            "name": "pend",
+            "engine": "camoufox",
+            "version": cores.CAMOUFOX_LEGACY_VERSION,
+            "confirm_download": True,
+            "confirm_backup": True,
+            "confirm_apply": True,
+        },
+    )
+    assert r_act.status_code == 409
+    assert "recovery-only" in r_act.json()["detail"]
+
+
+def test_pending_migration_runner_retry_and_desktop_reset_guard(tmp_path, monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+
+    from src.models.profile import Profile
+    from src.services.browser import runner
+    from src.ui.actions import cookies as cookie_actions
+
+    pm, bl, data, _, _, _, _, exe_159 = _camoufox_test_env(tmp_path, monkeypatch)
+    pm.profiles["pend_r"] = Profile("pend_r", os_type="macos", engine="camoufox", core_version=None)
+    pm.save_profiles(strict=True)
+    pdir = data / "pend_r"
+    pdir.mkdir()
+    (pdir / "compatibility.ini").write_text("[Compatibility]\nLastVersion=158.0.1-beta.41_1/1\n")
+    cores.backup_and_apply(
+        pm,
+        bl,
+        "pend_r",
+        "camoufox",
+        cores.CAMOUFOX_VERSION,
+        confirm_backup=True,
+        confirm_apply=True,
+    )
+
+    # 1. Pre-start failure on pending migration must leave fingerprint.json & geo_locale.json absent.
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(runner, "DATA_DIR", str(data))
+    monkeypatch.setattr(runner, "PROFILES_FILE", str(tmp_path / "profiles.json"))
+    monkeypatch.setattr(runner, "HEADLESS", True)
+    monkeypatch.setattr(runner, "RESTORE_TABS", False)
+    monkeypatch.setattr(runner, "_read_profile_extra", lambda _: {})
+    monkeypatch.setattr(runner, "exit_ip", lambda *_: "198.51.100.1")
+    monkeypatch.setattr(runner, "pin_geoip_locale", lambda _: None)
+    monkeypatch.setattr(runner, "ensure_google_search", lambda executable="": False)
+    monkeypatch.setattr(
+        "camoucore.geolocation.get_geolocation",
+        lambda _ip: SimpleNamespace(
+            locale=SimpleNamespace(region="US", as_string="en-US"), timezone="UTC"
+        ),
+    )
+    monkeypatch.setattr(
+        "camoucat.fingerprints.generate_fingerprint",
+        lambda os=None: {
+            "navigator": {"userAgent": "Firefox/159.0"},
+            "screen": {"width": 1440, "height": 900},
+        },
+    )
+    monkeypatch.setattr(runner, "_shutdown", asyncio.Event())
+
+    def fail_start(**_kw):
+        raise RuntimeError("pre-start crash")
+
+    monkeypatch.setattr(runner, "_async_camoucat", fail_start)
+    assert (
+        asyncio.run(
+            runner.run_browser("pend_r", "None", "macos", core_version=cores.CAMOUFOX_VERSION)
+        )
+        == 1
+    )
+    assert not (pdir / "fingerprint.json").exists()
+    assert not (pdir / "geo_locale.json").exists()
+
+    # 2. Retry succeeds and flushes both files after _async_camoucat enters.
+    page = SimpleNamespace(on=lambda *_: None, is_closed=lambda: False)
+    ctx = SimpleNamespace(pages=[page], on=lambda *_: None)
+
+    class OkBrowser:
+        async def __aenter__(self):
+            assert not (pdir / "fingerprint.json").exists()
+            assert not (pdir / "geo_locale.json").exists()
+            return ctx
+
+        async def __aexit__(self, *_):
+            return False
+
+    async def fake_serve(_):
+        runner._shutdown.set()
+        return SimpleNamespace(cleanup=lambda: asyncio.sleep(0)), 1234, "tok"
+
+    monkeypatch.setattr(runner, "_async_camoucat", lambda **_: OkBrowser())
+    monkeypatch.setattr(runner.control, "serve", fake_serve)
+    assert (
+        asyncio.run(
+            runner.run_browser("pend_r", "None", "macos", core_version=cores.CAMOUFOX_VERSION)
+        )
+        == 0
+    )
+    assert (pdir / "fingerprint.json").is_file()
+    assert (pdir / "geo_locale.json").is_file()
+
+    # 3. Desktop on_reset_fingerprint refuses while pending without deleting fingerprint.json.
+    logs = []
+    reset_cb = []
+    confirm_cb = []
+    monkeypatch.setattr(cookie_actions, "DATA_DIR", str(data))
+    monkeypatch.setattr(
+        cookie_actions,
+        "open_cookie_dialog",
+        lambda _page, _name, _fp_line, _on_exp, _on_imp, on_reset: reset_cb.append(on_reset),
+    )
+    monkeypatch.setattr(
+        cookie_actions,
+        "open_confirm_dialog",
+        lambda _page, _name, fn, **_kw: confirm_cb.append(fn),
+    )
+    cookie_actions.manage_cookies(
+        SimpleNamespace(), "pend_r", SimpleNamespace(), pm, bl, logs.append
+    )
+    assert len(reset_cb) == 1
+    reset_cb[0]()
+    assert len(confirm_cb) == 1
+    confirm_cb[0]()
+    assert (pdir / "fingerprint.json").is_file()
+    assert any("pending" in m.lower() for m in logs)
+
+
+def test_resolve_launch_target_rejects_unrecognized_version_on_new_profile(tmp_path, monkeypatch):
+    _, _, data, _, _, _, _, _ = _camoufox_test_env(tmp_path, monkeypatch)
+    new_dir = data / "brand_new"
+    new_dir.mkdir()
+    bad_exe = tmp_path / "camoucat-159.0-beta.50"
+    bad_exe.write_bytes(b"bin")
+    monkeypatch.setattr(
+        cores,
+        "resolve_camoufox_executable",
+        lambda **_kw: (bad_exe, "159.0-beta.50"),
+    )
+    with pytest.raises(cores.CoreError, match="Unsupported Camoufox runtime version"):
+        cores.resolve_camoufox_launch_target("brand_new", new_dir, "")
+
+
+def test_backup_and_apply_rejects_symlinked_backup_home(tmp_path, monkeypatch):
+    from src.models.profile import Profile
+
+    pm, bl, data, store, _, backups, _, _ = _camoufox_test_env(tmp_path, monkeypatch)
+    real_bkp = tmp_path / "real_backups"
+    real_bkp.mkdir()
+    link_bkp = tmp_path / "link_backups"
+    link_bkp.symlink_to(real_bkp)
+    monkeypatch.setenv("FOXPROFILE_CORE_BACKUP_HOME", str(link_bkp))
+
+    pm.profiles["sym"] = Profile("sym", os_type="macos", engine="camoufox", core_version=None)
+    pm.save_profiles(strict=True)
+    pdir = data / "sym"
+    pdir.mkdir()
+    (pdir / "compatibility.ini").write_text("[Compatibility]\nLastVersion=158.0.1-beta.41_1/1\n")
+
+    with pytest.raises(cores.CoreError, match="symbolic link"):
+        cores.backup_and_apply(
+            pm,
+            bl,
+            "sym",
+            "camoufox",
+            cores.CAMOUFOX_VERSION,
+            confirm_backup=True,
+            confirm_apply=True,
+        )
+    assert list(real_bkp.iterdir()) == []
+    assert not backups.exists() or list(backups.iterdir()) == []
+    assert json.loads(store.read_text())["sym"]["core_version"] is None

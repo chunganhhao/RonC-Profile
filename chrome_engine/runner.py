@@ -417,7 +417,12 @@ async def _async_main(argv: list[str]) -> int:
         args += [""] * (5 - len(args))
         try:
             with launch_stage("launch_binding"):
-                version = launch_binding(args[0], "chrome", argv[5] if len(argv) > 5 else "")
+                version = launch_binding(
+                    args[0],
+                    "chrome",
+                    argv[5] if len(argv) > 5 else "",
+                    require_store=bool(managed),
+                )
         except ProfileStoreBusyError as exc:
             _say(f"LAUNCH_FAILED: {LAUNCH_STORE_BUSY_CODE if managed else exc}")
             return 1

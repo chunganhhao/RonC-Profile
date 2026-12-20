@@ -2,6 +2,7 @@
 
 import hashlib
 import os
+import stat
 import tempfile
 import threading
 import time
@@ -62,13 +63,27 @@ def _lease_key(path) -> str:
 
 
 def _lease_file(profile_dir) -> Path:
-    root = Path(tempfile.gettempdir()) / f"ronc-core-leases-{getattr(os, 'getuid', lambda: 0)()}"
+    override = os.environ.get("FOXPROFILE_LEASE_DIR")
+    if override:
+        raw = Path(override)
+        if not raw.is_absolute():
+            raise RuntimeError("Unsafe core lease directory")
+        root = raw
+    elif os.name != "nt":
+        root = Path(os.path.realpath("/tmp")) / f"ronc-core-leases-{os.getuid()}"
+    else:
+        base = os.environ.get("LOCALAPPDATA") or tempfile.gettempdir()
+        root = Path(base) / f"ronc-core-leases-{getattr(os, 'getuid', lambda: 0)()}"
     if not root.exists():
-        root.mkdir(mode=0o700, exist_ok=True)
+        root.mkdir(mode=0o700, parents=True, exist_ok=True)
     # Windows st_mode synthesizes 0777 regardless of the real ACL. Leases
     # contain no secrets; POSIX mode enforcement must not disable Windows CRUD.
     if root.is_symlink() or (os.name != "nt" and root.stat().st_mode & 0o077):
         raise RuntimeError("Unsafe core lease directory")
+    if os.name != "nt":
+        st = root.stat()
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
+            raise RuntimeError("Unsafe core lease directory")
     key = hashlib.sha256(_lease_key(profile_dir).encode()).hexdigest()
     return root / (key + ".lock")
 

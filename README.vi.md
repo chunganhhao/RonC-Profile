@@ -80,10 +80,10 @@ python -m venv .venv
 source .venv/bin/activate       # Linux/macOS
 
 pip install -r requirements.txt
-python -m camoufox fetch
+python -m camoucat fetch
 ```
 
-`camoufox fetch` tải bản trình duyệt Camoufox (vài trăm MB) từ GitHub của dự án Camoufox. Lần mở profile đầu tiên sẽ tải thêm cơ sở dữ liệu GeoIP (~50 MB).
+`camoucat fetch` tải bản trình duyệt Camoucat (vài trăm MB) từ GitHub của dự án Camoucat. Lần mở profile đầu tiên sẽ tải thêm cơ sở dữ liệu GeoIP (~50 MB).
 
 Chạy ứng dụng:
 

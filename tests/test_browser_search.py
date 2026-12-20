@@ -2,14 +2,20 @@ import json
 
 import pytest
 
-from src.services.browser import search
+from src.services.browser import cores, search
 
 
 @pytest.fixture
 def policy(tmp_path, monkeypatch):
-    path = tmp_path / "policies.json"
+    bundle = tmp_path / "Camoucat.app" / "Contents"
+    exe = bundle / "MacOS" / "camoucat"
+    exe.parent.mkdir(parents=True)
+    exe.write_bytes(b"bin")
+    path = bundle / "Resources" / "distribution" / "policies.json"
+    path.parent.mkdir(parents=True)
+    monkeypatch.delenv("CAMOUCAT_EXECUTABLE_PATH", raising=False)
     monkeypatch.delenv("CAMOUFOX_EXECUTABLE_PATH", raising=False)
-    monkeypatch.setattr(search, "get_path", lambda _: str(path))
+    monkeypatch.setattr(cores, "resolve_camoufox_executable", lambda **_kw: (exe, "159.0-beta.48"))
     return path
 
 
@@ -89,7 +95,10 @@ def test_failed_replace_preserves_original(policy, monkeypatch):
 
 
 def test_explicit_binary_uses_its_resources(policy, monkeypatch):
-    root = policy.parent / "Custom.app" / "Contents"
+    root = policy.parents[3] / "Custom.app" / "Contents"
+    exe = root / "MacOS" / "camoufox"
+    exe.parent.mkdir(parents=True)
+    exe.write_bytes(b"bin")
     target = root / "Resources" / "distribution" / "policies.json"
     target.parent.mkdir(parents=True)
     target.write_text(
@@ -104,6 +113,28 @@ def test_explicit_binary_uses_its_resources(policy, monkeypatch):
             }
         )
     )
-    monkeypatch.setenv("CAMOUFOX_EXECUTABLE_PATH", str(root / "MacOS" / "camoufox"))
-    assert search.ensure_google_search()
+    monkeypatch.setenv("CAMOUFOX_EXECUTABLE_PATH", str(exe))
+    assert search.ensure_google_search(str(exe))
     assert not policy.exists()
+
+
+def test_env_override_empty_camoucat_shadows_legacy_camoufox(tmp_path, monkeypatch):
+    from camoucat.product import PRODUCT
+
+    legacy_exe = tmp_path / "legacy" / "Camoufox.app" / "Contents" / "MacOS" / "camoufox"
+    legacy_exe.parent.mkdir(parents=True)
+    legacy_exe.write_bytes(b"bin")
+    monkeypatch.setenv("CAMOUFOX_EXECUTABLE_PATH", str(legacy_exe))
+    monkeypatch.setenv("CAMOUCAT_EXECUTABLE_PATH", "")
+    assert PRODUCT.getenv("EXECUTABLE_PATH") == ""
+    monkeypatch.setattr(
+        cores, "_camoufox_cache_dirs", lambda: (tmp_path / "empty_cat", tmp_path / "empty_fox")
+    )
+    assert cores.resolve_camoufox_executable() == (None, None)
+
+    monkeypatch.setenv("CAMOUCAT_EXECUTABLE_PATH", "   ")
+    assert cores.resolve_camoufox_executable() == (None, None)
+
+    monkeypatch.delenv("CAMOUCAT_EXECUTABLE_PATH", raising=False)
+    exe, _ = cores.resolve_camoufox_executable()
+    assert exe == legacy_exe.absolute()

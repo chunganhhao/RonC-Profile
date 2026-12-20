@@ -19,7 +19,7 @@ This is a public MIT-licensed repository (`github.com/chunganhhao/RonC-Profile`)
 
 ```bash
 pip install -r requirements-dev.txt     # dev deps (runtime deps live in requirements.txt)
-python -m camoufox fetch                # download the browser; needed only to actually launch profiles
+python -m camoucat fetch                # download the browser; needed only to actually launch profiles
 
 python -m src.main                      # desktop app + API on 127.0.0.1:8000
 python -m src.server [--port N] [--headed]   # API + web panel at /, no desktop window, browsers hidden

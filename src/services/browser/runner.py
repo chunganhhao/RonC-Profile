@@ -22,8 +22,6 @@ sys.path.insert(
     os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
 )
 
-from camoufox.async_api import AsyncCamoufox
-
 from chrome_engine.fury import headed_window_scale, headed_window_size
 from src.core.config import (
     DATA_DIR,
@@ -41,7 +39,12 @@ from src.core.config import (
 from src.core.strings import LAUNCH_STORE_BUSY_CODE
 from src.services.browser import control, session
 from src.services.browser import display as xvfb
-from src.services.browser.fingerprint import available_gpus, load_or_create
+from src.services.browser.fingerprint import (
+    available_gpus,
+    fingerprint_path,
+    load_or_create,
+    save_fingerprint,
+)
 from src.services.browser.lease import profile_lease, publish_ready_lease_owner
 from src.services.browser.process import DOWNLOAD_DRAIN_SECONDS, watch_launcher
 from src.services.browser.search import ensure_google_search
@@ -380,14 +383,20 @@ def _read_profile_extra(profile_name: str) -> dict:
     return {}
 
 
-def exit_ip(proxy_str: str) -> str:
-    """The exit IP Camoufox's geoip should use, looked up with DNS through the proxy.
+def _async_camoucat(**kwargs: Any) -> Any:
+    from camoucat.async_api import AsyncCamoucat
 
-    With `geoip=True` Camoufox looks it up itself, and for a socks5:// or
+    return AsyncCamoucat(**kwargs)
+
+
+def exit_ip(proxy_str: str) -> str:
+    """The exit IP Camoucat's geoip should use, looked up with DNS through the proxy.
+
+    With `geoip=True` Camoucat looks it up itself, and for a socks5:// or
     socks4:// proxy that resolves the lookup hosts with the machine's own
     resolver at every launch.
     """
-    from camoufox.ip import public_ip
+    from camoucore.ip import public_ip
 
     try:
         return public_ip(requests_proxy_url(proxy_str))
@@ -406,21 +415,29 @@ class ProxyUnreachable(RuntimeError):
     pass
 
 
-def stable_locale(profile_dir: str, ip: str) -> str:
-    """The locale for `ip`, kept per profile while the IP stays in one country.
-
-    Left to geoip, Camoufox would pick a new locale for the country on every launch.
-    """
-    from camoufox.geolocation import get_geolocation
+def _stable_locale_with_region(
+    profile_dir: str, ip: str, *, persist: bool = True
+) -> tuple[str, str | None]:
+    from camoucore.geolocation import get_geolocation
 
     from chrome_engine.geo import remembered_locale
 
     locale = get_geolocation(ip).locale
-    return remembered_locale(profile_dir, locale.region, locale.as_string)
+    chosen = remembered_locale(profile_dir, locale.region, locale.as_string, persist=persist)
+    return chosen, locale.region
+
+
+def stable_locale(profile_dir: str, ip: str, *, persist: bool = True) -> str:
+    """The locale for `ip`, kept per profile while the IP stays in one country.
+
+    Left to geoip, Camoucat would pick a new locale for the country on every launch.
+    """
+    chosen, _ = _stable_locale_with_region(profile_dir, ip, persist=persist)
+    return chosen
 
 
 def pin_geoip_locale(locale: str) -> None:
-    """Make Camoufox's geoip draw `locale` instead of a random one for the IP's country.
+    """Make Camoucat's geoip draw `locale` instead of a random one for the IP's country.
 
     Passing `locale=` is not enough: geoip still draws at random and fills the
     locale keys with setdefault, and `locale=` only overwrites the script when
@@ -428,7 +445,7 @@ def pin_geoip_locale(locale: str) -> None:
     present zh-Latn-HK. This runner is one process per profile, so the patch
     only affects this launch.
     """
-    from camoufox.locales import SELECTOR, normalize_locale
+    from camoucore.locales import SELECTOR, normalize_locale
 
     pinned = normalize_locale(locale)
     SELECTOR.from_region = lambda region: pinned
@@ -447,8 +464,8 @@ def _apply_compact_camoufox_window(
     if headed_window_scale() >= 0.99:
         return
 
-    from camoufox import coherence
-    from camoufox.fingerprints import (
+    from camoucat import coherence
+    from camoucat.fingerprints import (
         clamp_screen_to_display,
         clamp_window_dimensions,
         clamp_window_position,
@@ -458,16 +475,32 @@ def _apply_compact_camoufox_window(
         from_fpgen,
         raise_screen_to_modern_floor,
     )
-    from camoufox.utils import _physical_scale, get_screen_cons, get_target_os, has_display
+    from camoucat.utils import _physical_scale, get_screen_cons, get_target_os, has_display
 
     proj = from_fpgen(fp)
     existing_cfg = launch_config.get("config")
     has_caller_nav = isinstance(existing_cfg, dict) and any(
         k.startswith("navigator.") for k in existing_cfg
     )
+    has_caller_dpr = isinstance(existing_cfg, dict) and "window.devicePixelRatio" in existing_cfg
     if isinstance(existing_cfg, dict):
         proj.update(existing_cfg)
     target_os = get_target_os(proj)
+
+    # Mirror camoucore/camoucat/utils.py DPR zoom repair before compact sizing.
+    drawn_dpr = (fp.get("window") or {}).get("devicePixelRatio")
+    dpr_repaired = False
+    if not has_caller_dpr and coherence.is_zoomed_ratio(drawn_dpr, target_os):
+        prefs = launch_config.get("firefox_user_prefs") or {}
+        try:
+            caller_scale = float(prefs.get("layout.css.devPixelsPerPx") or -1)
+        except (TypeError, ValueError):
+            caller_scale = -1.0
+        proj["window.devicePixelRatio"] = drawn_dpr
+        coherence.repair_device_pixel_ratio(
+            proj, target_os, caller_scale if caller_scale > 0 else None
+        )
+        dpr_repaired = True
 
     if coherence.screen_is_implausible(proj):
         coherence.repair_screen_orientation(proj)
@@ -528,11 +561,32 @@ def _apply_compact_camoufox_window(
     screen_x = max(0, min(orig_x, max(0, sw - target_ow)))
     screen_y = max(0, min(orig_y, max(0, sh - target_oh)))
 
+    avail_left = (
+        proj.get("screen.availLeft") if _is_plain_int(proj.get("screen.availLeft")) else None
+    )
+    avail_top = proj.get("screen.availTop") if _is_plain_int(proj.get("screen.availTop")) else None
+    if avail_left is not None:
+        if 0 <= avail_left < sw:
+            avail_w = min(avail_w, sw - avail_left)
+        else:
+            avail_left = 0
+    if avail_top is not None:
+        if 0 <= avail_top < sh:
+            avail_h = min(avail_h, sh - avail_top)
+        else:
+            avail_top = 0
+
     cfg_override = launch_config.setdefault("config", {})
     cfg_override["screen.width"] = sw
     cfg_override["screen.height"] = sh
     cfg_override["screen.availWidth"] = avail_w
     cfg_override["screen.availHeight"] = avail_h
+    if avail_left is not None:
+        cfg_override["screen.availLeft"] = avail_left
+    if avail_top is not None:
+        cfg_override["screen.availTop"] = avail_top
+    if dpr_repaired and proj.get("window.devicePixelRatio") is not None:
+        cfg_override["window.devicePixelRatio"] = proj["window.devicePixelRatio"]
     if mtp_changed:
         cfg_override["navigator.maxTouchPoints"] = proj["navigator.maxTouchPoints"]
         if not has_caller_nav:
@@ -577,20 +631,18 @@ async def run_browser(
         return 1
     with launch_stage("profile_metadata"):
         extra = _read_profile_extra(profile_name)
-    # A long-lived manager may hold an older Profile object after another
-    # process applied a core. Persisted binding is authoritative at launch.
-    if extra.get("core_version"):
-        core_version = extra["core_version"]
     executable = None
-    if core_version:
-        try:
-            from src.services.browser.cores import bound_executable
+    pending_migration = False
+    try:
+        from src.services.browser.cores import resolve_camoufox_launch_target
 
-            with launch_stage("core_resolve"):
-                executable = bound_executable("camoufox", core_version)
-        except (ValueError, OSError, RuntimeError) as exc:
-            _safe_print(f"LAUNCH_FAILED: {_compact_error(exc, 220)}")
-            return 1
+        with launch_stage("core_resolve"):
+            executable, pending_migration = resolve_camoufox_launch_target(
+                profile_name, pathlib.Path(profile_dir), core_version
+            )
+    except (ValueError, OSError, RuntimeError) as exc:
+        _safe_print(f"LAUNCH_FAILED: {_compact_error(exc, 220)}")
+        return 1
     try:
         require_no_pending_delete(profile_dir, profiles_file=PROFILES_FILE)
         data_root = ensure_data_dir(DATA_DIR)
@@ -605,8 +657,9 @@ async def run_browser(
     except (StorageVolumeUnmountedError, PendingProfileDeleteError, OSError) as exc:
         _safe_print(f"LAUNCH_FAILED: {_compact_error(exc, 220)}")
         return 1
+    had_fp = pathlib.Path(fingerprint_path(profile_dir)).exists()
     with launch_stage("fingerprint"):
-        fp = load_or_create(profile_dir, os_type)
+        fp = load_or_create(profile_dir, os_type, persist=not pending_migration)
 
     launch_config = {
         "headless": HEADLESS,
@@ -616,6 +669,7 @@ async def run_browser(
         "block_images": False,
         "user_data_dir": profile_dir,
         "persistent_context": True,
+        "telemetry": False,
         **geo_overrides(timezone, locale),
     }
 
@@ -630,7 +684,7 @@ async def run_browser(
             cfg_override["navigator.hardwareConcurrency"] = int(nav["hardwareConcurrency"])
             if os_type == "linux":
                 try:
-                    from camoufox.fingerprints import fix_navigator_arch
+                    from camoucat.fingerprints import fix_navigator_arch
 
                     tmp_nav = {
                         "navigator.userAgent": nav.get("userAgent") or "",
@@ -655,7 +709,7 @@ async def run_browser(
             and (vendor, renderer) in available_gpus(os_type)
         ):
             try:
-                from camoufox import coherence
+                from camoucat import coherence
 
                 target_os = {"windows": "win", "macos": "mac", "linux": "lin"}.get(os_type, "win")
                 fits = coherence.gpu_fits_machine(
@@ -693,9 +747,9 @@ async def run_browser(
     # left an Xvfb behind. Own the display here and stop it however we exit; the
     # record lets the launcher stop it if this process is killed instead.
     display = None
+    pending_locale_region: str | None = None
     try:
-        if executable:
-            launch_config["executable_path"] = str(executable)
+        launch_config["executable_path"] = str(executable)
         # Blocking (up to ~30 s over a slow proxy), so off the event loop; inside
         # the try so a dead proxy reports LAUNCH_FAILED like any launch error.
         with launch_stage("exit_ip"):
@@ -703,24 +757,41 @@ async def run_browser(
         launch_config["geoip"] = ip
         with launch_stage("geo_locale"):
             if not locale:
-                launch_config["locale"] = await asyncio.to_thread(stable_locale, profile_dir, ip)
+                if pending_migration:
+                    chosen_locale, pending_locale_region = await asyncio.to_thread(
+                        _stable_locale_with_region, profile_dir, ip, persist=False
+                    )
+                    launch_config["locale"] = chosen_locale
+                else:
+                    launch_config["locale"] = await asyncio.to_thread(
+                        stable_locale, profile_dir, ip, persist=True
+                    )
             pin_geoip_locale(launch_config["locale"])
-        if not core_version:
-            with launch_stage("search_policy"):
-                await asyncio.to_thread(ensure_google_search)
+        with launch_stage("search_policy"):
+            await asyncio.to_thread(ensure_google_search, str(executable))
         with launch_stage("virtual_display"):
             if HEADLESS == "virtual":
-                from camoufox.virtdisplay import VirtualDisplay
+                from camoucat.product import PRODUCT
+                from camoucore.virtdisplay import VirtualDisplay
 
                 await asyncio.to_thread(xvfb.sweep_stale)
-                display = VirtualDisplay()
+                display = VirtualDisplay(PRODUCT)
                 launch_config["headless"] = False
                 launch_config["virtual_display"] = display.get()
                 xvfb.record(display.proc.pid, launch_config["virtual_display"])
         async with contextlib.AsyncExitStack() as stack:
             # Time entry only: the browser context stays open for the session.
             with launch_stage("browser_start"):
-                context = await stack.enter_async_context(AsyncCamoufox(**launch_config))
+                context = await stack.enter_async_context(_async_camoucat(**launch_config))
+            if pending_migration:
+                if not had_fp and isinstance(fp, dict):
+                    save_fingerprint(profile_dir, os_type, fp)
+                if not locale and pending_locale_region:
+                    from chrome_engine.geo import remembered_locale
+
+                    remembered_locale(
+                        profile_dir, pending_locale_region, launch_config["locale"], persist=True
+                    )
 
             close_event = asyncio.Event()
             download_tasks: set[asyncio.Task[object]] = set()
@@ -861,7 +932,10 @@ async def _async_main() -> int:
         try:
             with launch_stage("launch_binding"):
                 version = launch_binding(
-                    args[0], "camoufox", sys.argv[6] if len(sys.argv) > 6 else ""
+                    args[0],
+                    "camoufox",
+                    sys.argv[6] if len(sys.argv) > 6 else "",
+                    require_store=bool(managed),
                 )
         except ProfileStoreBusyError as exc:
             _safe_print(f"LAUNCH_FAILED: {LAUNCH_STORE_BUSY_CODE if managed else exc}")

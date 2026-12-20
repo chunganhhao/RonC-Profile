@@ -23,39 +23,14 @@ linux_only = pytest.mark.skipif(
 # --- runner: owns the virtual display -------------------------------------------------
 
 
-def test_chrome_runner_imports_without_legacy_virtual_display():
-    result = subprocess.run(
-        [
-            sys.executable,
-            "-E",
-            "-c",
-            """
-import sys
-
-class MissingLegacyDisplay:
-    def find_spec(self, fullname, path=None, target=None):
-        if fullname == "camoufox.virtdisplay":
-            raise ModuleNotFoundError(fullname)
-
-sys.meta_path.insert(0, MissingLegacyDisplay())
-import chrome_engine.runner
-""",
-        ],
-        cwd=pathlib.Path(__file__).resolve().parents[1],
-        capture_output=True,
-        text=True,
-        timeout=30,
-    )
-    assert result.returncode == 0, result.stderr
-
-
 class FakeDisplay:
     instances: list["FakeDisplay"] = []
     fail_on_init = False
 
-    def __init__(self):
+    def __init__(self, product=None):
         if FakeDisplay.fail_on_init:
-            raise RuntimeError("bad CAMOUFOX_VIRTUAL_DISPLAY_SIZE")
+            raise RuntimeError("bad CAMOUCAT_VIRTUAL_DISPLAY_SIZE")
+        self.product = product
         self.killed = 0
         self.proc = types.SimpleNamespace(pid=4242)
         FakeDisplay.instances.append(self)
@@ -68,23 +43,32 @@ class FakeDisplay:
 
 
 def _patch_launch(monkeypatch, tmp_path, headless):
+    import camoucore.virtdisplay
+
     FakeDisplay.instances.clear()
     FakeDisplay.fail_on_init = False
-    seen = {"config": {}, "records": []}
+    seen = {"config": {}, "records": [], "exe": tmp_path / "camoucat"}
+    seen["exe"].write_bytes(b"bin")
 
-    def failing_camoufox(**config):
+    def failing_camoucat(**config):
         seen["config"].update(config)
         raise RuntimeError("bad launch options")
 
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(runner, "HEADLESS", headless)
-    monkeypatch.setitem(
-        sys.modules, "camoufox.virtdisplay", types.SimpleNamespace(VirtualDisplay=FakeDisplay)
+    monkeypatch.setattr(camoucore.virtdisplay, "VirtualDisplay", FakeDisplay)
+    monkeypatch.setattr(runner, "_async_camoucat", failing_camoucat)
+    monkeypatch.setattr(runner, "load_or_create", lambda *_, persist=True: {})
+    monkeypatch.setattr(
+        "src.services.browser.cores.resolve_camoufox_launch_target",
+        lambda *_a, **_kw: (seen["exe"], False),
     )
-    monkeypatch.setattr(runner, "AsyncCamoufox", failing_camoufox)
-    monkeypatch.setattr(runner, "load_or_create", lambda *_: {})
-    # No network: the exit-IP lookup (when present) is not under test here.
+    # No network or cold-cache MMDB lookups in non-geo fixtures.
     monkeypatch.setattr(runner, "exit_ip", lambda *_: "5.6.7.8", raising=False)
+    monkeypatch.setattr(
+        runner, "_stable_locale_with_region", lambda *_, persist=True: ("en-US", "US")
+    )
+    monkeypatch.setattr(runner, "pin_geoip_locale", lambda _: None)
     monkeypatch.setattr(runner.xvfb, "sweep_stale", lambda: seen["records"].append("sweep"))
     monkeypatch.setattr(
         runner.xvfb, "record", lambda pid, d: seen["records"].append(("record", pid, d))
@@ -100,30 +84,53 @@ def test_virtual_display_is_stopped_when_the_launch_fails(monkeypatch, tmp_path,
     assert "LAUNCH_FAILED: RuntimeError: bad launch options" in capsys.readouterr().out
     assert seen["config"]["headless"] is False
     assert seen["config"]["virtual_display"] == ":99"
+    assert seen["config"]["telemetry"] is False
+    assert seen["config"]["executable_path"] == str(seen["exe"])
     assert [d.killed for d in FakeDisplay.instances] == [1]
+    assert FakeDisplay.instances[0].product is not None
     assert seen["records"] == ["sweep", ("record", 4242, ":99"), "clear"]
 
 
 def test_search_policy_is_repaired_before_browser_launch(monkeypatch, tmp_path):
     seen = _patch_launch(monkeypatch, tmp_path, True)
 
-    def repair():
+    def repair(executable=""):
         assert not seen["config"]
-        seen["records"].append("search repaired")
+        assert executable == str(seen["exe"])
+        seen["records"].append(("search repaired", executable))
 
     monkeypatch.setattr(runner, "ensure_google_search", repair)
     assert asyncio.run(runner.run_browser("p", "None", "windows")) == 1
-    assert seen["records"] == ["search repaired"]
-    assert seen["config"]
+    assert seen["records"] == [("search repaired", str(seen["exe"]))]
+    assert seen["config"]["executable_path"] == str(seen["exe"])
 
 
 def test_virtual_display_setup_error_reports_launch_failed(monkeypatch, tmp_path, capsys):
     _patch_launch(monkeypatch, tmp_path, "virtual")
     FakeDisplay.fail_on_init = True
     assert asyncio.run(runner.run_browser("p", "None", "windows")) == 1
-    assert "LAUNCH_FAILED: RuntimeError: bad CAMOUFOX_VIRTUAL_DISPLAY_SIZE" in (
+    assert "LAUNCH_FAILED: RuntimeError: bad CAMOUCAT_VIRTUAL_DISPLAY_SIZE" in (
         capsys.readouterr().out
     )
+
+
+def test_chrome_runner_imports_without_virtdisplay_modules():
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import sys; "
+                "sys.modules['camoufox.virtdisplay'] = None; "
+                "sys.modules['camoucore.virtdisplay'] = None; "
+                "import chrome_engine.runner"
+            ),
+        ],
+        cwd=pathlib.Path(process.__file__).resolve().parents[3],
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, proc.stderr
 
 
 def test_dead_proxy_fails_before_any_virtual_display(monkeypatch, tmp_path, capsys):
@@ -161,6 +168,10 @@ def test_runners_share_the_launcher_session(monkeypatch):
 @pytest.mark.parametrize("engine", ["chrome", "camoufox"])
 def test_runner_releases_profile_after_launcher_is_killed(tmp_path, engine):
     profile_dir = tmp_path / "Thử nghiệm 1"
+    (tmp_path / "profiles.json").write_text(
+        json.dumps({profile_dir.name: {"engine": engine, "os_type": "macos"}}),
+        encoding="utf-8",
+    )
     runner_pid_file = tmp_path / "runner.pid"
     ready = tmp_path / "ready"
     saved = tmp_path / "saved"
