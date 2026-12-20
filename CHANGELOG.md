@@ -20,6 +20,7 @@
 
 ### Sửa
 
+- Chặn mở chồng hộp thoại bất đồng bộ (Browser cores, MCP, Extensions), trả tiêu điểm về nút mở khi nhấn Esc, và giữ tiêu điểm bàn phím khi đổi chip MCP, xóa tag hoặc bật/xóa extension trên web panel.
 - Giữ tiêu điểm bàn phím trên nút Hiện kết quả Mail khôi phục khi danh sách profile trên app desktop tự cập nhật.
 - Giữ tiêu điểm bàn phím trên nút Hiện hoặc Ẩn khi bật hoặc tắt kết quả khớp Mail khôi phục trên app desktop.
 - Tìm profile theo tên trên app desktop và web panel nhận các cách viết Unicode tương đương, kể cả khi khác chữ hoa/thường.
