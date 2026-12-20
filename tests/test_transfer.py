@@ -698,3 +698,74 @@ def test_import_profile_does_not_follow_destination_symlinks(tmp_path, monkeypat
     assert (cr_dir / "target.txt").read_text(encoding="utf-8") == "OVERWRITTEN"
     assert not (cr_dir / "sub").is_symlink()
     assert (cr_dir / "sub" / "planted.txt").read_text(encoding="utf-8") == "PLANTED"
+
+
+def test_import_profile_rejects_file_dir_collisions_and_walk_errors(tmp_path, monkeypatch):
+    from src.core import config
+    from src.models.profile import Profile
+    from src.services.profile import manager as pm_mod
+
+    data = tmp_path / "data"
+    data.mkdir()
+    store = tmp_path / "profiles.json"
+    monkeypatch.setattr(pm_mod, "DATA_DIR", str(data))
+    monkeypatch.setattr(pm_mod, "PROFILES_FILE", str(store))
+    monkeypatch.setattr(config, "DATA_DIR", str(data))
+    monkeypatch.setattr(config, "PROFILES_FILE", str(store))
+    monkeypatch.setattr(pm_mod, "require_data_dir_mounted", lambda *_: None)
+
+    pm = pm_mod.ProfileManager()
+    pm.profiles["cr"] = Profile("cr", engine="chrome")
+    pm.save_profiles(strict=True)
+    cr_dir = data / "cr"
+    ldb = cr_dir / "Local Storage" / "leveldb" / "data.ldb"
+    ldb.parent.mkdir(parents=True)
+    ldb.write_text("KEEP-LDB", encoding="utf-8")
+    marker = cr_dir / "marker"
+    marker.write_text("KEEP-MARKER", encoding="utf-8")
+
+    # 1. ZIP regular file colliding with existing real directory.
+    z_file_vs_dir = tmp_path / "file_vs_dir.zip"
+    with zipfile.ZipFile(z_file_vs_dir, "w") as zf:
+        zf.writestr(
+            "profile.json",
+            json.dumps({"name": "cr", "engine": "chrome", "os_type": "macos", "has_data": True}),
+        )
+        zf.writestr("data/Local Storage", "not-a-dir")
+    ok, msg = pm.import_profile(z_file_vs_dir, overwrite=True)
+    assert ok is False and "conflicts with directory" in msg
+    assert ldb.read_text(encoding="utf-8") == "KEEP-LDB"
+
+    # 2. ZIP directory colliding with existing real file.
+    z_dir_vs_file = tmp_path / "dir_vs_file.zip"
+    with zipfile.ZipFile(z_dir_vs_file, "w") as zf:
+        zf.writestr(
+            "profile.json",
+            json.dumps({"name": "cr", "engine": "chrome", "os_type": "macos", "has_data": True}),
+        )
+        zf.writestr("data/marker/sub.txt", "inside-dir")
+    ok, msg = pm.import_profile(z_dir_vs_file, overwrite=True)
+    assert ok is False and "conflicts with file" in msg
+    assert marker.read_text(encoding="utf-8") == "KEEP-MARKER"
+
+    # 3. Directory-listing error inside extracted ZIP aborts import cleanly.
+    z_walk_err = tmp_path / "walk_err.zip"
+    with zipfile.ZipFile(z_walk_err, "w") as zf:
+        zf.writestr(
+            "profile.json",
+            json.dumps({"name": "newcr", "engine": "chrome", "os_type": "macos", "has_data": True}),
+        )
+        zf.writestr("data/sub/ok.txt", "hello")
+
+    real_walk = os.walk
+
+    def _failing_walk(top, *args, onerror=None, **kwargs):
+        if onerror is not None:
+            onerror(OSError("EIO: unreadable directory"))
+        return real_walk(top, *args, onerror=onerror, **kwargs)
+
+    monkeypatch.setattr(pm_mod.os, "walk", _failing_walk)
+    ok, msg = pm.import_profile(z_walk_err, overwrite=False)
+    assert ok is False and "EIO" in msg
+    assert "newcr" not in pm.profiles
+    assert not (data / "newcr").exists()

@@ -1216,6 +1216,7 @@ def _camoufox_test_env(tmp_path, monkeypatch):
     monkeypatch.setattr(cores, "_stack", lambda: dict(cores.PAIRED_STACK))
     monkeypatch.setattr(cores, "host_platform", lambda: "macos")
     monkeypatch.setattr(cores.platform, "machine", lambda: "arm64")
+    monkeypatch.setattr(cores.platform, "system", lambda: "Darwin")
 
     def _stage_bundle(ver: str) -> Path:
         root = staging / "camoufox" / ver

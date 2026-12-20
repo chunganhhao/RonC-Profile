@@ -168,7 +168,11 @@ def _merge_extracted_no_follow(src_root: pathlib.Path, dst_root: pathlib.Path) -
     if dst_root.is_symlink():
         raise ValueError("Refusing to merge into symlinked staging directory")
     dst_root.mkdir(parents=True, exist_ok=True)
-    for base, dirs, files in os.walk(src_root, followlinks=False):
+
+    def _raise_walk_error(exc: OSError) -> None:
+        raise exc
+
+    for base, dirs, files in os.walk(src_root, followlinks=False, onerror=_raise_walk_error):
         rel = pathlib.Path(base).relative_to(src_root)
         target_dir = dst_root / rel
         if target_dir.is_symlink():
@@ -182,11 +186,15 @@ def _merge_extracted_no_follow(src_root: pathlib.Path, dst_root: pathlib.Path) -
                 if dst_d.is_symlink() or dst_d.is_file():
                     dst_d.unlink()
                 elif dst_d.is_dir():
-                    shutil.rmtree(dst_d)
+                    raise ValueError(
+                        f"Profile archive path conflicts with directory: {rel / dname}"
+                    )
                 os.symlink(os.readlink(src_d), dst_d)
                 continue
-            if dst_d.is_symlink() or dst_d.is_file():
+            if dst_d.is_symlink():
                 dst_d.unlink()
+            elif dst_d.exists() and not dst_d.is_dir():
+                raise ValueError(f"Profile archive directory conflicts with file: {rel / dname}")
             dst_d.mkdir(exist_ok=True)
             next_dirs.append(dname)
         dirs[:] = next_dirs
@@ -196,7 +204,7 @@ def _merge_extracted_no_follow(src_root: pathlib.Path, dst_root: pathlib.Path) -
             if dst_f.is_symlink() or dst_f.is_file():
                 dst_f.unlink()
             elif dst_f.is_dir():
-                shutil.rmtree(dst_f)
+                raise ValueError(f"Profile archive file conflicts with directory: {rel / fname}")
             if src_f.is_symlink():
                 os.symlink(os.readlink(src_f), dst_f)
             else:
@@ -1736,7 +1744,12 @@ class ProfileManager:
                     extracted_dir = temporary / "extracted" / profile.name
                     if extracted_dir.is_dir():
                         pinned.verify()
-                        _merge_extracted_no_follow(extracted_dir, stage / profile.name)
+                        try:
+                            _merge_extracted_no_follow(extracted_dir, stage / profile.name)
+                        except StorageVolumeUnmountedError:
+                            raise
+                        except (ValueError, OSError) as exc:
+                            return False, str(exc)
                     pinned.ensure_subdir((temp_name, "incoming", profile.name))
                     if pinned.exists_or_symlink(profile.name) and not (
                         existing_key is not None
