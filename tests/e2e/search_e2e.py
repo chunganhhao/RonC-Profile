@@ -14,7 +14,7 @@ import time
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
-from camoufox.async_api import AsyncCamoufox
+from camoucat.async_api import AsyncCamoucat
 
 from src.services.browser.search import ensure_google_search
 
@@ -82,24 +82,42 @@ class Marionette:
         raise AssertionError("search never navigated")
 
 
-async def run(out, baseline=False):
+async def run(out, baseline=False, executable: str = ""):
     out.mkdir(parents=True, exist_ok=True)
-    changed = False if baseline else await asyncio.to_thread(ensure_google_search)
     results = []
     with tempfile.TemporaryDirectory(prefix="ronc-search-e2e-") as directory:
+        # Isolate policy writes to a disposable bundle copy; never mutate the user's installed app.
+        target_exe = executable
+        if target_exe and not baseline:
+            import shutil
+
+            src_root = Path(target_exe).resolve().parent.parent.parent
+            bundle_copy = Path(directory) / src_root.name
+            shutil.copytree(src_root, bundle_copy, symlinks=True)
+            rel = Path(target_exe).resolve().relative_to(src_root)
+            target_exe = str(bundle_copy / rel)
+        changed = (
+            False
+            if baseline or not target_exe
+            else await asyncio.to_thread(ensure_google_search, target_exe)
+        )
         for query in ["mail"] if baseline else ["mail", "ronc profile & test"]:
             with socket.socket() as s:
                 s.bind(("127.0.0.1", 0))
                 port = s.getsockname()[1]
-            async with AsyncCamoufox(
-                headless=True,
-                os="macos",
-                persistent_context=True,
-                user_data_dir=directory,
-                args=["--marionette", "--remote-allow-system-access"],
-                env={**os.environ, "MOZ_REMOTE_ALLOW_SYSTEM_ACCESS": "1"},
-                firefox_user_prefs={"marionette.port": port},
-            ) as context:
+            launch_kwargs = {
+                "headless": True,
+                "os": "macos",
+                "persistent_context": True,
+                "user_data_dir": directory,
+                "args": ["--marionette", "--remote-allow-system-access"],
+                "env": {**os.environ, "MOZ_REMOTE_ALLOW_SYSTEM_ACCESS": "1"},
+                "firefox_user_prefs": {"marionette.port": port},
+                "telemetry": False,
+            }
+            if target_exe:
+                launch_kwargs["executable_path"] = target_exe
+            async with AsyncCamoucat(**launch_kwargs) as context:
                 page = context.pages[0]
                 requests = []
                 page.on(
@@ -162,5 +180,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--out", type=Path, default=Path("artifacts/google-search-2026-11-09"))
     parser.add_argument("--baseline", action="store_true")
+    parser.add_argument("--executable", default="")
     args = parser.parse_args()
-    asyncio.run(run(args.out, args.baseline))
+    asyncio.run(run(args.out, args.baseline, args.executable))

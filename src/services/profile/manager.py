@@ -163,6 +163,54 @@ def _restore_chrome_persona_file(
             profile_dir.rmdir()
 
 
+def _merge_extracted_no_follow(src_root: pathlib.Path, dst_root: pathlib.Path) -> None:
+    """Merge extracted ZIP tree into staging without following destination symlinks."""
+    if dst_root.is_symlink():
+        raise ValueError("Refusing to merge into symlinked staging directory")
+    dst_root.mkdir(parents=True, exist_ok=True)
+
+    def _raise_walk_error(exc: OSError) -> None:
+        raise exc
+
+    for base, dirs, files in os.walk(src_root, followlinks=False, onerror=_raise_walk_error):
+        rel = pathlib.Path(base).relative_to(src_root)
+        target_dir = dst_root / rel
+        if target_dir.is_symlink():
+            raise ValueError("Refusing to traverse symlinked staging directory")
+        target_dir.mkdir(parents=True, exist_ok=True)
+        next_dirs: list[str] = []
+        for dname in dirs:
+            src_d = pathlib.Path(base) / dname
+            dst_d = target_dir / dname
+            if src_d.is_symlink():
+                if dst_d.is_symlink() or dst_d.is_file():
+                    dst_d.unlink()
+                elif dst_d.is_dir():
+                    raise ValueError(
+                        f"Profile archive path conflicts with directory: {rel / dname}"
+                    )
+                os.symlink(os.readlink(src_d), dst_d)
+                continue
+            if dst_d.is_symlink():
+                dst_d.unlink()
+            elif dst_d.exists() and not dst_d.is_dir():
+                raise ValueError(f"Profile archive directory conflicts with file: {rel / dname}")
+            dst_d.mkdir(exist_ok=True)
+            next_dirs.append(dname)
+        dirs[:] = next_dirs
+        for fname in files:
+            src_f = pathlib.Path(base) / fname
+            dst_f = target_dir / fname
+            if dst_f.is_symlink() or dst_f.is_file():
+                dst_f.unlink()
+            elif dst_f.is_dir():
+                raise ValueError(f"Profile archive file conflicts with directory: {rel / fname}")
+            if src_f.is_symlink():
+                os.symlink(os.readlink(src_f), dst_f)
+            else:
+                shutil.copy2(src_f, dst_f)
+
+
 class ProfileManager:
     def __init__(self, warming_scheduler: WarmingSchedulerService | None = None) -> None:
         self._lock = threading.RLock()
@@ -980,6 +1028,14 @@ class ProfileManager:
                 or isinstance(initial_fingerprint, dict)
                 or new_os != current.os_type
             )
+            if touches_data and current.engine == "camoufox":
+                from ..browser import cores as cores_mod
+
+                cores_mod.require_not_pending_camoufox_migration(
+                    pathlib.Path(self._data_path(original_name)),
+                    current.core_version,
+                    action="rename or modify hardware/OS",
+                )
             with contextlib.ExitStack() as pin_stack:
                 pinned: PinnedStorageRoot | None = None
                 known_names = tuple(self.profiles.keys())
@@ -1585,12 +1641,89 @@ class ProfileManager:
                     temporary = pinned.mkdir_child(temp_name, mode=0o700)
                     cleanup.callback(pinned.remove_child_tree, temp_name, ignore_errors=True)
                     stage = pinned.ensure_subdir((temp_name, "incoming"), mode=0o700)
+                    extracted = pinned.ensure_subdir((temp_name, "extracted"), mode=0o700)
                     old_dir = pathlib.Path(self._data_path(existing_key)) if existing_key else None
                     has_old = existing_key is not None and pinned.exists(existing_key)
                     if old_dir is not None and has_old:
                         guards.enter_context(
                             native_profile_guard(old_dir, self.profiles[existing_key].engine)
                         )
+                    pinned.verify()
+                    if import_from_zip is _ORIG_IMPORT_FROM_ZIP:
+                        success, result = import_from_zip(
+                            zip_path,
+                            str(extracted),
+                            pinned=pinned,
+                            base_rel_parts=(temp_name, "extracted"),
+                        )
+                    else:
+                        success, result = import_from_zip(zip_path, str(extracted))
+                    if not success:
+                        return False, result
+                    profile = result
+                    expected_engine = (
+                        meta.get("engine") if meta.get("engine") in ENGINES else "camoufox"
+                    )
+                    if profile.name != name or profile.engine != expected_engine:
+                        return False, "Profile archive changed during import"
+                    if (
+                        existing_key is not None
+                        and profile.core_version != self.profiles[existing_key].core_version
+                    ):
+                        return False, "Profile core binding changed during import"
+                    if existing_key is None and profile.core_version:
+                        return False, "Profile core binding changed during import"
+                    if profile.engine == "camoufox":
+                        from ..browser import cores as cores_mod
+
+                        extracted_profile_dir = temporary / "extracted" / profile.name
+                        try:
+                            incoming_ver = cores_mod.inspect_camoufox_profile_version(
+                                extracted_profile_dir
+                            )
+                        except ValueError as exc:
+                            return False, f"Invalid incoming Camoufox profile data: {exc}"
+                        if existing_key is not None:
+                            bound_core = self.profiles[existing_key].core_version
+                            old_ver: str | None = None
+                            if has_old and self.profiles[existing_key].engine == "camoufox":
+                                try:
+                                    old_ver = cores_mod.inspect_camoufox_profile_version(old_dir)
+                                except ValueError as exc:
+                                    return (
+                                        False,
+                                        f"Existing Camoufox profile data is unreadable: {exc}",
+                                    )
+                            if (
+                                bound_core
+                                and old_ver is not None
+                                and cores_mod.version_numbers(old_ver)
+                                < cores_mod.version_numbers(bound_core)
+                            ):
+                                return (
+                                    False,
+                                    "Cannot overwrite profile while a Camoufox core migration is pending",
+                                )
+                            if (
+                                bound_core
+                                and incoming_ver is not None
+                                and incoming_ver != bound_core
+                            ):
+                                return (
+                                    False,
+                                    f"Incoming Camoufox data version ({incoming_ver}) does not match "
+                                    f"target core binding ({bound_core})",
+                                )
+                            if (
+                                old_ver is not None
+                                and incoming_ver is not None
+                                and old_ver != incoming_ver
+                            ):
+                                return (
+                                    False,
+                                    f"Incoming Camoufox data version ({incoming_ver}) conflicts with "
+                                    f"existing profile data ({old_ver})",
+                                )
                     if (
                         old_dir is not None
                         and has_old
@@ -1608,31 +1741,15 @@ class ProfileManager:
                         pinned.copy_child_tree(
                             existing_key, (temp_name, "incoming", name), ignore_top=lock_files
                         )
-                    pinned.verify()
-                    if import_from_zip is _ORIG_IMPORT_FROM_ZIP:
-                        success, result = import_from_zip(
-                            zip_path,
-                            str(stage),
-                            pinned=pinned,
-                            base_rel_parts=(temp_name, "incoming"),
-                        )
-                    else:
-                        success, result = import_from_zip(zip_path, str(stage))
-                    if not success:
-                        return False, result
-                    profile = result
-                    expected_engine = (
-                        meta.get("engine") if meta.get("engine") in ENGINES else "camoufox"
-                    )
-                    if profile.name != name or profile.engine != expected_engine:
-                        return False, "Profile archive changed during import"
-                    if (
-                        existing_key is not None
-                        and profile.core_version != self.profiles[existing_key].core_version
-                    ):
-                        return False, "Profile core binding changed during import"
-                    if existing_key is None and profile.core_version:
-                        return False, "Profile core binding changed during import"
+                    extracted_dir = temporary / "extracted" / profile.name
+                    if extracted_dir.is_dir():
+                        pinned.verify()
+                        try:
+                            _merge_extracted_no_follow(extracted_dir, stage / profile.name)
+                        except StorageVolumeUnmountedError:
+                            raise
+                        except (ValueError, OSError) as exc:
+                            return False, str(exc)
                     pinned.ensure_subdir((temp_name, "incoming", profile.name))
                     if pinned.exists_or_symlink(profile.name) and not (
                         existing_key is not None

@@ -3,8 +3,8 @@
 import asyncio
 import sys
 
-from camoufox.async_api import AsyncCamoufox
-from camoufox.fingerprints import generate_fingerprint
+from camoucat.async_api import AsyncCamoucat
+from camoucat.fingerprints import generate_fingerprint
 
 CHECKS = [
     (
@@ -36,8 +36,13 @@ CHECKS = [
 
 async def run(headless):
     fp = generate_fingerprint(os="windows")
-    async with AsyncCamoufox(
-        headless=headless, os="windows", fingerprint=fp, humanize=True, geoip=True
+    async with AsyncCamoucat(
+        headless=headless,
+        os="windows",
+        fingerprint=fp,
+        humanize=True,
+        geoip=True,
+        telemetry=False,
     ) as browser:
         page = await browser.new_page()
         for name, url, wait, js in CHECKS:

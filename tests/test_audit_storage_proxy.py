@@ -66,7 +66,15 @@ def test_successful_engine_change_starts_clean(manager, tmp_path):
 
 def test_same_engine_overlay_keeps_unmentioned_files(manager, tmp_path):
     pm, old = manager
-    path = archive(tmp_path / "good.zip", engine="camoufox", files={"data/new": "new"})
+    (old / "compatibility.ini").write_text("[Compatibility]\nLastVersion=159.0-beta.48_1/1\n")
+    path = archive(
+        tmp_path / "good.zip",
+        engine="camoufox",
+        files={
+            "data/new": "new",
+            "data/compatibility.ini": "[Compatibility]\nLastVersion=159.0-beta.48_1/1\n",
+        },
+    )
     assert pm.import_profile(path, overwrite=True)[0]
     assert (old / "cookies.sqlite").read_text() == "keep-session"
     assert (old / "new").read_text() == "new"
@@ -75,7 +83,15 @@ def test_same_engine_overlay_keeps_unmentioned_files(manager, tmp_path):
 def test_import_does_not_copy_persistent_firefox_lock_inode(manager, tmp_path):
     pm, old = manager
     (old / ".parentlock").write_text("persistent")
-    path = archive(tmp_path / "good.zip", engine="camoufox", files={"data/new": "new"})
+    (old / "compatibility.ini").write_text("[Compatibility]\nLastVersion=159.0-beta.48_1/1\n")
+    path = archive(
+        tmp_path / "good.zip",
+        engine="camoufox",
+        files={
+            "data/new": "new",
+            "data/compatibility.ini": "[Compatibility]\nLastVersion=159.0-beta.48_1/1\n",
+        },
+    )
     assert pm.import_profile(path, overwrite=True)[0]
     assert (old / "cookies.sqlite").read_text() == "keep-session"
     assert not (old / ".parentlock").exists()
@@ -168,7 +184,7 @@ def test_bad_proxy_fails_closed_on_import_and_network(value, tmp_path):
 def test_runner_rejects_bad_proxy_before_network_or_identity(monkeypatch):
     from src.services.browser import runner
 
-    def forbidden(*args):
+    def forbidden(*args, **kwargs):
         pytest.fail("Invalid proxy reached identity/network work")
 
     monkeypatch.setattr(runner, "load_or_create", forbidden)
@@ -2785,7 +2801,15 @@ def test_r7_1_pre_commit_recovery_requires_original_inode_and_retires_journal(
         async def cookies(self):
             return []
 
-    monkeypatch.setattr(cookie_tool, "_open", lambda pdir, os_type, eng: _FakeCookieCtx(pdir))
+    fake_exe = tmp_path / "camoucat"
+    fake_exe.write_bytes(b"bin")
+    monkeypatch.setattr(
+        cookie_tool, "resolve_camoufox_launch_target", lambda *_a, **_kw: (fake_exe, False)
+    )
+    monkeypatch.setattr(cookie_tool, "load_or_create", lambda *_a, **_kw: {})
+    monkeypatch.setattr(
+        cookie_tool, "_open", lambda pdir, os_type, eng, **_kw: _FakeCookieCtx(pdir)
+    )
     assert asyncio.run(cookie_tool._run("export", "NoDirProf", "macos", [], "camoufox")) == {
         "cookies": []
     }

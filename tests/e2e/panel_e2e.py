@@ -5,7 +5,7 @@ import contextlib
 import os
 import pathlib
 
-from camoufox.async_api import AsyncCamoufox
+from camoucat.async_api import AsyncCamoucat
 
 OUT_DIR = pathlib.Path(os.getenv("E2E_OUT", "e2e-output"))
 OUT_DIR.mkdir(exist_ok=True)
@@ -34,7 +34,9 @@ def reset():
 
 async def main():
     reset()
-    async with AsyncCamoufox(headless=True, os="windows", window=(1400, 900)) as browser:
+    async with AsyncCamoucat(
+        headless=True, os="windows", window=(1400, 900), telemetry=False
+    ) as browser:
         page = await browser.new_page(viewport={"width": 1400, "height": 900})
         page.on("pageerror", lambda e: errors.append(f"pageerror: {e}"))
         page.on("console", lambda m: m.type == "error" and errors.append(f"console: {m.text}"))

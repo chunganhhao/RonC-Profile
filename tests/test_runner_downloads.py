@@ -55,10 +55,16 @@ def _patch_runner_env(
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(runner, "_default_downloads_dir", lambda: dl_dir)
     monkeypatch.setattr(runner, "_read_profile_extra", lambda _: {"start_url": start_url})
-    monkeypatch.setattr(runner, "load_or_create", lambda *_: {})
+    fake_exe = tmp_path / "camoucat"
+    fake_exe.write_bytes(b"bin")
+    monkeypatch.setattr(
+        "src.services.browser.cores.resolve_camoufox_launch_target",
+        lambda *_a, **_kw: (fake_exe, False),
+    )
+    monkeypatch.setattr(runner, "load_or_create", lambda *_, persist=True: {})
     monkeypatch.setattr(runner, "exit_ip", lambda *_: "198.51.100.1")
     monkeypatch.setattr(runner, "pin_geoip_locale", lambda _: None)
-    monkeypatch.setattr(runner, "ensure_google_search", lambda: None)
+    monkeypatch.setattr(runner, "ensure_google_search", lambda executable="": None)
     monkeypatch.setattr(runner, "HEADLESS", True)
     monkeypatch.setattr(runner, "RESTORE_TABS", restore_tabs)
     monkeypatch.setattr(runner, "_shutdown", asyncio.Event())
@@ -594,7 +600,7 @@ def test_launcher_stop_profile_allows_3s_download_drain_to_finish(tmp_path, monk
         async def __aexit__(self, *_):
             pass
 
-    monkeypatch.setattr(runner, "AsyncCamoufox", lambda **_: FakeBrowser())
+    monkeypatch.setattr(runner, "_async_camoucat", lambda **_: FakeBrowser())
 
     async def serve(_):
         runner_loop.append(asyncio.get_running_loop())
@@ -767,7 +773,7 @@ def test_runner_captures_downloads_inside_restore_tabs_without_duplicates(
         async def __aexit__(self, *_):
             pass
 
-    monkeypatch.setattr(runner, "AsyncCamoufox", lambda **_: FakeBrowser())
+    monkeypatch.setattr(runner, "_async_camoucat", lambda **_: FakeBrowser())
 
     async def serve(_):
         for page in list(ctx.pages):
@@ -858,7 +864,7 @@ def test_runner_captures_download_inside_start_url_fallback_without_premature_cl
         async def __aexit__(self, *_):
             pass
 
-    monkeypatch.setattr(runner, "AsyncCamoufox", lambda **_: FakeBrowser())
+    monkeypatch.setattr(runner, "_async_camoucat", lambda **_: FakeBrowser())
 
     async def serve(_):
         nonlocal serve_called
@@ -935,7 +941,7 @@ def test_runner_wires_page_downloads_and_drains_before_browser_closed_and_exit(
         async def __aexit__(self, *_):
             events.append("browser_exit")
 
-    monkeypatch.setattr(runner, "AsyncCamoufox", lambda **_: FakeBrowser())
+    monkeypatch.setattr(runner, "_async_camoucat", lambda **_: FakeBrowser())
 
     async def serve(_):
         async def trigger_downloads_and_close():

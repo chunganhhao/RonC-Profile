@@ -11,6 +11,10 @@
 
 ### Thay đổi
 
+- Nâng cấp stack Camoufox lên `camoucat[geoip]==0.5.12`, `camoucore==0.8.3`, `playwright==1.62.0` và bản phát hành trình duyệt Firefox `v159.0-beta.48` (giữ nguyên định danh lưu trữ `engine="camoufox"`, `camoufox_data/` và định dạng ZIP backup).
+- Tắt mặc định telemetry (`telemetry=False`) trên toàn bộ 6 điểm khởi chạy (`runner.py`, `cookie_tool.py`, và 4 script E2E Python).
+- Bổ sung kiểm chứng nguồn gốc `compatibility.ini` nghiêm ngặt, trình phân giải đường dẫn chỉ đọc thống nhất (tránh thư mục bóng `~/Library/Caches/camoucat` rỗng và xử lý đúng biến môi trường `CAMOUCAT_EXECUTABLE_PATH=""`), khóa `profile_lease` cho cả hai engine trong `cookie_tool.py`, `require_store=True` cho managed launcher/cookie tool, khóa liên tiến trình không phụ thuộc `TMPDIR` (hỗ trợ `FOXPROFILE_LEASE_DIR`), biên nhận `recovery.json` 11 trường và quy tắc dọn dẹp trùng lặp chính xác 11-tuple trong `prune_unused()`.
+- Sửa lỗi giới hạn `screen.availLeft`/`availTop` trên Linux, đồng bộ lại bước sửa zoom DPR trong chế độ cửa sổ gọn (`_apply_compact_camoufox_window`), đồng bộ phiên bản xem trước UA theo từng profile trên Desktop dialog, từ chối locale `zz-ZZ` (fail-closed) và timezone `Factory`.
 - Hoàn tất đồng bộ thương hiệu **RonC Profile** trong các tài liệu/cấu hình (`CONTRIBUTING.md`, `SECURITY.md`, `PRODUCT.md`, `DESIGN.md`, `CLAUDE.md`, `docs/DEPLOY.md`, `.env.example`), đổi tên `foxprofile_mcp.py` → `ronc_profile_mcp.py`, `run_foxprofile.bat` → `run_ronc_profile.bat`, `deploy/foxprofile.service` → `deploy/ronc-profile.service`, `deploy/nginx-foxprofile.conf` → `deploy/nginx-ronc-profile.conf`, và key server MCP thành `ronc-profile` (vẫn giữ tương thích biến môi trường `FOXPROFILE_*`).
 - Chụp lại toàn bộ 12 ảnh giao diện **RonC Profile** (EN + VI) trong `docs/images/`, đồng bộ mô tả nhãn trạng thái trong `README.md` / `README.vi.md`, và dọn các comment `PionLogin` cũ trong mã nguồn giao diện.
 

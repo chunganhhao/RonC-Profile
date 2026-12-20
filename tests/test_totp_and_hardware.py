@@ -70,8 +70,8 @@ def test_coherent_hardware_fingerprint_generation(tmp_path):
 
 
 def test_coherence_zero_violations_across_all_os():
-    from camoufox import coherence
-    from camoufox.fingerprints import from_fpgen, is_software_renderer
+    from camoucat import coherence
+    from camoucat.fingerprints import from_fpgen, is_software_renderer
 
     os_map = {"windows": "win", "macos": "mac", "linux": "lin"}
     for os_type, target_os in os_map.items():
@@ -91,7 +91,7 @@ def test_coherence_zero_violations_across_all_os():
                 -1
             ],  # On macos, gpus[-1] is Intel/AMD; ensures notched-panel auto-resolution works
         )
-        cfg = from_fpgen(fp, "158")
+        cfg = from_fpgen(fp, "159")
         cfg["webGl:vendor"] = fp["webgl"]["vendor"]
         cfg["webGl:renderer"] = fp["webgl"]["renderer"]
         violations = coherence.validate(cfg, target_os)
@@ -507,8 +507,11 @@ def test_space_delimited_quick_paste_and_trait_hash_and_geo_sync_and_responsive_
     # 2. extract_details normalizes runtime Firefox version & computes trait_hash
     fp = fingerprint.generate_coherent_fingerprint("macos", screen_spec="1512x982", cpu_cores=8)
     details = fingerprint.extract_details(fp, "macos")
-    assert "rv:158.0" in details["user_agent"]
-    assert "Firefox/158.0" in details["user_agent"]
+    assert "rv:159.0" in details["user_agent"]
+    assert "Firefox/159.0" in details["user_agent"]
+    details_158 = fingerprint.extract_details(fp, "macos", runtime_ff_version="158.0.1-beta.41")
+    assert "rv:158.0" in details_158["user_agent"]
+    assert "Firefox/158.0" in details_158["user_agent"]
     assert details["trait_hash"].startswith("#") and len(details["trait_hash"]) == 9
 
     # 3. _geo_lines warns on Timezone/Locale mismatch and provides Use Timezone, Use Locale, and Sync Both buttons
@@ -2472,3 +2475,32 @@ def test_quick_paste_r3_final_uid_guard_revert_and_literal_recovery_reopen(tmp_p
             _context_page.reset(token)
 
     asyncio.run(scenario())
+
+
+def test_deterministic_avail_bounds_and_validation_alignment():
+    from camoucat import coherence
+    from camoucat.fingerprints import from_fpgen
+
+    from src.utils.validation import validate_locale, validate_timezone
+
+    for os_type, target_os, spec in (
+        ("windows", "win", "1920x1080"),
+        ("macos", "mac", "1512x982"),
+        ("macos", "mac", "1440x900"),
+        ("linux", "lin", "1920x1080"),
+    ):
+        fp = fingerprint.generate_coherent_fingerprint(os_type, screen_spec=spec, cpu_cores=8)
+        assert fp["screen"]["availLeft"] == 0
+        assert fp["screen"]["availTop"] >= 0
+        cfg = from_fpgen(fp, "159")
+        cfg["webGl:vendor"] = fp["webgl"]["vendor"]
+        cfg["webGl:renderer"] = fp["webgl"]["renderer"]
+        assert coherence.validate(cfg, target_os) == []
+
+    # Invalid locale & Factory timezone must fail validation cleanly.
+    ok_loc, _ = validate_locale("zz-ZZ")
+    assert ok_loc is False
+    ok_tz, _ = validate_timezone("Factory")
+    assert ok_tz is False
+    ok_good_tz, _ = validate_timezone("Asia/Ho_Chi_Minh")
+    assert ok_good_tz is True

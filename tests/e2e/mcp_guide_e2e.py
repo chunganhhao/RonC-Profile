@@ -7,7 +7,7 @@ import pathlib
 import time
 import urllib.request
 
-from camoufox.async_api import AsyncCamoufox
+from camoucat.async_api import AsyncCamoucat
 
 OUT_DIR = pathlib.Path(os.getenv("E2E_OUT", "e2e-output"))
 OUT_DIR.mkdir(exist_ok=True)
@@ -26,7 +26,7 @@ for _ in range(60):
 
 
 async def main():
-    async with AsyncCamoufox(headless=True, os="windows") as browser:
+    async with AsyncCamoucat(headless=True, os="windows", telemetry=False) as browser:
         page = await browser.new_page(viewport={"width": 1400, "height": 1000})
         page.on("pageerror", lambda e: errors.append(str(e)))
         await page.goto(URL)

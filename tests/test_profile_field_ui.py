@@ -4566,3 +4566,129 @@ def test_launch_action_does_not_stick_loading_when_store_unreadable_and_recovers
     assert reloaded.last_launched_at is not None
     assert reloaded.last_stopped_at is not None
     assert reloaded.last_stopped_at >= reloaded.last_launched_at
+
+
+def test_camoufox_preview_matches_per_profile_version_and_pending_notes_omit_fp(
+    tmp_path, monkeypatch
+):
+    import json
+
+    from src.core import config
+    from src.core.strings import get_string
+    from src.services.profile import manager as pm_mod
+    from src.ui.dialogs import profile as profile_dlg
+    from src.ui.dialogs.profile import open_profile_dialog
+
+    data = tmp_path / "data"
+    store = tmp_path / "profiles.json"
+    data.mkdir()
+    monkeypatch.setattr(pm_mod, "DATA_DIR", str(data))
+    monkeypatch.setattr(pm_mod, "PROFILES_FILE", str(store))
+    monkeypatch.setattr(config, "DATA_DIR", str(data))
+    monkeypatch.setattr(config, "PROFILES_FILE", str(store))
+    monkeypatch.setattr(profile_dlg, "DATA_DIR", str(data))
+    monkeypatch.setattr(profile_dlg, "_installed_camoufox_version", lambda: "159.0-beta.48")
+
+    pm = pm_mod.ProfileManager()
+    assert pm.add_profile("P158", "", "macos", engine="camoufox")
+    assert pm.add_profile("P159", "", "macos", engine="camoufox")
+    assert pm.add_profile("PUnk", "", "macos", engine="camoufox")
+    pm.profiles["P159"].core_version = "159.0-beta.48"
+    pm.save_profiles(strict=True)
+
+    raw_fp = {
+        "navigator": {
+            "userAgent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:150.0) Gecko/20100101 Firefox/150.0",
+            "platform": "MacIntel",
+            "hardwareConcurrency": 8,
+        },
+        "screen": {"width": 1440, "height": 900, "colorDepth": 24},
+        "window": {"innerWidth": 1200, "innerHeight": 800, "devicePixelRatio": 2},
+        "webgl": {"vendor": "Apple Inc.", "renderer": "Apple M1"},
+    }
+    fp_bytes = json.dumps({"os": "macos", "fingerprint": raw_fp}).encode("utf-8")
+    for name, ini in (
+        ("P158", "[Compatibility]\nLastVersion=158.0.1-beta.41_1/1\n"),
+        ("P159", "[Compatibility]\nLastVersion=159.0-beta.48_1/1\n"),
+    ):
+        d = data / name
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "compatibility.ini").write_text(ini)
+        (d / "fingerprint.json").write_bytes(fp_bytes)
+
+    d_unk = data / "PUnk"
+    d_unk.mkdir(parents=True, exist_ok=True)
+    (d_unk / "places.sqlite").write_bytes(b"no-ini")
+    (d_unk / "fingerprint.json").write_bytes(fp_bytes)
+
+    def _open_summary(name):
+        page = Page()
+        open_profile_dialog(
+            page,
+            None,
+            lambda *a, **kw: None,
+            pm.profiles[name],
+            profile_manager=pm,
+        )
+        controls = list(walk(page.dialog.content))
+        by_key = {getattr(c, "key", None): c for c in controls if getattr(c, "key", None)}
+        texts = [c.value for c in controls if isinstance(c, ft.Text) and isinstance(c.value, str)]
+        page.dialog.on_dismiss(None)
+        return by_key["fp_browser_version_value"].value, texts
+
+    v158, t158 = _open_summary("P158")
+    assert v158 == "Camoufox (Firefox) · v158.0.1-beta.41"
+    assert any("rv:158.0" in t for t in t158)
+    assert (data / "P158" / "fingerprint.json").read_bytes() == fp_bytes
+
+    v159, t159 = _open_summary("P159")
+    assert v159 == "Camoufox (Firefox) · v159.0-beta.48"
+    assert any("rv:159.0" in t for t in t159)
+    assert (data / "P159" / "fingerprint.json").read_bytes() == fp_bytes
+
+    vunk, tunk = _open_summary("PUnk")
+    assert vunk == f"Camoufox (Firefox) · {get_string('browser_version_unknown')}"
+    assert any("rv:150.0" in t for t in tunk)
+
+    # Pending 159-bound / 158-INI profile missing fingerprint.json: notes-only save omits initial_fp.
+    assert pm.add_profile("PendingNotes", "", "macos", engine="camoufox")
+    pm.profiles["PendingNotes"].core_version = "159.0-beta.48"
+    pm._profile_instance_id["PendingNotes"] = "inst-notes"
+    pm.save_profiles(strict=True)
+    pdir = data / "PendingNotes"
+    pdir.mkdir(parents=True, exist_ok=True)
+    (pdir / "compatibility.ini").write_text("[Compatibility]\nLastVersion=158.0.1-beta.41_1/1\n")
+
+    captured_kwargs = {}
+
+    def _capture_save(*_args, **kwargs):
+        captured_kwargs.update(kwargs)
+        assert pm.update_profile(
+            "PendingNotes",
+            "PendingNotes",
+            "",
+            "macos",
+            notes=kwargs.get("notes"),
+            initial_fingerprint=kwargs.get("initial_fingerprint"),
+        )
+        return None
+
+    page = Page()
+    open_profile_dialog(page, None, _capture_save, pm.profiles["PendingNotes"], profile_manager=pm)
+    save_btn = next(
+        c
+        for action in (page.dialog.actions or [])
+        for c in walk(action)
+        if isinstance(c, ft.Button) and getattr(c, "content", None) == get_string("save_changes")
+    )
+    notes_field = next(
+        c
+        for c in walk(page.dialog.content)
+        if isinstance(c, ft.TextField) and c.hint_text == get_string("notes_hint")
+    )
+    notes_field.value = "only notes"
+    save_btn.on_click(None)
+    assert captured_kwargs["initial_fingerprint"] is None
+    assert not (pdir / "fingerprint.json").exists()
+    assert pm.profiles["PendingNotes"].notes == "only notes"
+    assert pm._profile_instance_id["PendingNotes"] == "inst-notes"

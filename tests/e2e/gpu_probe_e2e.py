@@ -51,7 +51,7 @@ def main():
         SyncBrowserType.launch = launch_probe
         AsyncBrowserType.launch_persistent_context = launch_profile
         # Offline harness only: never rewrite the installed search policy or query exit IP.
-        runner.ensure_google_search = lambda: False
+        runner.ensure_google_search = lambda executable="": False
         runner.exit_ip = lambda *_: False
         original_serve = runner.control.serve
         original_print = runner._safe_print

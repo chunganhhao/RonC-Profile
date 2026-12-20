@@ -172,8 +172,14 @@ def test_launch_restores_or_falls_back_without_extra_blank_tabs(
             async def __aexit__(self, *_):
                 pass
 
-        monkeypatch.setattr(runner, "AsyncCamoufox", lambda **_: Browser())
-        monkeypatch.setattr(runner, "load_or_create", lambda *_: {})
+        fake_exe = tmp_path / "camoucat"
+        fake_exe.write_bytes(b"bin")
+        monkeypatch.setattr(
+            "src.services.browser.cores.resolve_camoufox_launch_target",
+            lambda *_a, **_kw: (fake_exe, False),
+        )
+        monkeypatch.setattr(runner, "_async_camoucat", lambda **_: Browser())
+        monkeypatch.setattr(runner, "load_or_create", lambda *_, persist=True: {})
         monkeypatch.setattr(runner, "exit_ip", lambda *_: "198.51.100.1")
         monkeypatch.setattr(runner, "pin_geoip_locale", lambda _: None)
         monkeypatch.setattr(runner, "HEADLESS", True)

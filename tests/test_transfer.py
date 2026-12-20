@@ -507,3 +507,265 @@ def test_import_from_zip_skips_root_widevine_cdm_in_both_modes(tmp_path):
         dest_pinned / "bob" / "Default" / "WidevineCdm" / "keep"
     ).read_bytes() == b"keep-nested-bob"
     assert (dest_pinned / "bob" / "Default" / "Cookies").read_bytes() == b"bob-cookies"
+
+
+def _make_camoufox_zip(path, name: str, *, core_version=None, files=None):
+    from src.models.profile import Profile
+
+    with zipfile.ZipFile(path, "w") as zf:
+        zf.writestr(
+            "profile.json",
+            json.dumps(Profile(name=name, engine="camoufox", core_version=core_version).to_dict()),
+        )
+        for rel, content in (files or {}).items():
+            zf.writestr(rel, content)
+    return str(path)
+
+
+def test_camoufox_import_rejects_pending_bound_mismatch_and_mixed_data(tmp_path, monkeypatch):
+    from src.core import config
+    from src.models.profile import Profile
+    from src.services.profile import manager as pm_mod
+
+    data = tmp_path / "data"
+    store = tmp_path / "profiles.json"
+    data.mkdir()
+    monkeypatch.setattr(pm_mod, "DATA_DIR", str(data))
+    monkeypatch.setattr(pm_mod, "PROFILES_FILE", str(store))
+    monkeypatch.setattr(config, "DATA_DIR", str(data))
+    monkeypatch.setattr(config, "PROFILES_FILE", str(store))
+
+    ini_158 = "[Compatibility]\nLastVersion=158.0.1-beta.41_1/1\n"
+    ini_159 = "[Compatibility]\nLastVersion=159.0-beta.48_1/1\n"
+
+    pm = pm_mod.ProfileManager()
+
+    # 1. Pending migration overwrite refused (159-bound 158-INI ZIP -> 159-bound pending 158-INI target).
+    pm.profiles["pend"] = Profile("pend", engine="camoufox", core_version="159.0-beta.48")
+    pm._profile_instance_id["pend"] = "inst-pend"
+    pm.save_profiles(strict=True)
+    pend_dir = data / "pend"
+    pend_dir.mkdir()
+    (pend_dir / "compatibility.ini").write_text(ini_158)
+    (pend_dir / "prefs.js").write_text("orig")
+    z_pend = _make_camoufox_zip(
+        tmp_path / "pend.zip",
+        "pend",
+        core_version="159.0-beta.48",
+        files={"data/compatibility.ini": ini_158, "data/prefs.js": "new"},
+    )
+    ok, msg = pm.import_profile(z_pend, overwrite=True)
+    assert not ok and "pending" in msg.lower()
+    assert (pend_dir / "prefs.js").read_text() == "orig"
+    assert pm._profile_instance_id["pend"] == "inst-pend"
+
+    # 2. Bound-159 empty/identity-only target + incoming 158 native ZIP -> refused; identity & 159 succeed.
+    pm.profiles["b159"] = Profile("b159", engine="camoufox", core_version="159.0-beta.48")
+    pm.save_profiles(strict=True)
+    b159_dir = data / "b159"
+    b159_dir.mkdir()
+    (b159_dir / "fingerprint.json").write_text("{}")
+    z_b158 = _make_camoufox_zip(
+        tmp_path / "b158.zip",
+        "b159",
+        core_version="159.0-beta.48",
+        files={"data/compatibility.ini": ini_158, "data/prefs.js": "old"},
+    )
+    ok, msg = pm.import_profile(z_b158, overwrite=True)
+    assert not ok and "does not match" in msg.lower()
+    assert not (b159_dir / "compatibility.ini").exists()
+
+    z_b_id = _make_camoufox_zip(
+        tmp_path / "b_id.zip",
+        "b159",
+        core_version="159.0-beta.48",
+        files={"data/fingerprint.json": '{"ok":1}', "data/tabs.json": "[]"},
+    )
+    assert pm.import_profile(z_b_id, overwrite=True)[0] is True
+
+    z_b159 = _make_camoufox_zip(
+        tmp_path / "b159.zip",
+        "b159",
+        core_version="159.0-beta.48",
+        files={"data/compatibility.ini": ini_159, "data/prefs.js": "ok159"},
+    )
+    assert pm.import_profile(z_b159, overwrite=True)[0] is True
+
+    # 3. Equal-binding mixed data: unbound 158 ZIP -> unbound 159 dir refused.
+    pm.profiles["ub"] = Profile("ub", engine="camoufox", core_version=None)
+    pm.save_profiles(strict=True)
+    ub_dir = data / "ub"
+    ub_dir.mkdir()
+    (ub_dir / "compatibility.ini").write_text(ini_159)
+    (ub_dir / "extra.txt").write_text("keep")
+    z_ub158 = _make_camoufox_zip(
+        tmp_path / "ub158.zip",
+        "ub",
+        core_version=None,
+        files={"data/compatibility.ini": ini_158, "data/prefs.js": "mix"},
+    )
+    ok, msg = pm.import_profile(z_ub158, overwrite=True)
+    assert not ok and "conflicts" in msg.lower()
+    assert (ub_dir / "compatibility.ini").read_text() == ini_159
+    assert (ub_dir / "extra.txt").read_text() == "keep"
+
+    # 4. 159-bound pre-first-launch 158-INI ZIP -> 159-launched dir refused.
+    z_mix_bound = _make_camoufox_zip(
+        tmp_path / "mix_bound.zip",
+        "b159",
+        core_version="159.0-beta.48",
+        files={"data/compatibility.ini": ini_158, "data/prefs.js": "mix"},
+    )
+    ok, _ = pm.import_profile(z_mix_bound, overwrite=True)
+    assert not ok
+    assert (b159_dir / "compatibility.ini").read_text() == ini_159
+
+    # 5. Unknown-version browser data without compatibility.ini refused.
+    z_unknown = _make_camoufox_zip(
+        tmp_path / "unk.zip",
+        "ub",
+        core_version=None,
+        files={"data/places.sqlite": "no-ini"},
+    )
+    ok, msg = pm.import_profile(z_unknown, overwrite=True)
+    assert not ok and "invalid incoming" in msg.lower()
+
+    # 6. IDENTITY_FILES (incl. chrome_persona.json) + tabs.json round-trip succeeds.
+    z_roundtrip = _make_camoufox_zip(
+        tmp_path / "rt.zip",
+        "rt_ok",
+        core_version=None,
+        files={
+            "data/fingerprint.json": "{}",
+            "data/chrome_persona.json": "{}",
+            "data/geo_locale.json": "{}",
+            "data/tabs.json": "[]",
+        },
+    )
+    assert pm.import_profile(z_roundtrip, overwrite=False)[0] is True
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX symlink regression")
+def test_import_profile_does_not_follow_destination_symlinks(tmp_path, monkeypatch):
+    from src.core import config
+    from src.models.profile import Profile
+    from src.services.profile import manager as pm_mod
+
+    data = tmp_path / "data"
+    data.mkdir()
+    store = tmp_path / "profiles.json"
+    monkeypatch.setattr(pm_mod, "DATA_DIR", str(data))
+    monkeypatch.setattr(pm_mod, "PROFILES_FILE", str(store))
+    monkeypatch.setattr(config, "DATA_DIR", str(data))
+    monkeypatch.setattr(config, "PROFILES_FILE", str(store))
+    monkeypatch.setattr(pm_mod, "require_data_dir_mounted", lambda *_: None)
+
+    outside = tmp_path / "outside"
+    outside_dir = outside / "subdir"
+    outside_dir.mkdir(parents=True)
+    outside_file = outside / "victim.txt"
+    outside_file.write_text("KEEP-ME", encoding="utf-8")
+
+    pm = pm_mod.ProfileManager()
+    pm.profiles["cr"] = Profile("cr", engine="chrome")
+    pm.save_profiles(strict=True)
+    cr_dir = data / "cr"
+    cr_dir.mkdir()
+    (cr_dir / "target.txt").symlink_to(outside_file)
+    (cr_dir / "sub").symlink_to(outside_dir)
+
+    z_path = tmp_path / "cr.zip"
+    with zipfile.ZipFile(z_path, "w") as zf:
+        zf.writestr(
+            "profile.json",
+            json.dumps(
+                {
+                    "name": "cr",
+                    "engine": "chrome",
+                    "os_type": "macos",
+                    "has_data": True,
+                }
+            ),
+        )
+        zf.writestr("data/target.txt", "OVERWRITTEN")
+        zf.writestr("data/sub/planted.txt", "PLANTED")
+
+    ok, msg = pm.import_profile(z_path, overwrite=True)
+    assert ok is True, msg
+    assert outside_file.read_text(encoding="utf-8") == "KEEP-ME"
+    assert not (outside_dir / "planted.txt").exists()
+    assert not (cr_dir / "target.txt").is_symlink()
+    assert (cr_dir / "target.txt").read_text(encoding="utf-8") == "OVERWRITTEN"
+    assert not (cr_dir / "sub").is_symlink()
+    assert (cr_dir / "sub" / "planted.txt").read_text(encoding="utf-8") == "PLANTED"
+
+
+def test_import_profile_rejects_file_dir_collisions_and_walk_errors(tmp_path, monkeypatch):
+    from src.core import config
+    from src.models.profile import Profile
+    from src.services.profile import manager as pm_mod
+
+    data = tmp_path / "data"
+    data.mkdir()
+    store = tmp_path / "profiles.json"
+    monkeypatch.setattr(pm_mod, "DATA_DIR", str(data))
+    monkeypatch.setattr(pm_mod, "PROFILES_FILE", str(store))
+    monkeypatch.setattr(config, "DATA_DIR", str(data))
+    monkeypatch.setattr(config, "PROFILES_FILE", str(store))
+    monkeypatch.setattr(pm_mod, "require_data_dir_mounted", lambda *_: None)
+
+    pm = pm_mod.ProfileManager()
+    pm.profiles["cr"] = Profile("cr", engine="chrome")
+    pm.save_profiles(strict=True)
+    cr_dir = data / "cr"
+    ldb = cr_dir / "Local Storage" / "leveldb" / "data.ldb"
+    ldb.parent.mkdir(parents=True)
+    ldb.write_text("KEEP-LDB", encoding="utf-8")
+    marker = cr_dir / "marker"
+    marker.write_text("KEEP-MARKER", encoding="utf-8")
+
+    # 1. ZIP regular file colliding with existing real directory.
+    z_file_vs_dir = tmp_path / "file_vs_dir.zip"
+    with zipfile.ZipFile(z_file_vs_dir, "w") as zf:
+        zf.writestr(
+            "profile.json",
+            json.dumps({"name": "cr", "engine": "chrome", "os_type": "macos", "has_data": True}),
+        )
+        zf.writestr("data/Local Storage", "not-a-dir")
+    ok, msg = pm.import_profile(z_file_vs_dir, overwrite=True)
+    assert ok is False and "conflicts with directory" in msg
+    assert ldb.read_text(encoding="utf-8") == "KEEP-LDB"
+
+    # 2. ZIP directory colliding with existing real file.
+    z_dir_vs_file = tmp_path / "dir_vs_file.zip"
+    with zipfile.ZipFile(z_dir_vs_file, "w") as zf:
+        zf.writestr(
+            "profile.json",
+            json.dumps({"name": "cr", "engine": "chrome", "os_type": "macos", "has_data": True}),
+        )
+        zf.writestr("data/marker/sub.txt", "inside-dir")
+    ok, msg = pm.import_profile(z_dir_vs_file, overwrite=True)
+    assert ok is False and "conflicts with file" in msg
+    assert marker.read_text(encoding="utf-8") == "KEEP-MARKER"
+
+    # 3. Directory-listing error inside extracted ZIP aborts import cleanly.
+    z_walk_err = tmp_path / "walk_err.zip"
+    with zipfile.ZipFile(z_walk_err, "w") as zf:
+        zf.writestr(
+            "profile.json",
+            json.dumps({"name": "newcr", "engine": "chrome", "os_type": "macos", "has_data": True}),
+        )
+        zf.writestr("data/sub/ok.txt", "hello")
+
+    real_walk = os.walk
+
+    def _failing_walk(top, *args, onerror=None, **kwargs):
+        if onerror is not None:
+            onerror(OSError("EIO: unreadable directory"))
+        return real_walk(top, *args, onerror=onerror, **kwargs)
+
+    monkeypatch.setattr(pm_mod.os, "walk", _failing_walk)
+    ok, msg = pm.import_profile(z_walk_err, overwrite=False)
+    assert ok is False and "EIO" in msg
+    assert "newcr" not in pm.profiles
+    assert not (data / "newcr").exists()
