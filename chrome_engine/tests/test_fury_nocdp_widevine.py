@@ -1266,7 +1266,7 @@ sys.exit(runner_mod.main())
             "FOXPROFILE_CHROME_HOME": str(chrome_home),
             "FOXPROFILE_HEADLESS": "false",
             "FOXPROFILE_RESTORE_TABS": "false",
-            "FOXPROFILE_LAUNCHER_PIPE": "1",
+            proc_mod._LAUNCHER_PIPE: "1",
             "RONC_NO_CDP": "1",
             "PYTHONPATH": str(root),
         }
@@ -1408,7 +1408,7 @@ sys.exit(runner_mod.main())
             "FOXPROFILE_CHROME_HOME": str(chrome_home),
             "FOXPROFILE_HEADLESS": "false",
             "FOXPROFILE_RESTORE_TABS": "false",
-            "FOXPROFILE_LAUNCHER_PIPE": "1",
+            proc_mod._LAUNCHER_PIPE: "1",
             "RONC_NO_CDP": "1",
             "PYTHONPATH": str(root),
         }
@@ -1526,7 +1526,7 @@ sys.exit(runner_mod.main())
         "FOXPROFILE_CHROME_HOME": str(chrome_home),
         "FOXPROFILE_HEADLESS": "false",
         "FOXPROFILE_RESTORE_TABS": "false",
-        "FOXPROFILE_LAUNCHER_PIPE": "1",
+        proc_mod._LAUNCHER_PIPE: "1",
         "RONC_NO_CDP": "1",
         "PYTHONPATH": str(root),
     }
