@@ -1808,3 +1808,166 @@ def test_api_and_extract_chrome_details_report_effective_version_for_unbound_leg
         "Chrome (unknown)"
         in fingerprint.extract_chrome_details(cp, "macos", profile_dir=ambig_dir)["user_agent"]
     )
+
+
+def test_windows_display_presets_and_gpu_preview_follow_effective_core(monkeypatch):
+    from chrome_engine import release as release_mod
+
+    monkeypatch.setattr(fingerprint, "_selected_chrome_supports_026", lambda **_: False)
+    rolled_148 = fingerprint.generate_chrome_persona("windows", roll_new=True)
+    assert rolled_148.get("device_model") is None
+    assert rolled_148.get("screen_width") is None
+
+    monkeypatch.setattr(fingerprint, "_selected_chrome_supports_026", lambda **_: True)
+    rolled_159 = fingerprint.generate_chrome_persona("windows", roll_new=True)
+    assert rolled_159.get("device_model") is not None
+    assert rolled_159.get("screen_width") is not None
+
+    legacy_details = fingerprint.extract_chrome_details(
+        {
+            "seed": 39,
+            "platform": "windows",
+            "platform_version": "15.0.0",
+            "hardware_concurrency": 8,
+        },
+        "windows",
+        core_version=release_mod.LEGACY_148_VERSION,
+    )
+    fury_details = fingerprint.extract_chrome_details(
+        {
+            "seed": 39,
+            "platform": "windows",
+            "platform_version": "19.0.0",
+            "hardware_concurrency": 12,
+        },
+        "windows",
+        core_version=release_mod.FURY_159_VERSION,
+    )
+    assert "Intel(R) Iris(R) Xe Graphics" in legacy_details["gpu_renderer"]
+    assert "NVIDIA GeForce RTX 4060" in fury_details["gpu_renderer"]
+
+
+def test_unbound_windows_fury_reroll_and_save_resolve_profile_executable(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    import flet as ft
+
+    from chrome_engine import engine as engine_mod
+    from chrome_engine import fetch
+    from chrome_engine import release as release_mod
+    from src.models.profile import Profile
+    from src.services.browser import cores
+    from src.ui.dialogs import profile as profile_dialog_mod
+
+    legacy_148_exe = tmp_path / "chrome-148.exe"
+    fury_159_exe = tmp_path / "chrome-159.exe"
+    legacy_148_exe.write_bytes(b"148")
+    fury_159_exe.write_bytes(b"159")
+
+    monkeypatch.delenv("FOXPROFILE_CHROME_EXECUTABLE", raising=False)
+    monkeypatch.setattr(release_mod, "default_version", lambda: release_mod.LEGACY_148_VERSION)
+    monkeypatch.setattr(
+        fetch,
+        "installed_executable",
+        lambda version=None: (
+            fury_159_exe if version == release_mod.FURY_159_VERSION else legacy_148_exe
+        ),
+    )
+    monkeypatch.setattr(
+        cores,
+        "resolve_legacy_unbound_chrome_executable",
+        lambda ver: fury_159_exe if ver == release_mod.FURY_159_VERSION else legacy_148_exe,
+    )
+    monkeypatch.setattr(
+        engine_mod, "is_verified_fury_bundle", lambda exe: Path(exe) == fury_159_exe
+    )
+
+    prof_dir = tmp_path / "unbound-fury-win"
+    prof_dir.mkdir()
+    (prof_dir / "Last Version").write_text(release_mod.FURY_159_VERSION, encoding="utf-8")
+
+    # Default host core is 148, but the unbound profile's browser data identifies Fury 159.
+    assert fingerprint._selected_chrome_supports_026(target_os="windows") is False
+    assert (
+        fingerprint._selected_chrome_supports_026(target_os="windows", profile_dir=prof_dir) is True
+    )
+
+    rolled = fingerprint.generate_chrome_persona("windows", roll_new=True, profile_dir=prof_dir)
+    for key in ("device_model", "screen_width", "screen_height", "device_scale_factor"):
+        assert rolled.get(key) is not None
+
+    fingerprint.save_chrome_persona(str(prof_dir), rolled)
+    saved = fingerprint.load_saved_chrome_persona(str(prof_dir))
+    assert saved is not None
+    assert saved["device_model"] == rolled["device_model"]
+    assert saved["screen_width"] == rolled["screen_width"]
+
+    # Desktop dialog reroll & save on the same unbound profile forwards profile_dir.
+    monkeypatch.setattr(profile_dialog_mod, "DATA_DIR", str(tmp_path))
+
+    class DummyPage:
+        dialog = None
+
+        def update(self):
+            pass
+
+        def show_dialog(self, dlg):
+            self.dialog = dlg
+
+        def pop_dialog(self):
+            pass
+
+    def walk(ctrl):
+        yield ctrl
+        for attr in ("content", "controls", "actions", "title"):
+            children = getattr(ctrl, attr, None)
+            for child in children if isinstance(children, list) else [children]:
+                if isinstance(child, ft.Control):
+                    yield from walk(child)
+
+    captured: dict[str, object] = {}
+
+    def on_save(*args, **kwargs):
+        captured["args"] = args
+        captured["kwargs"] = kwargs
+        return None
+
+    page = DummyPage()
+    profile_dialog_mod.open_profile_dialog(
+        page,
+        None,
+        on_save,
+        Profile("unbound-fury-win", engine="chrome", os_type="windows"),
+    )
+    dialog = page.dialog
+    try:
+        roll_btn = next(
+            c
+            for c in walk(dialog.content)
+            if isinstance(c, ft.OutlinedButton) and c.icon == ft.Icons.CASINO_OUTLINED
+        )
+        roll_btn.on_click(None)
+        dialog.actions[-1].content.on_click(None)
+    finally:
+        dialog.on_dismiss(None)
+
+    saved_payload = captured["kwargs"].get("initial_fingerprint")
+    assert isinstance(saved_payload, dict)
+    assert saved_payload.get("device_model") is not None
+    assert saved_payload.get("screen_width") is not None
+
+    # Fail closed: missing inferred executable must not fall back to the default binary.
+    monkeypatch.setattr(cores, "resolve_legacy_unbound_chrome_executable", lambda _ver: None)
+    assert (
+        fingerprint._selected_chrome_supports_026(target_os="windows", profile_dir=prof_dir)
+        is False
+    )
+
+    # Fail closed: corrupt profile data must not advertise Fury 026 support.
+    corrupt_dir = tmp_path / "corrupt-win"
+    (corrupt_dir / "Default").mkdir(parents=True)
+    (corrupt_dir / "Default" / "Preferences").write_text("{corrupt", encoding="utf-8")
+    assert (
+        fingerprint._selected_chrome_supports_026(target_os="windows", profile_dir=corrupt_dir)
+        is False
+    )

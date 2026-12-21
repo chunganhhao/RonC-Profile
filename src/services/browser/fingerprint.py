@@ -511,12 +511,16 @@ def _has_026_fields(persona_data: dict[str, Any] | None) -> bool:
 def _selected_chrome_supports_026(
     core_version: str | None = None,
     executable: str | pathlib.Path | None = None,
+    *,
+    target_os: str = "macos",
+    profile_dir: str | pathlib.Path | None = None,
 ) -> bool:
-    """True when the selected or installed Chromium bundle verifies for patch 026."""
+    """True when the selected or installed Chromium bundle supports coherent display presets."""
     from chrome_engine import engine as engine_mod
     from chrome_engine import fetch
+    from chrome_engine.release import default_version, infer_unbound_chrome_version
 
-    from .cores import bound_executable
+    from .cores import bound_executable, resolve_legacy_unbound_chrome_executable
 
     exe: pathlib.Path | None = None
     if executable is not None:
@@ -525,13 +529,25 @@ def _selected_chrome_supports_026(
         with contextlib.suppress(Exception):
             exe = bound_executable("chrome", core_version)
     else:
-        env_exe = os.environ.get("FOXPROFILE_CHROME_EXECUTABLE")
-        exe = pathlib.Path(env_exe) if env_exe else fetch.installed_executable()
-    return bool(
-        exe is not None
-        and exe.is_file()
-        and engine_mod._has_verified_apple_silicon_026(exe, "macos")
-    )
+        effective_version: str | None = None
+        if profile_dir is not None:
+            try:
+                effective_version = infer_unbound_chrome_version(pathlib.Path(profile_dir))
+            except ValueError:
+                return False
+        if effective_version is not None and effective_version != default_version():
+            with contextlib.suppress(Exception):
+                exe = resolve_legacy_unbound_chrome_executable(effective_version)
+        else:
+            env_exe = os.environ.get("FOXPROFILE_CHROME_EXECUTABLE")
+            exe = pathlib.Path(env_exe) if env_exe else fetch.installed_executable()
+    if exe is None or not exe.is_file():
+        return False
+    if target_os == "windows":
+        return bool(engine_mod.is_verified_fury_bundle(exe))
+    if target_os == "macos":
+        return bool(engine_mod._has_verified_apple_silicon_026(exe, "macos"))
+    return False
 
 
 def _resolve_use_026(
@@ -542,14 +558,20 @@ def _resolve_use_026(
     base_persona: dict[str, Any] | None = None,
     core_version: str | None = None,
     executable: str | pathlib.Path | None = None,
+    profile_dir: str | pathlib.Path | None = None,
 ) -> bool:
-    if target_os != "macos":
+    if target_os not in ("macos", "windows"):
         return False
     if coherence_026 is not None:
         return bool(coherence_026)
     if base_persona is not None and not _has_026_fields(persona_data):
         return _has_026_fields(base_persona)
-    return _selected_chrome_supports_026(core_version=core_version, executable=executable)
+    return _selected_chrome_supports_026(
+        core_version=core_version,
+        executable=executable,
+        target_os=target_os,
+        profile_dir=profile_dir,
+    )
 
 
 def generate_chrome_persona(
@@ -563,6 +585,7 @@ def generate_chrome_persona(
     coherence_026: bool | None = None,
     core_version: str | None = None,
     executable: str | pathlib.Path | None = None,
+    profile_dir: str | pathlib.Path | None = None,
 ) -> dict[str, Any]:
     """Generate or customize a coherent ChromeEngine Persona dictionary."""
     from dataclasses import replace as dc_replace
@@ -594,6 +617,7 @@ def generate_chrome_persona(
         base_persona=p.to_json() if p is not None else None,
         core_version=core_version,
         executable=executable,
+        profile_dir=profile_dir,
     )
     if (
         p is not None
@@ -691,11 +715,15 @@ def _build_chrome_persona(
         base_persona=existing if same_seed else None,
         core_version=core_version,
         executable=executable,
+        profile_dir=profile_dir,
     )
-    if _has_026_fields(data) and (target_os != "macos" or not use_026):
-        raise chrome_persona.PersonaError(
+    if _has_026_fields(data) and (target_os not in ("macos", "windows") or not use_026):
+        msg = (
             "macOS Apple Silicon 026 persona fields require a verified 026+ Chromium core"
+            if target_os == "macos"
+            else "Coherent hardware/display persona fields require a supported macOS 026+ or Windows persona"
         )
+        raise chrome_persona.PersonaError(msg)
     if ("screen_width" in data or "screen_height" in data) and (
         (data.get("screen_width") is None) != (data.get("screen_height") is None)
     ):
@@ -714,7 +742,9 @@ def _build_chrome_persona(
         for key in _026_PERSONA_KEYS
     )
     needs_generation = (
-        not has_seed or not has_version or (target_os == "macos" and use_026 and not has_all_026)
+        not has_seed
+        or not has_version
+        or (target_os in ("macos", "windows") and use_026 and not has_all_026)
     )
 
     if needs_generation:
@@ -744,36 +774,65 @@ def _build_chrome_persona(
                     if existing.get(key) is not None:
                         effective[key] = existing[key]
         if use_026 and isinstance(data.get("device_model"), str):
-            matched = next(
-                (
-                    d
-                    for d in chrome_persona.apple_silicon_slot_for_seed(
-                        int(effective["seed"])
-                    ).displays
-                    if d.model == data["device_model"]
-                ),
-                None,
-            )
-            if matched is not None:
-                dock = max(
-                    0,
-                    int(effective["screen_height"])
-                    - int(effective["avail_top"] or 0)
-                    - int(effective["avail_height"]),
+            if target_os == "windows":
+                matched_win = next(
+                    (
+                        d
+                        for d in chrome_persona.windows_slot_for_seed(
+                            int(effective["seed"])
+                        ).displays
+                        if d.model == data["device_model"]
+                    ),
+                    None,
                 )
-                effective.update(
-                    {
-                        "device_model": matched.model,
-                        "screen_width": matched.width,
-                        "screen_height": matched.height,
-                        "avail_top": matched.avail_top,
-                        "avail_height": matched.height - matched.avail_top - dock,
-                        "device_scale_factor": matched.dpr,
-                        "color_depth": matched.color_depth,
-                        "color_gamut": matched.gamut,
-                        "is_internal_display": matched.internal,
-                    }
+                if matched_win is not None:
+                    taskbar = chrome_persona.windows_taskbar_height(
+                        str(effective.get("platform_version") or "19.0.0")
+                    )
+                    effective.update(
+                        {
+                            "device_model": matched_win.model,
+                            "screen_width": matched_win.width,
+                            "screen_height": matched_win.height,
+                            "avail_top": 0,
+                            "avail_height": matched_win.height - taskbar,
+                            "device_scale_factor": matched_win.dpr,
+                            "color_depth": 24,
+                            "color_gamut": "srgb",
+                            "is_internal_display": matched_win.internal,
+                        }
+                    )
+            else:
+                matched = next(
+                    (
+                        d
+                        for d in chrome_persona.apple_silicon_slot_for_seed(
+                            int(effective["seed"])
+                        ).displays
+                        if d.model == data["device_model"]
+                    ),
+                    None,
                 )
+                if matched is not None:
+                    dock = max(
+                        0,
+                        int(effective["screen_height"])
+                        - int(effective["avail_top"] or 0)
+                        - int(effective["avail_height"]),
+                    )
+                    effective.update(
+                        {
+                            "device_model": matched.model,
+                            "screen_width": matched.width,
+                            "screen_height": matched.height,
+                            "avail_top": matched.avail_top,
+                            "avail_height": matched.height - matched.avail_top - dock,
+                            "device_scale_factor": matched.dpr,
+                            "color_depth": matched.color_depth,
+                            "color_gamut": matched.gamut,
+                            "is_internal_display": matched.internal,
+                        }
+                    )
     else:
         effective = dict(existing) if (same_seed and existing is not None) else {}
         if not use_026:
@@ -890,8 +949,8 @@ def extract_chrome_details(
     profile_dir: str | pathlib.Path | None = None,
 ) -> dict[str, Any]:
     """Extract display details from an in-memory ChromeEngine Persona dict."""
-    from chrome_engine.persona import align_seed_for_device_memory
-    from chrome_engine.release import default_version, infer_unbound_chrome_version
+    from chrome_engine.persona import align_seed_for_device_memory, windows_slot_for_seed
+    from chrome_engine.release import FURY_VERSIONS, default_version, infer_unbound_chrome_version
     from chrome_engine.stealth import webgpu_profile_for
 
     target_os = str(persona_data.get("platform") or os_type or "windows")
@@ -899,20 +958,36 @@ def extract_chrome_details(
     plat_ver = str(persona_data.get("platform_version") or "15.0.0")
     cores = int(persona_data.get("hardware_concurrency") or 8)
     brand = str(persona_data.get("brand") or "Chrome")
-    gpu_info = webgpu_profile_for(target_os, seed)
+    resolved_version: str | None
+    if core_version:
+        resolved_version = core_version
+    elif profile_dir is not None:
+        try:
+            resolved_version = infer_unbound_chrome_version(pathlib.Path(profile_dir))
+        except ValueError:
+            resolved_version = None
+    else:
+        resolved_version = default_version()
+    is_fury = bool(resolved_version and resolved_version in FURY_VERSIONS)
+    gpu_info = webgpu_profile_for(target_os, seed, fury=is_fury)
     vendor_map = {
         "apple": "Apple Inc. (Metal 3)",
         "intel": "Intel Inc.",
         "nvidia": "NVIDIA Corporation",
         "amd": "AMD",
     }
-    gpu_vendor = vendor_map.get(
-        gpu_info.get("vendor", ""), str(gpu_info.get("vendor") or "Auto").upper()
-    )
     device_model = persona_data.get("device_model")
-    gpu_desc = f"{gpu_info.get('description') or 'C++ Seed GPU'} · Seed #{seed}"
-    if device_model:
-        gpu_desc = f"{device_model} · Seed #{seed}"
+    if target_os == "windows" and is_fury:
+        win_slot = windows_slot_for_seed(seed)
+        gpu_vendor = win_slot.webgl_vendor
+        gpu_desc = f"{device_model or win_slot.name} · Seed #{seed}"
+    else:
+        gpu_vendor = vendor_map.get(
+            gpu_info.get("vendor", ""), str(gpu_info.get("vendor") or "Auto").upper()
+        )
+        gpu_desc = f"{gpu_info.get('description') or 'C++ Seed GPU'} · Seed #{seed}"
+        if device_model:
+            gpu_desc = f"{device_model} · Seed #{seed}"
     w = persona_data.get("screen_width")
     h = persona_data.get("screen_height")
     dpr = persona_data.get("device_scale_factor")
@@ -925,16 +1000,6 @@ def extract_chrome_details(
         "windows": "Windows NT 10.0; Win64; x64",
         "linux": "X11; Linux x86_64",
     }.get(target_os, "Windows NT 10.0; Win64; x64")
-    resolved_version: str | None
-    if core_version:
-        resolved_version = core_version
-    elif profile_dir is not None:
-        try:
-            resolved_version = infer_unbound_chrome_version(pathlib.Path(profile_dir))
-        except ValueError:
-            resolved_version = None
-    else:
-        resolved_version = default_version()
     if resolved_version:
         chrome_major = resolved_version.split(".", 1)[0]
         ua = f"Mozilla/5.0 ({ua_os_token}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{chrome_major}.0.0.0 Safari/537.36"
@@ -956,7 +1021,7 @@ def extract_chrome_details(
         "device_memory": 8,
         "gpu_vendor": gpu_vendor,
         "gpu_renderer": gpu_desc,
-        "audio_sample_rate": 44100,
+        "audio_sample_rate": 48000 if resolved_version in FURY_VERSIONS else 44100,
         "fonts_count": "C++ Seed Noise",
         "trait_hash": f"#SEED-{seed}",
     }

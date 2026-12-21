@@ -1779,6 +1779,12 @@ class ProfileManager:
                         import_journal = pinned.record_pending_import(
                             existing_key, profile.name, temp_name, tx_id=import_tx
                         )
+                        if os.name == "nt":
+                            # Windows refuses to rename a directory while any handle inside it (such as
+                            # native_profile_guard's .parentlock handle) is open. store_lease and
+                            # profile_lease remain held, and Windows itself still rejects the rename
+                            # if an unmanaged Firefox process acquires .parentlock concurrently.
+                            guards.close()
                         if existing_key is not None and pinned.exists(existing_key):
                             pinned.rename_child_into_subdir(existing_key, temp_name, "previous")
                             moved_old = True

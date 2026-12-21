@@ -99,9 +99,14 @@ def test_build_fury_config_enforces_w3c_memory_and_macos_coherence():
 
 
 def test_build_fury_config_rejects_non_macos_or_bad_webrtc_and_handles_edge_fallback():
+    linux = Persona(seed=3, platform="linux", platform_version="6.8.0", hardware_concurrency=8)
+    with pytest.raises(ValueError, match="macos and windows personas only"):
+        fury_mod.build_fury_config(linux, webrtc_policy=engine_mod.WEBRTC_POLICY_PROXY)
+
     win = Persona(seed=3, platform="windows", platform_version="15.0.0", hardware_concurrency=8)
-    with pytest.raises(ValueError, match="macos personas only"):
-        fury_mod.build_fury_config(win, webrtc_policy=engine_mod.WEBRTC_POLICY_PROXY)
+    win_cfg = fury_mod.build_fury_config(win, webrtc_policy=engine_mod.WEBRTC_POLICY_PROXY)
+    assert win_cfg["navigator"]["platform"] == "Win32"
+    assert win_cfg["clientHints"]["platform"] == "Windows"
 
     edge_legacy = Persona(
         seed=3, platform="macos", platform_version="15.6.1", brand="Edge", hardware_concurrency=8
@@ -2485,3 +2490,418 @@ def test_build_fury_config_and_args_align_default_en_us_when_locale_none():
     assert cfg["navigator"]["languages"] == ["en-US", "en"]
     assert cfg["locale"]["locale"] == "en-US"
     assert "--lang=en-US" in args
+
+
+def _make_fake_windows_fury_dir(
+    root: Path, binary_bytes: bytes = b"MZ-FURY-WIN"
+) -> tuple[Path, str]:
+    fury_dir = root / "Fury"
+    fury_dir.mkdir(parents=True)
+    exe = fury_dir / "chrome.exe"
+    exe.write_bytes(binary_bytes)
+    (fury_dir / "chrome.dll").write_bytes(b"MZ-CHROME-DLL")
+    return exe, bundle_sha256(fury_dir, include_exec_mode=False)
+
+
+def test_build_fury_config_windows_win10_vs_win11_gpu_fonts_and_edge():
+    from chrome_engine.release import FURY_159_VERSION
+
+    # Seed 39 -> slot 0 (NVIDIA RTX 4060, f16=True, MAX_VERTEX_UNIFORM_VECTORS=4095)
+    win11 = Persona(
+        seed=39,
+        platform="windows",
+        platform_version="19.0.0",
+        brand="Edge",
+        hardware_concurrency=12,
+        screen_width=1920,
+        screen_height=1080,
+        avail_top=0,
+        avail_height=1032,
+        device_scale_factor=1.0,
+        color_depth=24,
+        color_gamut="srgb",
+        is_internal_display=False,
+        color_scheme="dark",
+        locale="en-US",
+    )
+    cfg11 = fury_mod.build_fury_config(
+        win11, webrtc_policy=engine_mod.WEBRTC_POLICY_PROXY, chrome_version=FURY_159_VERSION
+    )
+    assert "Windows NT 10.0; Win64; x64" in cfg11["navigator"]["userAgent"]
+    assert "Chrome/159.0.0.0" in cfg11["navigator"]["userAgent"]
+    assert "Edg/159.0.0.0" in cfg11["navigator"]["userAgent"]
+    assert cfg11["navigator"]["platform"] == "Win32"
+    assert cfg11["navigator"]["deviceMemory"] == 8
+    assert cfg11["clientHints"]["platform"] == "Windows"
+    assert cfg11["clientHints"]["architecture"] == "x86"
+    assert cfg11["screen"]["availTop"] == 0
+    assert cfg11["screen"]["availHeight"] == 1032
+    assert cfg11["screen"]["scrollbarWidth"] == 15
+    assert cfg11["gpu"]["webglParams"]["UNMASKED_VENDOR_WEBGL"] == "Google Inc. (NVIDIA)"
+    assert "RTX 4060" in cfg11["gpu"]["webglParams"]["UNMASKED_RENDERER_WEBGL"]
+    assert cfg11["gpu"]["webglParams"]["MAX_VERTEX_UNIFORM_VECTORS"] == 4095
+    assert "OVR_multiview2" in cfg11["gpu"]["webgl2Extensions"]
+    assert "WEBGL_compressed_texture_astc" not in cfg11["gpu"]["webgl1Extensions"]
+    assert "shader-f16" in cfg11["gpu"]["webgpu"]["features"]
+    assert "Segoe UI Variable" in cfg11["fonts"]
+    assert "Segoe UI Variable" not in cfg11["fontsHidden"]
+    assert "Helvetica Neue" in cfg11["fontsHidden"]
+    assert "PingFang SC" in cfg11["fontsHidden"]
+    assert cfg11["audio"]["sampleRate"] == 48000
+
+    # Seed 6 -> slot 6 (Intel UHD 620, f16=False, MAX_VERTEX_UNIFORM_VECTORS=4096) on Windows 10
+    win10 = Persona(
+        seed=6,
+        platform="windows",
+        platform_version="10.0.0",
+        hardware_concurrency=8,
+        locale="en-US",
+    )
+    cfg10 = fury_mod.build_fury_config(
+        win10, webrtc_policy=engine_mod.WEBRTC_POLICY_DIRECT, chrome_version=FURY_159_VERSION
+    )
+    assert cfg10["gpu"]["webglParams"]["MAX_VERTEX_UNIFORM_VECTORS"] == 4096
+    assert cfg10["screen"]["availHeight"] == cfg10["screen"]["height"] - 40
+    assert "Segoe UI Variable" not in cfg10["fonts"]
+    assert "Segoe UI Variable" in cfg10["fontsHidden"]
+    assert "PingFang SC" in cfg10["fontsHidden"]
+    # Verify f16-free slot (slot 6: 6 % 13 == 6 -> Intel UHD 620)
+    assert "shader-f16" not in cfg10["gpu"]["webgpu"]["features"]
+
+
+def test_verify_release_executable_windows_fury_bundle_and_tamper(tmp_path, monkeypatch):
+    from chrome_engine.release import FURY_159_VERSION
+
+    exe, digest = _make_fake_windows_fury_dir(tmp_path)
+    fake_rel = Release(
+        FURY_159_VERSION,
+        {
+            "windows-x64": Asset(
+                url="https://example.invalid/fury-win.tar.xz",
+                sha256="0" * 64,
+                size=10,
+                kind="tar.xz",
+                executable="Fury/chrome.exe",
+                bundle_sha256=digest,
+            )
+        },
+    )
+    monkeypatch.setattr(fury_mod, "FURY_BUNDLES", frozenset({digest}))
+    assert fury_mod.is_fury_executable_path(exe) is True
+    assert (
+        fury_mod.verify_release_executable(
+            fake_rel, exe, host="windows-x64", expected_root=tmp_path
+        )
+        == digest
+    )
+    # Tamper rejects immediately.
+    (tmp_path / "Fury" / "chrome.dll").write_bytes(b"TAMPERED")
+    with pytest.raises(ValueError, match="Bundle digest mismatch"):
+        fury_mod.verify_release_executable(fake_rel, exe, host="windows-x64")
+
+    # Cross-release mismatch (148 release rejects Fury/chrome.exe).
+    non_fury_rel = Release(
+        "148.0.7778.215",
+        {
+            "windows-x64": Asset(
+                url="https://example.invalid/148.zip",
+                sha256="0" * 64,
+                size=10,
+                kind="zip",
+                executable="ungoogled-chromium/chrome.exe",
+            )
+        },
+    )
+    with pytest.raises(ValueError, match="does not match non-Fury release"):
+        fury_mod.verify_release_executable(non_fury_rel, exe, host="windows-x64")
+
+
+def test_windows_cdp_and_nocdp_fury_lifecycle_mocked(tmp_path, monkeypatch):
+    from chrome_engine.release import FURY_159_VERSION
+
+    exe, digest = _make_fake_windows_fury_dir(tmp_path)
+    monkeypatch.setattr(engine_mod, "host_os", lambda: "windows")
+    monkeypatch.setattr(engine_mod.sys, "platform", "win32")
+    monkeypatch.setattr(fury_mod, "host_platform", lambda: "windows-x64")
+    monkeypatch.setattr("chrome_engine.release.host_platform", lambda: "windows-x64")
+    monkeypatch.setattr(fury_mod, "FURY_BUNDLES", frozenset({digest}))
+    fake_rel = Release(
+        FURY_159_VERSION,
+        {
+            "windows-x64": Asset(
+                url="https://example.invalid/fury-win.tar.xz",
+                sha256="0" * 64,
+                size=10,
+                kind="tar.xz",
+                executable="Fury/chrome.exe",
+                bundle_sha256=digest,
+            )
+        },
+    )
+    monkeypatch.setattr(engine_mod, "get_release", lambda _v=None: fake_rel)
+
+    events: list[tuple[str, object]] = []
+
+    class FakeCarrier:
+        def __init__(self, cfg):
+            self.cfg = cfg
+            self.handle = 424
+            self.switch = f"--fury-fp-file-handle={self.handle}"
+
+        def startupinfo(self):
+            return {"handle_list": [self.handle]}
+
+        def __enter__(self):
+            events.append(("carrier_enter", self.handle))
+            return self
+
+        def __exit__(self, *_):
+            events.append(("carrier_exit", self.handle))
+
+    class FakeProc:
+        def __init__(self, pid: int = 9999):
+            self.pid = pid
+            self.returncode = None
+            self.stderr = None
+            self._done = asyncio.Event()
+
+        def terminate(self):
+            events.append(("proc_terminate", self.pid))
+            self.returncode = 1
+            self._done.set()
+
+        def kill(self):
+            events.append(("proc_kill", self.pid))
+            self.returncode = -9
+            self._done.set()
+
+        async def wait(self):
+            await self._done.wait()
+            return self.returncode
+
+    cdp_proc = FakeProc(pid=1111)
+
+    async def fake_spawn_cdp(*cmd, **kwargs):
+        events.append(("spawn", cmd, kwargs.get("startupinfo")))
+        # Publish DevToolsActivePort asynchronously
+        for a in cmd:
+            if a.startswith("--user-data-dir="):
+                udd = Path(a.split("=", 1)[1])
+                udd.mkdir(parents=True, exist_ok=True)
+                (udd / "DevToolsActivePort").write_text(
+                    "9222\n/devtools/browser/abc\n", encoding="utf-8"
+                )
+        return cdp_proc
+
+    class FakeCdpSession:
+        async def send(self, method, params=None):
+            events.append(("cdp_send", method))
+            if method == "Browser.close":
+                cdp_proc.returncode = 0
+                cdp_proc._done.set()
+
+        async def detach(self):
+            events.append(("cdp_detach", True))
+
+    class FakeContext:
+        def __init__(self):
+            self.pages = []
+            self.browser = SimpleNamespace()
+
+        def on(self, *_args):
+            return None
+
+        async def close(self):
+            return None
+
+    class FakeBrowser:
+        def __init__(self):
+            self.contexts = [FakeContext()]
+
+        async def new_browser_cdp_session(self):
+            return FakeCdpSession()
+
+        async def close(self):
+            events.append(("browser_close", True))
+
+    class FakePW:
+        def __init__(self):
+            self.chromium = SimpleNamespace(connect_over_cdp=self._connect)
+
+        async def _connect(self, url):
+            events.append(("connect_over_cdp", url))
+            return FakeBrowser()
+
+        async def start(self):
+            return self
+
+        async def stop(self):
+            return None
+
+    import playwright.async_api as pw_api
+
+    monkeypatch.setattr(engine_mod, "open_windows_fury_carrier", FakeCarrier)
+    monkeypatch.setattr(engine_mod.asyncio, "create_subprocess_exec", fake_spawn_cdp)
+    monkeypatch.setattr(pw_api, "async_playwright", lambda: FakePW())
+
+    prof_cdp = tmp_path / "win-cdp"
+    (prof_cdp / "Default").mkdir(parents=True)
+    (prof_cdp / "Default" / "Web Data").write_bytes(b"sqlite")
+    persona = Persona(
+        seed=39, platform="windows", platform_version="19.0.0", hardware_concurrency=12
+    )
+    eng = ChromeEngine(
+        prof_cdp,
+        platform="windows",
+        persona=persona,
+        version=FURY_159_VERSION,
+        executable=exe,
+        geoip=False,
+        control=True,
+    )
+    asyncio.run(eng.start())
+    try:
+        assert "--use-mock-keychain" not in eng.args
+        assert "--password-store=basic" not in eng.args
+        assert "--do-not-de-elevate" in eng.args
+        assert "--remote-debugging-port=0" in eng.args
+        assert not any("KeychainKeyProviderUserDataDirProtection" in a for a in eng.args)
+        assert ("connect_over_cdp", "http://127.0.0.1:9222") in events
+    finally:
+        asyncio.run(eng.stop())
+    assert ("cdp_send", "Browser.close") in events
+    assert cdp_proc.returncode == 0
+
+    # Fail closed on Chrome App-Bound v20 cookies on Windows
+    prof_v20 = tmp_path / "win-v20"
+    (prof_v20 / "Default" / "Network").mkdir(parents=True)
+    import sqlite3
+
+    con = sqlite3.connect(str(prof_v20 / "Default" / "Network" / "Cookies"))
+    con.execute("CREATE TABLE cookies (encrypted_value BLOB)")
+    con.execute("INSERT INTO cookies VALUES (?)", (b"v20secret",))
+    con.commit()
+    con.close()
+    eng_v20 = ChromeEngine(
+        prof_v20,
+        platform="windows",
+        persona=persona,
+        version=FURY_159_VERSION,
+        executable=exe,
+        geoip=False,
+        control=True,
+    )
+    with pytest.raises(EngineError, match="v20"):
+        asyncio.run(eng_v20.start())
+
+    # No-CDP Windows launch + WM_CLOSE graceful exit + fallback when WM_CLOSE posts nothing
+    nocdp_proc = FakeProc(pid=2222)
+
+    async def fake_spawn_nocdp(*cmd, **kwargs):
+        events.append(("nocdp_spawn", cmd))
+        return nocdp_proc
+
+    def fake_post_close(pid):
+        events.append(("post_close", pid))
+        nocdp_proc.returncode = 0
+        nocdp_proc._done.set()
+        return True
+
+    monkeypatch.setattr(engine_mod.asyncio, "create_subprocess_exec", fake_spawn_nocdp)
+    monkeypatch.setattr(engine_mod, "has_visible_window", lambda pid: pid == 2222)
+    monkeypatch.setattr(engine_mod, "post_close_windows", fake_post_close)
+    eng_nc = ChromeEngine(
+        tmp_path / "win-nocdp",
+        platform="windows",
+        persona=persona,
+        version=FURY_159_VERSION,
+        executable=exe,
+        geoip=False,
+        control=False,
+    )
+    asyncio.run(eng_nc.start())
+    asyncio.run(eng_nc.stop())
+    assert ("post_close", 2222) in events
+    assert eng_nc.native_stop_forced is False
+    assert eng_nc.native_exit_code == 0
+
+    # Forced fallback when post_close_windows returns False
+    stuck_proc = FakeProc(pid=3333)
+
+    async def fake_spawn_stuck(*_cmd, **_kwargs):
+        return stuck_proc
+
+    monkeypatch.setattr(engine_mod.asyncio, "create_subprocess_exec", fake_spawn_stuck)
+    monkeypatch.setattr(engine_mod, "has_visible_window", lambda pid: pid == 3333)
+    monkeypatch.setattr(engine_mod, "post_close_windows", lambda _pid: False)
+    eng_stuck = ChromeEngine(
+        tmp_path / "win-stuck",
+        platform="windows",
+        persona=persona,
+        version=FURY_159_VERSION,
+        executable=exe,
+        geoip=False,
+        control=False,
+    )
+    asyncio.run(eng_stuck.start())
+    asyncio.run(eng_stuck.stop())
+    assert ("proc_terminate", 3333) in events
+    assert eng_stuck.native_stop_forced is True
+
+    # Failed CDP startup before Browser.close skips the 5s wait and escalates immediately.
+    monkeypatch.setattr(engine_mod, "_NATIVE_FURY_GRACEFUL_STOP_TIMEOUT", 5.0)
+    monkeypatch.setattr(engine_mod, "_NATIVE_FURY_FORCE_TERM_TIMEOUT", 0.02)
+    monkeypatch.setattr(engine_mod, "post_close_windows", lambda _pid: False)
+    orphan_proc = FakeProc(pid=4444)
+    eng_orphan = ChromeEngine(
+        tmp_path / "win-orphan",
+        platform="windows",
+        persona=persona,
+        version=FURY_159_VERSION,
+        executable=exe,
+        geoip=False,
+        control=True,
+    )
+    eng_orphan._cdp_browser_proc = orphan_proc  # type: ignore[assignment]
+    asyncio.run(asyncio.wait_for(eng_orphan.stop(), timeout=0.5))
+    assert ("proc_terminate", 4444) in events
+
+    # Empty DevToolsActivePort file during startup is retried instead of raising IndexError.
+    retry_proc = FakeProc(pid=5555)
+    poll_count = {"n": 0}
+    real_read_text = Path.read_text
+
+    def flaky_read_text(self: Path, *a, **kw):
+        if self.name == "DevToolsActivePort":
+            poll_count["n"] += 1
+            if poll_count["n"] == 1:
+                return ""
+            return "9333\n/devtools/browser/xyz\n"
+        return real_read_text(self, *a, **kw)
+
+    async def fake_spawn_empty(*cmd, **kwargs):
+        for a in cmd:
+            if a.startswith("--user-data-dir="):
+                udd = Path(a.split("=", 1)[1])
+                udd.mkdir(parents=True, exist_ok=True)
+                (udd / "DevToolsActivePort").write_text("", encoding="utf-8")
+        return retry_proc
+
+    monkeypatch.setattr(engine_mod.asyncio, "create_subprocess_exec", fake_spawn_empty)
+    monkeypatch.setattr(Path, "read_text", flaky_read_text)
+    prof_retry = tmp_path / "win-retry"
+    (prof_retry / "Default").mkdir(parents=True)
+    (prof_retry / "Default" / "Web Data").write_bytes(b"sqlite")
+    eng_retry = ChromeEngine(
+        prof_retry,
+        platform="windows",
+        persona=persona,
+        version=FURY_159_VERSION,
+        executable=exe,
+        geoip=False,
+        control=True,
+    )
+    asyncio.run(eng_retry.start())
+    asyncio.run(eng_retry.stop())
+    assert poll_count["n"] >= 2
+    assert ("connect_over_cdp", "http://127.0.0.1:9333") in events

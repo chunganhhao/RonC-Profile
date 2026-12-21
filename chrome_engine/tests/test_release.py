@@ -500,3 +500,50 @@ def test_infer_unbound_chrome_version_rejects_corrupt_stamps_and_unlisted_symlin
             release.infer_unbound_chrome_version(
                 tmp_path / f"fresh_padded_{idx}", extra_args=padded_args
             )
+
+
+def test_fury_159_is_pinned_with_windows_and_macos_assets_and_activation_gate():
+    rel = release.get_release(release.FURY_159_VERSION)
+    assert rel.activation_blocked_reason is not None
+    assert set(rel.assets) == {"windows-x64", "macos"}
+    win = rel.asset_for("windows-x64")
+    assert win.url == (
+        "https://github.com/furyteamtop/fury-antidetect-browser/releases/download/"
+        "v0.10.3/fury-core-0.10.3-windows-x64.tar.xz"
+    )
+    assert win.sha256 == "3928d3e9c8d844781e70b893ddd562aeb7914a8c1a686aa141b325116e31f9c1"
+    assert win.size == 157106084
+    assert win.executable == "Fury/chrome.exe"
+    assert win.bundle_sha256 == release.FURY_159_WINDOWS_BUNDLE_SHA256
+    mac = rel.asset_for("macos")
+    assert mac.sha256 == "ffa3f378181db6986f177bc26b97659c59c8493e72e921533bf40161b7a195ae"
+    assert mac.size == 109902420
+    assert mac.executable == "Fury.app/Contents/MacOS/Fury"
+    assert mac.bundle_sha256 == release.FURY_159_MACOS_BUNDLE_SHA256
+
+
+def test_infer_unbound_chrome_version_handles_159_and_conflicts(tmp_path, monkeypatch):
+    import json
+
+    monkeypatch.setattr(release, "host_platform", lambda: "windows-x64")
+    p159 = tmp_path / "p159"
+    (p159 / "Default").mkdir(parents=True)
+    (p159 / "Last Version").write_text(release.FURY_159_VERSION, encoding="utf-8")
+    (p159 / "Default" / "Preferences").write_text(
+        json.dumps({"extensions": {"last_chrome_version": release.FURY_159_VERSION}}),
+        encoding="utf-8",
+    )
+    (p159 / "Default" / "Cookies").write_bytes(b"sqlite")
+    assert release.infer_unbound_chrome_version(p159) == release.FURY_159_VERSION
+
+    # 159 vs 148 and 159 vs 158 must fail closed.
+    for other in (release.LEGACY_148_VERSION, release.FURY_158_VERSION):
+        p_mix = tmp_path / f"mix_{other}"
+        (p_mix / "Default").mkdir(parents=True)
+        (p_mix / "Last Version").write_text(release.FURY_159_VERSION, encoding="utf-8")
+        (p_mix / "Default" / "Preferences").write_text(
+            json.dumps({"extensions": {"last_chrome_version": other}}),
+            encoding="utf-8",
+        )
+        with pytest.raises(ValueError, match="Conflicting Chromium version provenance"):
+            release.infer_unbound_chrome_version(p_mix)

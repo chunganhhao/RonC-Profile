@@ -346,3 +346,59 @@ def test_macos_m4_persona_never_gets_macos_14_and_heals_on_load(tmp_path):
     assert int(healed.platform_version.split(".", 1)[0]) >= 15
     persisted = personas.load(tmp_path)
     assert persisted is not None and persisted.platform_version == healed.platform_version
+
+
+def test_windows_personas_cover_all_13_slots_and_match_dawn_pci_arch():
+    import re
+
+    from chrome_engine.stealth import webgpu_profile_for
+
+    # Dawn gpu_info.json PCI device ID -> js_enum_case architecture mapping for our 13 slots.
+    dawn_pci_arch = {
+        "0x00002882": "lovelace",
+        "0x00009A49": "gen-12lp",
+        "0x00002504": "ampere",
+        "0x00009A60": "gen-12lp",
+        "0x00002520": "ampere",
+        "0x000073FF": "rdna-2",
+        "0x00005917": "gen-9",
+        "0x000021C4": "turing",
+        "0x000046A6": "gen-12lp",
+        "0x00002489": "ampere",
+        "0x00007480": "rdna-3",
+        "0x000028E0": "lovelace",
+        "0x00001638": "gcn-5",
+    }
+    assert len(personas._WINDOWS_HARDWARE_SLOTS) == 13
+    seen_slots = set()
+    for i in range(13 * 4):
+        seed = 3 * i + 3
+        p = personas.generate("windows", seed=seed)
+        slot = personas.windows_slot_for_seed(seed)
+        seen_slots.add(slot.webgl_renderer)
+        match = re.search(r"\((0x[0-9A-F]{8})\)", slot.webgl_renderer)
+        assert match is not None
+        assert dawn_pci_arch[match.group(1)] == slot.webgpu_arch
+        gpu = webgpu_profile_for("windows", seed, fury=True)
+        assert gpu["vendor"] == slot.webgpu_vendor
+        assert gpu["architecture"] == slot.webgpu_arch
+        assert gpu["device"] == slot.webgpu_device
+        assert p.hardware_concurrency in {c for c, _ in slot.cores}
+        assert p.platform_version in {v for v, _ in slot.os_versions}
+        assert p.avail_top == 0
+        expected_taskbar = 40 if p.platform_version.startswith("10.") else 48
+        assert p.avail_height == p.screen_height - expected_taskbar
+        assert p.color_depth == 24
+        assert p.color_gamut == "srgb"
+        assert p.requires_apple_silicon_026 is False
+        assert (
+            personas.default_cpu_for_persona("windows", seed, p.device_model)
+            == p.hardware_concurrency
+        )
+        assert personas.Persona.from_json(p.to_json()) == p
+    assert len(seen_slots) == 13
+
+    legacy = personas.generate("windows", seed=3, coherence_026=False)
+    assert legacy.device_model is None
+    assert legacy.screen_width is None
+    assert legacy.hardware_concurrency in {c for c, _ in personas.windows_slot_for_seed(3).cores}

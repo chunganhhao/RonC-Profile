@@ -10,7 +10,12 @@ from typing import Any
 import flet as ft
 
 from chrome_engine import release as chrome_release
-from chrome_engine.persona import allowed_macos_cores_for_model, apple_silicon_slot_for_seed
+from chrome_engine.persona import (
+    allowed_macos_cores_for_model,
+    allowed_windows_cores_for_model,
+    apple_silicon_slot_for_seed,
+    windows_slot_for_seed,
+)
 from chrome_engine.release import host_os
 
 from ...core.config import DATA_DIR
@@ -243,7 +248,7 @@ def open_profile_dialog(
             current_fp = fp_service.generate_coherent_fingerprint(initial_os)
     if not current_chrome_persona:
         current_chrome_persona = fp_service.generate_chrome_persona(
-            initial_os, core_version=bound_core
+            initial_os, core_version=bound_core, profile_dir=prof_dir
         )
 
     fp_state: dict[str, Any] = {"fp": current_fp}
@@ -647,11 +652,27 @@ def open_profile_dialog(
             )
         )
 
+    def _windows_cpu_options_for_persona(persona_data: dict[str, Any]) -> tuple[int, ...]:
+        slot = windows_slot_for_seed(persona_data["seed"])
+        return tuple(
+            sorted(
+                c
+                for c, _ in allowed_windows_cores_for_model(slot, persona_data.get("device_model"))
+            )
+        )
+
+    def _chrome_cpu_options_for_persona(
+        os_name: str, persona_data: dict[str, Any]
+    ) -> tuple[int, ...]:
+        if os_name == "windows":
+            return _windows_cpu_options_for_persona(persona_data)
+        return _macos_cpu_options_for_persona(persona_data)
+
     def _core_options_for(os_name: str, renderer: str) -> list[ft.dropdown.Option]:
-        if engine_dropdown.value == "chrome" and os_name == "macos":
+        if engine_dropdown.value == "chrome" and os_name in ("macos", "windows"):
             return [
                 ft.dropdown.Option(str(c), f"{c} Cores")
-                for c in _macos_cpu_options_for_persona(chrome_state["persona"])
+                for c in _chrome_cpu_options_for_persona(os_name, chrome_state["persona"])
             ]
         cores = set(fp_service.available_cores(os_name, renderer))
         if engine_dropdown.value == "chrome":
@@ -779,9 +800,14 @@ def open_profile_dialog(
         )
         cpu_summary = f"{info['hardware_concurrency']} Cores"
         cores_dropdown.tooltip = None
-        if is_chrome_mode and os_val == "macos" and is_edit and not hw_changed["value"]:
+        if (
+            is_chrome_mode
+            and os_val in ("macos", "windows")
+            and is_edit
+            and not hw_changed["value"]
+        ):
             saved_cpu = info.get("hardware_concurrency")
-            allowed_cpus = _macos_cpu_options_for_persona(chrome_state["persona"])
+            allowed_cpus = _chrome_cpu_options_for_persona(os_val, chrome_state["persona"])
             if isinstance(saved_cpu, int) and saved_cpu not in allowed_cpus:
                 cpu_summary = f"{saved_cpu} Cores (saved override; picker applies {cores_dropdown.value} if edited)"
                 cores_dropdown.tooltip = (
@@ -895,6 +921,7 @@ def open_profile_dialog(
                 base_persona=base_persona,
                 roll_new=roll_new,
                 core_version=bound_core,
+                profile_dir=prof_dir,
             )
             if is_chrome_mode:
                 cores_dropdown.options = _core_options_for(os_val, renderer_hint)
@@ -1306,11 +1333,11 @@ def open_profile_dialog(
                 "platform": os_type,
                 "hardware_concurrency": selected_cpu,
             }
-            if profile is not None and os_type == "macos":
+            if profile is not None and os_type in ("macos", "windows"):
                 latest = fp_service.load_saved_chrome_persona(os.path.join(DATA_DIR, profile.name))
                 if latest is None:
                     initial_fp["seed"] = chrome_state["persona"]["seed"]
-                elif selected_cpu not in _macos_cpu_options_for_persona(latest):
+                elif selected_cpu not in _chrome_cpu_options_for_persona(os_type, latest):
                     initial_fp["hardware_concurrency"] = None
         else:
             initial_fp = chrome_state["persona"] if is_chrome else fp_state["fp"]
