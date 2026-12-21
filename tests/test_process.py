@@ -174,8 +174,8 @@ def test_runners_share_the_launcher_session(monkeypatch):
             marks=pytest.mark.xfail(
                 sys.platform == "win32",
                 strict=True,
-                reason="Runner hangs importing numpy while the launcher-pipe watcher "
-                "thread blocks in os.read(stdin)",
+                reason="On windows-latest the runner never reaches run_browser (60 s "
+                "tried); cause not established",
             ),
         ),
     ],
