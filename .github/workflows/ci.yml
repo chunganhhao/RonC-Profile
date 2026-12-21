@@ -41,6 +41,49 @@ jobs:
       - name: Run full test suite (POSIX)
         if: runner.os != 'Windows'
         run: pytest -q
+      - name: TEMP diagnostics
+        if: runner.os == 'Windows'
+        continue-on-error: true
+        shell: bash
+        run: |
+          python - <<'PY'
+          import subprocess, sys, time
+          orig = subprocess.run
+          def run(*a, **k):
+              try:
+                  return orig(*a, **k)
+              except subprocess.CalledProcessError as e:
+                  print("CMD", e.cmd, "\nSTDERR", (e.stderr or "")[:3000], "\nSTDOUT", (e.stdout or "")[:1500], flush=True)
+                  raise
+          subprocess.run = run
+          import pytest
+          pytest.main(["-q", "-x", "--tb=line", "tests/test_native_canvas_patch.py", "-k", "pixel_address or audio"])
+          pytest.main(["-q", "-x", "--tb=line", "tests/test_native_gpu_patch.py", "-k", "selector or 026_media"])
+          t = time.time()
+          r = orig([sys.executable, "-X", "importtime", "-c", "from src.services.browser import runner"], capture_output=True, text=True)
+          print("runner import", time.time() - t, r.returncode, r.stderr[-1500:])
+          import json, os, tempfile
+          from pathlib import Path
+          tmp = Path(tempfile.mkdtemp())
+          name = "Th\u1eed nghi\u1ec7m 1"
+          (tmp / "profiles.json").write_text(json.dumps({name: {"engine": "camoufox", "os_type": "macos"}}), encoding="utf-8")
+          os.environ["FOXPROFILE_DATA_DIR"] = str(tmp)
+          os.environ["FOXPROFILE_PROFILES_FILE"] = str(tmp / "profiles.json")
+          from src.models.profile import Profile
+          from src.services.browser import process
+          child = "import asyncio, sys\nfrom src.services.browser import runner\nasync def rb(*a):\n    print('READY', a, flush=True)\n    return 0\nrunner.run_browser = rb\nsys.exit(asyncio.run(runner._async_main()))\n"
+          prof = Profile(name, engine="camoufox", os_type="macos")
+          command = process.runner_command(prof)
+          print("COMMAND", command)
+          process.runner_command = lambda _: [sys.executable, "-c", child, *command[-5:]]
+          pr = process.spawn_browser(prof)
+          try:
+              out, _ = pr.communicate(timeout=60)
+          except subprocess.TimeoutExpired:
+              pr.kill(); out, _ = pr.communicate()
+              print("TIMEOUT")
+          print("CHILD rc", pr.returncode, "OUT", out[-3000:] if out else out)
+          PY
       - name: Run full test suite (Windows)
         if: runner.os == 'Windows'
         timeout-minutes: 30

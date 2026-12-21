@@ -1181,7 +1181,7 @@ def test_p2_3_late_init_failed_graceful_stop_falls_back_to_forced_cleanup(stop_m
         async def start(self) -> FakePW:
             self.run_task = asyncio.create_task(run(self._connection, self._transport))
             self.started.set()
-            await asyncio.sleep(0.03)
+            await asyncio.sleep(0.005)
             return self._pw
 
     created_mgrs: list[LateInitManager] = []

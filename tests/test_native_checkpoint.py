@@ -49,6 +49,10 @@ def source(tmp_path):
     return src
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="os.utime(follow_symlinks=False) is unavailable on Windows",
+)
 def test_roundtrip_preserves_outputs_modes_times_and_internal_links(source, tmp_path):
     context = {"source": "pinned", "flags": "exact"}
     output = tmp_path / "checkpoint"
@@ -67,6 +71,10 @@ def test_roundtrip_preserves_outputs_modes_times_and_internal_links(source, tmp_
         assert link.read_bytes() == restored.read_bytes()
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="os.utime(follow_symlinks=False) is unavailable on Windows",
+)
 @pytest.mark.parametrize("corrupt", [False, True])
 def test_identity_or_checksum_refused_before_extraction(source, tmp_path, corrupt):
     output = tmp_path / "checkpoint"
@@ -78,6 +86,10 @@ def test_identity_or_checksum_refused_before_extraction(source, tmp_path, corrup
     assert not (tmp_path / "build").exists()
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="os.utime(follow_symlinks=False) is unavailable on Windows",
+)
 @pytest.mark.parametrize("target", ["/etc/passwd", "../../outside"])
 def test_pack_refuses_external_links(source, tmp_path, target):
     (source / "bad").symlink_to(target)
@@ -104,6 +116,10 @@ def test_archive_traversal_refused_and_no_partial_restore(tmp_path, name):
     assert not (tmp_path / "build").exists()
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="os.utime(follow_symlinks=False) is unavailable on Windows",
+)
 def test_restore_refuses_existing_build_and_insufficient_disk(source, tmp_path, monkeypatch):
     output = tmp_path / "checkpoint"
     checkpoint.pack(source, output, {})
@@ -117,6 +133,10 @@ def test_restore_refuses_existing_build_and_insufficient_disk(source, tmp_path, 
     assert not (tmp_path / "new-build").exists()
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="os.utime(follow_symlinks=False) is unavailable on Windows",
+)
 def test_no_snapshot_inside_source(source):
     with pytest.raises(ValueError, match="outside the source"):
         checkpoint.pack(source, source / "checkpoint", {})
@@ -261,7 +281,7 @@ def test_legacy_ninja_log_mtime_repair_and_migration_compatibility(tmp_path):
     checkpoint.pack(source, ckpt, saved_ctx)
     # Strip mtime-ns.tsv to simulate Run #9 pre-mtime-manifest checkpoint.
     (ckpt / "mtime-ns.tsv").unlink()
-    manifest = json.loads((ckpt / "manifest.json").read_text())
+    manifest = json.loads((ckpt / "manifest.json").read_text(encoding="utf-8"))
     manifest.pop("mtime_sha256")
     (ckpt / "manifest.json").write_text(json.dumps(manifest))
 
@@ -345,7 +365,7 @@ def test_cli_restore_applies_incremental_patches_for_legacy_checkpoint(tmp_path,
     monkeypatch.setattr(sys, "argv", ["checkpoint.py", "restore", str(root), str(ckpt)])
     assert checkpoint.main() == 0
     patch_hook.assert_called_once_with(root / "build/src", saved_ctx["source"])
-    assert json.loads((root / "native-ready.json").read_text()) == new_ctx
+    assert json.loads((root / "native-ready.json").read_text(encoding="utf-8")) == new_ctx
 
     # Post-025 checkpoint (Run #17/#19: has 023/024/025, lacks 026..029) must apply on restore.
     post025_saved = json.loads(json.dumps(saved_ctx))
@@ -367,7 +387,7 @@ def test_cli_restore_applies_incremental_patches_for_legacy_checkpoint(tmp_path,
     monkeypatch.setattr(sys, "argv", ["checkpoint.py", "restore", str(root2), str(ckpt25)])
     assert checkpoint.main() == 0
     patch_hook2.assert_called_once_with(root2 / "build/src", post025_saved["source"])
-    assert json.loads((root2 / "native-ready.json").read_text()) == post026_ctx
+    assert json.loads((root2 / "native-ready.json").read_text(encoding="utf-8")) == post026_ctx
 
     # Post-026 checkpoint (has 023..026, lacks 027..029) must migrate cleanly and apply.
     post026_saved = json.loads(json.dumps(post025_saved))
@@ -387,7 +407,7 @@ def test_cli_restore_applies_incremental_patches_for_legacy_checkpoint(tmp_path,
     monkeypatch.setattr(sys, "argv", ["checkpoint.py", "restore", str(root3), str(ckpt26)])
     assert checkpoint.main() == 0
     patch_hook3.assert_called_once_with(root3 / "build/src", post026_saved["source"])
-    assert json.loads((root3 / "native-ready.json").read_text()) == post027_ctx
+    assert json.loads((root3 / "native-ready.json").read_text(encoding="utf-8")) == post027_ctx
 
     # Post-027 checkpoint (Run #22: has 023..027, lacks 028/029) must migrate cleanly and apply.
     post027_saved = json.loads(json.dumps(post026_saved))
@@ -406,7 +426,7 @@ def test_cli_restore_applies_incremental_patches_for_legacy_checkpoint(tmp_path,
     monkeypatch.setattr(sys, "argv", ["checkpoint.py", "restore", str(root4), str(ckpt27)])
     assert checkpoint.main() == 0
     patch_hook4.assert_called_once_with(root4 / "build/src", post027_saved["source"])
-    assert json.loads((root4 / "native-ready.json").read_text()) == post028_ctx
+    assert json.loads((root4 / "native-ready.json").read_text(encoding="utf-8")) == post028_ctx
 
     # Post-028 checkpoint (Run 45217857712: has 023..028, lacks 029) must migrate cleanly and apply 029.
     post028_saved = json.loads(json.dumps(post027_saved))
@@ -424,7 +444,7 @@ def test_cli_restore_applies_incremental_patches_for_legacy_checkpoint(tmp_path,
     monkeypatch.setattr(sys, "argv", ["checkpoint.py", "restore", str(root5), str(ckpt28)])
     assert checkpoint.main() == 0
     patch_hook5.assert_called_once_with(root5 / "build/src", post028_saved["source"])
-    assert json.loads((root5 / "native-ready.json").read_text()) == post029_ctx
+    assert json.loads((root5 / "native-ready.json").read_text(encoding="utf-8")) == post029_ctx
 
 
 def _seed_pre_patch_tree(source: Path, patch_paths: tuple[Path, ...] | list[Path]) -> None:
@@ -432,7 +452,7 @@ def _seed_pre_patch_tree(source: Path, patch_paths: tuple[Path, ...] | list[Path
     for patch_path in patch_paths:
         current_rel = None
         in_hunk = False
-        for raw in patch_path.read_text().splitlines(keepends=True):
+        for raw in patch_path.read_text(encoding="utf-8").splitlines(keepends=True):
             if raw.startswith("+++ b/"):
                 current_rel = raw.removeprefix("+++ b/").strip()
                 files.setdefault(current_rel, [])
@@ -518,30 +538,21 @@ def test_cli_restore_real_post_027_to_post_028_overlapping_patches(tmp_path, mon
 
     assert checkpoint.main() == 0
     restored = root / "build/src"
-    assert (
-        "HasMultipleValidColors"
-        in (
-            restored / "third_party/blink/renderer/platform/graphics/static_bitmap_image.cc"
-        ).read_text()
-    )
-    assert (
-        "has_multiple_valid_colors"
-        in (
-            restored / "third_party/blink/renderer/modules/webgl/webgl_rendering_context_base.cc"
-        ).read_text()
-    )
-    assert (
-        "kProtectedMacOsCoreFonts"
-        in (restored / "third_party/blink/renderer/platform/fonts/font_cache.cc").read_text()
-    )
-    assert (
-        "CheckAndResolveLocale"
-        in (restored / "content/browser/renderer_host/render_process_host_impl.cc").read_text()
-    )
-    assert (
-        "fingerprint-locale"
-        in (restored / "third_party/blink/renderer/core/inspector/locale_controller.cc").read_text()
-    )
+    assert "HasMultipleValidColors" in (
+        restored / "third_party/blink/renderer/platform/graphics/static_bitmap_image.cc"
+    ).read_text(encoding="utf-8")
+    assert "has_multiple_valid_colors" in (
+        restored / "third_party/blink/renderer/modules/webgl/webgl_rendering_context_base.cc"
+    ).read_text(encoding="utf-8")
+    assert "kProtectedMacOsCoreFonts" in (
+        restored / "third_party/blink/renderer/platform/fonts/font_cache.cc"
+    ).read_text(encoding="utf-8")
+    assert "CheckAndResolveLocale" in (
+        restored / "content/browser/renderer_host/render_process_host_impl.cc"
+    ).read_text(encoding="utf-8")
+    assert "fingerprint-locale" in (
+        restored / "third_party/blink/renderer/core/inspector/locale_controller.cc"
+    ).read_text(encoding="utf-8")
     for applied_patch in (patch_028, patch_029):
         assert (
             subprocess.run(
@@ -567,7 +578,7 @@ def test_cli_restore_real_post_027_to_post_028_overlapping_patches(tmp_path, mon
         RuntimeError, match="Incremental patch 023 missing file:.*fingerprint_gpu.h"
     ):
         checkpoint._apply_incremental_patches(restored)
-    assert json.loads((root / "native-ready.json").read_text()) == new_ctx
+    assert json.loads((root / "native-ready.json").read_text(encoding="utf-8")) == new_ctx
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX patch required")
@@ -583,7 +594,7 @@ def test_cli_restore_real_post_028_to_post_029_overlapping_patches(tmp_path, mon
     patch_029 = KIT / "patches/029-macos-renderer-locale-pak-coherence.patch"
     blocks_027 = [
         block
-        for block in re.split(r"(?m)(?=^diff --git )", patch_027.read_text())
+        for block in re.split(r"(?m)(?=^diff --git )", patch_027.read_text(encoding="utf-8"))
         if "render_process_host_impl.cc" in block or "locale_controller.cc" in block
     ]
     assert len(blocks_027) == 2
@@ -593,7 +604,7 @@ def test_cli_restore_real_post_028_to_post_029_overlapping_patches(tmp_path, mon
     source = tmp_path / "post028-src"
     _seed_pre_patch_tree(source, [two_file_027])
     rphi_seed = source / "content/browser/renderer_host/render_process_host_impl.cc"
-    rphi_lines = rphi_seed.read_text().splitlines(keepends=True)
+    rphi_lines = rphi_seed.read_text(encoding="utf-8").splitlines(keepends=True)
     rphi_lines[210:216] = [
         '#include "third_party/blink/public/public_buildflags.h"\n',
         '#include "third_party/perfetto/include/perfetto/tracing/traced_proto.h"\n',
@@ -644,10 +655,12 @@ def test_cli_restore_real_post_028_to_post_029_overlapping_patches(tmp_path, mon
 
     assert checkpoint.main() == 0
     restored = root / "build/src"
-    rphi_text = (restored / "content/browser/renderer_host/render_process_host_impl.cc").read_text()
+    rphi_text = (restored / "content/browser/renderer_host/render_process_host_impl.cc").read_text(
+        encoding="utf-8"
+    )
     lc_text = (
         restored / "third_party/blink/renderer/core/inspector/locale_controller.cc"
-    ).read_text()
+    ).read_text(encoding="utf-8")
     assert '#include "ui/base/l10n/l10n_util.h"' in rphi_text
     assert "l10n_util::CheckAndResolveLocale" in rphi_text
     assert 'command_line->AppendSwitchASCII("fingerprint-locale", requested_lang);' in rphi_text
@@ -666,7 +679,7 @@ def test_cli_restore_real_post_028_to_post_029_overlapping_patches(tmp_path, mon
         restored,
         [(str(two_file_027), "027"), (str(patch_029), "029")],
     )
-    assert json.loads((root / "native-ready.json").read_text()) == new_ctx
+    assert json.loads((root / "native-ready.json").read_text(encoding="utf-8")) == new_ctx
 
 
 def test_mtime_manifest_rejects_tampering(tmp_path):
@@ -740,9 +753,9 @@ def test_cli_uses_two_workers_and_whole_job_deadline(tmp_path, monkeypatch):
 
 def test_workflow_chain_is_bounded_and_probe_is_independent():
     workflows = KIT.parents[1] / ".github/workflows"
-    main = (workflows / "native-chromium.yml").read_text()
-    chunks = (workflows / "native-chromium-chunk.yml").read_text()
-    probe = (workflows / "native-checkpoint-probe.yml").read_text()
+    main = (workflows / "native-chromium.yml").read_text(encoding="utf-8")
+    chunks = (workflows / "native-chromium-chunk.yml").read_text(encoding="utf-8")
+    probe = (workflows / "native-checkpoint-probe.yml").read_text(encoding="utf-8")
     jobs = dict(
         re.findall(r"^  (\w+):\n(.*?)(?=^  \w+:|\Z)", main.split("jobs:\n", 1)[1], re.M | re.S)
     )

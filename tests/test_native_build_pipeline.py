@@ -38,8 +38,10 @@ def test_prepare_applies_after_revision_checks_and_records_incomplete_acceptance
     commands = [call.args[0] for call in native.subprocess.run.call_args_list]
     assert commands[0][-2:] == ["--check", str(native.PATCH.resolve())]
     assert commands[1][-2:] == ["apply", str(native.PATCH.resolve())]
-    assert f"sha256 = {native.RUST_SHA256}" in (scaffold / "downloads-arm64.ini").read_text()
-    proof = json.loads((scaffold / "source-provenance.json").read_text())
+    assert f"sha256 = {native.RUST_SHA256}" in (scaffold / "downloads-arm64.ini").read_text(
+        encoding="utf-8"
+    )
+    proof = json.loads((scaffold / "source-provenance.json").read_text(encoding="utf-8"))
     assert proof["acceptance"] == "EXPERIMENTAL_SOURCE_ONLY"
     assert proof["native_realm_patch_sha256"] == native.NATIVE_PATCH_SHA256
     assert proof["macos_antidetect_patch_sha256"] == native.MACOS_ANTIDETECT_PATCH_SHA256
@@ -54,7 +56,7 @@ def test_prepare_applies_after_revision_checks_and_records_incomplete_acceptance
     )
     assert (
         (scaffold / "ungoogled-chromium/patches/series")
-        .read_text()
+        .read_text(encoding="utf-8")
         .endswith(
             native.NATIVE_SERIES_ENTRY
             + "\n"
@@ -210,8 +212,8 @@ def test_inspect_only_reports_capacity_without_installs_or_downloads(tmp_path, m
 
 
 def test_manual_workflow_contract():
-    workflow = (ROOT / ".github/workflows/native-chromium.yml").read_text()
-    workflow += (ROOT / ".github/workflows/native-chromium-chunk.yml").read_text()
+    workflow = (ROOT / ".github/workflows/native-chromium.yml").read_text(encoding="utf-8")
+    workflow += (ROOT / ".github/workflows/native-chromium-chunk.yml").read_text(encoding="utf-8")
     assert "workflow_dispatch:" in workflow
     assert "pull_request:" not in workflow and "  push:" not in workflow
     assert "contents: read" in workflow and "write" not in workflow
@@ -226,7 +228,7 @@ def test_manual_workflow_contract():
         "build.sh"
     )
     assert "EXPERIMENTAL-chromium" in workflow
-    build = (KIT / "build.sh").read_text()
+    build = (KIT / "build.sh").read_text(encoding="utf-8")
     assert "--preflight" in build and 'test ! -e "$root/build"' in build
     assert (
         build.index('patches.py" apply')
@@ -245,7 +247,7 @@ def test_manual_workflow_contract():
 @pytest.mark.skipif(sys.platform == "win32", reason="Runs a POSIX bash script")
 def test_low_memory_flags_and_upstream_override_order(tmp_path):
     # Execute the actual composition command with conflicting upstream defaults.
-    build = (KIT / "build.sh").read_text()
+    build = (KIT / "build.sh").read_text(encoding="utf-8")
     command = next(
         line for line in build.splitlines() if line.lstrip().startswith('cat "$fork/flags.gn"')
     )
@@ -262,7 +264,7 @@ def test_low_memory_flags_and_upstream_override_order(tmp_path):
         check=True,
     )
     flags = {}
-    for line in (tmp_path / "out/Default/args.gn").read_text().splitlines():
+    for line in (tmp_path / "out/Default/args.gn").read_text(encoding="utf-8").splitlines():
         if line.strip() and not line.startswith("#"):
             key, value = line.split("=", 1)
             flags[key.strip()] = value.strip()
@@ -412,11 +414,13 @@ def test_apply_incremental_patches_idempotent_with_real_patches(tmp_path, monkey
     (src_post023 / "locale.txt").write_text("r1\nold027_loc\nr3\n")
     (src_post023 / "font.txt").write_text("l1\nold027\nl3\n")
     assert native.apply_incremental_patches(src_post023) is True
-    assert (src_post023 / "shared.txt").read_text() == "head\nnew028_canvas\nmid\nnew028_gl\ntail\n"
-    assert (src_post023 / "audio.txt").read_text() == "x\nnew025\nz\n"
-    assert (src_post023 / "apple.txt").read_text() == "m1\nnew026\nm3\n"
-    assert (src_post023 / "locale.txt").read_text() == "r1\nnew029_pak\nr3\n"
-    assert (src_post023 / "font.txt").read_text() == "l1\nnew028_font\nl3\n"
+    assert (src_post023 / "shared.txt").read_text(
+        encoding="utf-8"
+    ) == "head\nnew028_canvas\nmid\nnew028_gl\ntail\n"
+    assert (src_post023 / "audio.txt").read_text(encoding="utf-8") == "x\nnew025\nz\n"
+    assert (src_post023 / "apple.txt").read_text(encoding="utf-8") == "m1\nnew026\nm3\n"
+    assert (src_post023 / "locale.txt").read_text(encoding="utf-8") == "r1\nnew029_pak\nr3\n"
+    assert (src_post023 / "font.txt").read_text(encoding="utf-8") == "l1\nnew028_font\nl3\n"
     # Second invocation detects 029 already applied even though 023/024/027 reverse checks fail.
     assert native.apply_incremental_patches(src_post023) is False
 
@@ -460,11 +464,11 @@ def test_apply_incremental_patches_idempotent_with_real_patches(tmp_path, monkey
         (src_tree / "locale.txt").write_text("r1\nnew027_loc\nr3\n")
         (src_tree / "font.txt").write_text(font_text)
         assert native.apply_incremental_patches(src_tree, saved_source=saved_source) is True
-        assert (
-            src_tree / "shared.txt"
-        ).read_text() == "head\nnew028_canvas\nmid\nnew028_gl\ntail\n"
-        assert (src_tree / "locale.txt").read_text() == "r1\nnew029_pak\nr3\n"
-        assert (src_tree / "font.txt").read_text() == "l1\nnew028_font\nl3\n"
+        assert (src_tree / "shared.txt").read_text(
+            encoding="utf-8"
+        ) == "head\nnew028_canvas\nmid\nnew028_gl\ntail\n"
+        assert (src_tree / "locale.txt").read_text(encoding="utf-8") == "r1\nnew029_pak\nr3\n"
+        assert (src_tree / "font.txt").read_text(encoding="utf-8") == "l1\nnew028_font\nl3\n"
         assert native.apply_incremental_patches(src_tree, saved_source=saved_source) is False
 
     # 3. Corrupted 023 fails closed before applying pending 028/029.
@@ -492,7 +496,7 @@ def test_apply_incremental_patches_idempotent_with_real_patches(tmp_path, monkey
 
 
 def test_verify_matrix_targets_macos_only_and_covers_023_gates():
-    verify_src = (KIT / "verify.py").read_text()
+    verify_src = (KIT / "verify.py").read_text(encoding="utf-8")
     assert '("macos", 2, "apple", "metal-3")' in verify_src
     assert '("macos", 3, "apple", "metal-3")' in verify_src
     assert '("macos", 6, "apple", "metal-3")' in verify_src
@@ -541,7 +545,7 @@ def test_verify_matrix_targets_macos_only_and_covers_023_gates():
     assert "OffsetRangeClientQuads" in patch025
     assert "OffsetRangeBoundingRect" in patch025
     assert "rMultiSpan" in verify_src
-    build_src = (KIT / "build.sh").read_text()
+    build_src = (KIT / "build.sh").read_text(encoding="utf-8")
     assert "state=verify_failed" in build_src and "2>&1 | head -n 60" in build_src
 
 
@@ -890,7 +894,7 @@ def test_verify_launches_apple_silicon_cases_inside_live_playwright_context(tmp_
     monkeypatch.setattr(verify_mod, "_host_macos_speech_voice_count", lambda: 191)
 
     asyncio.run(verify_mod.verify(exe, out))
-    report = json.loads(out.read_text())
+    report = json.loads(out.read_text(encoding="utf-8"))
     assert report["acceptance"] == "NATIVE_MATRIX_PASSED_NO_RELEASE_APPROVAL"
     assert report["chromium_sandbox"] is True
     inventory_launches = [
@@ -987,7 +991,9 @@ def test_verify_launches_apple_silicon_cases_inside_live_playwright_context(tmp_
 
     monkeypatch.setattr(verify_mod, "_host_macos_speech_voice_count", lambda: 0)
     asyncio.run(verify_mod.verify(exe, out))
-    zero_voice_report = json.loads(out.read_text())["cases"]["locale_speech_font_de"]
+    zero_voice_report = json.loads(out.read_text(encoding="utf-8"))["cases"][
+        "locale_speech_font_de"
+    ]
     assert zero_voice_report["host_local_voice_count"] == 0
     assert zero_voice_report["local_voice_count"] == 0
     assert zero_voice_report["local_voice_count_3006"] == 0
