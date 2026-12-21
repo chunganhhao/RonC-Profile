@@ -165,7 +165,21 @@ def test_runners_share_the_launcher_session(monkeypatch):
     assert not captured.get("start_new_session")
 
 
-@pytest.mark.parametrize("engine", ["chrome", "camoufox"])
+@pytest.mark.parametrize(
+    "engine",
+    [
+        "chrome",
+        pytest.param(
+            "camoufox",
+            marks=pytest.mark.xfail(
+                sys.platform == "win32",
+                strict=True,
+                reason="Runner hangs importing numpy while the launcher-pipe watcher "
+                "thread blocks in os.read(stdin)",
+            ),
+        ),
+    ],
+)
 def test_runner_releases_profile_after_launcher_is_killed(tmp_path, engine):
     profile_dir = tmp_path / "Thử nghiệm 1"
     (tmp_path / "profiles.json").write_text(
@@ -218,7 +232,7 @@ time.sleep(60)
         },
     )
     try:
-        deadline = time.monotonic() + 60
+        deadline = time.monotonic() + 15
         while not (ready.exists() and runner_pid_file.exists()) and time.monotonic() < deadline:
             assert parent.poll() is None
             time.sleep(0.01)

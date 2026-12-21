@@ -41,36 +41,6 @@ jobs:
       - name: Run full test suite (POSIX)
         if: runner.os != 'Windows'
         run: pytest -q
-      - name: TEMP diagnostics
-        if: runner.os == 'Windows'
-        continue-on-error: true
-        shell: bash
-        run: |
-          python - <<'PY'
-          import inspect, os, sys, tempfile, textwrap
-          from pathlib import Path
-          sys.stdout.reconfigure(errors="backslashreplace")
-          import tests.test_process as m
-          diag = (Path(os.environ["RUNNER_TEMP"]) / "diag.txt").as_posix()
-          src = inspect.getsource(m.test_runner_releases_profile_after_launcher_is_killed)
-          src = src[src.index("def test_"):]
-          hook = "f = open('" + diag + "', 'a', encoding='utf-8')\nfor line in runner.stdout:\n    f.write(repr(line) + chr(10)); f.flush()\ntime.sleep(60)\n"
-          assert "time.sleep(60)\n" in src
-          diag2 = diag + ".stack"
-          head = "import asyncio, sys\nfrom pathlib import Path\n"
-          assert head in src
-          src = src.replace(head, head + "import faulthandler\nfaulthandler.dump_traceback_later(8, file=open('" + diag2 + "', 'w'))\n", 1)
-          src = src.replace("time.sleep(60)\n", hook).replace("time.monotonic() + 60", "time.monotonic() + 20")
-          ns = dict(vars(m))
-          exec(src, ns)
-          try:
-              ns["test_runner_releases_profile_after_launcher_is_killed"](Path(tempfile.mkdtemp()), "camoufox")
-              print("DIAG test passed")
-          except BaseException as e:
-              print("DIAG test failed", repr(e)[:300])
-          print("DIAG STACK", Path(diag2).read_text()[:5000] if Path(diag2).exists() else None)
-          print("DIAG OUT", Path(diag).read_text(encoding="utf-8")[-4000:] if Path(diag).exists() else None)
-          PY
       - name: Run full test suite (Windows)
         if: runner.os == 'Windows'
         timeout-minutes: 30
