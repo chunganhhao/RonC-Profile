@@ -3,9 +3,9 @@
 This is source-level evidence only: it neither builds nor accepts a browser core.
 """
 
-import sys
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
