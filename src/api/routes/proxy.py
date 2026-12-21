@@ -8,6 +8,7 @@ from pydantic import BaseModel, Field
 from ...services.proxy.geo_check import check_geo
 from ...utils.validation import validate_locale, validate_proxy_format, validate_timezone
 from ..dependencies import get_event_bus, get_profile_manager, get_proxy_pool, get_proxy_service
+from ..helpers import require_encodable
 from ..schemas.proxy import GeoCheckRequest, GeoCheckResponse, ProxyCheckRequest, ProxyCheckResponse
 
 if TYPE_CHECKING:
@@ -33,6 +34,7 @@ def check_proxy(
     body: ProxyCheckRequest,
     ps: IProxyService = Depends(get_proxy_service),
 ) -> ProxyCheckResponse:
+    require_encodable(body.model_dump())
     ok, message = ps.check_proxy_sync(body.proxy, body.timeout or 10)
     return ProxyCheckResponse(success=ok, message=message)
 
@@ -40,6 +42,7 @@ def check_proxy(
 @router.post("/geo-check", response_model=GeoCheckResponse)
 def geo_check(body: GeoCheckRequest) -> GeoCheckResponse:
     """Check an unsaved proxy / timezone / locale combination (see GET /profiles/{name}/ip-check)."""
+    require_encodable(body.model_dump())
     for validate, value in (
         (validate_proxy_format, body.proxy),
         (validate_timezone, body.timezone),
@@ -69,6 +72,7 @@ def import_proxy_pool(
     pool: ProxyPoolService = Depends(get_proxy_pool),
     eb: EventBus = Depends(get_event_bus),
 ) -> dict:
+    require_encodable(body.model_dump())
     added, invalid = pool.bulk_import(body.text, default_label=body.default_label)
     eb.emit()
     return {"added": added, "invalid": invalid, "total": len(pool.list_entries())}
@@ -81,6 +85,7 @@ def assign_proxy_pool(
     pm: IProfileManager = Depends(get_profile_manager),
     eb: EventBus = Depends(get_event_bus),
 ) -> dict:
+    require_encodable(body.model_dump())
     updated = pool.assign_round_robin(body.profile_names, pm, only_working=body.only_working)
     eb.emit()
     return {"updated": updated}

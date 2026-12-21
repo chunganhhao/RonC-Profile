@@ -10,6 +10,7 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
 from ..dependencies import get_event_bus, get_extension_service, get_profile_manager
+from ..helpers import require_encodable
 
 if TYPE_CHECKING:
     from ...core.events import EventBus
@@ -79,6 +80,7 @@ def upload_extension(
     ext: ExtensionService = Depends(get_extension_service),
     eb: EventBus = Depends(get_event_bus),
 ) -> dict:
+    require_encodable(body.model_dump())
     raw_b64 = body.zip_base64.strip()
     if "," in raw_b64 and raw_b64.startswith("data:"):
         raw_b64 = raw_b64.split(",", 1)[1]
@@ -115,6 +117,7 @@ def update_extension(
 ) -> dict:
     from ...services.browser.extensions import PIN_MODES
 
+    require_encodable(body.model_dump())
     if body.pin_mode is not None and body.pin_mode not in PIN_MODES:
         raise HTTPException(
             status_code=400, detail=f"pin_mode must be one of: {', '.join(PIN_MODES)}"

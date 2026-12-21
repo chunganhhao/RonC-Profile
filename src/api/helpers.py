@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from fastapi import HTTPException
 
@@ -16,6 +17,17 @@ from .schemas.profiles import ProfileResponse
 if TYPE_CHECKING:
     from ..interfaces import IBrowserLauncher, IProfileManager
     from ..models.profile import Profile
+
+
+def require_encodable(fields: dict[str, Any]) -> None:
+    """Refuse text with unpaired surrogates: once stored, no response can encode it."""
+    for field, value in fields.items():
+        try:
+            json.dumps(value, ensure_ascii=False).encode("utf-8")
+        except UnicodeEncodeError as exc:
+            raise HTTPException(
+                status_code=400, detail=f"{field} contains invalid Unicode characters"
+            ) from exc
 
 
 def require_profile(name: str, pm: IProfileManager) -> Profile:

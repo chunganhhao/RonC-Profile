@@ -21,6 +21,7 @@ from ..dependencies import (
     get_profile_manager,
     get_warming_scheduler,
 )
+from ..helpers import require_encodable
 
 if TYPE_CHECKING:
     from ...core.events import EventBus
@@ -68,6 +69,8 @@ def create_warming_task(
     ws: WarmingSchedulerService = Depends(get_warming_scheduler),
     eb: EventBus = Depends(get_event_bus),
 ) -> dict:
+    # script_steps are checked, with their own message, by normalize_warming_steps.
+    require_encodable(body.model_dump(exclude={"script_steps"}))
     if body.preset not in WARMING_PRESETS:
         raise HTTPException(status_code=400, detail=get_string("warming_unknown_preset"))
     normalized_steps: list[dict[str, Any]] | None = None

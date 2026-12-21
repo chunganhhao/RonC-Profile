@@ -7,6 +7,8 @@ from collections.abc import AsyncIterator
 from typing import TYPE_CHECKING
 
 from fastapi import Depends, FastAPI, HTTPException
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 
 from chrome_engine.persona import (
@@ -87,6 +89,27 @@ def create_app(container: Container, self_url: str | None = None) -> FastAPI:
         version=VERSION,
     )
     app.state.container = container
+
+    @app.exception_handler(RequestValidationError)
+    async def invalid_request(_request, exc):
+        errors = exc.errors()
+        try:
+            detail = jsonable_encoder(errors)
+            json.dumps(detail, ensure_ascii=False, allow_nan=False).encode("utf-8")
+        except (ValueError, RecursionError):
+            # The rejected input (lone surrogate, NaN, deep nesting) cannot be echoed as JSON.
+            detail = [
+                {
+                    "type": error["type"],
+                    "loc": [
+                        part.encode("utf-8", "replace").decode() if isinstance(part, str) else part
+                        for part in error["loc"]
+                    ],
+                    "msg": error["msg"].encode("utf-8", "replace").decode(),
+                }
+                for error in errors
+            ]
+        return JSONResponse(status_code=422, content={"detail": detail})
 
     @app.exception_handler(ProfileStoreChangedError)
     async def stale_store(_request, exc):
