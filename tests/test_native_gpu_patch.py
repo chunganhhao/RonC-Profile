@@ -19,6 +19,10 @@ verify = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(verify)
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="Compiles against libc++; the Windows runner's clang++ is rejected by the MSVC STL (STL1000)",
+)
 def test_native_selector_compiles_and_shares_exact_seed_config(tmp_path):
     compiler = shutil.which("clang++") or shutil.which("c++")
     if not compiler:
@@ -105,7 +109,7 @@ inline constexpr char kDisableSpoofing[]="disable-spoofing";
     for name, text in stubs.items():
         path = tmp_path / name
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(text)
+        path.write_text(text, encoding="utf-8")
     source = tmp_path / "selector.cc"
     source.write_text(r"""
 #include <cassert>
@@ -337,9 +341,13 @@ inline constexpr char kFingerprintDisplayProfile[] = "fingerprint-display-profil
     for rel, content in stubs.items():
         p = tmp_path / rel
         p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(content)
+        p.write_text(content, encoding="utf-8")
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="Compiles against libc++; the Windows runner's clang++ is rejected by the MSVC STL (STL1000)",
+)
 def test_026_patch_preserves_024_025_shas_and_compiles_under_strict_cpp20(tmp_path):
     import hashlib
 
@@ -527,6 +535,10 @@ int main() {
     subprocess.run([str(exe)], check=True, capture_output=True, timeout=10)
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="Compiles against libc++; the Windows runner's clang++ is rejected by the MSVC STL (STL1000)",
+)
 def test_026_media_and_two_screen_topology_under_strict_cpp20(tmp_path):
     compiler = shutil.which("clang++") or shutil.which("c++")
     if not compiler:
@@ -865,6 +877,10 @@ int main() {{
         subprocess.run([str(exe)], env=env, check=True, capture_output=True, timeout=10)
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="Compiles against libc++; the Windows runner's clang++ is rejected by the MSVC STL (STL1000)",
+)
 def test_027_patch_applies_cleanly_and_compiles_under_strict_cpp20(tmp_path):
     import hashlib
 
@@ -1209,7 +1225,7 @@ int main() {
     )
 
     test_cc = tmp_path / "test_027.cc"
-    test_cc.write_text(cpp_src)
+    test_cc.write_text(cpp_src, encoding="utf-8")
     exe = tmp_path / "test_027"
     subprocess.run(
         [
@@ -1235,6 +1251,10 @@ int main() {
     subprocess.run([str(exe)], check=True, capture_output=True, timeout=10)
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="Compiles against libc++; the Windows runner's clang++ is rejected by the MSVC STL (STL1000)",
+)
 def test_028_patch_applies_on_post_027_and_compiles_under_strict_cpp20(tmp_path):
     import hashlib
 
@@ -2119,7 +2139,7 @@ int main() {
     )
 
     test_cc = tmp_path / "test_028.cc"
-    test_cc.write_text(cpp_src)
+    test_cc.write_text(cpp_src, encoding="utf-8")
     exe = tmp_path / "test_028"
     subprocess.run(
         [
@@ -2145,6 +2165,10 @@ int main() {
     subprocess.run([str(exe)], check=True, capture_output=True, timeout=10)
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="Compiles against libc++; the Windows runner's clang++ is rejected by the MSVC STL (STL1000)",
+)
 def test_029_patch_applies_cleanly_and_compiles_under_strict_cpp20(tmp_path):
     import hashlib
 
@@ -2603,7 +2627,7 @@ int main() {
     cpp_src = cpp_src.replace("__LC_029_INIT__", lc_029_init).replace("__RPH_BLOCK__", rph_block)
 
     test_cc = tmp_path / "test_029.cc"
-    test_cc.write_text(cpp_src)
+    test_cc.write_text(cpp_src, encoding="utf-8")
     exe = tmp_path / "test_029"
     subprocess.run(
         [

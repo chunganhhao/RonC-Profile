@@ -3,6 +3,7 @@
 This is source-level evidence only: it neither builds nor accepts a browser core.
 """
 
+import sys
 import shutil
 import subprocess
 from pathlib import Path
@@ -23,6 +24,10 @@ AUDIO_RECTS_PATCH = (
 )
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="Compiles against libc++; the Windows runner's clang++ is rejected by the MSVC STL (STL1000)",
+)
 @pytest.mark.parametrize(
     ("prefix", "expected"), [("-+", 1), ("++", 0)], ids=["upstream-bug", "corrected"]
 )
@@ -112,6 +117,10 @@ def _extract_added_block(patch_text: str, start_prefix: str, stop_prefix: str) -
     return "\n".join(out)
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="Compiles against libc++; the Windows runner's clang++ is rejected by the MSVC STL (STL1000)",
+)
 def test_compiled_read_fingerprint_pixels_parity_and_safety(tmp_path):
     compiler = shutil.which("clang++") or shutil.which("c++")
     if compiler is None:
@@ -691,6 +700,10 @@ int main() {
     assert res.returncode == 0, res.stderr
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="Compiles against libc++; the Windows runner's clang++ is rejected by the MSVC STL (STL1000)",
+)
 def test_compiled_audio_and_client_rects_helpers(tmp_path):
     compiler = shutil.which("clang++") or shutil.which("c++")
     if compiler is None:
