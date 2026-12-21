@@ -75,12 +75,25 @@ RAIL_STYLE = ft.ButtonStyle(
 ICON_STYLE = ft.ButtonStyle(shape=_SHAPE, overlay_color=COLORS["paper_sunk"])
 DANGER_ICON_STYLE = ft.ButtonStyle(shape=_SHAPE, overlay_color=COLORS["error_tint"])
 
+
+def field_border(
+    color: str, focused_color: str, radius: float = 8
+) -> dict[ft.ControlState, ft.InputBorder]:
+    """Outlined field border: 1px `color` at rest, 2px `focused_color` on focus."""
+    return {
+        ft.ControlState.DEFAULT: ft.OutlineInputBorder(
+            side=ft.BorderSide(1, color), border_radius=radius
+        ),
+        ft.ControlState.FOCUSED: ft.OutlineInputBorder(
+            side=ft.BorderSide(2, focused_color), border_radius=radius
+        ),
+    }
+
+
 DLG_FIELD_KWARGS: dict[str, Any] = dict(
-    border_radius=8,
+    border=field_border(COLORS["rule_strong"], COLORS["accent"]),
     bgcolor=COLORS["input_bg"],
     color=COLORS["text_main"],
-    border_color=COLORS["rule_strong"],
-    focused_border_color=COLORS["accent"],
     label_style=ft.TextStyle(color=COLORS["text_sub"]),
     hint_style=ft.TextStyle(color=COLORS["text_dim"]),
     cursor_color=COLORS["accent"],
@@ -125,10 +138,9 @@ def refresh_styles() -> None:
     DANGER_ICON_STYLE.overlay_color = COLORS["error_tint"]
 
     DLG_FIELD_KWARGS.update(
+        border=field_border(COLORS["rule_strong"], COLORS["accent"]),
         bgcolor=COLORS["input_bg"],
         color=COLORS["text_main"],
-        border_color=COLORS["rule_strong"],
-        focused_border_color=COLORS["accent"],
         label_style=ft.TextStyle(color=COLORS["text_sub"]),
         hint_style=ft.TextStyle(color=COLORS["text_dim"]),
         cursor_color=COLORS["accent"],

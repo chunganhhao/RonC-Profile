@@ -27,6 +27,7 @@ from ..theme.styles import (
     DLG_FIELD_KWARGS,
     ICON_STYLE,
     OUTLINE_STYLE,
+    field_border,
 )
 from .modal import show_modal_dialog
 from .responsive import bind_responsive_dialog
@@ -553,9 +554,7 @@ def open_warming_dialog(
         width=130,
         bgcolor=COLORS["input_bg"],
         color=COLORS["text_main"],
-        border_color=COLORS["rule_strong"],
-        focused_border_color=COLORS["accent"],
-        border_radius=8,
+        border=field_border(COLORS["rule_strong"], COLORS["accent"]),
         text_size=12.5,
         options=[ft.dropdown.Option(a, a) for a in _BUILDER_ACTIONS],
     )
