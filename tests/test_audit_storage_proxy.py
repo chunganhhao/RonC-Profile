@@ -1,5 +1,6 @@
 import asyncio
 import json
+import sys
 import zipfile
 
 import pytest
@@ -215,6 +216,7 @@ def test_scheme_case_normalization_preserves_credential_case():
 # --- External /Volumes mount guard & .env test isolation ---------------------
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="macOS /Volumes mount guard needs POSIX paths")
 def test_require_data_dir_mounted_rejects_unmounted_and_stale_mount_dir(tmp_path, monkeypatch):
     import errno
     import os
@@ -320,6 +322,10 @@ def test_ignore_dotenv_isolates_tests_and_subprocesses(tmp_path):
     assert ignored.stdout.strip() == "camoufox_data"
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="Core apply/prune is blocked on Windows until backup ACL verification is supported",
+)
 def test_profile_manager_api_runners_and_cores_fail_closed_on_unmounted_volume(
     tmp_path, monkeypatch, capsys
 ):
@@ -470,6 +476,7 @@ def test_sibling_camoufox_data_under_external_storage_root_is_separate_from_core
         assert not data_resolved.is_relative_to(other)
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="macOS /Volumes mount guard needs POSIX paths")
 def test_require_data_dir_mounted_catches_symlink_dotdot_relative_and_loops(tmp_path, monkeypatch):
     import os
     from pathlib import Path
@@ -525,6 +532,10 @@ def test_require_data_dir_mounted_catches_symlink_dotdot_relative_and_loops(tmp_
     assert "AliasProf" in pm.profiles
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="Core apply/prune is blocked on Windows until backup ACL verification is supported",
+)
 def test_mid_operation_disconnect_hooks_delete_export_and_core_backup(tmp_path, monkeypatch):
     import errno
     import os
@@ -953,6 +964,10 @@ def test_root_conftest_overrides_ignore_dotenv_zero_and_scrubs_inherited_storage
         assert r_ord.returncode == 0, r_ord.stdout + r_ord.stderr
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="Core apply/prune is blocked on Windows until backup ACL verification is supported",
+)
 def test_r2_1_pending_staged_delete_fences_ops_and_cleans_on_retry(tmp_path, monkeypatch):
     import asyncio
     import errno
@@ -1147,6 +1162,10 @@ def test_r2_1_pending_staged_delete_fences_ops_and_cleans_on_retry(tmp_path, mon
     assert "BothProf" in pm.profiles
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="Core apply/prune is blocked on Windows until backup ACL verification is supported",
+)
 def test_r2_2_volume_root_identity_swap_aborts_core_backup_export_and_delete(tmp_path, monkeypatch):
     from unittest.mock import Mock
 

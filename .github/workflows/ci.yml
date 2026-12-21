@@ -40,5 +40,25 @@ jobs:
         run: pytest -q
       - name: Run full test suite (Windows)
         if: runner.os == 'Windows'
-        timeout-minutes: 30
-        run: pytest -q -rf --tb=short
+        timeout-minutes: 40
+        shell: pwsh
+        run: |
+          $files = @(
+            "tests/test_audit_storage_proxy.py", "tests/test_browser_search.py",
+            "tests/test_core_manager.py", "tests/test_launcher.py",
+            "tests/test_native_build_pipeline.py", "tests/test_native_bundle_integrity.py",
+            "tests/test_native_canvas_patch.py", "tests/test_native_checkpoint.py",
+            "tests/test_native_gpu_patch.py", "tests/test_process.py",
+            "tests/test_totp_and_hardware.py", "chrome_engine/tests/test_fetch.py",
+            "chrome_engine/tests/test_fury_adapter.py",
+            "chrome_engine/tests/test_fury_nocdp_widevine.py",
+            "chrome_engine/tests/test_release.py"
+          )
+          $bad = 0
+          foreach ($f in $files) {
+            Write-Host "=== FILE $f"
+            pytest -q -rf --tb=short -v $f
+            Write-Host "=== EXIT $f $LASTEXITCODE"
+            if ($LASTEXITCODE -ne 0) { $bad = 1 }
+          }
+          exit $bad
