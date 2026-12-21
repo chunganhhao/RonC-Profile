@@ -1715,6 +1715,7 @@ def test_warming_ui_mutation_save_feedback(tmp_path, monkeypatch, operation, out
     task = ws.add_task("Running", ["profile"])
     task.status = "running"
     ws._save()
+    ws._cancel_flags[task.id] = threading.Event()
     page = _DummyPage()
     logs, refreshed = [], []
     open_warming_dialog(
@@ -1802,6 +1803,35 @@ def test_open_warming_dialog_follows_background_status(tmp_path, monkeypatch):
     dialog.actions[0].content.on_click(None)
     assert page.closed
     assert app._refresh_warming_dialog is None
+
+
+def test_warming_list_and_desktop_show_stop_only_while_peer_holds_run_lease(tmp_path):
+    from src.api.dependencies import get_warming_scheduler
+    from src.services.browser.lease import profile_lease
+
+    path = str(tmp_path / "warming.json")
+    owner = WarmingSchedulerService(file_path=path)
+    task = owner.add_task("Shared run", ["profile"])
+    task.status = "running"
+    owner._save()
+    reader = WarmingSchedulerService(file_path=path)
+    api = create_app(Container())
+    api.dependency_overrides[get_warming_scheduler] = lambda: reader
+    client = TestClient(api, base_url="http://127.0.0.1")
+
+    def assert_status(status, icon):
+        response = client.get("/api/v1/warming/tasks")
+        assert response.status_code == 200
+        assert response.json()["tasks"][0]["status"] == status
+        page = _DummyPage()
+        open_warming_dialog(page, reader, SimpleNamespace(list_profiles=lambda: []), None)
+        assert any(
+            isinstance(c, ft.IconButton) and c.icon == icon for c in _walk_controls(page.dialog)
+        )
+
+    with profile_lease(owner._run_lease_path(task.id)):
+        assert_status("running", ft.Icons.STOP_ROUNDED)
+    assert_status("idle", ft.Icons.PLAY_ARROW_ROUNDED)
 
 
 @pytest.mark.parametrize("run_immediately", [False, True])

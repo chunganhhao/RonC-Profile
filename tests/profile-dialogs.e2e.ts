@@ -272,6 +272,15 @@ test('Extensions modal keeps keyboard focus across toggle and delete', async ({ 
     await browser.locator('#ext-btn').click();
     const firstSwitch = browser.locator('#modal-root .modal .ext-switch').first();
     await expect(firstSwitch).toBeVisible();
+    const settings = browser.locator('#modal-root .modal .ext-acts button:not(.danger)').first();
+    await settings.focus();
+    await browser.keyboard.press('Enter');
+    const confirm = browser.locator('#modal-root .modal:last-child .modal-foot .btn-act');
+    await confirm.focus();
+    await browser.keyboard.press('Enter');
+    await expect(browser.locator('#modal-root .modal')).toHaveCount(1);
+    await expect(browser.locator('#modal-root .modal .ext-acts button:not(.danger):focus')).toHaveCount(1);
+
     await firstSwitch.focus();
     await Promise.all([
       browser.waitForResponse('**/api/v1/extensions', { timeout: 3000 }),
@@ -295,4 +304,3 @@ test('Extensions modal keeps keyboard focus across toggle and delete', async ({ 
     }, { token, ids });
   }
 });
-

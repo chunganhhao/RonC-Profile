@@ -2725,6 +2725,10 @@ async function openExtensionsModal(onChanged) {
     } });
 
     const drawCards = (focusTarget = null) => {
+      const focused = document.activeElement;
+      if (!focusTarget && grid.contains(focused)) {
+        focusTarget = { kind: focused.dataset.extAction, id: focused.dataset.extId };
+      }
       onChanged?.();
       sub.textContent = t("ext_dialog_subtitle", { n: extensions.length });
       if (!extensions.length) {
@@ -2734,7 +2738,7 @@ async function openExtensionsModal(onChanged) {
       }
       const focusMap = new Map();
       grid.replaceChildren(...extensions.map((ext, idx) => {
-        const sw = h("input", { type: "checkbox", class: "ext-switch", checked: Boolean(ext.enabled), "aria-label": ext.name,
+        const sw = h("input", { type: "checkbox", class: "ext-switch", checked: Boolean(ext.enabled), "aria-label": ext.name, "data-ext-action": "switch", "data-ext-id": ext.id,
           onchange: async (ev) => {
             const restore = document.activeElement === sw;
             try { await api("PATCH", `/extensions/${enc(ext.id)}`, { enabled: ev.target.checked }); await refresh(); drawCards(restore ? { kind: "switch", id: ext.id } : null); }
@@ -2743,16 +2747,18 @@ async function openExtensionsModal(onChanged) {
         const ico = ext.has_icon
           ? h("span", { class: "ext-ico" }, h("img", { src: `/api/v1/extensions/${enc(ext.id)}/icon`, alt: "" }))
           : h("span", { class: "ext-ico" }, icon("ext"));
-        const delBtn = h("button", { type: "button", class: "icon-btn danger", title: t("delete"), "aria-label": `${t("delete")}: ${ext.name}`,
+        const delBtn = h("button", { type: "button", class: "icon-btn danger", title: t("delete"), "aria-label": `${t("delete")}: ${ext.name}`, "data-ext-action": "delete", "data-ext-id": ext.id,
           onclick: async () => {
             const restore = document.activeElement === delBtn;
             const neighborId = extensions[idx + 1]?.id ?? extensions[idx - 1]?.id ?? null;
             try { await api("DELETE", `/extensions/${enc(ext.id)}`); await refresh(); drawCards(restore ? { kind: "switch", id: neighborId } : null); }
             catch (e) { toast(e.message, true); }
           } }, icon("trash", true));
-        const cfgBtn = h("button", { type: "button", class: "icon-btn", title: t("ext_settings_title"), "aria-label": `${t("ext_settings_title")}: ${ext.name}`,
+        const cfgBtn = h("button", { type: "button", class: "icon-btn", title: t("ext_settings_title"), "aria-label": `${t("ext_settings_title")}: ${ext.name}`, "data-ext-action": "settings", "data-ext-id": ext.id,
           onclick: () => openExtensionSettingsModal(ext, drawCards) }, icon("dots", true));
         focusMap.set(`switch:${ext.id}`, sw);
+        focusMap.set(`delete:${ext.id}`, delBtn);
+        focusMap.set(`settings:${ext.id}`, cfgBtn);
         return h("div", { class: "ext-card" },
           h("div", { class: "ext-top" }, ico, h("span", { class: "ext-name", title: ext.name }, ext.name), sw),
           h("div", { class: "ext-desc", title: ext.description || "" }, ext.description || ext.chrome_ext_id || ext.id),
