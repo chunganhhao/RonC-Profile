@@ -22,7 +22,7 @@ from ...utils.validation import (
     validate_timezone,
 )
 from ..theme.colors import COLORS, FONT_DATA, FONT_SEMIBOLD
-from ..theme.styles import ACCENT_STYLE, DLG_FIELD_KWARGS, OUTLINE_STYLE
+from ..theme.styles import ACCENT_STYLE, DLG_FIELD_KWARGS, OUTLINE_STYLE, field_border
 from .modal import show_profile_editor
 from .responsive import bind_responsive_dialog
 
@@ -366,10 +366,8 @@ def open_profile_field_dialog(
                     value=matched_pool_id,
                     bgcolor=COLORS["input_bg"],
                     color=COLORS["text_main"],
-                    border_color=COLORS["rule_strong"],
-                    focused_border_color=COLORS["accent"],
+                    border=field_border(COLORS["rule_strong"], COLORS["accent"]),
                     label_style=ft.TextStyle(color=COLORS["text_sub"]),
-                    border_radius=8,
                     text_size=13,
                     options=[
                         ft.dropdown.Option(e.id, _format_pool_option(e, pool_counts.get(e.id, 0)))
