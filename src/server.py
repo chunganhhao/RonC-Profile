@@ -42,7 +42,9 @@ def main() -> None:
     from src.core.config import API_HOST, API_PORT, API_TOKEN
     from src.core.container import Container
     from src.core.logging import get_logger
+    from src.services.browser.process import raise_open_file_limit
 
+    raise_open_file_limit()
     host = args.host or API_HOST
     port = args.port or API_PORT
     check_bind_safety(host, API_TOKEN)
