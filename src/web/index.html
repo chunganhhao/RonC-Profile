@@ -1809,9 +1809,10 @@ function modal(build, { wide = false, onDismiss = null, opener: customOpener = n
   });
   bg.append(box);
   root.append(bg);
-  // A selector list matches in document order, which is always the header's Close button; try each tier in turn.
+  // A selector list matches in document order, which is always the header's Close button, so look for a text field first.
+  // Without one, focus stays on the first button (Close) so a held Enter cannot confirm an action.
   const focusable = (selector) => [...box.querySelectorAll(selector)].find((el) => !el.disabled && el.getClientRects().length);
-  const first = focusable("input:not([type=checkbox]):not([type=file]), textarea") || focusable("button.btn-act") || focusable("button");
+  const first = focusable("input:not([type=checkbox]):not([type=file]), textarea") || focusable("button");
   if (first) first.focus();
   return close;
 }
