@@ -48,7 +48,7 @@ logger = get_logger("profile.transfer")
 _EXPORT_STAGING_PREFIX = ".ronc-profile-export-"
 _EXPORT_STAGING_SUFFIX = ".tmp"
 # profile.json is parsed in memory, so its size must not depend on the archive.
-_MAX_PROFILE_JSON_BYTES = 1024 * 1024
+_MAX_PROFILE_JSON_BYTES = 16 * 1024 * 1024
 
 
 def _raise_walk_error(exc: OSError) -> None:
