@@ -232,7 +232,15 @@ def make_api(tmp_path, monkeypatch):
     def no_network(*_args, **_kwargs):
         raise OSError("network disabled in fuzz tests")
 
-    monkeypatch.setattr(socket.socket, "connect", no_network)
+    real_connect = socket.socket.connect
+
+    def loopback_only(sock, address):
+        # The Windows event loop builds its self-pipe from a loopback socket pair.
+        if isinstance(address, tuple) and address[0] not in ("127.0.0.1", "::1"):
+            no_network()
+        return real_connect(sock, address)
+
+    monkeypatch.setattr(socket.socket, "connect", loopback_only)
     monkeypatch.setattr(socket, "create_connection", no_network)
     monkeypatch.setattr(socket, "getaddrinfo", no_network)
 
@@ -359,3 +367,11 @@ def test_non_ascii_headers_never_return_500(make_api, token):
         if response.status_code >= 500:
             failures.append(f"{response.status_code} {method} {path} {_short(extra)}")
     assert not failures, _report(failures)
+
+
+def test_empty_export_dir_still_means_the_working_directory(make_api, tmp_path):
+    api = make_api()
+    response = api.send("POST", "/api/v1/profiles/seed/export", {"export_dir": ""})
+    assert response.status_code == 200, response.text
+    assert response.json()["success"] is True
+    assert list(tmp_path.glob("*.zip"))
