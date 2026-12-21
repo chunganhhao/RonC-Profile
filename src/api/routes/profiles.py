@@ -462,8 +462,8 @@ def export_profile(
     pm: IProfileManager = Depends(get_profile_manager),
 ) -> ExportResponse:
     require_profile(name, pm)
-    # os.path answers False for a path the OS rejects (too long); pathlib raises.
-    if not os.path.isdir(body.export_dir):
+    # "" is the working directory for pathlib; os.path.isdir("") would refuse it.
+    if not os.path.isdir(pathlib.Path(body.export_dir)):
         raise HTTPException(status_code=400, detail="export_dir is not a directory")
 
     success, result = pm.export_profile(name, body.export_dir, body.include_data)
