@@ -47,37 +47,24 @@ jobs:
         shell: bash
         run: |
           python - <<'PY'
-          import subprocess, sys, time
-          sys.stdout.reconfigure(errors="backslashreplace")
-          orig = subprocess.run
-          def run(*a, **k):
-              try:
-                  return orig(*a, **k)
-              except subprocess.CalledProcessError as e:
-                  print("CMD", e.cmd, "\nSTDERR", (e.stderr or "")[:3000], "\nSTDOUT", (e.stdout or "")[:1500], flush=True)
-                  raise
-          subprocess.run = run
-          import json, os, tempfile
+          import inspect, os, sys, tempfile, textwrap
           from pathlib import Path
-          tmp = Path(tempfile.mkdtemp())
-          name = "Th\u1eed nghi\u1ec7m 1"
-          (tmp / "profiles.json").write_text(json.dumps({name: {"engine": "camoufox", "os_type": "macos"}}), encoding="utf-8")
-          os.environ["FOXPROFILE_DATA_DIR"] = str(tmp)
-          os.environ["FOXPROFILE_PROFILES_FILE"] = str(tmp / "profiles.json")
-          from src.models.profile import Profile
-          from src.services.browser import process
-          child = "import asyncio, sys\nfrom src.services.browser import runner\nasync def rb(*a):\n    print('READY', a, flush=True)\n    return 0\nrunner.run_browser = rb\nsys.exit(asyncio.run(runner._async_main()))\n"
-          prof = Profile(name, engine="camoufox", os_type="macos")
-          command = process.runner_command(prof)
-          print("COMMAND", command)
-          process.runner_command = lambda _: [sys.executable, "-c", child, *command[-5:]]
-          pr = process.spawn_browser(prof)
+          sys.stdout.reconfigure(errors="backslashreplace")
+          import tests.test_process as m
+          diag = (Path(os.environ["RUNNER_TEMP"]) / "diag.txt").as_posix()
+          src = inspect.getsource(m.test_runner_releases_profile_after_launcher_is_killed)
+          src = src[src.index("def test_"):]
+          hook = "f = open('" + diag + "', 'a', encoding='utf-8')\nfor line in runner.stdout:\n    f.write(repr(line) + chr(10)); f.flush()\ntime.sleep(60)\n"
+          assert "time.sleep(60)\n" in src
+          src = src.replace("time.sleep(60)\n", hook).replace("time.monotonic() + 60", "time.monotonic() + 20")
+          ns = dict(vars(m))
+          exec(src, ns)
           try:
-              out, _ = pr.communicate(timeout=30)
-          except subprocess.TimeoutExpired:
-              pr.kill(); out, _ = pr.communicate()
-              print("TIMEOUT")
-          print("CHILD rc", pr.returncode, "OUT", out[-3000:] if out else out)
+              ns["test_runner_releases_profile_after_launcher_is_killed"](Path(tempfile.mkdtemp()), "camoufox")
+              print("DIAG test passed")
+          except BaseException as e:
+              print("DIAG test failed", repr(e)[:300])
+          print("DIAG OUT", Path(diag).read_text(encoding="utf-8")[-4000:] if Path(diag).exists() else None)
           PY
       - name: Run full test suite (Windows)
         if: runner.os == 'Windows'
