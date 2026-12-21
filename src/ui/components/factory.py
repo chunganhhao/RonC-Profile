@@ -7,7 +7,7 @@ from ...interfaces.protocols import IProfileManager
 from ..refs import UIRefs
 from ..state import ITEMS_PER_PAGE, PAGE_SIZE_OPTIONS
 from ..theme.colors import COLORS, FONT_DATA, FONT_MEDIUM, FONT_SEMIBOLD
-from ..theme.styles import OUTLINE_STYLE
+from ..theme.styles import OUTLINE_STYLE, field_border
 
 
 def build_ui_refs(
@@ -43,12 +43,10 @@ def build_ui_refs(
         width=300,
         height=36,
         dense=True,
-        border_radius=8,
+        border=field_border(COLORS["card_border"], COLORS["accent"]),
         bgcolor=COLORS["input_bg"],
         color=COLORS["text_main"],
         text_size=13,
-        border_color=COLORS["card_border"],
-        focused_border_color=COLORS["accent"],
         cursor_color=COLORS["accent"],
         hint_style=ft.TextStyle(color=COLORS["text_dim"], size=13),
         on_change=lambda e: on_search(e.control.value or ""),
@@ -157,9 +155,7 @@ def build_ui_refs(
             dense=True,
             bgcolor=COLORS["paper_sunk"],
             color=COLORS["text_main"],
-            border_color=COLORS["card_border"],
-            focused_border_color=COLORS["accent"],
-            border_radius=6,
+            border=field_border(COLORS["card_border"], COLORS["accent"], 6),
             text_size=12,
             options=[ft.dropdown.Option(str(n), str(n)) for n in PAGE_SIZE_OPTIONS],
             on_select=lambda e: (

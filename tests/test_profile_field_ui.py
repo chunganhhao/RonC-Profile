@@ -340,6 +340,30 @@ def test_chrome_m2_desktop_cpu_picker_uses_chip_options(monkeypatch):
     assert cpu.value == "8"
 
 
+def test_chrome_windows_desktop_cpu_picker_scopes_to_slot(monkeypatch):
+    from chrome_engine.persona import generate, windows_cpu_counts_for_seed
+    from src.services.browser import fingerprint
+    from src.ui.dialogs.profile import open_profile_dialog
+
+    # Seed 6 -> slot 6 (Intel UHD 620: allowed cores [4, 8])
+    persona = generate("windows", seed=6, coherence_026=True).to_json()
+    persona["hardware_concurrency"] = 20
+    monkeypatch.setattr(fingerprint, "load_saved_chrome_persona", lambda _: persona)
+    page = Page()
+    open_profile_dialog(
+        page, None, lambda *_args: None, Profile("win-uhd", engine="chrome", os_type="windows")
+    )
+    expected = [str(c) for c in windows_cpu_counts_for_seed(6)]
+    cpu = next(
+        control
+        for control in walk(page.dialog)
+        if isinstance(control, ft.Dropdown)
+        and any(option.key == expected[0] for option in control.options)
+    )
+    assert [option.key for option in cpu.options] == expected
+    assert "override" in (cpu.tooltip or "").lower()
+
+
 def test_chrome_m4_desktop_cpu_picker_scopes_to_device_model(monkeypatch):
     from chrome_engine.persona import generate
     from src.services.browser import fingerprint

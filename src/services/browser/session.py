@@ -19,6 +19,7 @@ from ...core.logging import get_logger
 logger = get_logger("browser.session")
 
 TABS_FILE = "tabs.json"
+LAUNCHER_DPR_FILE = "launcher_dpr.json"
 MAX_TABS = 30
 
 

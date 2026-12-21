@@ -98,3 +98,31 @@ def test_missing_platform_case_and_corrupt_manifest_fail_closed(accepted_bundle,
     assert not accepted(executable)
     path.write_bytes(b"\xff")
     assert not accepted(executable)
+
+
+def test_bundle_sha256_without_exec_mode_ignores_chmod_but_catches_tampering(tmp_path):
+    bundle = tmp_path / "Fury"
+    bundle.mkdir()
+    exe = bundle / "chrome.exe"
+    dll = bundle / "chrome.dll"
+    exe.write_bytes(b"mz-exe")
+    dll.write_bytes(b"mz-dll")
+    exe.chmod(0o644)
+    before = bundle_sha256(bundle, include_exec_mode=False)
+    exe.chmod(0o755)
+    assert bundle_sha256(bundle, include_exec_mode=False) == before
+    assert bundle_sha256(bundle, include_exec_mode=True) != bundle_sha256(
+        bundle, include_exec_mode=False
+    )
+    dll.write_bytes(b"tampered")
+    assert bundle_sha256(bundle, include_exec_mode=False) != before
+    dll.write_bytes(b"mz-dll")
+    assert bundle_sha256(bundle, include_exec_mode=False) == before
+    (bundle / "extra.dll").write_bytes(b"x")
+    assert bundle_sha256(bundle, include_exec_mode=False) != before
+    (bundle / "extra.dll").unlink()
+    dll.unlink()
+    assert bundle_sha256(bundle, include_exec_mode=False) != before
+    (bundle / "escape").symlink_to(tmp_path)
+    with pytest.raises(ValueError, match="escapes its root"):
+        bundle_sha256(bundle, include_exec_mode=False)

@@ -1,6 +1,7 @@
 """Two app processes share one store: each write and lookup must see the other's changes."""
 
 import contextlib
+import datetime
 import io
 import json
 import subprocess
@@ -23,6 +24,7 @@ from src.api.dependencies import (
 )
 from src.api.routes.profiles import router as profiles_router
 from src.api.routes.warming import router as warming_router
+from src.core import strings
 from src.models.profile import Profile
 from src.services.browser import lease
 from src.services.browser.extensions import ExtensionService
@@ -131,6 +133,9 @@ class _Launcher:
 class _Profiles:
     profiles = {"warm": Profile(name="warm", engine="chrome")}
 
+    def get_profile(self, name):
+        return self.profiles.get(name)
+
 
 def test_assigning_an_extension_lets_other_threads_write_the_profile_store(tmp_path, monkeypatch):
     ext = ExtensionService(str(tmp_path / "extensions.json"), str(tmp_path / "extensions"))
@@ -207,6 +212,167 @@ def _add_task(service, name):
     return service.add_task(
         name, ["warm"], preset="custom", custom_urls=["https://example.com/"], duration_minutes=5
     )
+
+
+def test_warming_list_reads_under_the_store_lease(tmp_path, monkeypatch):
+    service = WarmingSchedulerService(file_path=str(tmp_path / "warming.json"))
+    task = _add_task(service, "Listed")
+    read = service._read_tasks
+
+    def read_with_lease_check():
+        assert service._store_locked
+        return read()
+
+    monkeypatch.setattr(service, "_read_tasks", read_with_lease_check)
+    assert service.list_tasks() == [task]
+
+
+@pytest.mark.parametrize("action", ["list", "stop", "delete"])
+def test_warming_can_manage_tasks_created_by_a_peer(tmp_path, action):
+    path = str(tmp_path / "warming.json")
+    desktop = WarmingSchedulerService(file_path=path)
+    server = WarmingSchedulerService(file_path=path)
+    task = _add_task(server, "New on server")
+
+    if action == "list":
+        assert [item.id for item in desktop.list_tasks()] == [task.id]
+        assert server.delete_task(task.id)
+        assert desktop.list_tasks() == []
+    elif action == "stop":
+        assert desktop.stop_task(task.id)
+        assert server.delete_task(task.id)
+        assert not desktop.stop_task(task.id)
+    else:
+        assert desktop.delete_task(task.id)
+        assert not server.delete_task(task.id)
+
+
+@pytest.mark.parametrize("via_api", [False, True], ids=["desktop", "api"])
+def test_warming_manual_run_does_not_enroll_peer_task_for_dispatch(tmp_path, via_api):
+    path = str(tmp_path / "warming.json")
+    desktop = WarmingSchedulerService(file_path=path)
+    server = WarmingSchedulerService(file_path=path)
+    task = server.add_task(
+        "Scheduled on server",
+        ["warm"],
+        preset="custom",
+        custom_urls=["https://example.com/"],
+        schedule_time="14:15",
+    )
+    now = datetime.datetime(2026, 11, 8, 14, 15)
+    launcher = _Launcher()
+    assert desktop.list_tasks() == [task]
+    assert desktop.check_due_tasks(_Profiles(), launcher, now=now) == []
+
+    if via_api:
+        app = FastAPI()
+        app.include_router(warming_router, prefix="/api/v1")
+        app.dependency_overrides[get_warming_scheduler] = lambda: desktop
+        app.dependency_overrides[get_profile_manager] = _Profiles
+        app.dependency_overrides[get_browser_launcher] = lambda: launcher
+        app.dependency_overrides[get_event_bus] = lambda: type(
+            "EB", (), {"emit": lambda *a: None}
+        )()
+        response = TestClient(app).post(f"/api/v1/warming/tasks/{task.id}/run")
+        assert response.status_code == 200
+        assert response.json()["started"] is True
+    else:
+        assert desktop.run_task_async(task.id, _Profiles(), launcher)
+
+    try:
+        assert launcher.visited.wait(10)
+        assert _shared(path, task.id)["status"] == "running"
+        assert not server.run_task_async(task.id, _Profiles(), _Launcher())
+    finally:
+        assert server.stop_task(task.id)
+
+    assert _shared(path, task.id)["last_result"] == "Stopped (1/1)"
+    assert desktop.check_due_tasks(_Profiles(), launcher, now=now) == []
+
+
+def test_warming_runs_with_profile_created_by_peer(tmp_path, monkeypatch):
+    monkeypatch.setattr(manager, "PROFILES_FILE", str(tmp_path / "profiles.json"))
+    monkeypatch.setattr(manager, "DATA_DIR", str(tmp_path / "data"))
+    desktop = manager.ProfileManager()
+    server = manager.ProfileManager()
+    warming = WarmingSchedulerService(file_path=str(tmp_path / "warming.json"))
+    task = _add_task(warming, "Warming a peer profile")
+    assert server.add_profile("warm", "", "macos")
+    assert "warm" not in desktop.profiles
+
+    launcher = _Launcher()
+    assert warming.execute_task_sync(task.id, desktop, launcher, step_dwell_seconds=0)
+    assert launcher.visits == task.custom_urls
+    assert task.status == "completed"
+
+
+def test_warming_runs_with_target_renamed_by_peer(tmp_path):
+    path = str(tmp_path / "warming.json")
+    owner = WarmingSchedulerService(file_path=path)
+    task = _add_task(owner, "Renamed target")
+    peer = WarmingSchedulerService(file_path=path)
+    with peer.retarget_profile("warm", "renamed"):
+        pass
+
+    class RenamedProfiles(_Profiles):
+        profiles = {"renamed": Profile(name="renamed", engine="chrome")}
+
+    launcher = _Launcher()
+    assert owner.list_tasks()[0].profile_names == ["renamed"]
+    assert owner.execute_task_sync(task.id, RenamedProfiles(), launcher, step_dwell_seconds=0)
+    assert launcher.visits == task.custom_urls
+
+
+@pytest.mark.parametrize("action", ["list", "stop"])
+def test_warming_can_manage_tasks_after_snapshot_failure(tmp_path, monkeypatch, action):
+    path = str(tmp_path / "warming.json")
+    desktop = WarmingSchedulerService(file_path=path)
+    server = WarmingSchedulerService(file_path=path)
+    task = _add_task(server, "New on server")
+
+    def fail_snapshot():
+        raise MemoryError
+
+    with monkeypatch.context() as patch:
+        patch.setattr(desktop, "_snapshot", fail_snapshot)
+        with pytest.raises(MemoryError), desktop.retarget_profile("warm", "renamed"):
+            pytest.fail("Retargeting should not proceed after a snapshot failure")
+
+    assert desktop.get_task(task.id) is not None
+    if action == "list":
+        assert desktop.list_tasks() == [task]
+    else:
+        assert desktop.stop_task(task.id)
+        assert _shared(path, task.id)["status"] == "idle"
+
+
+@pytest.mark.parametrize(
+    ("language", "detail"),
+    [
+        ("en", "Unknown warming preset"),
+        ("vi", "Mẫu ngâm tài khoản không được hỗ trợ"),
+    ],
+)
+def test_warming_api_rejects_unknown_preset_but_defaults_when_omitted(
+    tmp_path, monkeypatch, language, detail
+):
+    monkeypatch.setattr(strings, "_ACTIVE", strings.STRINGS[language])
+    service = WarmingSchedulerService(file_path=str(tmp_path / "warming.json"))
+    app = FastAPI()
+    app.include_router(warming_router, prefix="/api/v1")
+    app.dependency_overrides[get_warming_scheduler] = lambda: service
+    app.dependency_overrides[get_event_bus] = lambda: type("EB", (), {"emit": lambda *a: None})()
+    client = TestClient(app)
+    body = {"name": "Scout", "profile_names": ["warm"], "enabled": False}
+
+    response = client.post("/api/v1/warming/tasks", json={**body, "preset": "not_a_preset"})
+
+    assert response.status_code == 400
+    assert response.json()["detail"] == detail
+    assert service.list_tasks() == []
+    response = client.post("/api/v1/warming/tasks", json=body)
+    assert response.status_code == 201
+    assert response.json()["preset"] == "youtube_trust"
 
 
 def test_peer_stop_answers_504_while_the_owner_has_not_stopped(tmp_path, monkeypatch):

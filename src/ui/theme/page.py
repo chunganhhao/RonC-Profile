@@ -15,6 +15,7 @@ from .colors import (
     FONT_SEMIBOLD,
     current_theme_mode,
 )
+from .styles import field_border
 
 
 def build_page_theme() -> ft.Theme:
@@ -73,10 +74,8 @@ def build_os_dropdown(value: str = "windows") -> ft.Dropdown:
         value=value,
         bgcolor=COLORS["input_bg"],
         color=COLORS["text_main"],
-        border_color=COLORS["rule_strong"],
-        focused_border_color=COLORS["accent"],
+        border=field_border(COLORS["rule_strong"], COLORS["accent"]),
         label_style=ft.TextStyle(color=COLORS["text_sub"]),
-        border_radius=8,
         options=[
             ft.dropdown.Option("windows", "Windows"),
             ft.dropdown.Option("macos", "macOS"),
@@ -92,10 +91,8 @@ def build_engine_dropdown(value: str = "camoufox", disabled: bool = False) -> ft
         disabled=disabled,
         bgcolor=COLORS["input_bg"],
         color=COLORS["text_main"],
-        border_color=COLORS["rule_strong"],
-        focused_border_color=COLORS["accent"],
+        border=field_border(COLORS["rule_strong"], COLORS["accent"]),
         label_style=ft.TextStyle(color=COLORS["text_sub"]),
-        border_radius=8,
         options=[
             ft.dropdown.Option("camoufox", get_string("engine_camoufox")),
             ft.dropdown.Option("chrome", get_string("engine_chrome")),

@@ -1,14 +1,16 @@
-"""Fury 158 (macOS arm64) bundle verification, config serialization, and FD-5 launch wrapper."""
+"""Fury 158/159 (macOS arm64 & Windows x64) bundle verification, config serialization, and launch wrappers."""
 
 from __future__ import annotations
 
 import contextlib
+import ctypes
 import hashlib
 import json
 import math
 import os
 import platform
 import re
+import secrets
 import shlex
 import shutil
 import sqlite3
@@ -30,6 +32,8 @@ from .release import (
     CHROMIUM_RUNTIME_SYMLINKS,
     FURY_158_MACOS_BUNDLE_SHA256,
     FURY_158_VERSION,
+    FURY_159_MACOS_BUNDLE_SHA256,
+    FURY_159_WINDOWS_BUNDLE_SHA256,
     Release,
     host_platform,
     is_guest_launch,
@@ -40,8 +44,16 @@ from .release import (
     validate_subprofile_name,
 )
 
-FURY_BUNDLES: frozenset[str] = frozenset({FURY_158_MACOS_BUNDLE_SHA256})
-_FURY_EXEC_SUFFIX = ("Fury.app", "Contents", "MacOS", "Fury")
+FURY_BUNDLES: frozenset[str] = frozenset(
+    {
+        FURY_158_MACOS_BUNDLE_SHA256,
+        FURY_159_MACOS_BUNDLE_SHA256,
+        FURY_159_WINDOWS_BUNDLE_SHA256,
+    }
+)
+_FURY_MACOS_EXEC_SUFFIX = ("Fury.app", "Contents", "MacOS", "Fury")
+_FURY_WIN_EXEC_SUFFIX = ("Fury", "chrome.exe")
+_FURY_EXEC_SUFFIX = _FURY_MACOS_EXEC_SUFFIX
 _VALID_WEBRTC_POLICIES = frozenset({"disable_non_proxied_udp", "default_public_interface_only"})
 _HEADLESS_SCREEN = (1920, 1080)
 DEFAULT_HEADED_WINDOW_SCALE = 0.60
@@ -392,6 +404,328 @@ _WEBGPU_PROFILE: dict[str, Any] = {
     ],
 }
 
+# Windows D3D11 WebGL/WebGPU/Font constants matched to upstream Fury v0.10.3 personas & fonts.rs.
+_WINDOWS_10_CORE_FONTS: tuple[str, ...] = (
+    "Arial",
+    "Arial Black",
+    "Bahnschrift",
+    "Calibri",
+    "Cambria",
+    "Candara",
+    "Comic Sans MS",
+    "Consolas",
+    "Constantia",
+    "Corbel",
+    "Courier New",
+    "Ebrima",
+    "Gadugi",
+    "Georgia",
+    "Impact",
+    "Leelawadee UI",
+    "MS Gothic",
+    "MV Boli",
+    "Malgun Gothic",
+    "Microsoft JhengHei",
+    "Microsoft YaHei",
+    "Nirmala UI",
+    "Segoe UI",
+    "Segoe UI Emoji",
+    "Sitka",
+    "Sylfaen",
+    "Tahoma",
+    "Times New Roman",
+    "Trebuchet MS",
+    "Verdana",
+    "Webdings",
+    "Wingdings",
+    "Yu Gothic",
+)
+_WINDOWS_11_CORE_FONTS: tuple[str, ...] = (
+    *_WINDOWS_10_CORE_FONTS[:24],
+    "Segoe UI Variable",
+    *_WINDOWS_10_CORE_FONTS[24:],
+)
+_PROBED_FONTS: tuple[str, ...] = (
+    "Bahnschrift",
+    "Calibri",
+    "Cambria",
+    "Candara",
+    "Consolas",
+    "Constantia",
+    "Corbel",
+    "Ebrima",
+    "Gadugi",
+    "Leelawadee UI",
+    "Malgun Gothic",
+    "Microsoft JhengHei",
+    "Microsoft YaHei",
+    "MS Gothic",
+    "MV Boli",
+    "Nirmala UI",
+    "Segoe UI",
+    "Segoe UI Emoji",
+    "Segoe UI Variable",
+    "Sitka",
+    "Sylfaen",
+    "Tahoma",
+    "Yu Gothic",
+    "Al Bayan",
+    "American Typewriter",
+    "Apple Chancery",
+    "Apple Color Emoji",
+    "AppleGothic",
+    "Avenir",
+    "Avenir Next",
+    "Baskerville",
+    "Big Caslon",
+    "Chalkboard",
+    "Chalkduster",
+    "Cochin",
+    "Copperplate",
+    "Didot",
+    "Futura",
+    "Geneva",
+    "Gill Sans",
+    "Helvetica Neue",
+    "Herculanum",
+    "Hoefler Text",
+    "Lucida Grande",
+    "Marker Felt",
+    "Menlo",
+    "Monaco",
+    "Optima",
+    "Papyrus",
+    "Phosphate",
+    "Rockwell",
+    "SF Pro",
+    "Skia",
+    "Snell Roundhand",
+    "Zapfino",
+    "Arial",
+    "Arial Black",
+    "Comic Sans MS",
+    "Courier New",
+    "Georgia",
+    "Impact",
+    "Times New Roman",
+    "Trebuchet MS",
+    "Verdana",
+    "Webdings",
+    "Wingdings",
+    "Roboto",
+    "Open Sans",
+    "Inter",
+)
+_MAC_ONLY_FONTS: tuple[str, ...] = (
+    "Helvetica",
+    "Times",
+    "Courier",
+    "PingFang SC",
+    "PingFang TC",
+    "PingFang HK",
+    "Hiragino Sans",
+    "Hiragino Kaku Gothic ProN",
+    "Hiragino Mincho ProN",
+    "Hiragino Sans GB",
+    "Apple SD Gothic Neo",
+    "Apple Symbols",
+    "Heiti SC",
+    "Heiti TC",
+    "STHeiti",
+    "Songti SC",
+    "Songti TC",
+    "Kaiti SC",
+    "Thonburi",
+    "Kohinoor Devanagari",
+    "Kohinoor Bangla",
+    "Kailasa",
+    "Noteworthy",
+    "Savoye LET",
+    "Luminari",
+    "Trattatello",
+    "SignPainter",
+    "Bradley Hand",
+    "Charter",
+    "Iowan Old Style",
+    "Palatino",
+    "Seravek",
+    "Superclarendon",
+    "SF Mono",
+    "SF Pro Text",
+    "SF Pro Display",
+    "New York",
+    "Galvji",
+    "Academy Engraved LET",
+    "Party LET",
+    "Krungthep",
+    "Sathu",
+    "Silom",
+)
+
+
+def _compute_windows_hidden_fonts(present: Sequence[str]) -> list[str]:
+    present_folded = {f.casefold() for f in present}
+    hidden: dict[str, str] = {}
+    for family in (*_PROBED_FONTS, *_MAC_ONLY_FONTS):
+        folded = family.casefold()
+        if folded not in present_folded and folded not in hidden:
+            hidden[folded] = family
+    return sorted(hidden.values())
+
+
+_WIN_WEBGL_BASE_PARAMS: dict[str, Any] = {
+    "ALIASED_LINE_WIDTH_RANGE": "1,1",
+    "ALIASED_POINT_SIZE_RANGE": "1,1024",
+    "ALPHA_BITS": 8,
+    "BLUE_BITS": 8,
+    "DEPTH_BITS": 24,
+    "GREEN_BITS": 8,
+    "MAX_COMBINED_TEXTURE_IMAGE_UNITS": 32,
+    "MAX_CUBE_MAP_TEXTURE_SIZE": 16384,
+    "MAX_FRAGMENT_UNIFORM_VECTORS": 1024,
+    "MAX_RENDERBUFFER_SIZE": 16384,
+    "MAX_TEXTURE_IMAGE_UNITS": 16,
+    "MAX_TEXTURE_SIZE": 16384,
+    "MAX_VARYING_VECTORS": 30,
+    "MAX_VERTEX_ATTRIBS": 16,
+    "MAX_VERTEX_TEXTURE_IMAGE_UNITS": 16,
+    "MAX_VERTEX_UNIFORM_VECTORS": 4096,
+    "MAX_VIEWPORT_DIMS": "32767,32767",
+    "RED_BITS": 8,
+    "SAMPLES": 4,
+    "SAMPLE_BUFFERS": 1,
+    "STENCIL_BITS": 0,
+    "SUBPIXEL_BITS": 4,
+    "VENDOR": "WebKit",
+    "RENDERER": "WebKit WebGL",
+}
+
+_WIN_WEBGL1_EXTENSIONS: tuple[str, ...] = (
+    "ANGLE_instanced_arrays",
+    "EXT_blend_minmax",
+    "EXT_clip_control",
+    "EXT_color_buffer_half_float",
+    "EXT_depth_clamp",
+    "EXT_disjoint_timer_query",
+    "EXT_float_blend",
+    "EXT_frag_depth",
+    "EXT_polygon_offset_clamp",
+    "EXT_sRGB",
+    "EXT_shader_texture_lod",
+    "EXT_texture_compression_bptc",
+    "EXT_texture_compression_rgtc",
+    "EXT_texture_filter_anisotropic",
+    "EXT_texture_mirror_clamp_to_edge",
+    "KHR_parallel_shader_compile",
+    "OES_element_index_uint",
+    "OES_fbo_render_mipmap",
+    "OES_standard_derivatives",
+    "OES_texture_float",
+    "OES_texture_float_linear",
+    "OES_texture_half_float",
+    "OES_texture_half_float_linear",
+    "OES_vertex_array_object",
+    "WEBGL_blend_func_extended",
+    "WEBGL_color_buffer_float",
+    "WEBGL_compressed_texture_s3tc",
+    "WEBGL_compressed_texture_s3tc_srgb",
+    "WEBGL_debug_renderer_info",
+    "WEBGL_debug_shaders",
+    "WEBGL_depth_texture",
+    "WEBGL_draw_buffers",
+    "WEBGL_lose_context",
+    "WEBGL_multi_draw",
+    "WEBGL_polygon_mode",
+)
+
+_WIN_WEBGL2_EXTENSIONS: tuple[str, ...] = (
+    "EXT_clip_control",
+    "EXT_color_buffer_float",
+    "EXT_color_buffer_half_float",
+    "EXT_conservative_depth",
+    "EXT_depth_clamp",
+    "EXT_disjoint_timer_query_webgl2",
+    "EXT_float_blend",
+    "EXT_polygon_offset_clamp",
+    "EXT_render_snorm",
+    "EXT_texture_compression_bptc",
+    "EXT_texture_compression_rgtc",
+    "EXT_texture_filter_anisotropic",
+    "EXT_texture_mirror_clamp_to_edge",
+    "EXT_texture_norm16",
+    "KHR_parallel_shader_compile",
+    "NV_shader_noperspective_interpolation",
+    "OES_draw_buffers_indexed",
+    "OES_sample_variables",
+    "OES_shader_multisample_interpolation",
+    "OES_texture_float_linear",
+    "OVR_multiview2",
+    "WEBGL_blend_func_extended",
+    "WEBGL_clip_cull_distance",
+    "WEBGL_compressed_texture_s3tc",
+    "WEBGL_compressed_texture_s3tc_srgb",
+    "WEBGL_debug_renderer_info",
+    "WEBGL_debug_shaders",
+    "WEBGL_lose_context",
+    "WEBGL_multi_draw",
+    "WEBGL_polygon_mode",
+    "WEBGL_provoking_vertex",
+    "WEBGL_stencil_texturing",
+)
+
+_WIN_WEBGPU_LIMITS: dict[str, float] = {
+    "maxBindGroups": 4.0,
+    "maxBindGroupsPlusVertexBuffers": 24.0,
+    "maxBindingsPerBindGroup": 1000.0,
+    "maxBufferSize": 2147483648.0,
+    "maxColorAttachmentBytesPerSample": 128.0,
+    "maxColorAttachments": 8.0,
+    "maxComputeInvocationsPerWorkgroup": 1024.0,
+    "maxComputeWorkgroupSizeX": 1024.0,
+    "maxComputeWorkgroupSizeY": 1024.0,
+    "maxComputeWorkgroupSizeZ": 64.0,
+    "maxComputeWorkgroupStorageSize": 32768.0,
+    "maxComputeWorkgroupsPerDimension": 65535.0,
+    "maxDynamicStorageBuffersPerPipelineLayout": 8.0,
+    "maxDynamicUniformBuffersPerPipelineLayout": 10.0,
+    "maxInterStageShaderVariables": 28.0,
+    "maxSampledTexturesPerShaderStage": 16.0,
+    "maxSamplersPerShaderStage": 16.0,
+    "maxStorageBufferBindingSize": 2147483644.0,
+    "maxStorageBuffersInFragmentStage": 16.0,
+    "maxStorageBuffersInVertexStage": 16.0,
+    "maxStorageBuffersPerShaderStage": 16.0,
+    "maxStorageTexturesInFragmentStage": 8.0,
+    "maxStorageTexturesInVertexStage": 8.0,
+    "maxStorageTexturesPerShaderStage": 8.0,
+    "maxTextureArrayLayers": 2048.0,
+    "maxTextureDimension1D": 16384.0,
+    "maxTextureDimension2D": 16384.0,
+    "maxTextureDimension3D": 2048.0,
+    "maxUniformBufferBindingSize": 65536.0,
+    "maxUniformBuffersPerShaderStage": 12.0,
+    "maxVertexAttributes": 16.0,
+    "maxVertexBufferArrayStride": 2048.0,
+    "maxVertexBuffers": 8.0,
+    "minStorageBufferOffsetAlignment": 256.0,
+    "minUniformBufferOffsetAlignment": 256.0,
+}
+
+_WIN_WEBGPU_FEATURES_BASE: tuple[str, ...] = (
+    "depth-clip-control",
+    "depth32float-stencil8",
+    "texture-compression-bc",
+    "timestamp-query",
+    "indirect-first-instance",
+    "rg11b10ufloat-renderable",
+    "float32-filterable",
+)
+_WIN_WEBGPU_FEATURES_F16: tuple[str, ...] = (
+    *_WIN_WEBGPU_FEATURES_BASE[:5],
+    "shader-f16",
+    *_WIN_WEBGPU_FEATURES_BASE[5:],
+)
+
 _GREASE_CHARS = (" ", "(", ":", "-", ".", "/", ")", ";", "=", "?", "_")
 _GREASE_VERSIONS = ("8", "99", "24")
 _GREASE_ORDERS = (
@@ -414,12 +748,35 @@ _DESKTOP_NETINFO_PROFILES: tuple[tuple[float, int], ...] = (
 )
 
 
+def _matches_exec_suffix(parts: tuple[str, ...], suffix: tuple[str, ...]) -> bool:
+    if len(parts) < len(suffix):
+        return False
+    tail = parts[-len(suffix) :]
+    if os.name == "nt":
+        return tuple(p.lower() for p in tail) == tuple(s.lower() for s in suffix)
+    return tail == suffix
+
+
+def _fury_bundle_root_and_mode(resolved: Path) -> tuple[Path, bool] | None:
+    """Return `(bundle_root, include_exec_mode)` for macOS `Fury.app` or Windows `Fury/chrome.exe`."""
+    if _matches_exec_suffix(resolved.parts, _FURY_MACOS_EXEC_SUFFIX) and len(resolved.parents) > 2:
+        return resolved.parents[2], True
+    if _matches_exec_suffix(resolved.parts, _FURY_WIN_EXEC_SUFFIX) and len(resolved.parents) >= 1:
+        return resolved.parents[0], False
+    return None
+
+
 def is_fury_executable_path(executable: Path) -> bool:
-    """True when `executable` points to or resolves inside a `Fury.app` bundle."""
-    if executable.parts[-4:] == _FURY_EXEC_SUFFIX:
+    """True when `executable` points to or resolves inside a Fury macOS `.app` or Windows `Fury/` bundle."""
+    if _matches_exec_suffix(executable.parts, _FURY_MACOS_EXEC_SUFFIX) or _matches_exec_suffix(
+        executable.parts, _FURY_WIN_EXEC_SUFFIX
+    ):
         return True
     try:
-        return executable.resolve().parts[-4:] == _FURY_EXEC_SUFFIX
+        resolved = executable.resolve()
+        return _matches_exec_suffix(
+            resolved.parts, _FURY_MACOS_EXEC_SUFFIX
+        ) or _matches_exec_suffix(resolved.parts, _FURY_WIN_EXEC_SUFFIX)
     except OSError:
         return False
 
@@ -427,20 +784,22 @@ def is_fury_executable_path(executable: Path) -> bool:
 def verify_fury_bundle(
     executable: Path, *, cache: dict[Path, str | None] | None = None
 ) -> str | None:
-    """Verify pinned `bundle_sha256` for `Fury.app` executables; fail closed on mismatch."""
+    """Verify pinned `bundle_sha256` for Fury executables; fail closed on mismatch."""
     if not is_fury_executable_path(executable):
         return None
     resolved = executable.resolve()
-    if resolved.parts[-4:] != _FURY_EXEC_SUFFIX or len(resolved.parents) <= 2:
+    root_info = _fury_bundle_root_and_mode(resolved)
+    if root_info is None:
         raise ValueError(f"Unexpected Fury executable layout: {executable}")
+    bundle_root, include_exec_mode = root_info
     if cache is not None and resolved in cache:
         digest = cache[resolved]
     else:
-        digest = bundle_sha256(resolved.parents[2])
+        digest = bundle_sha256(bundle_root, include_exec_mode=include_exec_mode)
         if cache is not None:
             cache[resolved] = digest
     if digest not in FURY_BUNDLES:
-        raise ValueError(f"Unverified Fury.app bundle digest ({digest}); refusing launch")
+        raise ValueError(f"Unverified Fury bundle digest ({digest}); refusing launch")
     return digest
 
 
@@ -468,11 +827,7 @@ def verify_release_executable(
         return None
     expected_parts = Path(asset.executable).parts
     resolved = executable.resolve()
-    if (
-        len(expected_parts) < 4
-        or len(resolved.parts) < len(expected_parts)
-        or resolved.parts[-len(expected_parts) :] != expected_parts
-    ):
+    if len(expected_parts) < 2 or not _matches_exec_suffix(resolved.parts, expected_parts):
         raise ValueError(
             f"Executable for release {release.version} does not match {asset.executable}: {executable}"
         )
@@ -482,12 +837,14 @@ def verify_release_executable(
             raise ValueError(
                 f"Executable for release {release.version} escaped canonical path {canonical}: {resolved}"
             )
-    if not resolved.is_file() or len(resolved.parents) <= 2:
+    root_info = _fury_bundle_root_and_mode(resolved)
+    if not resolved.is_file() or root_info is None:
         raise ValueError(f"Missing verified executable for release {release.version}: {executable}")
+    bundle_root, include_exec_mode = root_info
     if cache is not None and resolved in cache:
         digest = cache[resolved]
     else:
-        digest = bundle_sha256(resolved.parents[2])
+        digest = bundle_sha256(bundle_root, include_exec_mode=include_exec_mode)
         if cache is not None:
             cache[resolved] = digest
     if digest != asset.bundle_sha256 or digest not in FURY_BUNDLES:
@@ -679,8 +1036,30 @@ def detect_cookie_key_mode(
 
 def _fury_display_profile(
     persona: personas.Persona,
-) -> tuple[personas.AppleSiliconSlot, int, int, int, int, int, float]:
+) -> tuple[
+    personas.AppleSiliconSlot | personas.WindowsHardwareSlot, int, int, int, int, int, float
+]:
     aligned_seed = personas.align_seed_for_device_memory(persona.seed)
+    if persona.platform == "windows":
+        win_slot = personas.windows_slot_for_seed(aligned_seed)
+        fallback_win = win_slot.displays[0]
+        width = persona.screen_width or fallback_win.width
+        height = persona.screen_height or fallback_win.height
+        avail_top = persona.avail_top if persona.avail_top is not None else 0
+        taskbar = personas.windows_taskbar_height(persona.platform_version)
+        avail_height = (
+            persona.avail_height
+            if persona.avail_height is not None
+            else max(240, height - avail_top - taskbar)
+        )
+        color_depth = persona.color_depth or 24
+        dpr = (
+            persona.device_scale_factor
+            if persona.device_scale_factor is not None
+            else fallback_win.dpr
+        )
+        return win_slot, width, height, avail_top, avail_height, color_depth, dpr
+
     slot = personas.apple_silicon_slot_for_seed(aligned_seed)
     fallback_display = slot.displays[0]
     width = persona.screen_width or fallback_display.width
@@ -708,8 +1087,8 @@ def build_fury_config(
     chrome_version: str = FURY_158_VERSION,
 ) -> dict[str, Any]:
     """Serialize a RonCProfile `Persona` into Fury `schema_version: 1` JSON."""
-    if persona.platform != "macos":
-        raise ValueError("Fury 158 adapter supports macos personas only")
+    if persona.platform not in ("macos", "windows"):
+        raise ValueError("Fury adapter supports macos and windows personas only")
     if webrtc_policy not in _VALID_WEBRTC_POLICIES:
         raise ValueError(f"Unsupported Fury WebRTC policy: {webrtc_policy!r}")
 
@@ -717,98 +1096,213 @@ def build_fury_config(
     slot, width, height, avail_top, avail_height, color_depth, dpr = _fury_display_profile(persona)
 
     chrome_major = int(chrome_version.split(".", 1)[0])
-    ua = (
-        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
-        f"AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{chrome_major}.0.0.0 Safari/537.36"
-    )
-    if persona.brand == "Edge":
-        ua += f" Edg/{chrome_major}.0.0.0"
-
     effective_locale = persona.locale or "en-US"
     languages = personas.accept_languages(effective_locale).split(",")
     net_downlink, net_rtt = _DESKTOP_NETINFO_PROFILES[
         _sub_seed(aligned_seed, "netinfo") % len(_DESKTOP_NETINFO_PROFILES)
     ]
-    webgl_params = dict(_WEBGL_BASE_PARAMS)
-    webgl_params["UNMASKED_RENDERER_WEBGL"] = (
-        f"ANGLE (Apple, ANGLE Metal Renderer: {slot.chip}, Unspecified Version)"
-    )
 
-    cfg: dict[str, Any] = {
-        "schema_version": 1,
-        "navigator": {
-            "userAgent": ua,
-            "platform": "MacIntel",
-            "languages": languages,
-            "hardwareConcurrency": persona.hardware_concurrency,
-            # W3C ApproximatedDeviceMemory caps deviceMemory at 8; avoids tampering heuristics.
-            "deviceMemory": 8,
-            "maxTouchPoints": 0,
-        },
-        "clientHints": {
-            "brands": _brand_list(chrome_major, str(chrome_major), False, brand=persona.brand),
-            "fullVersionList": _brand_list(chrome_major, chrome_version, True, brand=persona.brand),
-            "platform": "macOS",
-            "platformVersion": persona.platform_version,
-            "architecture": "arm",
-            "bitness": "64",
-            "model": "",
-            "mobile": False,
-            "wow64": False,
-            "fullVersion": chrome_version,
-            "formFactors": ["Desktop"],
-        },
-        # shortcut: FD-5 v0.7.5 has no colorGamut or isInternal keys (srgb 1080p presets inherit host display gamut); wire persona.color_gamut and persona.is_internal_display once upstream adds them.
-        "screen": {
-            "width": width,
-            "height": height,
-            "availWidth": width,
-            "availHeight": avail_height,
-            "availLeft": 0,
-            "availTop": avail_top,
-            "colorDepth": color_depth,
-            "devicePixelRatio": dpr,
-            "chromeHeightDelta": 87,
-            "chromeWidthDelta": 0,
-            "scrollbarWidth": 0,
-        },
-        "gpu": {
-            "webglParams": webgl_params,
-            "webglExtensions": list(_WEBGL1_EXTENSIONS),
-            "webgl1Extensions": list(_WEBGL1_EXTENSIONS),
-            "webgl2Extensions": list(_WEBGL2_EXTENSIONS),
-            "webgpu": {
-                **_WEBGPU_PROFILE,
-                "limits": dict(_WEBGPU_PROFILE["limits"]),
-                "features": list(_WEBGPU_PROFILE["features"]),
+    if persona.platform == "windows":
+        assert isinstance(slot, personas.WindowsHardwareSlot)
+        ua = (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            f"AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{chrome_major}.0.0.0 Safari/537.36"
+        )
+        if persona.brand == "Edge":
+            ua += f" Edg/{chrome_major}.0.0.0"
+        win_webgl_params = dict(_WIN_WEBGL_BASE_PARAMS)
+        win_webgl_params["MAX_VERTEX_UNIFORM_VECTORS"] = (
+            4095 if slot.webgpu_vendor == "nvidia" else 4096
+        )
+        win_webgl_params["UNMASKED_VENDOR_WEBGL"] = slot.webgl_vendor
+        win_webgl_params["UNMASKED_RENDERER_WEBGL"] = slot.webgl_renderer
+        present_fonts = list(
+            _WINDOWS_10_CORE_FONTS
+            if persona.platform_version.startswith("10.")
+            else _WINDOWS_11_CORE_FONTS
+        )
+        cfg: dict[str, Any] = {
+            "schema_version": 1,
+            "navigator": {
+                "userAgent": ua,
+                "platform": "Win32",
+                "languages": languages,
+                "hardwareConcurrency": persona.hardware_concurrency,
+                # W3C ApproximatedDeviceMemory caps deviceMemory at 8; avoids tampering heuristics.
+                "deviceMemory": 8,
+                "maxTouchPoints": 0,
             },
-            "noWebgpuAdapter": False,
-        },
-        "audio": {
-            "sampleRate": 48000,
-            "baseLatency": 0.005333333333333333,
-            "outputLatency": 0,
-        },
-        "fonts": list(_MACOS_CORE_FONTS),
-        "fontsHidden": list(_HIDDEN_NON_MACOS_FONTS),
-        "netinfo": {
-            "effectiveType": "4g",
-            "downlink": net_downlink,
-            "rtt": net_rtt,
-            "saveData": False,
-        },
-        "noise": {
-            "canvasSeed": _sub_seed(aligned_seed, "canvas"),
-            "audioSeed": _sub_seed(aligned_seed, "audio"),
-            "clientRects": "real",
-            "deviceIdSalt": _sub_seed(aligned_seed, "deviceId"),
-        },
-        "permissions": {"notifications": "prompt", "geolocation": "prompt"},
-        "engine": {"jsHeapSizeLimit": 4294705152},
-        "automation": {"hideTraces": True},
-        "webrtc": {"ipHandlingPolicy": webrtc_policy},
-        "battery": {"charging": True, "level": 1.0, "chargingTime": 0.0, "dischargingTime": -1.0},
-    }
+            "clientHints": {
+                "brands": _brand_list(chrome_major, str(chrome_major), False, brand=persona.brand),
+                "fullVersionList": _brand_list(
+                    chrome_major, chrome_version, True, brand=persona.brand
+                ),
+                "platform": "Windows",
+                "platformVersion": persona.platform_version,
+                "architecture": "x86",
+                "bitness": "64",
+                "model": "",
+                "mobile": False,
+                "wow64": False,
+                "fullVersion": chrome_version,
+                "formFactors": ["Desktop"],
+            },
+            "screen": {
+                "width": width,
+                "height": height,
+                "availWidth": width,
+                "availHeight": avail_height,
+                "availLeft": 0,
+                "availTop": 0,
+                "colorDepth": 24,
+                "devicePixelRatio": dpr,
+                "chromeHeightDelta": 87,
+                "chromeWidthDelta": 0,
+                "scrollbarWidth": 15,
+            },
+            "gpu": {
+                "webglParams": win_webgl_params,
+                "webglExtensions": list(_WIN_WEBGL1_EXTENSIONS),
+                "webgl1Extensions": list(_WIN_WEBGL1_EXTENSIONS),
+                "webgl2Extensions": list(_WIN_WEBGL2_EXTENSIONS),
+                "webgpu": {
+                    "vendor": slot.webgpu_vendor,
+                    "architecture": slot.webgpu_arch,
+                    "device": "",
+                    "description": "",
+                    "limits": dict(_WIN_WEBGPU_LIMITS),
+                    "features": list(
+                        _WIN_WEBGPU_FEATURES_F16 if slot.webgpu_f16 else _WIN_WEBGPU_FEATURES_BASE
+                    ),
+                },
+                "noWebgpuAdapter": False,
+            },
+            "audio": {
+                "sampleRate": 48000,
+                "baseLatency": 0.01,
+                "outputLatency": 0.0,
+            },
+            "fonts": present_fonts,
+            "fontsHidden": _compute_windows_hidden_fonts(present_fonts),
+            "netinfo": {
+                "effectiveType": "4g",
+                "downlink": net_downlink,
+                "rtt": net_rtt,
+                "saveData": False,
+            },
+            "noise": {
+                "canvasSeed": _sub_seed(aligned_seed, "canvas"),
+                "audioSeed": _sub_seed(aligned_seed, "audio"),
+                "clientRects": "real",
+                "deviceIdSalt": _sub_seed(aligned_seed, "deviceId"),
+            },
+            "permissions": {"notifications": "prompt", "geolocation": "prompt"},
+            "engine": {"jsHeapSizeLimit": 4294705152},
+            "automation": {"hideTraces": True},
+            "webrtc": {"ipHandlingPolicy": webrtc_policy},
+            "battery": {
+                "charging": True,
+                "level": 1.0,
+                "chargingTime": 0.0,
+                "dischargingTime": -1.0,
+            },
+        }
+    else:
+        assert isinstance(slot, personas.AppleSiliconSlot)
+        ua = (
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+            f"AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{chrome_major}.0.0.0 Safari/537.36"
+        )
+        if persona.brand == "Edge":
+            ua += f" Edg/{chrome_major}.0.0.0"
+
+        webgl_params = dict(_WEBGL_BASE_PARAMS)
+        webgl_params["UNMASKED_RENDERER_WEBGL"] = (
+            f"ANGLE (Apple, ANGLE Metal Renderer: {slot.chip}, Unspecified Version)"
+        )
+
+        cfg = {
+            "schema_version": 1,
+            "navigator": {
+                "userAgent": ua,
+                "platform": "MacIntel",
+                "languages": languages,
+                "hardwareConcurrency": persona.hardware_concurrency,
+                # W3C ApproximatedDeviceMemory caps deviceMemory at 8; avoids tampering heuristics.
+                "deviceMemory": 8,
+                "maxTouchPoints": 0,
+            },
+            "clientHints": {
+                "brands": _brand_list(chrome_major, str(chrome_major), False, brand=persona.brand),
+                "fullVersionList": _brand_list(
+                    chrome_major, chrome_version, True, brand=persona.brand
+                ),
+                "platform": "macOS",
+                "platformVersion": persona.platform_version,
+                "architecture": "arm",
+                "bitness": "64",
+                "model": "",
+                "mobile": False,
+                "wow64": False,
+                "fullVersion": chrome_version,
+                "formFactors": ["Desktop"],
+            },
+            # shortcut: FD-5 v0.7.5 has no colorGamut or isInternal keys (srgb 1080p presets inherit host display gamut); wire persona.color_gamut and persona.is_internal_display once upstream adds them.
+            "screen": {
+                "width": width,
+                "height": height,
+                "availWidth": width,
+                "availHeight": avail_height,
+                "availLeft": 0,
+                "availTop": avail_top,
+                "colorDepth": color_depth,
+                "devicePixelRatio": dpr,
+                "chromeHeightDelta": 87,
+                "chromeWidthDelta": 0,
+                "scrollbarWidth": 0,
+            },
+            "gpu": {
+                "webglParams": webgl_params,
+                "webglExtensions": list(_WEBGL1_EXTENSIONS),
+                "webgl1Extensions": list(_WEBGL1_EXTENSIONS),
+                "webgl2Extensions": list(_WEBGL2_EXTENSIONS),
+                "webgpu": {
+                    **_WEBGPU_PROFILE,
+                    "limits": dict(_WEBGPU_PROFILE["limits"]),
+                    "features": list(_WEBGPU_PROFILE["features"]),
+                },
+                "noWebgpuAdapter": False,
+            },
+            "audio": {
+                "sampleRate": 48000,
+                "baseLatency": 0.005333333333333333,
+                "outputLatency": 0,
+            },
+            "fonts": list(_MACOS_CORE_FONTS),
+            "fontsHidden": list(_HIDDEN_NON_MACOS_FONTS),
+            "netinfo": {
+                "effectiveType": "4g",
+                "downlink": net_downlink,
+                "rtt": net_rtt,
+                "saveData": False,
+            },
+            "noise": {
+                "canvasSeed": _sub_seed(aligned_seed, "canvas"),
+                "audioSeed": _sub_seed(aligned_seed, "audio"),
+                "clientRects": "real",
+                "deviceIdSalt": _sub_seed(aligned_seed, "deviceId"),
+            },
+            "permissions": {"notifications": "prompt", "geolocation": "prompt"},
+            "engine": {"jsHeapSizeLimit": 4294705152},
+            "automation": {"hideTraces": True},
+            "webrtc": {"ipHandlingPolicy": webrtc_policy},
+            "battery": {
+                "charging": True,
+                "level": 1.0,
+                "chargingTime": 0.0,
+                "dischargingTime": -1.0,
+            },
+        }
 
     locale_cfg: dict[str, str] = {"locale": effective_locale}
     if persona.timezone:
@@ -924,20 +1418,22 @@ def build_fury_args(
     extra_args: tuple[str, ...] | list[str] = (),
     extensions: tuple[str | Path, ...] | list[str | Path] = (),
     *,
-    disable_keychain_udir_protection: bool = True,
+    disable_keychain_udir_protection: bool | None = None,
     prevalidated_features: tuple[bool, list[str], list[str]] | None = None,
 ) -> list[str]:
-    """Build Chromium CLI switches for Fury 158 (persona traits flow via FD-5 JSON)."""
+    """Build Chromium CLI switches for Fury 158/159 (persona traits flow via FD-5 / Win32 HANDLE)."""
+    eff_disable_keychain = (
+        (persona.platform == "macos")
+        if disable_keychain_udir_protection is None
+        else disable_keychain_udir_protection
+    )
     args = [f"--lang={persona.locale or 'en-US'}"]
-    if (
-        prevalidated_features is not None
-        and prevalidated_features[0] == disable_keychain_udir_protection
-    ):
+    if prevalidated_features is not None and prevalidated_features[0] == eff_disable_keychain:
         _, disabled_features, filtered_extra = prevalidated_features
     else:
         disabled_features, filtered_extra = resolve_fury_disable_features(
             extra_args,
-            disable_keychain_udir_protection=disable_keychain_udir_protection,
+            disable_keychain_udir_protection=eff_disable_keychain,
         )
     _, width, height, avail_top, avail_height, color_depth, dpr = _fury_display_profile(persona)
     resolved_persona = replace(
@@ -957,6 +1453,14 @@ def build_fury_args(
         extensions=extensions,
         include_display_profile=True,
     )
+    if persona.platform == "windows" or sys.platform == "win32":
+        has_de_elevate = any(
+            (parsed := parse_chromium_switch(a)) is not None and parsed[1] == "do-not-de-elevate"
+            for a in filtered_extra
+        )
+        if not has_de_elevate:
+            # Prevent elevated Windows launches from relaunching via Explorer and dropping the handle.
+            args.append("--do-not-de-elevate")
     if disabled_features:
         args.append(f"--disable-features={','.join(disabled_features)}")
     return args
@@ -1012,6 +1516,206 @@ def prepare_fury_launch(executable: Path, config: dict[str, Any]) -> FuryLaunchW
         raise
 
 
+class WindowsFuryCarrier:
+    """Win32 inheritable temporary file handle feeding Fury JSON via `--fury-fp-file-handle=`."""
+
+    def __init__(self, handle: int, kernel32: Any) -> None:
+        self.handle = handle
+        self._kernel32 = kernel32
+        self._closed = False
+
+    @property
+    def switch(self) -> str:
+        # Never pass `--fury-fp-handle`: that collides with patch 0001's child shared-memory switch.
+        return f"--fury-fp-file-handle={self.handle}"
+
+    def startupinfo(self) -> Any:
+        return subprocess.STARTUPINFO(lpAttributeList={"handle_list": [self.handle]})
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        with contextlib.suppress(OSError):
+            self._kernel32.CloseHandle(ctypes.c_void_p(self.handle))
+
+    def __enter__(self) -> WindowsFuryCarrier:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
+
+
+class _SecurityAttributes(ctypes.Structure):
+    _fields_ = [
+        ("nLength", ctypes.c_uint32),
+        ("lpSecurityDescriptor", ctypes.c_void_p),
+        ("bInheritHandle", ctypes.c_int32),
+    ]
+
+
+def open_windows_fury_carrier(config: dict[str, Any]) -> WindowsFuryCarrier:
+    """Create an inheritable delete-on-close Win32 temp file handle carrying Fury JSON."""
+    if sys.platform != "win32":
+        raise RuntimeError("WindowsFuryCarrier is only supported on Windows")
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateFileW.argtypes = [
+        ctypes.c_wchar_p,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.POINTER(_SecurityAttributes),
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_void_p,
+    ]
+    kernel32.CreateFileW.restype = ctypes.c_void_p
+    kernel32.WriteFile.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.POINTER(ctypes.c_uint32),
+        ctypes.c_void_p,
+    ]
+    kernel32.WriteFile.restype = ctypes.c_int32
+    kernel32.SetFilePointerEx.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_int64,
+        ctypes.POINTER(ctypes.c_int64),
+        ctypes.c_uint32,
+    ]
+    kernel32.SetFilePointerEx.restype = ctypes.c_int32
+    kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+    kernel32.CloseHandle.restype = ctypes.c_int32
+
+    generic_read = 0x80000000
+    generic_write = 0x40000000
+    delete_access = 0x00010000
+    create_new = 1
+    file_attribute_temporary = 0x00000100
+    file_flag_delete_on_close = 0x04000000
+    invalid_handle_value = ctypes.c_void_p(-1).value
+    file_begin = 0
+
+    tmp_path = Path(tempfile.gettempdir()) / (
+        f"ronc-fury-fp-{os.getpid()}-{secrets.token_hex(12)}.tmp"
+    )
+    sa = _SecurityAttributes(
+        nLength=ctypes.sizeof(_SecurityAttributes),
+        lpSecurityDescriptor=None,
+        bInheritHandle=1,
+    )
+    raw_handle = kernel32.CreateFileW(
+        str(tmp_path),
+        generic_read | generic_write | delete_access,
+        0,
+        ctypes.byref(sa),
+        create_new,
+        file_attribute_temporary | file_flag_delete_on_close,
+        None,
+    )
+    handle = int(raw_handle or 0)
+    if raw_handle == invalid_handle_value or handle <= 0 or handle > 0xFFFFFFFF:
+        err = ctypes.get_last_error()
+        if raw_handle and raw_handle != invalid_handle_value:
+            with contextlib.suppress(OSError):
+                kernel32.CloseHandle(ctypes.c_void_p(handle))
+        raise OSError(err, f"CreateFileW failed for Fury config carrier (handle={handle})")
+
+    carrier = WindowsFuryCarrier(handle, kernel32)
+    try:
+        payload = json.dumps(config).encode("utf-8")
+        offset = 0
+        while offset < len(payload):
+            chunk = payload[offset:]
+            written = ctypes.c_uint32(0)
+            ok = kernel32.WriteFile(
+                ctypes.c_void_p(handle),
+                chunk,
+                len(chunk),
+                ctypes.byref(written),
+                None,
+            )
+            if not ok or written.value == 0:
+                err = ctypes.get_last_error()
+                raise OSError(err, "WriteFile failed for Fury config carrier")
+            offset += written.value
+        if not kernel32.SetFilePointerEx(ctypes.c_void_p(handle), 0, None, file_begin):
+            err = ctypes.get_last_error()
+            raise OSError(err, "SetFilePointerEx failed for Fury config carrier")
+        return carrier
+    except BaseException:
+        carrier.close()
+        raise
+
+
+def has_visible_window(pid: int) -> bool:
+    """Return True if `pid` owns at least one visible top-level window on Windows."""
+    if sys.platform != "win32" or pid <= 0:
+        return False
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    enum_proc_t = ctypes.WINFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_ssize_t)
+    user32.EnumWindows.argtypes = [enum_proc_t, ctypes.c_ssize_t]
+    user32.EnumWindows.restype = ctypes.c_int
+    user32.GetWindowThreadProcessId.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)]
+    user32.GetWindowThreadProcessId.restype = ctypes.c_uint32
+    user32.IsWindowVisible.argtypes = [ctypes.c_void_p]
+    user32.IsWindowVisible.restype = ctypes.c_int
+
+    found = False
+
+    def _callback(hwnd: int, _lparam: int) -> int:
+        nonlocal found
+        win_pid = ctypes.c_uint32(0)
+        user32.GetWindowThreadProcessId(ctypes.c_void_p(hwnd), ctypes.byref(win_pid))
+        if int(win_pid.value) == pid and user32.IsWindowVisible(ctypes.c_void_p(hwnd)):
+            found = True
+            return 0
+        return 1
+
+    user32.EnumWindows(enum_proc_t(_callback), 0)
+    return found
+
+
+def post_close_windows(pid: int) -> bool:
+    """Post `WM_CLOSE` to every visible top-level window belonging to `pid` on Windows."""
+    if sys.platform != "win32" or pid <= 0:
+        return False
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    enum_proc_t = ctypes.WINFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_ssize_t)
+    user32.EnumWindows.argtypes = [enum_proc_t, ctypes.c_ssize_t]
+    user32.EnumWindows.restype = ctypes.c_int
+    user32.GetWindowThreadProcessId.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)]
+    user32.GetWindowThreadProcessId.restype = ctypes.c_uint32
+    user32.IsWindowVisible.argtypes = [ctypes.c_void_p]
+    user32.IsWindowVisible.restype = ctypes.c_int
+    user32.PostMessageW.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.c_size_t,
+        ctypes.c_ssize_t,
+    ]
+    user32.PostMessageW.restype = ctypes.c_int
+
+    wm_close = 0x0010
+    posted = False
+
+    def _callback(hwnd: int, _lparam: int) -> int:
+        nonlocal posted
+        win_pid = ctypes.c_uint32(0)
+        user32.GetWindowThreadProcessId(ctypes.c_void_p(hwnd), ctypes.byref(win_pid))
+        if (
+            int(win_pid.value) == pid
+            and user32.IsWindowVisible(ctypes.c_void_p(hwnd))
+            and user32.PostMessageW(ctypes.c_void_p(hwnd), wm_close, 0, 0)
+        ):
+            posted = True
+        return 1
+
+    user32.EnumWindows(enum_proc_t(_callback), 0)
+    return posted
+
+
 _CDM_VERSION_RE = re.compile(r"^\d+(?:\.\d+)*$")
 _MACHO_MAGIC_64 = 0xFEEDFACF
 _MACHO_FAT_MAGICS = frozenset({0xCAFEBABE, 0xBEBAFECA})
@@ -1019,7 +1723,11 @@ _MACHO_MH_DYLIB = 6
 _MACHO_LC_SEGMENT_64 = 0x19
 _MACHO_LC_CODE_SIGNATURE = 0x1D
 _MACHO_CPU_BY_PLATFORM = {"mac_arm64": 0x0100000C, "mac_x64": 0x01000007}
+_PE_MACHINE_AMD64 = 0x8664
+_PE_IMAGE_FILE_DLL = 0x2000
+_PE32_PLUS_MAGIC = 0x020B
 _WIDEVINE_REQUIRED_SYMBOLS = (b"_CreateCdmInstance", b"_InitializeCdmModule_4")
+_WIDEVINE_WIN_REQUIRED_SYMBOLS = (b"CreateCdmInstance", b"InitializeCdmModule_4")
 _WIDEVINE_SUPPORTED_MODULE_VERSIONS = frozenset({4})
 _WIDEVINE_SUPPORTED_INTERFACE_VERSIONS = frozenset({10, 11})
 _WIDEVINE_SUPPORTED_HOST_VERSIONS = frozenset({10, 11})
@@ -1092,7 +1800,11 @@ def _parse_cdm_int_csv(raw: Any) -> set[int] | None:
 
 
 def _is_compatible_widevine_manifest(
-    data: Any, *, expected_version: str | None = None, platform_dir: str | None = None
+    data: Any,
+    *,
+    expected_version: str | None = None,
+    platform_dir: str | None = None,
+    chrome_version: str = FURY_158_VERSION,
 ) -> bool:
     """Validate Chromium-required CDM manifest fields before registering or preferring a Widevine dir."""
     if not isinstance(data, dict):
@@ -1108,7 +1820,7 @@ def _is_compatible_widevine_manifest(
     min_chrome = data.get("minimum_chrome_version")
     if min_chrome is not None:
         min_key = _parse_version_key(min_chrome)
-        fury_key = _parse_version_key(FURY_158_VERSION)
+        fury_key = _parse_version_key(chrome_version)
         if min_key is None or (fury_key is not None and min_key > fury_key):
             return False
     for key, supported in (
@@ -1165,13 +1877,109 @@ def _macos_cdm_platform_dir() -> str:
     return "mac_arm64" if platform.machine().lower() in ("arm64", "aarch64") else "mac_x64"
 
 
+def _cdm_platform_dir() -> str:
+    if sys.platform == "win32":
+        return "win_x64"
+    return _macos_cdm_platform_dir()
+
+
+def _cdm_library_name(platform_dir: str) -> str:
+    return "widevinecdm.dll" if platform_dir == "win_x64" else "libwidevinecdm.dylib"
+
+
+def _windows_widevine_candidates() -> list[tuple[str, Path]]:
+    """Return `(layout, root)` Chrome/Widevine roots on Windows."""
+    roots: list[tuple[str, Path]] = []
+    for env_key in ("ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"):
+        base = os.environ.get(env_key, "").strip()
+        if base:
+            roots.append(("app", Path(base) / "Google" / "Chrome" / "Application"))
+    local_app_data = os.environ.get("LOCALAPPDATA", "").strip()
+    if local_app_data:
+        roots.append(
+            ("user_data", Path(local_app_data) / "Google" / "Chrome" / "User Data" / "WidevineCdm")
+        )
+    return roots
+
+
+def _validate_widevine_dir(
+    wv_dir: Path,
+    plat: str,
+    *,
+    expected_version: str | None = None,
+    chrome_version: str = FURY_158_VERSION,
+) -> WidevineSource | None:
+    lib_name = _cdm_library_name(plat)
+    plat_parent = wv_dir / "_platform_specific"
+    plat_dir = plat_parent / plat
+    if any(d.is_symlink() or not d.is_dir() for d in (wv_dir, plat_parent, plat_dir)):
+        return None
+    manifest = wv_dir / "manifest.json"
+    lib = plat_dir / lib_name
+    if manifest.is_symlink() or not manifest.is_file() or lib.is_symlink() or not lib.is_file():
+        return None
+    try:
+        data = json.loads(manifest.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError):
+        return None
+    if not _is_compatible_widevine_manifest(
+        data,
+        expected_version=expected_version,
+        platform_dir=plat,
+        chrome_version=chrome_version,
+    ):
+        return None
+    if not (_is_valid_widevine_binary(lib, platform_dir=plat) and _verify_widevine_codesign(lib)):
+        return None
+    sig = lib.with_name(f"{lib_name}.sig")
+    sig_path = sig if (not sig.is_symlink() and sig.is_file()) else None
+    return WidevineSource(
+        version=data["version"],
+        platform_dir=plat,
+        manifest_path=manifest,
+        library_path=lib,
+        sig_path=sig_path,
+    )
+
+
 def find_system_widevine_cdm(
     *,
     chrome_candidates: Sequence[Path] | None = None,
     platform_dir: str | None = None,
+    chrome_version: str = FURY_158_VERSION,
 ) -> WidevineSource | None:
     """Locate the newest WidevineCdm installed inside a local Google Chrome bundle."""
-    plat = platform_dir or _macos_cdm_platform_dir()
+    plat = platform_dir or _cdm_platform_dir()
+    if plat == "win_x64":
+        if chrome_candidates is not None:
+            typed_candidates = [("app", Path(p)) for p in chrome_candidates]
+        else:
+            typed_candidates = _windows_widevine_candidates()
+        best: tuple[tuple[int, ...], WidevineSource] | None = None
+        for layout, root in typed_candidates:
+            if root.is_symlink() or not root.is_dir():
+                continue
+            try:
+                ver_pairs = [
+                    (key, entry)
+                    for entry in root.iterdir()
+                    if not entry.is_symlink()
+                    and entry.is_dir()
+                    and (key := _parse_version_key(entry.name)) is not None
+                ]
+            except OSError:
+                continue
+            ver_pairs.sort(key=lambda item: item[0], reverse=True)
+            for _ver_key, ver_dir in ver_pairs:
+                wv_dir = ver_dir / "WidevineCdm" if layout == "app" else ver_dir
+                found = _validate_widevine_dir(wv_dir, plat, chrome_version=chrome_version)
+                if found is not None:
+                    cdm_key = _parse_version_key(found.version) or ()
+                    if best is None or cdm_key > best[0]:
+                        best = (cdm_key, found)
+                    break
+        return best[1] if best is not None else None
+
     candidates = _MACOS_CHROME_CANDIDATES if chrome_candidates is None else chrome_candidates
     for chrome in candidates:
         versions_dir = (
@@ -1192,43 +2000,13 @@ def find_system_widevine_cdm(
         ver_pairs.sort(key=lambda item: item[0], reverse=True)
         for _ver_key, ver_dir in ver_pairs:
             libs_dir = ver_dir / "Libraries"
-            wv_dir = libs_dir / "WidevineCdm"
-            plat_parent = wv_dir / "_platform_specific"
-            plat_dir = plat_parent / plat
-            if any(
-                d.is_symlink() or not d.is_dir() for d in (libs_dir, wv_dir, plat_parent, plat_dir)
-            ):
+            if libs_dir.is_symlink() or not libs_dir.is_dir():
                 continue
-            manifest = wv_dir / "manifest.json"
-            lib = plat_dir / "libwidevinecdm.dylib"
-            if (
-                manifest.is_symlink()
-                or not manifest.is_file()
-                or lib.is_symlink()
-                or not lib.is_file()
-            ):
-                continue
-            try:
-                data = json.loads(manifest.read_text(encoding="utf-8"))
-            except (OSError, UnicodeDecodeError, ValueError):
-                continue
-            if not _is_compatible_widevine_manifest(data, platform_dir=plat):
-                continue
-            if not (
-                _is_valid_macho_widevine_dylib(lib, platform_dir=plat)
-                and _verify_widevine_codesign(lib)
-            ):
-                continue
-            version = data["version"]
-            sig = lib.with_name("libwidevinecdm.dylib.sig")
-            sig_path = sig if (not sig.is_symlink() and sig.is_file()) else None
-            return WidevineSource(
-                version=version,
-                platform_dir=plat,
-                manifest_path=manifest,
-                library_path=lib,
-                sig_path=sig_path,
+            found = _validate_widevine_dir(
+                libs_dir / "WidevineCdm", plat, chrome_version=chrome_version
             )
+            if found is not None:
+                return found
     return None
 
 
@@ -1390,28 +2168,108 @@ def _is_valid_macho_widevine_dylib(lib: Path, *, platform_dir: str) -> bool:
         return False
 
 
-def _verify_widevine_codesign(lib: Path) -> bool:
-    """Verify macOS code signature on `lib` before trusting a newer pre-existing CDM."""
-    if sys.platform != "darwin":
-        return True
-    try:
-        proc = subprocess.run(
-            [
-                "/usr/bin/codesign",
-                "--verify",
-                "--strict",
-                "-R",
-                _GOOGLE_DEVELOPER_ID_REQUIREMENT,
-                "--",
-                str(lib),
-            ],
-            capture_output=True,
-            timeout=5,
-            check=False,
-        )
-        return proc.returncode == 0
-    except (OSError, subprocess.SubprocessError):
+def _is_valid_pe64_widevine_dll(lib: Path, *, platform_dir: str) -> bool:
+    """Return True if `lib` is a non-symlink regular AMD64 PE32+ DLL with CDM entry symbols."""
+    if platform_dir != "win_x64":
         return False
+    in_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(lib, in_flags)
+    except OSError:
+        return False
+    try:
+        with os.fdopen(fd, "rb") as handle:
+            st = os.fstat(handle.fileno())
+            if not stat.S_ISREG(st.st_mode) or st.st_size < 64:
+                return False
+            dos_hdr = handle.read(64)
+            if len(dos_hdr) != 64 or dos_hdr[:2] != b"MZ":
+                return False
+            e_lfanew = struct.unpack_from("<I", dos_hdr, 0x3C)[0]
+            if e_lfanew < 64 or e_lfanew + 26 > st.st_size:
+                return False
+            handle.seek(e_lfanew)
+            pe_hdr = handle.read(26)
+            if len(pe_hdr) != 26 or pe_hdr[:4] != b"PE\x00\x00":
+                return False
+            machine, _nsections, _ts, _sym_ptr, _nsym, opt_size, characteristics = (
+                struct.unpack_from("<HHIIIHH", pe_hdr, 4)
+            )
+            opt_magic = struct.unpack_from("<H", pe_hdr, 24)[0]
+            if (
+                machine != _PE_MACHINE_AMD64
+                or not (characteristics & _PE_IMAGE_FILE_DLL)
+                or opt_size < 2
+                or opt_magic != _PE32_PLUS_MAGIC
+                or e_lfanew + 24 + opt_size > st.st_size
+            ):
+                return False
+            handle.seek(0)
+            found = [False] * len(_WIDEVINE_WIN_REQUIRED_SYMBOLS)
+            tail = b""
+            while not all(found):
+                chunk = handle.read(256 * 1024)
+                if not chunk:
+                    break
+                window = tail + chunk
+                for idx, sym in enumerate(_WIDEVINE_WIN_REQUIRED_SYMBOLS):
+                    if not found[idx] and sym in window:
+                        found[idx] = True
+                tail = window[-64:]
+            return all(found)
+    except OSError:
+        return False
+
+
+def _is_valid_widevine_binary(lib: Path, *, platform_dir: str) -> bool:
+    if platform_dir == "win_x64":
+        return _is_valid_pe64_widevine_dll(lib, platform_dir=platform_dir)
+    return _is_valid_macho_widevine_dylib(lib, platform_dir=platform_dir)
+
+
+def _verify_widevine_codesign(lib: Path) -> bool:
+    """Verify macOS codesign or Windows Authenticode signature on `lib` before trusting a CDM."""
+    if sys.platform == "darwin":
+        try:
+            proc = subprocess.run(
+                [
+                    "/usr/bin/codesign",
+                    "--verify",
+                    "--strict",
+                    "-R",
+                    _GOOGLE_DEVELOPER_ID_REQUIREMENT,
+                    "--",
+                    str(lib),
+                ],
+                capture_output=True,
+                timeout=5,
+                check=False,
+            )
+            return proc.returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            return False
+    if sys.platform == "win32":
+        env = dict(os.environ)
+        env["RONC_WV_PATH"] = str(lib)
+        script = (
+            "$s = Get-AuthenticodeSignature -LiteralPath $env:RONC_WV_PATH; "
+            "if ($s.Status -eq 'Valid' -and $s.SignerCertificate -and "
+            '$s.SignerCertificate.Subject -match \'(^|,)\\s*O=("Google LLC"|Google LLC|"Google Inc\\.?"|Google Inc\\.?)\\s*(,|$)\') '
+            "{ exit 0 } else { exit 1 }"
+        )
+        try:
+            proc = subprocess.run(
+                ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
+                env=env,
+                capture_output=True,
+                timeout=15,
+                check=False,
+                creationflags=0x08000000,
+            )
+            return proc.returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            return False
+    return True
 
 
 def _quarantine_invalid_widevine_dir(child: Path) -> None:
@@ -1427,7 +2285,11 @@ def _quarantine_invalid_widevine_dir(child: Path) -> None:
 
 
 def _find_newer_valid_staged_widevine(
-    wv_root: Path, *, min_version: str, platform_dir: str
+    wv_root: Path,
+    *,
+    min_version: str,
+    platform_dir: str,
+    chrome_version: str = FURY_158_VERSION,
 ) -> Path | None:
     """Return an existing verified Widevine library newer than `min_version`, quarantining bad ones."""
     if wv_root.is_symlink() or not wv_root.is_dir():
@@ -1447,12 +2309,13 @@ def _find_newer_valid_staged_widevine(
     except OSError:
         return None
     candidates.sort(key=lambda item: item[0], reverse=True)
+    lib_name = _cdm_library_name(platform_dir)
     for _key, child in candidates:
         manifest = child / "manifest.json"
         plat_parent = child / "_platform_specific"
         plat_dir = plat_parent / platform_dir
         valid = False
-        lib = plat_dir / "libwidevinecdm.dylib"
+        lib = plat_dir / lib_name
         if not (
             manifest.is_symlink()
             or not manifest.is_file()
@@ -1469,9 +2332,12 @@ def _find_newer_valid_staged_widevine(
                 data = None
             if (
                 _is_compatible_widevine_manifest(
-                    data, expected_version=child.name, platform_dir=platform_dir
+                    data,
+                    expected_version=child.name,
+                    platform_dir=platform_dir,
+                    chrome_version=chrome_version,
                 )
-                and _is_valid_macho_widevine_dylib(lib, platform_dir=platform_dir)
+                and _is_valid_widevine_binary(lib, platform_dir=platform_dir)
                 and _verify_widevine_codesign(lib)
             ):
                 valid = True
@@ -1486,16 +2352,21 @@ def stage_widevine_into_profile(
     *,
     chrome_candidates: Sequence[Path] | None = None,
     platform_dir: str | None = None,
+    chrome_version: str = FURY_158_VERSION,
 ) -> Path | None:
-    """Stage local Chrome's WidevineCdm into `<profile_dir>/WidevineCdm/<version>/` on macOS."""
-    if sys.platform != "darwin" and chrome_candidates is None:
+    """Stage local Chrome's WidevineCdm into `<profile_dir>/WidevineCdm/<version>/` on macOS/Windows."""
+    if sys.platform not in ("darwin", "win32") and chrome_candidates is None:
         return None
     if profile_dir.is_symlink():
         raise ValueError(f"Refusing symlinked profile directory: {profile_dir}")
     if profile_dir.exists() and not profile_dir.is_dir():
         raise ValueError(f"Unexpected non-directory profile path: {profile_dir}")
 
-    src = find_system_widevine_cdm(chrome_candidates=chrome_candidates, platform_dir=platform_dir)
+    src = find_system_widevine_cdm(
+        chrome_candidates=chrome_candidates,
+        platform_dir=platform_dir,
+        chrome_version=chrome_version,
+    )
     if src is None:
         return None
 
@@ -1505,7 +2376,10 @@ def stage_widevine_into_profile(
     if wv_root.exists() and not wv_root.is_dir():
         raise ValueError(f"Unexpected non-directory WidevineCdm path: {wv_root}")
     existing_newer = _find_newer_valid_staged_widevine(
-        wv_root, min_version=src.version, platform_dir=src.platform_dir
+        wv_root,
+        min_version=src.version,
+        platform_dir=src.platform_dir,
+        chrome_version=chrome_version,
     )
     if existing_newer is not None:
         return existing_newer
@@ -1519,9 +2393,10 @@ def stage_widevine_into_profile(
         if d.exists() and not d.is_dir():
             raise ValueError(f"Unexpected non-directory WidevineCdm path: {d}")
 
+    lib_name = _cdm_library_name(src.platform_dir)
     dest_manifest = ver_root / "manifest.json"
-    dest_lib = plat_dir / "libwidevinecdm.dylib"
-    dest_sig = plat_dir / "libwidevinecdm.dylib.sig"
+    dest_lib = plat_dir / lib_name
+    dest_sig = plat_dir / f"{lib_name}.sig"
     for f in (dest_manifest, dest_lib, dest_sig):
         if f.is_symlink():
             raise ValueError(f"Refusing symlinked WidevineCdm file: {f}")
@@ -1582,17 +2457,22 @@ def build_native_fury_args(
     sandbox: bool = True,
     restore_last_session: bool = False,
     startup_urls: tuple[str, ...] | list[str] = (),
-    disable_keychain_udir_protection: bool = True,
+    disable_keychain_udir_protection: bool | None = None,
     prevalidated_features: tuple[bool, list[str], list[str]] | None = None,
 ) -> list[str]:
-    """Build Chromium CLI switches for direct No-CDP Fury 158 execution."""
+    """Build Chromium CLI switches for direct No-CDP Fury 158/159 execution."""
+    eff_disable_keychain = (
+        (persona.platform == "macos")
+        if disable_keychain_udir_protection is None
+        else disable_keychain_udir_protection
+    )
     base_args = build_fury_args(
         persona,
         proxy_url=proxy_url,
         headless=False,
         extra_args=extra_args,
         extensions=extensions,
-        disable_keychain_udir_protection=disable_keychain_udir_protection,
+        disable_keychain_udir_protection=eff_disable_keychain,
         prevalidated_features=prevalidated_features,
     )
     guest = is_guest_launch(extra_args)
@@ -1602,12 +2482,20 @@ def build_native_fury_args(
     native_prefix: list[str] = []
     if "user-data-dir" not in existing_switches:
         native_prefix.append(f"--user-data-dir={profile_dir}")
-    for flag in (
-        "--use-mock-keychain",
-        "--password-store=basic",
-        "--disable-breakpad",
-        "--disable-search-engine-choice-screen",
-    ):
+    default_flags = (
+        (
+            "--use-mock-keychain",
+            "--password-store=basic",
+            "--disable-breakpad",
+            "--disable-search-engine-choice-screen",
+        )
+        if persona.platform == "macos"
+        else (
+            "--disable-breakpad",
+            "--disable-search-engine-choice-screen",
+        )
+    )
+    for flag in default_flags:
         parsed = parse_chromium_switch(flag)
         if parsed and parsed[1] not in existing_switches:
             native_prefix.append(flag)
@@ -1622,6 +2510,56 @@ def build_native_fury_args(
     if not guest and not restore_last_session and startup_urls:
         args.extend(_validate_startup_url(u) for u in startup_urls)
     return args
+
+
+def build_windows_cdp_fury_args(
+    persona: personas.Persona,
+    profile_dir: Path,
+    *,
+    proxy_url: str | None = None,
+    headless: bool | str = False,
+    extra_args: tuple[str, ...] | list[str] = (),
+    extensions: tuple[str | Path, ...] | list[str | Path] = (),
+    sandbox: bool = True,
+    disable_keychain_udir_protection: bool = False,
+    prevalidated_features: tuple[bool, list[str], list[str]] | None = None,
+) -> list[str]:
+    """Build Chromium CLI switches for controlled Playwright CDP attach on Windows Fury.
+
+    Controlled Windows launches use loopback `--remote-debugging-port=0` because
+    Playwright `connect_over_cdp` requires an HTTP/WS endpoint when `chrome.exe` is
+    spawned via Python with `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` for the inheritable
+    `--fury-fp-file-handle`. Interactive desktop launches use No-CDP
+    `build_native_fury_args` with no DevTools listener.
+    """
+    base_args = build_fury_args(
+        persona,
+        proxy_url=proxy_url,
+        headless=headless,
+        extra_args=extra_args,
+        extensions=extensions,
+        disable_keychain_udir_protection=disable_keychain_udir_protection,
+        prevalidated_features=prevalidated_features,
+    )
+    existing_switches = {
+        parsed[1] for arg in extra_args if (parsed := parse_chromium_switch(arg)) is not None
+    }
+    prefix: list[str] = []
+    if "user-data-dir" not in existing_switches:
+        prefix.append(f"--user-data-dir={profile_dir}")
+    if "remote-debugging-port" not in existing_switches:
+        prefix.append("--remote-debugging-port=0")
+    for flag in ("--disable-breakpad", "--disable-search-engine-choice-screen"):
+        parsed = parse_chromium_switch(flag)
+        if parsed and parsed[1] not in existing_switches:
+            prefix.append(flag)
+    if proxy_url and "disable-quic" not in existing_switches:
+        prefix.append("--disable-quic")
+    if not sandbox and "no-sandbox" not in existing_switches:
+        prefix.append("--no-sandbox")
+    if headless is True and "headless" not in existing_switches:
+        prefix.append("--headless=new")
+    return prefix + base_args
 
 
 def forget_unclean_exit(profile_dir: Path, *, subprofile: str) -> bool:

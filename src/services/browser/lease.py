@@ -1,5 +1,6 @@
 """Cross-process lease shared by profile runners and explicit core migrations."""
 
+import errno
 import hashlib
 import os
 import stat
@@ -102,7 +103,10 @@ def profile_lease(profile_dir, *, session_owner: str | None = None):
             if os.fstat(fd).st_size == 0:
                 os.write(fd, b"0")
             os.lseek(fd, 0, 0)
-            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            try:
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            except PermissionError as exc:
+                raise BlockingIOError(errno.EAGAIN, "Lease is held by another process") from exc
         else:
             import fcntl
 

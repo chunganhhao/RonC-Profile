@@ -14,7 +14,10 @@ def run_js(script):
     if not node:
         pytest.skip("Node.js is needed for panel JavaScript tests")
     result = subprocess.run(
-        [node, "--input-type=module", "-e", script], capture_output=True, text=True
+        [node, "--input-type=module", "-e", script],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
     )
     assert result.returncode == 0, result.stderr
     return json.loads(result.stdout)
@@ -405,3 +408,37 @@ def test_panel_localizes_cross_os_error(language):
     ) in result[0]
     assert "WebGPU" not in result[0]
     assert result[1:] == ["Could not start", "", "Connection refused"]
+
+
+def test_editor_offers_only_windows_slot_cpu_counts():
+    from fastapi.testclient import TestClient
+
+    from chrome_engine.persona import windows_cpu_counts_for_seed
+    from src.api.app import create_app
+    from src.core.container import Container
+
+    response = TestClient(create_app(Container()), base_url="http://127.0.0.1").get("/")
+    assert response.status_code == 200
+    html = response.text
+    hardware = re.search(r"const panelHardware = .*;", html)
+    assert hardware is not None and "winCpuCounts" in hardware[0]
+    controls = html.split("    const existingFp = p?.fingerprint;", 1)[1].split(
+        "    const webrtcSelect", 1
+    )[0]
+    expected = ["", *map(str, windows_cpu_counts_for_seed(6))]
+    assert (
+        run_js(
+            f"""
+        {hardware[0]}
+        const p = {{fingerprint: {{seed: 6, hardware_concurrency: 20}}}};
+        const existingFp = p.fingerprint;
+        const engine = {{value: 'chrome'}}, os = {{value: 'windows'}};
+        function h(tag, attrs, children = []) {{
+          return {{...attrs, children, replaceChildren(...items) {{this.children = items;}}}};
+        }}
+        {controls}
+        console.log(JSON.stringify(coresSelect.children.map(option => option.value)));
+        """
+        )
+        == expected
+    )

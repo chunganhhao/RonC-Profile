@@ -1,4 +1,8 @@
-"""Canonical identity of a whole macOS app, without following external links."""
+"""Canonical identity of a native browser bundle directory, without following external links.
+
+Supports macOS `.app` bundles (including POSIX executable mode bits) and Windows
+bundle directories (omitting NTFS-synthesized POSIX mode bits when requested).
+"""
 
 from __future__ import annotations
 
@@ -9,7 +13,7 @@ import stat
 from pathlib import Path
 
 
-def bundle_sha256(bundle: Path) -> str:
+def bundle_sha256(bundle: Path, *, include_exec_mode: bool = True) -> str:
     root = bundle.resolve(strict=True)
     if not root.is_dir():
         raise ValueError("Native bundle is not a directory")
@@ -28,7 +32,10 @@ def bundle_sha256(bundle: Path) -> str:
                 with path.open("rb") as stream:
                     for chunk in iter(lambda: stream.read(1024 * 1024), b""):
                         digest.update(chunk)
-                records.append([relative, "file", mode & 0o111, digest.hexdigest()])
+                if include_exec_mode:
+                    records.append([relative, "file", mode & 0o111, digest.hexdigest()])
+                else:
+                    records.append([relative, "file", digest.hexdigest()])
             elif stat.S_ISDIR(mode):
                 records.append([relative, "directory"])
             else:

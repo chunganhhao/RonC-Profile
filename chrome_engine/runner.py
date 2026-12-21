@@ -46,7 +46,7 @@ from src.core.logging import get_logger, setup_logging
 from src.core.strings import LAUNCH_STORE_BUSY_CODE
 from src.services.browser import control, session
 from src.services.browser.lease import profile_lease, publish_ready_lease_owner
-from src.services.browser.process import watch_launcher
+from src.services.browser.process import raise_open_file_limit, watch_launcher
 from src.services.browser.runner import _read_profile_extra, restore_tabs, snapshot_tabs
 from src.services.browser.runner import _safe_print as _say
 from src.services.browser.timing import launch_stage, report_timing
@@ -436,6 +436,7 @@ async def _async_main(argv: list[str]) -> int:
 
 
 def main() -> int:
+    raise_open_file_limit()
     try:
         logger = setup_logging(LOG_DIR, getattr(logging, LOG_LEVEL, logging.INFO), console=False)
     except OSError:

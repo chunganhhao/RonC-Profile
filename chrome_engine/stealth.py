@@ -60,6 +60,22 @@ _WIN_WEBGPU_TABLE: tuple[tuple[str, str, str, str], ...] = (
     ("intel", "gen-12lp", "uhd-graphics", "Intel(R) UHD Graphics"),
 )
 
+_WIN_FURY_WEBGPU_TABLE: tuple[tuple[str, str, str, str], ...] = (
+    ("nvidia", "lovelace", "rtx-4060", "NVIDIA GeForce RTX 4060"),
+    ("intel", "gen-12lp", "iris-xe", "Intel(R) Iris(R) Xe Graphics"),
+    ("nvidia", "ampere", "rtx-3060", "NVIDIA GeForce RTX 3060"),
+    ("intel", "gen-12lp", "uhd-graphics", "Intel(R) UHD Graphics"),
+    ("nvidia", "ampere", "rtx-3060-laptop", "NVIDIA GeForce RTX 3060 Laptop GPU"),
+    ("amd", "rdna-2", "rx-6600", "AMD Radeon RX 6600"),
+    ("intel", "gen-9", "uhd-620", "Intel(R) UHD Graphics 620"),
+    ("nvidia", "turing", "gtx-1660-super", "NVIDIA GeForce GTX 1660 SUPER"),
+    ("intel", "gen-12lp", "iris-xe-alder", "Intel(R) Iris(R) Xe Graphics"),
+    ("nvidia", "ampere", "rtx-3060-ti", "NVIDIA GeForce RTX 3060 Ti"),
+    ("amd", "rdna-3", "rx-7600", "AMD Radeon RX 7600"),
+    ("nvidia", "lovelace", "rtx-4060-laptop", "NVIDIA GeForce RTX 4060 Laptop GPU"),
+    ("amd", "gcn-5", "radeon-graphics", "AMD Radeon(TM) Graphics"),
+)
+
 
 _MACOS_WEBGPU_TABLE: tuple[tuple[str, str, str, str], ...] = (
     ("apple", "metal-3", "apple-m4", "Apple M4"),
@@ -78,7 +94,7 @@ _MACOS_WEBGPU_TABLE: tuple[tuple[str, str, str, str], ...] = (
 )
 
 
-def webgpu_profile_for(platform: str, seed: int = 3) -> dict[str, str]:
+def webgpu_profile_for(platform: str, seed: int = 3, *, fury: bool = False) -> dict[str, str]:
     """Deterministic, platform-coherent WebGPU adapter info matching C++ webgl_config_data.h."""
     aligned = align_seed_for_device_memory(seed)
     if platform == "macos":
@@ -90,7 +106,8 @@ def webgpu_profile_for(platform: str, seed: int = 3) -> dict[str, str]:
             "description": choice[3],
         }
     if platform == "windows":
-        choice = _WIN_WEBGPU_TABLE[aligned % len(_WIN_WEBGPU_TABLE)]
+        table = _WIN_FURY_WEBGPU_TABLE if fury else _WIN_WEBGPU_TABLE
+        choice = table[aligned % len(table)]
         return {
             "vendor": choice[0],
             "architecture": choice[1],

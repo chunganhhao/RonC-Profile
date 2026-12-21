@@ -396,16 +396,17 @@ def inspect_camoufox_profile_version(profile_dir: Path) -> str | None:
 
     Returns:
       - None ONLY when `profile_dir` is absent, empty, or contains exclusively regular
-        non-symlink identity/session files (`IDENTITY_FILES` + `session.TABS_FILE`).
+        non-symlink identity/session files (`IDENTITY_FILES` + `session.TABS_FILE` +
+        `session.LAUNCHER_DPR_FILE`).
       - Normalized release version (e.g. `"158.0.1-beta.41"` or `"159.0-beta.48"`) when
         a regular non-symlink `compatibility.ini` carries a recognized `LastVersion`.
     Raises ValueError for symlinks, browser data without a valid INI, unexpected files,
     corrupt INIs, or unrecognized versions.
     """
     from .fingerprint import IDENTITY_FILES
-    from .session import TABS_FILE
+    from .session import LAUNCHER_DPR_FILE, TABS_FILE
 
-    allowed_new_files = frozenset(IDENTITY_FILES) | {TABS_FILE}
+    allowed_new_files = frozenset(IDENTITY_FILES) | {TABS_FILE, LAUNCHER_DPR_FILE}
     if profile_dir.is_symlink():
         raise ValueError("Profile directory is a symbolic link")
     if not profile_dir.exists():

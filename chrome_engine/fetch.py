@@ -16,6 +16,7 @@ import errno
 import fnmatch
 import hashlib
 import http.client
+import io
 import json
 import os
 import select
@@ -154,6 +155,145 @@ class _DownloadCancelTracker:
         self._done.set()
         if self._watcher is not None:
             self._watcher.join(timeout=0.5)
+
+
+class _CancellableSocketIO(io.RawIOBase):
+    """Readable RawIOBase wrapper that polls `cancel_event` via short socket timeouts."""
+
+    def __init__(self, owner: _CancellableSocket) -> None:
+        self._owner = owner
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, b: Any) -> int:
+        timeout = self._owner._timeout
+        deadline = None if timeout is None else time.monotonic() + timeout
+        sock = self._owner._sock
+        cancel_event = self._owner._cancel_event
+        while True:
+            _raise_if_cancelled(cancel_event)
+            wait = 0.05 if deadline is None else min(0.05, deadline - time.monotonic())
+            if wait <= 0:
+                raise TimeoutError("timed out")
+            sock.settimeout(wait)
+            try:
+                return sock.recv_into(b)
+            except TimeoutError:
+                _raise_if_cancelled(cancel_event)
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise
+
+    def close(self) -> None:
+        if self.closed:
+            return
+        super().close()
+        self._owner._decref_socketios()
+
+
+class _CancellableSocket:
+    """Socket wrapper for Windows Winsock where shutdown/close may not wake recv()."""
+
+    def __init__(
+        self,
+        sock: socket.socket,
+        cancel_event: threading.Event,
+        timeout: float | None,
+    ) -> None:
+        self._sock = sock
+        self._cancel_event = cancel_event
+        self._timeout = timeout
+        self._ref_lock = threading.Lock()
+        self._io_refs = 0
+        self._closed = False
+
+    def _decref_socketios(self) -> None:
+        should_close = False
+        with self._ref_lock:
+            if self._io_refs > 0:
+                self._io_refs -= 1
+            if self._closed and self._io_refs == 0:
+                should_close = True
+        if should_close:
+            self._sock.close()
+
+    def makefile(self, mode: str = "r", buffering: int | None = None, *args: Any, **kwargs: Any):
+        if "r" in mode and "w" not in mode and "+" not in mode:
+            with self._ref_lock:
+                self._io_refs += 1
+            raw = _CancellableSocketIO(self)
+            try:
+                if buffering == 0:
+                    return raw
+                bufsize = (
+                    buffering
+                    if isinstance(buffering, int) and buffering > 0
+                    else io.DEFAULT_BUFFER_SIZE
+                )
+                return io.BufferedReader(raw, bufsize)
+            except BaseException:
+                raw.close()
+                raise
+        return self._sock.makefile(mode, buffering, *args, **kwargs)
+
+    def recv(self, bufsize: int, flags: int = 0) -> bytes:
+        deadline = None if self._timeout is None else time.monotonic() + self._timeout
+        while True:
+            _raise_if_cancelled(self._cancel_event)
+            wait = 0.05 if deadline is None else min(0.05, deadline - time.monotonic())
+            if wait <= 0:
+                raise TimeoutError("timed out")
+            self._sock.settimeout(wait)
+            try:
+                return self._sock.recv(bufsize, flags)
+            except TimeoutError:
+                _raise_if_cancelled(self._cancel_event)
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise
+
+    def recv_into(self, buffer: Any, nbytes: int = 0, flags: int = 0) -> int:
+        deadline = None if self._timeout is None else time.monotonic() + self._timeout
+        while True:
+            _raise_if_cancelled(self._cancel_event)
+            wait = 0.05 if deadline is None else min(0.05, deadline - time.monotonic())
+            if wait <= 0:
+                raise TimeoutError("timed out")
+            self._sock.settimeout(wait)
+            try:
+                if nbytes == 0 and flags == 0:
+                    return self._sock.recv_into(buffer)
+                return self._sock.recv_into(buffer, nbytes, flags)
+            except TimeoutError:
+                _raise_if_cancelled(self._cancel_event)
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise
+
+    def sendall(self, data: Any, flags: int = 0) -> None:
+        _raise_if_cancelled(self._cancel_event)
+        self._sock.settimeout(self._timeout)
+        self._sock.sendall(data, flags)
+
+    def settimeout(self, timeout: float | None) -> None:
+        self._timeout = timeout
+        self._sock.settimeout(timeout)
+
+    def gettimeout(self) -> float | None:
+        return self._timeout
+
+    def close(self) -> None:
+        should_close = False
+        with self._ref_lock:
+            self._closed = True
+            if self._io_refs == 0:
+                should_close = True
+        if should_close:
+            self._sock.close()
+
+    def shutdown(self, how: int) -> None:
+        self._sock.shutdown(how)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._sock, name)
 
 
 _CONNECT_IN_PROGRESS_ERRNOS = frozenset(
@@ -1115,6 +1255,13 @@ def download(
                                 raise
                         if self._tunnel_host:
                             self._tunnel()
+                        if os.name == "nt":
+                            eff = (
+                                socket.getdefaulttimeout()
+                                if self.timeout is socket._GLOBAL_DEFAULT_TIMEOUT
+                                else self.timeout
+                            )
+                            self.sock = _CancellableSocket(self.sock, cancel_event, eff)
 
                 class _CancelHTTPSConnection(http.client.HTTPSConnection):
                     def connect(self) -> None:
@@ -1142,6 +1289,13 @@ def download(
                         self.sock = ssl_sock
                         _handshake_cancellable(ssl_sock, cancel_event)
                         tracker.register_sock(ssl_sock)
+                        if os.name == "nt":
+                            eff = (
+                                socket.getdefaulttimeout()
+                                if self.timeout is socket._GLOBAL_DEFAULT_TIMEOUT
+                                else self.timeout
+                            )
+                            self.sock = _CancellableSocket(ssl_sock, cancel_event, eff)
 
                 class _CancelHTTPHandler(urllib.request.HTTPHandler):
                     def http_open(self, req):

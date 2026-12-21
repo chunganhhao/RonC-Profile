@@ -458,3 +458,241 @@ def test_a_run_dir_others_can_read_is_not_trusted(monkeypatch, tmp_path):
     path.mkdir(mode=0o755)
     path.chmod(0o755)
     assert display._run_dir() is None
+
+
+def test_terminate_on_win32_closes_stdin_before_terminate(monkeypatch):
+    events = []
+
+    class FakeStdin:
+        def close(self):
+            events.append("stdin_close")
+
+    class FakeProc:
+        def __init__(self, *, timeout_on_eof=False):
+            self.stdin = FakeStdin()
+            self.pid = 4242
+            self.timeout_on_eof = timeout_on_eof
+            self._rc = None
+
+        def poll(self):
+            return self._rc
+
+        def wait(self, timeout=None):
+            events.append(("wait", timeout))
+            if self.timeout_on_eof and "terminate" not in events:
+                raise subprocess.TimeoutExpired("runner", timeout or 0)
+            self._rc = 0
+            return 0
+
+        def terminate(self):
+            events.append("terminate")
+
+        def kill(self):
+            events.append("kill")
+
+    monkeypatch.setattr(process.sys, "platform", "win32")
+    monkeypatch.setattr(process.display, "stop_for_runner", lambda _pid: False)
+
+    clean = FakeProc(timeout_on_eof=False)
+    process.terminate(clean, "win-clean", timeout=5)
+    assert events == ["stdin_close", ("wait", 5), "stdin_close"]
+
+    events.clear()
+    hung = FakeProc(timeout_on_eof=True)
+    process.terminate(hung, "win-hung", timeout=5)
+    assert events == ["stdin_close", ("wait", 5), "terminate", ("wait", 1), "stdin_close"]
+
+
+def test_windows_terminate_handles_proc_without_stdin(monkeypatch):
+    events = []
+
+    class NoStdinProc:
+        pid = 4243
+
+        def poll(self):
+            return 0 if "terminated" in events else None
+
+        def terminate(self):
+            events.append("terminated")
+
+        def wait(self, timeout=None):
+            events.append(("wait", timeout))
+            return 0
+
+    monkeypatch.setattr(process.sys, "platform", "win32")
+    monkeypatch.setattr(process.display, "stop_for_runner", lambda _pid: False)
+    process.terminate(NoStdinProc(), "no-stdin", timeout=5)
+    assert events == ["terminated", ("wait", 5)]
+
+
+def test_profile_lease_maps_windows_permission_error_to_blocking_io(monkeypatch, tmp_path):
+    import sys
+    import types
+
+    from src.services.browser import lease as lease_mod
+
+    fake_msvcrt = types.SimpleNamespace(
+        LK_NBLCK=1,
+        LK_UNLCK=2,
+        locking=lambda _fd, _mode, _nbytes: (_ for _ in ()).throw(
+            PermissionError(13, "Permission denied")
+        ),
+    )
+    lease_file = tmp_path / "leases" / "test.lock"
+    lease_file.parent.mkdir()
+    monkeypatch.setattr(lease_mod, "_lease_file", lambda _profile_dir: lease_file)
+    monkeypatch.setattr(lease_mod.os, "name", "nt")
+    monkeypatch.setitem(sys.modules, "msvcrt", fake_msvcrt)
+    with pytest.raises(BlockingIOError), profile_lease(tmp_path / "prof"):
+        pass
+
+
+# --- raise_open_file_limit -------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("hard", "infinity"),
+    [
+        (9223372036854775807, 9223372036854775807),
+        (-1, -1),
+    ],
+)
+def test_raise_open_file_limit_raises_from_256_when_hard_unlimited(monkeypatch, hard, infinity):
+    calls = []
+    fake = types.SimpleNamespace(
+        RLIMIT_NOFILE=7,
+        RLIM_INFINITY=infinity,
+        getrlimit=lambda _res: (256, hard),
+        setrlimit=lambda res, val: calls.append((res, val)),
+    )
+    monkeypatch.setitem(sys.modules, "resource", fake)
+
+    assert process.raise_open_file_limit() == 16384
+    assert calls == [(7, (16384, hard))]
+
+
+def test_raise_open_file_limit_caps_at_hard_limit(monkeypatch):
+    calls = []
+    fake = types.SimpleNamespace(
+        RLIMIT_NOFILE=7,
+        RLIM_INFINITY=-1,
+        getrlimit=lambda _res: (256, 4096),
+        setrlimit=lambda res, val: calls.append((res, val)),
+    )
+    monkeypatch.setitem(sys.modules, "resource", fake)
+
+    assert process.raise_open_file_limit() == 4096
+    assert calls == [(7, (4096, 4096))]
+
+
+@pytest.mark.parametrize(
+    ("soft", "infinity"),
+    [
+        (65536, -1),
+        (-1, -1),
+        (9223372036854775807, 9223372036854775807),
+    ],
+)
+def test_raise_open_file_limit_does_not_lower_high_or_unlimited_soft(monkeypatch, soft, infinity):
+    calls = []
+    fake = types.SimpleNamespace(
+        RLIMIT_NOFILE=7,
+        RLIM_INFINITY=infinity,
+        getrlimit=lambda _res: (soft, infinity),
+        setrlimit=lambda res, val: calls.append((res, val)),
+    )
+    monkeypatch.setitem(sys.modules, "resource", fake)
+
+    assert process.raise_open_file_limit() == soft
+    assert calls == []
+
+
+def test_raise_open_file_limit_falls_back_on_value_error(monkeypatch):
+    attempts = []
+
+    def fake_setrlimit(res, val):
+        attempts.append((res, val))
+        if val[0] == 16384:
+            raise ValueError("exceeds kernel cap")
+
+    fake = types.SimpleNamespace(
+        RLIMIT_NOFILE=7,
+        RLIM_INFINITY=-1,
+        getrlimit=lambda _res: (256, -1),
+        setrlimit=fake_setrlimit,
+    )
+    monkeypatch.setitem(sys.modules, "resource", fake)
+
+    assert process.raise_open_file_limit() == 10240
+    assert attempts == [(7, (16384, -1)), (7, (10240, -1))]
+
+
+def test_raise_open_file_limit_returns_soft_when_all_candidates_fail(monkeypatch):
+    attempts = []
+
+    def fake_setrlimit(_res, val):
+        attempts.append(val[0])
+        raise OSError("not permitted")
+
+    fake = types.SimpleNamespace(
+        RLIMIT_NOFILE=7,
+        RLIM_INFINITY=-1,
+        getrlimit=lambda _res: (256, -1),
+        setrlimit=fake_setrlimit,
+    )
+    monkeypatch.setitem(sys.modules, "resource", fake)
+
+    assert process.raise_open_file_limit() == 256
+    assert attempts == [16384, 10240, 4096]
+
+
+def test_raise_open_file_limit_returns_none_without_resource(monkeypatch):
+    monkeypatch.setitem(sys.modules, "resource", None)
+    assert process.raise_open_file_limit() is None
+
+
+def test_raise_open_file_limit_returns_none_on_getrlimit_error(monkeypatch):
+    def fake_getrlimit(_res):
+        raise OSError("not permitted")
+
+    fake = types.SimpleNamespace(
+        RLIMIT_NOFILE=7,
+        RLIM_INFINITY=-1,
+        getrlimit=fake_getrlimit,
+        setrlimit=lambda _res, _val: None,
+    )
+    monkeypatch.setitem(sys.modules, "resource", fake)
+
+    assert process.raise_open_file_limit() is None
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="RLIMIT_NOFILE is POSIX-only")
+def test_raise_open_file_limit_raises_real_subprocess_limit():
+    import resource
+
+    script = "\n".join(
+        [
+            "import resource",
+            "from src.services.browser.process import raise_open_file_limit",
+            "soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)",
+            "if soft > 256:",
+            "    resource.setrlimit(resource.RLIMIT_NOFILE, (256, hard))",
+            "got = raise_open_file_limit()",
+            "after = resource.getrlimit(resource.RLIMIT_NOFILE)[0]",
+            "print(f'{got}:{after}:{hard}')",
+        ]
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=process._PROJECT_ROOT,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    got, after, hard = (int(part) for part in proc.stdout.strip().split(":"))
+    assert got == after
+    if hard in (resource.RLIM_INFINITY, -1) or hard >= 16384:
+        assert after in (16384, 10240, 4096)
+        assert after > 256
+    else:
+        assert after >= min(4096, hard)

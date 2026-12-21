@@ -21,6 +21,14 @@
 ### Sửa
 
 - Web panel trả tiêu điểm về nút Giao diện khi nhấn Esc, đóng danh sách ngôn ngữ cùng bảng Giao diện và giữ tiêu điểm ở nút chọn ngôn ngữ sau khi chọn.
+- App desktop: ô nhập và dropdown dùng `border=OutlineInputBorder(...)` theo từng trạng thái thay cho `border_color` / `focused_border_color` / `border_radius` đã bị Flet 1.x đánh dấu deprecated (sẽ bị gỡ ở Flet 1.3); giao diện giữ nguyên. Nâng yêu cầu tối thiểu `flet>=1.1.4`, `fastapi>=0.162.5`, `httpx>=0.29.0`, `ruff>=0.17.7` và `actions/download-artifact@v8`.
+- Tác vụ ngâm dùng tên profile mới khi profile được đổi tên từ tiến trình khác.
+- Hàng đợi ngâm trên desktop và web panel không còn báo đang chạy khi tiến trình thực thi đã thoát.
+- Web panel giữ tiêu điểm bàn phím trên nút Cài đặt của extension sau khi lưu.
+- Hiển thị tác vụ ngâm từ kho dùng chung, cho phép chạy thủ công, dừng hoặc xóa tác vụ do tiến trình khác tạo, và không bỏ sót profile mới được tiến trình khác tạo khi chạy tác vụ.
+- Chấp nhận mật khẩu chứa `://` khi nhập proxy theo định dạng `host:port:user:pass`.
+- API trả lỗi 400 khi nhận giá trị `preset` không được hỗ trợ thay vì âm thầm dùng mẫu ngâm mặc định.
+- Chặn mở chồng hộp thoại bất đồng bộ (Browser cores, MCP, Extensions), trả tiêu điểm về nút mở khi nhấn Esc, và giữ tiêu điểm bàn phím khi đổi chip MCP, xóa tag hoặc bật/xóa extension trên web panel.
 - Giữ tiêu điểm bàn phím trên nút Hiện kết quả Mail khôi phục khi danh sách profile trên app desktop tự cập nhật.
 - Giữ tiêu điểm bàn phím trên nút Hiện hoặc Ẩn khi bật hoặc tắt kết quả khớp Mail khôi phục trên app desktop.
 - Tìm profile theo tên trên app desktop và web panel nhận các cách viết Unicode tương đương, kể cả khi khác chữ hoa/thường.
@@ -31,6 +39,7 @@
 - Hiển thị kết quả ngâm tài khoản bằng ngôn ngữ đang chọn trên app desktop và web panel, không thay đổi dữ liệu đã lưu.
 - Web panel hướng dẫn mở lại profile từ web panel hoặc API để xem màn hình khi profile được mở từ app desktop, thay vì báo nhầm là trình duyệt đã dừng.
 - Khôi phục bước kiểm tra định dạng Ruff trong CI cho thay đổi cửa sổ trình duyệt; không đổi hành vi.
+- Test `test_ready_publish_and_exit_race_never_returns_502_after_owner_bound` không còn lỗi ngẫu nhiên trên CI: test chờ mốc dừng được ghi xong vào kho rồi mới đọc lại; không đổi hành vi.
 - Trên macOS, các cách viết Unicode tương đương của cùng một đường dẫn dùng chung khóa cho profile và kho dữ liệu.
 - Giữ thời điểm dừng của phiên trình duyệt trước nếu lần mở lại profile thất bại trước khi trình duyệt sẵn sàng.
 - Bỏ qua bài kiểm thử Fury dùng shell POSIX và truyền file descriptor khi chạy CI trên Windows.

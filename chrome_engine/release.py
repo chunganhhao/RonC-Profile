@@ -26,6 +26,10 @@ _FURY_BASE = "https://github.com/furyteamtop/fury-antidetect-browser/releases/do
 LEGACY_148_VERSION = "148.0.7778.215"
 FURY_158_VERSION = "158.0.8127.89"
 FURY_158_MACOS_BUNDLE_SHA256 = "7d95d3767e35cab34955117d07a3370c5ce4b7aa28b799bc89db18709d686374"
+FURY_159_VERSION = "159.0.8154.59"
+FURY_159_WINDOWS_BUNDLE_SHA256 = "834777204c10625c7eee3242bd3da2cb09398f6c0d80d6e605d5ae9a45e06b08"
+FURY_159_MACOS_BUNDLE_SHA256 = "dd375ac233801cf7a03f91e3f935929399ab6bf16769fe952cb8a786b37725ec"
+FURY_VERSIONS: frozenset[str] = frozenset({FURY_158_VERSION, FURY_159_VERSION})
 
 
 @dataclass(frozen=True)
@@ -115,6 +119,31 @@ RELEASES: dict[str, Release] = {
                     bundle_sha256=FURY_158_MACOS_BUNDLE_SHA256,
                 ),
             },
+        ),
+        Release(
+            version=FURY_159_VERSION,
+            assets={
+                "windows-x64": Asset(
+                    url=f"{_FURY_BASE}/v0.10.3/fury-core-0.10.3-windows-x64.tar.xz",
+                    sha256="3928d3e9c8d844781e70b893ddd562aeb7914a8c1a686aa141b325116e31f9c1",
+                    size=157106084,
+                    kind="tar.xz",
+                    executable="Fury/chrome.exe",
+                    bundle_sha256=FURY_159_WINDOWS_BUNDLE_SHA256,
+                ),
+                "macos": Asset(
+                    url=f"{_FURY_BASE}/v0.10.3/fury-core-0.10.3-macos-arm64.tar.xz",
+                    sha256="ffa3f378181db6986f177bc26b97659c59c8493e72e921533bf40161b7a195ae",
+                    size=109902420,
+                    kind="tar.xz",
+                    executable="Fury.app/Contents/MacOS/Fury",
+                    bundle_sha256=FURY_159_MACOS_BUNDLE_SHA256,
+                ),
+            },
+            activation_blocked_reason=(
+                "Fury 159 is staged for live Windows/macOS audit; "
+                "Core Manager activation unlocks after Wave 3 signoff"
+            ),
         ),
     )
 }
@@ -299,6 +328,8 @@ def _classify_chrome_version(ver: object) -> str:
             f"Malformed Chromium version provenance {ver!r}; refusing implicit core selection"
         )
     major = ver.split(".", 1)[0]
+    if major == "159":
+        return FURY_159_VERSION
     if major == "158":
         return FURY_158_VERSION
     if major == "148":
@@ -409,14 +440,16 @@ def infer_unbound_chrome_version(
 
     if not all_families:
         return LEGACY_148_VERSION if has_markers else target
-    if all_families == {FURY_158_VERSION} and (
-        root_family == FURY_158_VERSION or sub_families.get(active_subprofile) == FURY_158_VERSION
-    ):
-        return FURY_158_VERSION
     if all_families == {LEGACY_148_VERSION}:
         return LEGACY_148_VERSION
-    if root_family == FURY_158_VERSION and sub_families.get(active_subprofile) == FURY_158_VERSION:
-        return FURY_158_VERSION
+    if len(all_families) == 1:
+        only = next(iter(all_families))
+        if only in FURY_VERSIONS and (
+            root_family == only or sub_families.get(active_subprofile) == only
+        ):
+            return only
+    if root_family in FURY_VERSIONS and sub_families.get(active_subprofile) == root_family:
+        return root_family
     raise ValueError(
         f"Conflicting Chromium version provenance in {profile_dir} "
         f"(root={root_version!r}, active {active_subprofile!r}={sub_versions.get(active_subprofile)!r}); "
