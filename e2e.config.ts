@@ -12,6 +12,8 @@ export default {
       command: {
         executable: '.venv/bin/python',
         args: ['-m', 'tests.e2e.profiles_fixture', '--port', '{port}'],
+        // The fixture only sees a Linux display, which the Warming tests need, when it is passed through.
+        inheritEnv: ['DISPLAY', 'WAYLAND_DISPLAY'],
         reuseExisting: false,
         log: '.e2e/logs/profiles-fixture.log',
       },
