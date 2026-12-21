@@ -317,6 +317,45 @@ def test_stop_before_ready_answers_the_waiting_launch(monkeypatch, stop):
     assert launcher.wait_for_launch("p", 0.5) == (False, "Browser was stopped before it was ready")
 
 
+def test_stop_profile_while_ready_publishing_does_not_override_success(monkeypatch):
+    from src.services.browser import process
+
+    ready_child = [
+        sys.executable,
+        "-c",
+        "import time; print('BROWSER_STARTED', flush=True); time.sleep(60)",
+    ]
+    monkeypatch.setattr(process, "runner_command", lambda _: ready_child)
+    launcher = BrowserLauncher()
+    ready_entered = threading.Event()
+    release_ready = threading.Event()
+
+    def gated_ready(*_args):
+        ready_entered.set()
+        assert release_ready.wait(5)
+
+    assert launcher.start_thread(Profile(name="p"), lambda m: None, on_session_ready=gated_ready)
+    assert ready_entered.wait(5)
+
+    stop_done: list[bool] = []
+    stopper = threading.Thread(
+        target=lambda: stop_done.append(launcher.stop_profile("p", timeout=2)),
+        daemon=True,
+    )
+    try:
+        stopper.start()
+        stopper.join(timeout=0.2)
+        assert stopper.is_alive(), (
+            "stop_profile bypassed notify_lock while ready publish was active"
+        )
+    finally:
+        release_ready.set()
+        stopper.join(timeout=5)
+
+    assert stop_done == [True]
+    assert launcher.wait_for_launch("p", 1.0) == (True, None)
+
+
 def test_control_never_goes_through_an_environment_proxy(monkeypatch):
     import http.server
     import json
