@@ -248,7 +248,7 @@ def open_profile_dialog(
             current_fp = fp_service.generate_coherent_fingerprint(initial_os)
     if not current_chrome_persona:
         current_chrome_persona = fp_service.generate_chrome_persona(
-            initial_os, core_version=bound_core
+            initial_os, core_version=bound_core, profile_dir=prof_dir
         )
 
     fp_state: dict[str, Any] = {"fp": current_fp}
@@ -921,6 +921,7 @@ def open_profile_dialog(
                 base_persona=base_persona,
                 roll_new=roll_new,
                 core_version=bound_core,
+                profile_dir=prof_dir,
             )
             if is_chrome_mode:
                 cores_dropdown.options = _core_options_for(os_val, renderer_hint)

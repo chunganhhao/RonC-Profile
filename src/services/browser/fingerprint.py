@@ -513,12 +513,14 @@ def _selected_chrome_supports_026(
     executable: str | pathlib.Path | None = None,
     *,
     target_os: str = "macos",
+    profile_dir: str | pathlib.Path | None = None,
 ) -> bool:
     """True when the selected or installed Chromium bundle supports coherent display presets."""
     from chrome_engine import engine as engine_mod
     from chrome_engine import fetch
+    from chrome_engine.release import default_version, infer_unbound_chrome_version
 
-    from .cores import bound_executable
+    from .cores import bound_executable, resolve_legacy_unbound_chrome_executable
 
     exe: pathlib.Path | None = None
     if executable is not None:
@@ -527,8 +529,18 @@ def _selected_chrome_supports_026(
         with contextlib.suppress(Exception):
             exe = bound_executable("chrome", core_version)
     else:
-        env_exe = os.environ.get("FOXPROFILE_CHROME_EXECUTABLE")
-        exe = pathlib.Path(env_exe) if env_exe else fetch.installed_executable()
+        effective_version: str | None = None
+        if profile_dir is not None:
+            try:
+                effective_version = infer_unbound_chrome_version(pathlib.Path(profile_dir))
+            except ValueError:
+                return False
+        if effective_version is not None and effective_version != default_version():
+            with contextlib.suppress(Exception):
+                exe = resolve_legacy_unbound_chrome_executable(effective_version)
+        else:
+            env_exe = os.environ.get("FOXPROFILE_CHROME_EXECUTABLE")
+            exe = pathlib.Path(env_exe) if env_exe else fetch.installed_executable()
     if exe is None or not exe.is_file():
         return False
     if target_os == "windows":
@@ -546,6 +558,7 @@ def _resolve_use_026(
     base_persona: dict[str, Any] | None = None,
     core_version: str | None = None,
     executable: str | pathlib.Path | None = None,
+    profile_dir: str | pathlib.Path | None = None,
 ) -> bool:
     if target_os not in ("macos", "windows"):
         return False
@@ -554,7 +567,10 @@ def _resolve_use_026(
     if base_persona is not None and not _has_026_fields(persona_data):
         return _has_026_fields(base_persona)
     return _selected_chrome_supports_026(
-        core_version=core_version, executable=executable, target_os=target_os
+        core_version=core_version,
+        executable=executable,
+        target_os=target_os,
+        profile_dir=profile_dir,
     )
 
 
@@ -569,6 +585,7 @@ def generate_chrome_persona(
     coherence_026: bool | None = None,
     core_version: str | None = None,
     executable: str | pathlib.Path | None = None,
+    profile_dir: str | pathlib.Path | None = None,
 ) -> dict[str, Any]:
     """Generate or customize a coherent ChromeEngine Persona dictionary."""
     from dataclasses import replace as dc_replace
@@ -600,6 +617,7 @@ def generate_chrome_persona(
         base_persona=p.to_json() if p is not None else None,
         core_version=core_version,
         executable=executable,
+        profile_dir=profile_dir,
     )
     if (
         p is not None
@@ -697,6 +715,7 @@ def _build_chrome_persona(
         base_persona=existing if same_seed else None,
         core_version=core_version,
         executable=executable,
+        profile_dir=profile_dir,
     )
     if _has_026_fields(data) and (target_os not in ("macos", "windows") or not use_026):
         msg = (
