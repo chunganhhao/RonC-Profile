@@ -46,7 +46,11 @@ from src.services.browser.fingerprint import (
     save_fingerprint,
 )
 from src.services.browser.lease import profile_lease, publish_ready_lease_owner
-from src.services.browser.process import DOWNLOAD_DRAIN_SECONDS, watch_launcher
+from src.services.browser.process import (
+    DOWNLOAD_DRAIN_SECONDS,
+    raise_open_file_limit,
+    watch_launcher,
+)
 from src.services.browser.search import ensure_google_search
 from src.services.browser.timing import launch_stage, report_timing
 from src.services.proxy.geo_check import requests_proxy_url
@@ -950,6 +954,7 @@ async def _async_main() -> int:
 
 if __name__ == "__main__":
     _configure_stdio()
+    raise_open_file_limit()
 
     if len(sys.argv) < 4:
         _safe_print("Usage: python runner.py <name> <proxy> <os> [timezone] [locale]")

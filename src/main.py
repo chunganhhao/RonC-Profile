@@ -9,12 +9,14 @@ from src.api.server import APIServer
 from src.core.config import API_HOST, API_PORT, API_TOKEN
 from src.core.container import Container
 from src.core.logging import get_logger
+from src.services.browser.process import raise_open_file_limit
 from src.ui.app import App
 
 logger = get_logger("main")
 
 
 def main() -> None:
+    raise_open_file_limit()
     check_bind_safety(API_HOST, API_TOKEN)
     container = Container()
 

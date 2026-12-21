@@ -545,3 +545,154 @@ def test_profile_lease_maps_windows_permission_error_to_blocking_io(monkeypatch,
     monkeypatch.setitem(sys.modules, "msvcrt", fake_msvcrt)
     with pytest.raises(BlockingIOError), profile_lease(tmp_path / "prof"):
         pass
+
+
+# --- raise_open_file_limit -------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("hard", "infinity"),
+    [
+        (9223372036854775807, 9223372036854775807),
+        (-1, -1),
+    ],
+)
+def test_raise_open_file_limit_raises_from_256_when_hard_unlimited(monkeypatch, hard, infinity):
+    calls = []
+    fake = types.SimpleNamespace(
+        RLIMIT_NOFILE=7,
+        RLIM_INFINITY=infinity,
+        getrlimit=lambda _res: (256, hard),
+        setrlimit=lambda res, val: calls.append((res, val)),
+    )
+    monkeypatch.setitem(sys.modules, "resource", fake)
+
+    assert process.raise_open_file_limit() == 16384
+    assert calls == [(7, (16384, hard))]
+
+
+def test_raise_open_file_limit_caps_at_hard_limit(monkeypatch):
+    calls = []
+    fake = types.SimpleNamespace(
+        RLIMIT_NOFILE=7,
+        RLIM_INFINITY=-1,
+        getrlimit=lambda _res: (256, 4096),
+        setrlimit=lambda res, val: calls.append((res, val)),
+    )
+    monkeypatch.setitem(sys.modules, "resource", fake)
+
+    assert process.raise_open_file_limit() == 4096
+    assert calls == [(7, (4096, 4096))]
+
+
+@pytest.mark.parametrize(
+    ("soft", "infinity"),
+    [
+        (65536, -1),
+        (-1, -1),
+        (9223372036854775807, 9223372036854775807),
+    ],
+)
+def test_raise_open_file_limit_does_not_lower_high_or_unlimited_soft(monkeypatch, soft, infinity):
+    calls = []
+    fake = types.SimpleNamespace(
+        RLIMIT_NOFILE=7,
+        RLIM_INFINITY=infinity,
+        getrlimit=lambda _res: (soft, infinity),
+        setrlimit=lambda res, val: calls.append((res, val)),
+    )
+    monkeypatch.setitem(sys.modules, "resource", fake)
+
+    assert process.raise_open_file_limit() == soft
+    assert calls == []
+
+
+def test_raise_open_file_limit_falls_back_on_value_error(monkeypatch):
+    attempts = []
+
+    def fake_setrlimit(res, val):
+        attempts.append((res, val))
+        if val[0] == 16384:
+            raise ValueError("exceeds kernel cap")
+
+    fake = types.SimpleNamespace(
+        RLIMIT_NOFILE=7,
+        RLIM_INFINITY=-1,
+        getrlimit=lambda _res: (256, -1),
+        setrlimit=fake_setrlimit,
+    )
+    monkeypatch.setitem(sys.modules, "resource", fake)
+
+    assert process.raise_open_file_limit() == 10240
+    assert attempts == [(7, (16384, -1)), (7, (10240, -1))]
+
+
+def test_raise_open_file_limit_returns_soft_when_all_candidates_fail(monkeypatch):
+    attempts = []
+
+    def fake_setrlimit(_res, val):
+        attempts.append(val[0])
+        raise OSError("not permitted")
+
+    fake = types.SimpleNamespace(
+        RLIMIT_NOFILE=7,
+        RLIM_INFINITY=-1,
+        getrlimit=lambda _res: (256, -1),
+        setrlimit=fake_setrlimit,
+    )
+    monkeypatch.setitem(sys.modules, "resource", fake)
+
+    assert process.raise_open_file_limit() == 256
+    assert attempts == [16384, 10240, 4096]
+
+
+def test_raise_open_file_limit_returns_none_without_resource(monkeypatch):
+    monkeypatch.setitem(sys.modules, "resource", None)
+    assert process.raise_open_file_limit() is None
+
+
+def test_raise_open_file_limit_returns_none_on_getrlimit_error(monkeypatch):
+    def fake_getrlimit(_res):
+        raise OSError("not permitted")
+
+    fake = types.SimpleNamespace(
+        RLIMIT_NOFILE=7,
+        RLIM_INFINITY=-1,
+        getrlimit=fake_getrlimit,
+        setrlimit=lambda _res, _val: None,
+    )
+    monkeypatch.setitem(sys.modules, "resource", fake)
+
+    assert process.raise_open_file_limit() is None
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="RLIMIT_NOFILE is POSIX-only")
+def test_raise_open_file_limit_raises_real_subprocess_limit():
+    import resource
+
+    script = "\n".join(
+        [
+            "import resource",
+            "from src.services.browser.process import raise_open_file_limit",
+            "soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)",
+            "if soft > 256:",
+            "    resource.setrlimit(resource.RLIMIT_NOFILE, (256, hard))",
+            "got = raise_open_file_limit()",
+            "after = resource.getrlimit(resource.RLIMIT_NOFILE)[0]",
+            "print(f'{got}:{after}:{hard}')",
+        ]
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=process._PROJECT_ROOT,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    got, after, hard = (int(part) for part in proc.stdout.strip().split(":"))
+    assert got == after
+    if hard in (resource.RLIM_INFINITY, -1) or hard >= 16384:
+        assert after in (16384, 10240, 4096)
+        assert after > 256
+    else:
+        assert after >= min(4096, hard)
