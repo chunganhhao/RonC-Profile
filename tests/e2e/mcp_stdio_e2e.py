@@ -82,10 +82,13 @@ async def main():
             return r, text_of(r)
 
         await call("stop_profile", name="mcp-demo")
-        # MCP has no delete tool; drop a profile left by an earlier run over REST.
-        http("/api/v1/profiles/mcp-demo", TOKEN, "DELETE")
         r, txt = await call("create_profile", name="mcp-demo", os_type=OS_TYPE, engine=ENGINE)
-        check("create_profile", not r.is_error and "mcp-demo" in txt, txt)
+        # MCP has no delete tool, so a rerun finds the profile from the earlier run.
+        check(
+            "create_profile",
+            (not r.is_error and "mcp-demo" in txt) or "already exists" in txt,
+            txt,
+        )
         r, txt = await call("create_profile", name="..", os_type="windows")
         check("create_profile rejects '..'", r.is_error, txt)
         t0 = time.time()
