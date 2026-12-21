@@ -37,6 +37,26 @@ def test_token_required(monkeypatch, headers, status):
     assert _client(monkeypatch, TOKEN).get("/secret", headers=headers).status_code == status
 
 
+@pytest.mark.parametrize(
+    "configured",
+    [TOKEN, "mật-khẩu-đủ-dài-cho-api-token-0123", "token-kết-thúc-bằng-chữ-à"],
+)
+def test_non_ascii_tokens_are_compared_instead_of_crashing(monkeypatch, configured):
+    client = _client(monkeypatch, configured)
+    wrong = {"Authorization": "Bearer sai-mật-khẩu".encode()}
+    assert client.get("/secret", headers=wrong).status_code == 401
+    assert client.get("/secret", headers={"X-API-Key": configured.encode()}).status_code == 200
+    bearer = {"Authorization": f"Bearer {configured}".encode()}
+    assert client.get("/secret", headers=bearer).status_code == 200
+
+
+def test_token_sent_as_latin1_by_browsers_is_accepted(monkeypatch):
+    configured = "café-token-du-dai-0123456789"
+    client = _client(monkeypatch, configured)
+    sent = {"Authorization": f"Bearer {configured}".encode("latin-1")}
+    assert client.get("/secret", headers=sent).status_code == 200
+
+
 @pytest.mark.parametrize("host", ["127.0.0.1", "localhost", "::1", ""])
 def test_loopback_without_token_is_allowed(host):
     auth.check_bind_safety(host, "")
@@ -94,6 +114,7 @@ def _guarded_client():
         ({"Host": "evil.example.com:8000"}, 403),  # DNS rebinding
         ({"Host": "127.0.0.1.evil.com"}, 403),
         ({"Host": "127.0.0.1:8000", "Origin": "https://evil.example.com"}, 403),  # CSRF
+        ({"Host": "127.0.0.1:8000", "Origin": "http://["}, 403),  # unparsable Origin
         ({"Host": "127.0.0.1:8000", "Origin": "null"}, 403),  # sandboxed iframe / file page
     ],
 )

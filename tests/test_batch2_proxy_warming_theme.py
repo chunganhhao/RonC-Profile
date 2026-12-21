@@ -6222,7 +6222,7 @@ def test_warming_interactive_social_gmail_texts_headless_and_pre_action_timeout(
             return _FakeHttpResp()
         raise urllib.error.URLError(ConnectionRefusedError("connection refused"))
 
-    monkeypatch.setattr(launcher_mod.urllib.request, "urlopen", _fake_urlopen)
+    monkeypatch.setattr(launcher_mod._LOOPBACK_OPENER, "open", _fake_urlopen)
     monkeypatch.setattr(
         sched_mod,
         "threading",
