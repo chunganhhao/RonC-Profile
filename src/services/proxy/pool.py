@@ -15,7 +15,7 @@ from ...core.logging import get_logger
 from ...services.profile.manager import ProfileStoreChangedError
 from ...utils.proxy_parser import mask_proxy, normalize_proxy
 from ...utils.validation import validate_proxy_format
-from ..browser.lease import store_lease
+from ..browser.lease import replace_file, store_lease
 
 if TYPE_CHECKING:
     from ...interfaces.protocols import IProfileManager, IProxyService
@@ -148,7 +148,7 @@ class ProxyPoolService:
             try:
                 with os.fdopen(fd, "wb") as f:
                     f.write(payload_bytes)
-                os.replace(tmp_path, path)
+                replace_file(tmp_path, path)
                 self._last_store_key = (path, payload_bytes)
             except Exception:
                 if os.path.exists(tmp_path):

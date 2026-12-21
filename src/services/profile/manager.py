@@ -63,6 +63,7 @@ from ..browser.lease import (
     read_lease_owner,
     store_lease,
 )
+from ..browser.lease import replace_file as _replace
 from .transfer import export_to_zip, import_from_zip, read_profile_meta
 
 _ORIG_IMPORT_FROM_ZIP = import_from_zip
@@ -115,19 +116,6 @@ def _webrtc_or_default(value: object) -> str:
 
 def _canvas_or_default(value: object) -> str:
     return value if value in CANVAS_MODES else "auto"
-
-
-def _replace(src: pathlib.Path, dst: pathlib.Path, attempts: int = 10) -> None:
-    """os.replace, retried briefly: on Windows it fails with a sharing violation
-    while another process (antivirus, indexer, a reader) has the target open."""
-    for i in range(attempts):
-        try:
-            os.replace(src, dst)
-            return
-        except PermissionError:
-            if i == attempts - 1:
-                raise
-            time.sleep(0.02 * (i + 1))
 
 
 def _restore_chrome_persona_file(

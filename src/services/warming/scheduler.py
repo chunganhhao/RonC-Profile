@@ -22,7 +22,7 @@ from ...core import config as app_config
 from ...core.logging import get_logger
 from ..browser.control import ControlError, PartialActionError, _check_url
 from ..browser.launcher import BrowserControlError, ProfileBusyError
-from ..browser.lease import discard_lease, profile_lease, waiting_lease
+from ..browser.lease import discard_lease, profile_lease, replace_file, waiting_lease
 from ..browser.process import host_supports_headed
 
 if TYPE_CHECKING:
@@ -1264,7 +1264,7 @@ class WarmingSchedulerService:
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as f:
                 json.dump(list(tasks.values()), f, indent=2, ensure_ascii=False)
-            os.replace(tmp_path, path)
+            replace_file(tmp_path, path)
         except Exception:
             if os.path.exists(tmp_path):
                 os.unlink(tmp_path)
