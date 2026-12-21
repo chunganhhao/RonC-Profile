@@ -33,12 +33,12 @@ def is_loopback_host_header(host: str) -> bool:
 
 
 def is_loopback_origin(origin: str) -> bool:
-    parsed = urlparse(origin.strip().lower())
-    return parsed.scheme in ("http", "https") and (parsed.hostname or "") in {
-        "127.0.0.1",
-        "localhost",
-        "::1",
-    }
+    try:
+        parsed = urlparse(origin.strip().lower())
+        hostname = parsed.hostname or ""
+    except ValueError:
+        return False
+    return parsed.scheme in ("http", "https") and hostname in {"127.0.0.1", "localhost", "::1"}
 
 
 class LocalOnlyGuard:

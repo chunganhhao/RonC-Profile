@@ -24,6 +24,10 @@ from .process import STOP_TIMEOUT_SECONDS, spawn_browser, terminate, wait_for_ex
 
 logger = get_logger("browser.launcher")
 
+# The control channel is loopback only: never route it (and its token) through
+# a proxy taken from the environment or the system settings.
+_LOOPBACK_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
 
 def _timestamp_timeout(pm: Any) -> float:
     raw = getattr(pm, "timestamp_lock_timeout", 2.0)
@@ -190,6 +194,8 @@ def create_session_timestamp_hooks(
     return _on_session_ready, record_launch_ready, record_session_stop
 
 
+_STOPPED_BEFORE_READY = "Browser was stopped before it was ready"
+
 _NOISY_PREFIXES = (
     "- [pid=",
     "console.error:",
@@ -300,15 +306,18 @@ class BrowserLauncher:
                     proc,
                     self._stop_notifiers.pop(name, None),
                     self._stop_finalizers.pop(name, None),
+                    self._launch_results.get(name),
                 )
                 for name, proc in self._active_sessions.items()
             ]
             self._active_sessions.clear()
             self._controls.clear()
             self._no_control.clear()
-        for name, proc, notifier, finalizer in sessions:
+        for name, proc, notifier, finalizer, result in sessions:
             if notifier:
                 notifier.set()
+            if result:
+                result.settle(False, _STOPPED_BEFORE_READY)
             terminate(proc, name)
             stopped_at = time.time()
             if finalizer:
@@ -489,10 +498,15 @@ class BrowserLauncher:
             proc = self._active_sessions.pop(profile_name)
             notifier = self._stop_notifiers.pop(profile_name, None)
             finalizer = self._stop_finalizers.pop(profile_name, None)
+            result = self._launch_results.get(profile_name)
             self._controls.pop(profile_name, None)
             self._no_control.discard(profile_name)
         if notifier:
             notifier.set()
+        if result:
+            # Setting the notifier silences the exit callback, so a launch that
+            # is still waiting for BROWSER_STARTED has to be answered here.
+            result.settle(False, _STOPPED_BEFORE_READY)
         terminate(proc, profile_name, timeout)
         stopped_at = time.time()
         if finalizer:
@@ -544,7 +558,7 @@ class BrowserLauncher:
             method="POST",
         )
         try:
-            with urllib.request.urlopen(request, timeout=socket_timeout) as response:
+            with _LOOPBACK_OPENER.open(request, timeout=socket_timeout) as response:
                 body = json.loads(response.read())
         except urllib.error.HTTPError as e:
             raw_err = e.read() or b"{}"

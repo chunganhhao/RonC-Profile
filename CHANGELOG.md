@@ -25,6 +25,7 @@
 - Web panel giữ tiêu điểm bàn phím trên nút Cài đặt của extension sau khi lưu.
 - Hiển thị tác vụ ngâm từ kho dùng chung, cho phép chạy thủ công, dừng hoặc xóa tác vụ do tiến trình khác tạo, và không bỏ sót profile mới được tiến trình khác tạo khi chạy tác vụ.
 - Chấp nhận mật khẩu chứa `://` khi nhập proxy theo định dạng `host:port:user:pass`.
+- API không còn lỗi 500 với token hoặc `Origin` có ký tự lạ, từ chối văn bản profile chứa Unicode hỏng thay vì lưu rồi làm hỏng danh sách profile, trả lời ngay lệnh launch đang chờ khi trình duyệt bị dừng trước lúc sẵn sàng, và kênh điều khiển trang không còn đi qua proxy của hệ thống.
 - API trả lỗi 400 khi nhận giá trị `preset` không được hỗ trợ thay vì âm thầm dùng mẫu ngâm mặc định.
 - Chặn mở chồng hộp thoại bất đồng bộ (Browser cores, MCP, Extensions), trả tiêu điểm về nút mở khi nhấn Esc, và giữ tiêu điểm bàn phím khi đổi chip MCP, xóa tag hoặc bật/xóa extension trên web panel.
 - Giữ tiêu điểm bàn phím trên nút Hiện kết quả Mail khôi phục khi danh sách profile trên app desktop tự cập nhật.

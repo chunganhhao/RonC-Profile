@@ -8,7 +8,6 @@ The tools call back into this process's REST API over loopback.
 from __future__ import annotations
 
 import contextlib
-import secrets
 from collections.abc import AsyncIterator
 
 from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
@@ -18,6 +17,7 @@ from starlette.routing import Route
 from starlette.types import Receive, Scope, Send
 
 from ..mcp_server import server as mcp_server
+from .auth import token_matches
 
 MCP_PATH = "/mcp"
 
@@ -48,7 +48,7 @@ def build(self_url: str, token: str) -> tuple[Route, contextlib.AbstractAsyncCon
         # A class instance, not a function: Starlette then passes raw ASGI
         # (scope, receive, send) instead of wrapping it as a Request handler.
         async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-            if token and not secrets.compare_digest(_bearer(scope), token):
+            if token and not token_matches(_bearer(scope), token):
                 response = JSONResponse(
                     {"detail": "Missing or invalid API token"},
                     status_code=401,

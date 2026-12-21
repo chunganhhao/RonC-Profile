@@ -21,11 +21,17 @@ def _presented_token(request: Request) -> str:
     return request.headers.get("X-API-Key", "").strip()
 
 
+def token_matches(presented: str, expected: str) -> bool:
+    """Constant-time comparison of a header value (decoded as latin-1) with the token."""
+    # compare_digest raises TypeError on non-ASCII str, so compare the raw bytes.
+    return secrets.compare_digest(presented.encode("latin-1", "replace"), expected.encode("utf-8"))
+
+
 def require_token(request: Request) -> None:
     """FastAPI dependency: reject the request unless it carries the API token."""
     if not API_TOKEN:
         return
-    if not secrets.compare_digest(_presented_token(request), API_TOKEN):
+    if not token_matches(_presented_token(request), API_TOKEN):
         raise HTTPException(
             status_code=401,
             detail="Missing or invalid API token",

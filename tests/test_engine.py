@@ -127,6 +127,25 @@ def test_mcp_omits_unspecified_os(monkeypatch):
     assert request.call_args.args[2]["os_type"] == "macos"
 
 
+def test_api_refuses_unpaired_surrogates_before_they_reach_the_store(client):
+    def send(method, url, raw):
+        return client.request(
+            method, url, content=raw, headers={"Content-Type": "application/json"}
+        )
+
+    # "\ud83d" is half an emoji: valid JSON, but no response can encode it as UTF-8.
+    bad = send("POST", "/api/v1/profiles", b'{"name": "bad", "notes": "\\ud83d"}')
+    assert bad.status_code == 400
+    assert bad.json()["detail"] == "notes contains invalid Unicode characters"
+    assert client.post("/api/v1/profiles", json={"name": "ok"}).status_code == 201
+    assert send("PATCH", "/api/v1/profiles/ok", b'{"tags": ["\\ud83d"]}').status_code == 400
+
+    listed = client.get("/api/v1/profiles")
+    assert listed.status_code == 200
+    assert [p["name"] for p in listed.json()["profiles"]] == ["ok"]
+    assert listed.json()["profiles"][0]["tags"] == []
+
+
 def test_api_rejects_unknown_engine(client):
     r = client.post("/api/v1/profiles", json={"name": "x", "engine": "netscape"})
     assert r.status_code == 400
