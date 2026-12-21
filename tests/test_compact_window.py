@@ -262,3 +262,109 @@ def test_apply_compact_camoufox_window_preserves_nonzero_dock_offset(monkeypatch
     assert lc["config"]["screen.availLeft"] == 66
     assert lc["config"]["screen.availTop"] == 27
     assert lc["config"]["screen.availLeft"] + lc["config"]["screen.availWidth"] <= 1920
+
+
+def test_apply_compact_camoufox_window_pins_cross_os_dpr_on_macos_host(
+    monkeypatch, synthetic_bundle
+):
+    from src.services.browser import runner as runner_mod
+
+    monkeypatch.delenv("FOXPROFILE_WINDOW_SCALE", raising=False)
+    monkeypatch.setattr("camoucat.utils.has_display", lambda _env: False)
+    monkeypatch.setattr(runner_mod.sys, "platform", "darwin")
+
+    for dpr, expected_pref in ((1, "1"), (1.25, "1.25")):
+        fp = _sample_fp(width=1920, height=1080, dpr=dpr)
+        fp["navigator"]["platform"] = "Win32"
+        fp["navigator"]["userAgent"] = (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:159.0) Gecko/20100101 Firefox/159.0"
+        )
+        fp["screen"]["availTop"] = 0
+        fp["screen"]["availHeight"] = 1032
+        lc: dict = {"os": "windows", "fingerprint": fp, "headless": False}
+        _apply_compact_camoufox_window(lc, fp, f"win-dpr-{dpr}")
+        assert lc["config"]["window.devicePixelRatio"] == dpr
+
+        opts = launch_options(
+            os="windows",
+            fingerprint=fp,
+            headless=False,
+            config=lc["config"],
+            i_know_what_im_doing=True,
+            executable_path=synthetic_bundle,
+            exclude_addons=[DefaultAddons.UBO],
+        )
+        assert opts["firefox_user_prefs"]["layout.css.devPixelsPerPx"] == expected_pref
+
+    # Same-OS macOS profile on darwin host is left unpinned.
+    mac_fp = _sample_fp(width=1512, height=982, dpr=2.0)
+    mac_lc: dict = {"os": "macos", "fingerprint": mac_fp, "headless": False}
+    _apply_compact_camoufox_window(mac_lc, mac_fp, "mac-same-os")
+    assert "window.devicePixelRatio" not in mac_lc["config"]
+
+    # Caller-provided layout.css.devPixelsPerPx (including "-1" follow-system) is respected.
+    win_fp = _sample_fp(width=1920, height=1080, dpr=1)
+    win_fp["navigator"]["platform"] = "Win32"
+    win_fp["navigator"]["userAgent"] = (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:159.0) Gecko/20100101 Firefox/159.0"
+    )
+    for caller_pref in ("1.5", "-1"):
+        caller_lc: dict = {
+            "os": "windows",
+            "fingerprint": win_fp,
+            "headless": False,
+            "firefox_user_prefs": {"layout.css.devPixelsPerPx": caller_pref},
+        }
+        _apply_compact_camoufox_window(caller_lc, win_fp, "win-caller-scale")
+        assert "window.devicePixelRatio" not in caller_lc["config"]
+        assert caller_lc["firefox_user_prefs"]["layout.css.devPixelsPerPx"] == caller_pref
+
+
+def test_apply_cross_os_dpr_pref_sets_dev_pixels_when_compact_skipped(monkeypatch):
+    from src.services.browser import runner as runner_mod
+
+    monkeypatch.setattr(runner_mod.sys, "platform", "darwin")
+
+    # Cross-OS Windows profile with plausible DPR sets devPixelsPerPx without adding "config".
+    fp = _sample_fp(width=1536, height=864, dpr=1.25)
+    fp["navigator"]["platform"] = "Win32"
+    fp["navigator"]["userAgent"] = (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:159.0) Gecko/20100101 Firefox/159.0"
+    )
+    fp["screen"]["availTop"] = 0
+    fp["screen"]["availHeight"] = 816
+    lc: dict = {"os": "windows", "fingerprint": fp, "headless": True}
+    runner_mod._apply_cross_os_dpr_pref(lc, fp, "windows")
+    assert "config" not in lc
+    assert lc["firefox_user_prefs"]["layout.css.devPixelsPerPx"] == "1.25"
+
+    # Zoomed DPR is left untouched so camoucat.utils.launch_options can repair it.
+    zoom_fp = _sample_fp(width=1760, height=990, dpr=1.0909)
+    zoom_fp["navigator"]["platform"] = "Win32"
+    zoom_fp["navigator"]["userAgent"] = (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:159.0) Gecko/20100101 Firefox/159.0"
+    )
+    zoom_lc: dict = {"os": "windows", "fingerprint": zoom_fp, "headless": True}
+    runner_mod._apply_cross_os_dpr_pref(zoom_lc, zoom_fp, "windows")
+    assert "firefox_user_prefs" not in zoom_lc
+
+    # Same-OS macOS profile is a no-op.
+    mac_lc: dict = {"os": "macos", "fingerprint": _sample_fp(dpr=2.0), "headless": True}
+    runner_mod._apply_cross_os_dpr_pref(mac_lc, mac_lc["fingerprint"], "macos")
+    assert "firefox_user_prefs" not in mac_lc
+
+    # Already pinned config["window.devicePixelRatio"] is a no-op.
+    pinned_lc: dict = {
+        "os": "windows",
+        "fingerprint": fp,
+        "headless": False,
+        "config": {"window.devicePixelRatio": 1},
+    }
+    runner_mod._apply_cross_os_dpr_pref(pinned_lc, fp, "windows")
+    assert "firefox_user_prefs" not in pinned_lc
+
+    # Linux headful full-scale launch skips devPixelsPerPx to avoid camoucat clamp/size mismatch.
+    monkeypatch.setattr(runner_mod.sys, "platform", "linux")
+    lin_lc: dict = {"os": "windows", "fingerprint": fp, "headless": False}
+    runner_mod._apply_cross_os_dpr_pref(lin_lc, fp, "windows")
+    assert "firefox_user_prefs" not in lin_lc

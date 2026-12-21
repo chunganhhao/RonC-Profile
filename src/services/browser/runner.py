@@ -5,6 +5,7 @@ import errno
 import functools
 import itertools
 import json
+import math
 import os
 import pathlib
 import re
@@ -459,6 +460,68 @@ def _is_plain_int(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
+def _camoufox_host_os_key() -> str:
+    if sys.platform == "darwin":
+        return "mac"
+    if sys.platform == "win32":
+        return "win"
+    return "lin"
+
+
+def _plausible_cross_os_dpr(
+    drawn_dpr: Any,
+    target_os: str,
+    plausible_dpr: dict[str, tuple[int | float, ...]],
+) -> int | float | None:
+    """Return a plausible DPR for a cross-OS profile so the host display scale does not leak."""
+    allowed = plausible_dpr.get(target_os)
+    if not allowed:
+        return None
+    if (
+        isinstance(drawn_dpr, (int, float))
+        and not isinstance(drawn_dpr, bool)
+        and math.isfinite(drawn_dpr)
+        and drawn_dpr > 0
+    ):
+        if float(drawn_dpr) in {float(v) for v in allowed}:
+            return drawn_dpr
+        return None
+    return allowed[0]
+
+
+def _apply_cross_os_dpr_pref(
+    launch_config: dict[str, Any],
+    fp: dict[str, Any],
+    os_type: str,
+) -> None:
+    """Pin devPixelsPerPx for cross-OS non-compact launches without setting config keys."""
+    if not isinstance(fp, dict) or not fp:
+        return
+    target_os = {"windows": "win", "macos": "mac", "linux": "lin"}.get(os_type, "win")
+    host_os = _camoufox_host_os_key()
+    if target_os == host_os:
+        return
+    # On headful Linux full-scale launches (no config["window.devicePixelRatio"]),
+    # camoucat clamps with _physical_scale(config) before checking outer size with
+    # _physical_scale(config, prefs), so setting devPixelsPerPx alone would raise ValueError.
+    if host_os == "lin" and launch_config.get("headless") is False:
+        return
+    if "window.devicePixelRatio" in (launch_config.get("config") or {}):
+        return
+    if "layout.css.devPixelsPerPx" in (launch_config.get("firefox_user_prefs") or {}):
+        return
+    from camoucat import coherence
+
+    drawn_dpr = (fp.get("window") or {}).get("devicePixelRatio")
+    if coherence.is_zoomed_ratio(drawn_dpr, target_os):
+        return
+    cross_dpr = _plausible_cross_os_dpr(drawn_dpr, target_os, coherence.PLAUSIBLE_DPR)
+    if cross_dpr is not None:
+        launch_config.setdefault("firefox_user_prefs", {})["layout.css.devPixelsPerPx"] = (
+            f"{float(cross_dpr):g}"
+        )
+
+
 def _apply_compact_camoufox_window(
     launch_config: dict[str, Any],
     fp: dict[str, Any],
@@ -491,20 +554,26 @@ def _apply_compact_camoufox_window(
         proj.update(existing_cfg)
     target_os = get_target_os(proj)
 
-    # Mirror camoucore/camoucat/utils.py DPR zoom repair before compact sizing.
+    # Mirror camoucore/camoucat/utils.py DPR zoom repair before compact sizing,
+    # and pin plausible cross-OS DPR so HiDPI hosts do not leak their own scale.
+    prefs = launch_config.get("firefox_user_prefs") or {}
+    has_caller_scale = "layout.css.devPixelsPerPx" in prefs
+    try:
+        parsed_scale = float(prefs.get("layout.css.devPixelsPerPx") or -1)
+    except (TypeError, ValueError):
+        parsed_scale = -1.0
+    caller_scale = parsed_scale if math.isfinite(parsed_scale) and parsed_scale > 0 else None
     drawn_dpr = (fp.get("window") or {}).get("devicePixelRatio")
-    dpr_repaired = False
+    dpr_pinned = False
     if not has_caller_dpr and coherence.is_zoomed_ratio(drawn_dpr, target_os):
-        prefs = launch_config.get("firefox_user_prefs") or {}
-        try:
-            caller_scale = float(prefs.get("layout.css.devPixelsPerPx") or -1)
-        except (TypeError, ValueError):
-            caller_scale = -1.0
         proj["window.devicePixelRatio"] = drawn_dpr
-        coherence.repair_device_pixel_ratio(
-            proj, target_os, caller_scale if caller_scale > 0 else None
-        )
-        dpr_repaired = True
+        coherence.repair_device_pixel_ratio(proj, target_os, caller_scale)
+        dpr_pinned = True
+    elif not has_caller_dpr and not has_caller_scale and target_os != _camoufox_host_os_key():
+        cross_dpr = _plausible_cross_os_dpr(drawn_dpr, target_os, coherence.PLAUSIBLE_DPR)
+        if cross_dpr is not None:
+            proj["window.devicePixelRatio"] = cross_dpr
+            dpr_pinned = True
 
     if coherence.screen_is_implausible(proj):
         coherence.repair_screen_orientation(proj)
@@ -589,7 +658,7 @@ def _apply_compact_camoufox_window(
         cfg_override["screen.availLeft"] = avail_left
     if avail_top is not None:
         cfg_override["screen.availTop"] = avail_top
-    if dpr_repaired and proj.get("window.devicePixelRatio") is not None:
+    if dpr_pinned and proj.get("window.devicePixelRatio") is not None:
         cfg_override["window.devicePixelRatio"] = proj["window.devicePixelRatio"]
     if mtp_changed:
         cfg_override["navigator.maxTouchPoints"] = proj["navigator.maxTouchPoints"]
@@ -731,6 +800,8 @@ async def run_browser(
 
     if HEADLESS is False and isinstance(fp, dict) and fp:
         _apply_compact_camoufox_window(launch_config, fp, profile_name)
+    if isinstance(fp, dict) and fp:
+        _apply_cross_os_dpr_pref(launch_config, fp, os_type)
 
     if extra.get("webrtc_mode") == "disable":
         launch_config["block_webrtc"] = True
