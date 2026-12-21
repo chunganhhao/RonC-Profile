@@ -13,18 +13,28 @@ from fastapi import HTTPException, Request
 
 from ..core.config import API_TOKEN
 
+# Not str.strip(): its Unicode whitespace would eat a UTF-8 token's last byte (0xA0, 0x85).
+HEADER_SPACE = " \t"
+
 
 def _presented_token(request: Request) -> str:
     header = request.headers.get("Authorization", "")
     if header.lower().startswith("bearer "):
-        return header[7:].strip()
-    return request.headers.get("X-API-Key", "").strip()
+        return header[7:].strip(HEADER_SPACE)
+    return request.headers.get("X-API-Key", "").strip(HEADER_SPACE)
 
 
 def token_matches(presented: str, expected: str) -> bool:
     """Constant-time comparison of a header value (decoded as latin-1) with the token."""
     # compare_digest raises TypeError on non-ASCII str, so compare the raw bytes.
-    return secrets.compare_digest(presented.encode("latin-1", "replace"), expected.encode("utf-8"))
+    raw = presented.encode("latin-1", "replace")
+    matched = secrets.compare_digest(raw, expected.encode("utf-8"))
+    try:
+        # Browsers and http.client send header text as latin-1, not UTF-8.
+        latin1 = expected.encode("latin-1")
+    except UnicodeEncodeError:
+        return matched
+    return secrets.compare_digest(raw, latin1) or matched
 
 
 def require_token(request: Request) -> None:

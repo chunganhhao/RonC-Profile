@@ -17,7 +17,7 @@ from starlette.routing import Route
 from starlette.types import Receive, Scope, Send
 
 from ..mcp_server import server as mcp_server
-from .auth import token_matches
+from .auth import HEADER_SPACE, token_matches
 
 MCP_PATH = "/mcp"
 
@@ -27,9 +27,9 @@ def _bearer(scope: Scope) -> str:
         if key == b"authorization":
             text = value.decode("latin-1")
             if text.lower().startswith("bearer "):
-                return text[7:].strip()
+                return text[7:].strip(HEADER_SPACE)
         if key == b"x-api-key":
-            return value.decode("latin-1").strip()
+            return value.decode("latin-1").strip(HEADER_SPACE)
     return ""
 
 
