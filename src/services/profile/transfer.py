@@ -47,6 +47,8 @@ logger = get_logger("profile.transfer")
 
 _EXPORT_STAGING_PREFIX = ".ronc-profile-export-"
 _EXPORT_STAGING_SUFFIX = ".tmp"
+# profile.json is parsed in memory, so its size must not depend on the archive.
+_MAX_PROFILE_JSON_BYTES = 1024 * 1024
 
 
 def _raise_walk_error(exc: OSError) -> None:
@@ -181,9 +183,23 @@ def read_profile_meta(zip_path: str) -> dict | None:
     """profile.json of an archive without extracting anything, or None if unreadable."""
     try:
         with zipfile.ZipFile(zip_path, "r") as zipf:
-            return json.loads(zipf.read("profile.json"))
+            return json.loads(_read_profile_json(zipf))
     except (OSError, KeyError, ValueError, zipfile.BadZipFile):
         return None
+
+
+def _read_profile_json(zipf: zipfile.ZipFile) -> bytes:
+    # zipfile never yields more than the declared size, so this bounds the read.
+    if zipf.getinfo("profile.json").file_size > _MAX_PROFILE_JSON_BYTES:
+        raise ValueError("Invalid profile metadata (profile.json is too large)")
+    return zipf.read("profile.json")
+
+
+def _free_bytes(path: str) -> int:
+    target = pathlib.Path(path).resolve()
+    while not target.exists():
+        target = target.parent
+    return shutil.disk_usage(target).free
 
 
 def _safe_archive_rel_parts(entry_name: str) -> tuple[str, ...] | None:
@@ -213,7 +229,7 @@ def import_from_zip(
             if "profile.json" not in zipf.namelist():
                 return False, "Invalid profile archive (missing profile.json)"
 
-            profile_data = json.loads(zipf.read("profile.json"))
+            profile_data = json.loads(_read_profile_json(zipf))
             if not isinstance(profile_data, dict):
                 return False, "Invalid profile metadata"
             name = profile_data.get("name")
@@ -286,6 +302,15 @@ def import_from_zip(
 
             data_files = [f for f in zipf.namelist() if f.startswith("data/")]
             if data_files:
+                needed = sum(
+                    info.file_size for info in zipf.infolist() if info.filename.startswith("data/")
+                )
+                free = _free_bytes(data_dir)
+                if needed > free:
+                    return False, (
+                        f"Not enough free disk space to import this archive "
+                        f"({needed} bytes needed, {free} bytes free)"
+                    )
                 if pinned is not None:
                     dest_root_parts = (*base_rel_parts, name)
                     pinned.ensure_subdir(dest_root_parts)

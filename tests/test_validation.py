@@ -1,6 +1,6 @@
 import pytest
 
-from src.utils.proxy_parser import parse_proxy
+from src.utils.proxy_parser import normalize_proxy, parse_proxy
 from src.utils.validation import normalize_start_url, validate_profile_name, validate_proxy_format
 
 
@@ -87,6 +87,37 @@ def test_provider_proxy_password_can_contain_scheme_delimiter(prefix, scheme):
         "server": f"{scheme}://192.0.2.10:1080",
         "username": "user",
         "password": "p@ss://word:tail",
+    }
+
+
+@pytest.mark.parametrize("password", ["p#ss", "p?ss", "p/ss", "p@ss", "@:#%?", "8080:tail"])
+@pytest.mark.parametrize(
+    ("template", "server"),
+    [
+        ("user:{}@192.0.2.10:8080", "http://192.0.2.10:8080"),
+        ("192.0.2.10:8080:user:{}", "http://192.0.2.10:8080"),
+        ("socks5://user:{}@[2001:db8::1]:1080", "socks5://[2001:db8::1]:1080"),
+    ],
+)
+def test_proxy_password_can_contain_url_delimiters(template, server, password):
+    from chrome_engine.proxy_bridge import Upstream
+
+    proxy = template.format(password)
+    assert validate_proxy_format(proxy)[0]
+    assert parse_proxy(proxy) == {"server": server, "username": "user", "password": password}
+    upstream = Upstream.parse(proxy)
+    assert (upstream.username, upstream.password) == ("user", password)
+    assert upstream.host == server.split("://")[1].rsplit(":", 1)[0].strip("[]")
+
+
+def test_url_proxy_with_numeric_password_prefix_keeps_its_host():
+    # user:8080:tail@host:port also fits host:port:user:pass; the trailing @host:port decides.
+    proxy = "user:8080:tail@192.0.2.10:3128"
+    assert normalize_proxy(proxy) == proxy
+    assert parse_proxy(proxy) == {
+        "server": "http://192.0.2.10:3128",
+        "username": "user",
+        "password": "8080:tail",
     }
 
 

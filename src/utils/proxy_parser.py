@@ -2,19 +2,27 @@ import re
 from urllib.parse import quote, unquote, urlparse
 
 _SCHEME_PREFIX = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*://")
+_HOST_PORT = re.compile(r"^(?:[a-zA-Z0-9.-]+|\[[a-fA-F0-9:]+\]):\d{1,5}$")
+# Raw in a URL's userinfo these end the authority early, so urlparse loses the host.
+_USERINFO_DELIMITERS = re.compile(r"[@/?#]")
 
 
 def normalize_proxy(proxy_str: str) -> str:
     """Rewrite the provider format host:port:user:pass as user:pass@host:port.
 
     Other values keep their contents; URL schemes are normalized to lowercase.
-    Passwords may contain '@' or ':'; they are percent-encoded so urlparse
-    can decode them correctly.
+    Passwords may contain '@', ':', '/', '?' or '#'; they are percent-encoded
+    so urlparse can decode them correctly. A value ending in @host:port is
+    always user:pass@host:port, whatever its password looks like.
     """
     proxy_str = proxy_str.strip()
     match = _SCHEME_PREFIX.match(proxy_str)
     prefix = match.group().lower() if match else ""
     rest = proxy_str[match.end() :] if match else proxy_str
+    userinfo, at, host_port = rest.rpartition("@")
+    if at and _HOST_PORT.match(host_port):
+        userinfo = _USERINFO_DELIMITERS.sub(lambda m: quote(m.group(), safe=""), userinfo)
+        return f"{prefix}{userinfo}@{host_port}"
     parts = rest.split(":", 3)
     if len(parts) == 4 and parts[1].isdigit() and all(parts) and "@" not in parts[0]:
         host, port, user, password = parts
