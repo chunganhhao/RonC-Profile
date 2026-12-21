@@ -34,12 +34,15 @@ jobs:
           .venv/bin/pip install -r requirements-dev.txt
       - run: npm ci
       - run: npx e2e-web install chromium --with-deps
-      - run: npm run test:e2e
+      - run: sudo apt-get install -y xvfb
+      # The Warming tests expect a host that can show browser windows, which on Linux needs a display.
+      - run: xvfb-run -a npm run test:e2e
       - name: Upload traces
         if: failure()
         uses: actions/upload-artifact@v4
         with:
           name: web-e2e-traces
           path: .e2e/
+          include-hidden-files: true
           if-no-files-found: ignore
           retention-days: 7
