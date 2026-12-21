@@ -554,8 +554,10 @@ def test_cross_os_dpr_preserves_user_saved_about_config_scale(
     assert none_cfg_lc["firefox_user_prefs"]["layout.css.devPixelsPerPx"] == "-1.0"
     assert not marker.exists()
 
-    # 4) Zoomed macOS fingerprint (dpr=1.25) is left alone and keeps launcher_dpr.json intact.
-    runner_mod._write_pinned_dpr(profile_dir, "1")
+    # 4) Zoomed macOS fingerprint (dpr=1.25) is left alone so upstream repair runs,
+    #    records the repaired scale ("1") in launcher_dpr.json, and clears it on a
+    #    later plausible 2.0 fingerprint (unless the user changed about:config to "1.5").
+    runner_mod._write_pinned_dpr(profile_dir, "2")
     zoom_fp = _sample_fp(width=1920, height=1080, dpr=1.25)
     zoom_lc: dict = {
         "os": "macos",
@@ -563,7 +565,7 @@ def test_cross_os_dpr_preserves_user_saved_about_config_scale(
         "headless": True,
         "user_data_dir": str(profile_dir),
     }
-    assert runner_mod._apply_cross_os_dpr_pref(zoom_lc, zoom_fp, "macos") is None
+    assert runner_mod._apply_cross_os_dpr_pref(zoom_lc, zoom_fp, "macos") == "1"
     assert "firefox_user_prefs" not in zoom_lc
     assert runner_mod._read_pinned_dpr(profile_dir) == "1"
     zoom_opts = launch_options(
@@ -575,6 +577,39 @@ def test_cross_os_dpr_preserves_user_saved_about_config_scale(
         exclude_addons=[DefaultAddons.UBO],
     )
     assert zoom_opts["firefox_user_prefs"]["layout.css.devPixelsPerPx"] == "1"
+
+    prefs_js.write_text('user_pref("layout.css.devPixelsPerPx", "1");\n', encoding="utf-8")
+    replaced_lc: dict = {
+        "os": "macos",
+        "fingerprint": mac_fp,
+        "headless": True,
+        "user_data_dir": str(profile_dir),
+    }
+    assert runner_mod._apply_cross_os_dpr_pref(replaced_lc, mac_fp, "macos") == ""
+    assert replaced_lc["firefox_user_prefs"]["layout.css.devPixelsPerPx"] == "-1.0"
+    assert not marker.exists()
+    replaced_opts = launch_options(
+        os="macos",
+        fingerprint=mac_fp,
+        headless=True,
+        firefox_user_prefs=replaced_lc["firefox_user_prefs"],
+        user_data_dir=str(profile_dir),
+        executable_path=synthetic_bundle,
+        exclude_addons=[DefaultAddons.UBO],
+    )
+    assert replaced_opts["firefox_user_prefs"]["layout.css.devPixelsPerPx"] == "-1.0"
+
+    runner_mod._write_pinned_dpr(profile_dir, "1")
+    prefs_js.write_text('user_pref("layout.css.devPixelsPerPx", "1.5");\n', encoding="utf-8")
+    replaced_user_lc: dict = {
+        "os": "macos",
+        "fingerprint": mac_fp,
+        "headless": True,
+        "user_data_dir": str(profile_dir),
+    }
+    assert runner_mod._apply_cross_os_dpr_pref(replaced_user_lc, mac_fp, "macos") == ""
+    assert "firefox_user_prefs" not in replaced_user_lc
+    assert not marker.exists()
 
     # 5) Headful Linux full-scale launch clears matching recorded pin ("1.25" -> "-1.0")
     #    and preserves unrecorded user scale ("1.5").

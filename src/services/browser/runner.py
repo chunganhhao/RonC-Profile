@@ -532,6 +532,7 @@ def _write_pinned_dpr(profile_dir: str | os.PathLike[str] | None, value: str | N
         return
     parent = pathlib.Path(profile_dir)
     path = parent / session.LAUNCHER_DPR_FILE
+    tmp: pathlib.Path | None = None
     try:
         if parent.is_symlink() or path.is_symlink():
             return
@@ -546,6 +547,9 @@ def _write_pinned_dpr(profile_dir: str | os.PathLike[str] | None, value: str | N
         tmp.write_text(json.dumps({"devPixelsPerPx": value}), encoding="utf-8")
         os.replace(tmp, path)
     except OSError:
+        if tmp is not None and not tmp.is_symlink():
+            with contextlib.suppress(OSError):
+                tmp.unlink(missing_ok=True)
         return
 
 
@@ -565,7 +569,7 @@ def _apply_cross_os_dpr_pref(
     if not isinstance(fp, dict) or not fp:
         return None
     user_data_dir = launch_config.get("user_data_dir")
-    if compact_pinned_dpr is not None:
+    if compact_pinned_dpr and _parse_positive_dpr(compact_pinned_dpr) is not None:
         if persist:
             _write_pinned_dpr(user_data_dir, compact_pinned_dpr)
         return compact_pinned_dpr
@@ -581,8 +585,17 @@ def _apply_cross_os_dpr_pref(
 
     target_os = {"windows": "win", "macos": "mac", "linux": "lin"}.get(os_type, "win")
     drawn_dpr = (fp.get("window") or {}).get("devicePixelRatio")
-    # Return before resetting any persisted pref so upstream zoom repair can run.
+    # Return before touching prefs so upstream zoom repair runs, but record
+    # the effective repaired scale so a later fingerprint reset can clear it.
     if coherence.is_zoomed_ratio(drawn_dpr, target_os):
+        probe: dict[str, Any] = {"window.devicePixelRatio": drawn_dpr}
+        coherence.repair_device_pixel_ratio(probe, target_os)
+        repaired_dpr = _parse_positive_dpr(probe.get("window.devicePixelRatio"))
+        if repaired_dpr is not None:
+            pinned_str = f"{repaired_dpr:g}"
+            if persist:
+                _write_pinned_dpr(user_data_dir, pinned_str)
+            return pinned_str
         return None
     host_os = _camoufox_host_os_key()
     # On headful Linux full-scale launches (no config["window.devicePixelRatio"]),
