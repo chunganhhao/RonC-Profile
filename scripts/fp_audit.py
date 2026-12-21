@@ -44,7 +44,7 @@ if str(REPO_ROOT) not in sys.path:
 from chrome_engine import fetch as chrome_fetch  # noqa: E402
 from chrome_engine import persona as chrome_persona  # noqa: E402
 from chrome_engine import release as chrome_release  # noqa: E402
-from chrome_engine.engine import ChromeEngine, EngineError  # noqa: E402
+from chrome_engine.engine import ChromeEngine, EngineError, EngineNotInstalled  # noqa: E402
 from src.core import config as app_config  # noqa: E402, F401
 from src.services.browser import cores  # noqa: E402
 from src.services.browser import runner as camou_runner  # noqa: E402
@@ -91,17 +91,30 @@ CHALLENGE_MARKERS = (
 def _redact_proxy(proxy: str | None) -> str | None:
     if not proxy:
         return None
+    raw = proxy.strip()
+    if not raw:
+        return None
+    # Scheme-less host:port:user:pass or [ipv6]:port:user:pass
+    if "://" not in raw and "@" not in raw:
+        m = re.fullmatch(r"(\[[^\]]+\]|[^:@/\s]+):(\d+):([^:@]+):(.+)", raw)
+        if m:
+            return f"{m.group(1)}:{m.group(2)}:***:***"
     try:
-        parts = urlsplit(proxy)
-        if parts.password or parts.username:
+        has_scheme = "://" in raw
+        parts = urlsplit(raw if has_scheme else f"http://{raw}")
+        if parts.username is not None or parts.password is not None:
             host = parts.hostname or ""
             if ":" in host:
                 host = f"[{host}]"
             port = f":{parts.port}" if parts.port else ""
-            return urlunsplit((parts.scheme, f"***:***@{host}{port}", parts.path, parts.query, ""))
+            if has_scheme:
+                return urlunsplit(
+                    (parts.scheme, f"***:***@{host}{port}", parts.path, parts.query, "")
+                )
+            return f"***:***@{host}{port}{parts.path}"
     except ValueError:
         pass
-    return re.sub(r"://[^/@]+@", "://***:***@", proxy)
+    return re.sub(r"(://|^)[^/@\s]+@", r"\1***:***@", raw)
 
 
 def _sha256_if_exists(path: pathlib.Path) -> str | None:
@@ -225,11 +238,12 @@ async function collectCommon(kind) {
     }
   }
   try {
-    const canvas = (typeof OffscreenCanvas !== 'undefined')
+    const makeCanvas = () => (typeof OffscreenCanvas !== 'undefined')
       ? new OffscreenCanvas(64, 64)
       : (typeof document !== 'undefined' ? document.createElement('canvas') : null);
-    if (canvas) {
-      const gl = canvas.getContext('webgl') || canvas.getContext('experimental-webgl');
+    const c1 = makeCanvas();
+    if (c1) {
+      const gl = c1.getContext('webgl') || c1.getContext('experimental-webgl');
       if (gl) {
         const dbg = gl.getExtension('WEBGL_debug_renderer_info');
         out.webgl = {
@@ -239,7 +253,10 @@ async function collectCommon(kind) {
           unmaskedRenderer: dbg ? gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) : null,
         };
       }
-      const gl2 = canvas.getContext('webgl2');
+    }
+    const c2 = makeCanvas();
+    if (c2) {
+      const gl2 = c2.getContext('webgl2');
       if (gl2) {
         const dbg2 = gl2.getExtension('WEBGL_debug_renderer_info');
         out.webgl = out.webgl || {};
@@ -1149,6 +1166,20 @@ def analyze_case(
     engine = case_result.get("engine")
     host_os = host_baseline.get("host_os")
     probe = case_result.get("probe")
+    if (
+        case_result.get("fail_closed") is None
+        and "steps" not in case_result
+        and not (isinstance(probe, dict) and isinstance(probe.get("window"), dict))
+    ):
+        findings.append(
+            {
+                "severity": "P0",
+                "check": "probe.missing",
+                "expected": "window probe payload",
+                "actual": None,
+                "detail": "Local 4-realm probe timed out or returned no window data",
+            }
+        )
     if isinstance(probe, dict) and isinstance(probe.get("window"), dict) and target_os:
         win = probe["window"]
         exp_plat = _expected_platform_token(target_os)
@@ -1355,18 +1386,57 @@ def analyze_case(
                 }
             )
 
-        # 4-realm consistency
+        # 4-realm completeness + consistency
+        complete_realms: list[str] = []
+        for realm in ("iframe", "dedicated_worker", "service_worker"):
+            rdata = probe.get(realm)
+            if not isinstance(rdata, dict):
+                findings.append(
+                    {
+                        "severity": "P1",
+                        "check": f"realm_incomplete.{realm}",
+                        "expected": "probe measurement",
+                        "actual": "missing",
+                        "detail": f"Realm {realm} returned no data",
+                    }
+                )
+            elif rdata.get("timeout"):
+                findings.append(
+                    {
+                        "severity": "P1",
+                        "check": f"realm_incomplete.{realm}",
+                        "expected": "probe measurement",
+                        "actual": "timeout",
+                        "detail": f"Realm {realm} timed out",
+                    }
+                )
+            elif rdata.get("error"):
+                findings.append(
+                    {
+                        "severity": "P1",
+                        "check": f"realm_incomplete.{realm}",
+                        "expected": "probe measurement",
+                        "actual": str(rdata.get("error")),
+                        "detail": f"Realm {realm} probe errored",
+                    }
+                )
+            elif rdata.get("unsupported"):
+                findings.append(
+                    {
+                        "severity": "INFO",
+                        "check": f"realm_unsupported.{realm}",
+                        "expected": "supported",
+                        "actual": "unsupported",
+                        "detail": f"Realm {realm} unsupported",
+                    }
+                )
+            else:
+                complete_realms.append(realm)
+
         for field in ("userAgent", "platform", "timezone", "hardwareConcurrency", "deviceMemory"):
             base_val = win.get(field)
-            for realm in ("iframe", "dedicated_worker", "service_worker"):
-                rdata = probe.get(realm)
-                if (
-                    not isinstance(rdata, dict)
-                    or rdata.get("timeout")
-                    or rdata.get("error")
-                    or rdata.get("unsupported")
-                ):
-                    continue
+            for realm in complete_realms:
+                rdata = probe[realm]
                 if field in rdata and rdata.get(field) != base_val:
                     findings.append(
                         {
@@ -1691,13 +1761,34 @@ async def run_chrome_failclosed_case(
                     "fail_closed": False,
                     "error": f"Expected EngineError refusing cross-OS {target_os} on {_host_os_key()}",
                 }
-        except EngineError as exc:
+        except EngineNotInstalled as exc:
             return {
                 "case_id": case_id,
                 "engine": "chrome_fury",
                 "target_os": target_os,
-                "fail_closed": True,
-                "reason": str(exc),
+                "fail_closed": False,
+                "error": f"Chrome executable unavailable before cross-OS policy check: {exc}",
+                "sites": [],
+                "probe": None,
+            }
+        except EngineError as exc:
+            msg = str(exc)
+            if "cannot be presented consistently" in msg or "same-os" in msg.lower():
+                return {
+                    "case_id": case_id,
+                    "engine": "chrome_fury",
+                    "target_os": target_os,
+                    "fail_closed": True,
+                    "reason": msg,
+                    "sites": [],
+                    "probe": None,
+                }
+            return {
+                "case_id": case_id,
+                "engine": "chrome_fury",
+                "target_os": target_os,
+                "fail_closed": False,
+                "error": f"Unexpected EngineError (not cross-OS policy refusal): {msg}",
                 "sites": [],
                 "probe": None,
             }
@@ -1776,7 +1867,9 @@ async def run_dpr_lifecycle_pr85(
         steps.append(
             {
                 "step": "2_switch_to_mac_clears_stale_1",
-                "passed": meta2["fup_dev_pixels"] == "-1.0" and not meta2["marker_exists"],
+                "passed": dpr2 is not None
+                and meta2["fup_dev_pixels"] == "-1.0"
+                and not meta2["marker_exists"],
                 "dpr": dpr2,
                 **meta2,
             }
@@ -1802,15 +1895,19 @@ async def run_dpr_lifecycle_pr85(
         rep4a, meta4a = await _launch_and_probe("macos", zoom_fp, compact=False)
         prefs_js.write_text('user_pref("layout.css.devPixelsPerPx", "1");\n', encoding="utf-8")
         rep4b, meta4b = await _launch_and_probe("macos", mac_fp, compact=False)
+        dpr4a = (rep4a or {}).get("window", {}).get("devicePixelRatio")
+        dpr4b = (rep4b or {}).get("window", {}).get("devicePixelRatio")
         steps.append(
             {
                 "step": "4_zoom_repair_1_25_to_1_then_cleared_by_2_0",
-                "passed": meta4a["marker_after"] == "1"
+                "passed": dpr4a == 1
+                and dpr4b is not None
+                and meta4a["marker_after"] == "1"
                 and meta4b["fup_dev_pixels"] == "-1.0"
                 and not meta4b["marker_exists"],
-                "launch_a_dpr": (rep4a or {}).get("window", {}).get("devicePixelRatio"),
+                "launch_a_dpr": dpr4a,
                 "launch_a_meta": meta4a,
-                "launch_b_dpr": (rep4b or {}).get("window", {}).get("devicePixelRatio"),
+                "launch_b_dpr": dpr4b,
                 "launch_b_meta": meta4b,
             }
         )
@@ -1903,12 +2000,24 @@ def render_report(payload: dict[str, Any]) -> str:
     for c in payload["cases"]:
         findings = c.get("findings") or []
         status = _case_status(c, findings)
-        realm_status = "—"
-        if c.get("probe"):
+        if c.get("fail_closed") is not None:
+            realm_status = "refused" if c.get("fail_closed") else "FAIL"
+        elif "steps" in c:
+            realm_status = "—"
+        elif any(f["check"] == "probe.missing" for f in findings) or not c.get("probe"):
+            realm_status = "MISSING"
+        else:
             realm_bad = [f for f in findings if f["check"].startswith("realm_mismatch")]
-            realm_status = f"FAIL({len(realm_bad)})" if realm_bad else "PASS"
-        elif c.get("fail_closed"):
-            realm_status = "refused"
+            realm_inc = [f for f in findings if f["check"].startswith("realm_incomplete")]
+            realm_unsup = [f for f in findings if f["check"].startswith("realm_unsupported")]
+            if realm_bad:
+                realm_status = f"FAIL({len(realm_bad)})"
+            elif realm_inc:
+                realm_status = f"INCOMPLETE({len(realm_inc)})"
+            elif realm_unsup:
+                realm_status = "PASS (partial)"
+            else:
+                realm_status = "PASS"
         lines.append(
             f"| `{c['case_id']}` | `{c['engine']}` | `{c['target_os']}` | **{status}** | {realm_status} "
             f"| {_site_cell(c, 'sannysoft')} | {_site_cell(c, 'browserleaks_js')} "
@@ -1948,6 +2057,9 @@ async def async_main(args: argparse.Namespace) -> int:
     ).resolve()
     screenshots_dir = out_dir / "screenshots"
     screenshots_dir.mkdir(parents=True, exist_ok=True)
+    for stale_png in screenshots_dir.glob("*.png"):
+        with contextlib.suppress(OSError):
+            stale_png.unlink()
 
     profiles_path = REPO_ROOT / "profiles.json"
     profiles_sha_before = _sha256_if_exists(profiles_path)
@@ -1962,13 +2074,26 @@ async def async_main(args: argparse.Namespace) -> int:
     wanted_cases = {c.strip().lower() for c in args.cases.split(",") if c.strip()}
 
     camou_exe: pathlib.Path | None = None
+    camou_err: str | None = None
     if "camoufox" in engines:
-        with contextlib.suppress(Exception):
+        try:
             exe, _ver = cores.resolve_camoufox_executable()
-            camou_exe = pathlib.Path(exe)
+            if exe:
+                camou_exe = pathlib.Path(exe)
+            else:
+                camou_err = "camoucat executable not installed"
+        except Exception as exc:
+            camou_err = f"{type(exc).__name__}: {exc}"
+
     chrome_exe: pathlib.Path | None = None
+    chrome_err: str | None = None
     if "chrome" in engines:
-        chrome_exe = chrome_fetch.installed_executable(chrome_release.default_version())
+        try:
+            chrome_exe = chrome_fetch.installed_executable(chrome_release.default_version())
+            if chrome_exe is None:
+                chrome_err = "fingerprint-chromium not installed"
+        except Exception as exc:
+            chrome_err = f"{type(exc).__name__}: {exc}"
 
     print(
         f"[fp_audit] Host={host_os} Camoufox={camou_exe} Chrome={chrome_exe} Out={out_dir}",
@@ -1978,8 +2103,37 @@ async def async_main(args: argparse.Namespace) -> int:
     probe_server = ProbeServer()
     probe_server.start()
     cases_out: list[dict[str, Any]] = []
+    missing_requested_engine = False
     try:
         if host_os == "macos":
+            if (
+                "camoufox" in engines
+                and camou_exe is None
+                and (wanted_cases & {"same-os", "cross-os", "dpr-lifecycle"})
+            ):
+                missing_requested_engine = True
+                cases_out.append(
+                    {
+                        "case_id": f"{host_os}_camoufox_unavailable",
+                        "engine": "camoufox",
+                        "target_os": host_os,
+                        "error": f"Requested camoufox engine unavailable: {camou_err}",
+                        "sites": [],
+                        "probe": None,
+                    }
+                )
+            if "chrome" in engines and chrome_exe is None and "same-os" in wanted_cases:
+                missing_requested_engine = True
+                cases_out.append(
+                    {
+                        "case_id": f"{host_os}_chrome_unavailable",
+                        "engine": "chrome_fury",
+                        "target_os": host_os,
+                        "error": f"Requested chrome engine unavailable: {chrome_err}",
+                        "sites": [],
+                        "probe": None,
+                    }
+                )
             if "same-os" in wanted_cases:
                 if "camoufox" in engines and camou_exe:
                     print("[fp_audit] Running B1_mac_to_mac_camoufox ...", flush=True)
@@ -2078,6 +2232,34 @@ async def async_main(args: argparse.Namespace) -> int:
                     await run_dpr_lifecycle_pr85(camou_exe, probe_server, headless=args.headless)
                 )
         elif host_os == "windows":
+            if (
+                "camoufox" in engines
+                and camou_exe is None
+                and (wanted_cases & {"same-os", "cross-os"})
+            ):
+                missing_requested_engine = True
+                cases_out.append(
+                    {
+                        "case_id": f"{host_os}_camoufox_unavailable",
+                        "engine": "camoufox",
+                        "target_os": host_os,
+                        "error": f"Requested camoufox engine unavailable: {camou_err}",
+                        "sites": [],
+                        "probe": None,
+                    }
+                )
+            if "chrome" in engines and chrome_exe is None and "same-os" in wanted_cases:
+                missing_requested_engine = True
+                cases_out.append(
+                    {
+                        "case_id": f"{host_os}_chrome_unavailable",
+                        "engine": "chrome_fury",
+                        "target_os": host_os,
+                        "error": f"Requested chrome engine unavailable: {chrome_err}",
+                        "sites": [],
+                        "probe": None,
+                    }
+                )
             if "same-os" in wanted_cases:
                 if "camoufox" in engines and camou_exe:
                     print("[fp_audit] Running A1_win_to_win_camoufox_1x ...", flush=True)
@@ -2209,7 +2391,7 @@ async def async_main(args: argparse.Namespace) -> int:
     raw_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
     report_path.write_text(render_report(payload), encoding="utf-8")
     print(f"[fp_audit] Done. Report: {report_path}", flush=True)
-    return 0
+    return 1 if (not cases_out or missing_requested_engine) else 0
 
 
 def main() -> int:
