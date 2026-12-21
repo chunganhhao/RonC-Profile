@@ -1,0 +1,104 @@
+name: Fingerprint Audit (Manual)
+
+on:
+  workflow_dispatch:
+    inputs:
+      os_matrix:
+        description: "Runner OS matrix"
+        type: choice
+        default: both
+        options:
+          - both
+          - windows-only
+          - macos-only
+      engines:
+        description: "Comma-separated engines (camoufox,chrome)"
+        type: string
+        default: "camoufox,chrome"
+      cases:
+        description: "Comma-separated cases (same-os,cross-os,dpr-lifecycle)"
+        type: string
+        default: "same-os,cross-os,dpr-lifecycle"
+      skip_sites:
+        description: "Run local 4-realm probe only"
+        type: boolean
+        default: false
+      site_timeout:
+        description: "Per-site wait timeout in seconds"
+        type: string
+        default: "45"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fp-audit-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  audit:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON(inputs.os_matrix == 'windows-only' && '["windows-latest"]' || inputs.os_matrix == 'macos-only' && '["macos-15"]' || '["windows-latest", "macos-15"]') }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements*.txt
+
+      - name: Install dev dependencies
+        run: pip install -r requirements-dev.txt
+
+      - name: Fetch Camoucat browser
+        if: contains(inputs.engines, 'camoufox')
+        run: python -m camoucat fetch
+
+      - name: Fetch Chrome engine browser
+        if: contains(inputs.engines, 'chrome')
+        run: python -m chrome_engine fetch
+
+      - name: Run fingerprint audit
+        shell: bash
+        env:
+          AUDIT_ENGINES: ${{ inputs.engines }}
+          AUDIT_CASES: ${{ inputs.cases }}
+          AUDIT_SKIP_SITES: ${{ inputs.skip_sites }}
+          AUDIT_SITE_TIMEOUT: ${{ inputs.site_timeout }}
+          CAMOUCAT_GPU_PROBE_TIMEOUT_S: "120"
+        run: |
+          args=(--headless --out fp_audit_out --engines "$AUDIT_ENGINES" --cases "$AUDIT_CASES" --site-timeout "$AUDIT_SITE_TIMEOUT")
+          if [ "$AUDIT_SKIP_SITES" = "true" ]; then
+            args+=(--skip-sites)
+          fi
+          python scripts/fp_audit.py "${args[@]}"
+
+      - name: Publish audit report to Job Summary
+        if: always()
+        shell: bash
+        run: |
+          if [ -f fp_audit_out/report.md ]; then
+            {
+              echo "## Fingerprint Audit (${{ matrix.os }})"
+              echo ""
+              cat fp_audit_out/report.md
+            } >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "## Fingerprint Audit (${{ matrix.os }})" >> "$GITHUB_STEP_SUMMARY"
+            echo "" >> "$GITHUB_STEP_SUMMARY"
+            echo "No report.md generated." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload audit artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fp-audit-${{ matrix.os }}
+          path: fp_audit_out/
+          retention-days: 14
+          if-no-files-found: warn
