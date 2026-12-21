@@ -68,9 +68,9 @@ async def main():
     )
     async with stdio_client(params) as (read, write), ClientSession(read, write) as session:
         init = await session.initialize()
-        check("MCP initialize", init.serverInfo.name == "RonC Profile", init.serverInfo)
+        check("MCP initialize", init.server_info.name == "RonC Profile", init.server_info)
         tools = (await session.list_tools()).tools
-        check("MCP lists 27 tools", len(tools) == 27, len(tools))
+        check("MCP lists 29 tools", len(tools) == 29, len(tools))
 
         async def call(tool, **args):
             r = await session.call_tool(tool, args)
@@ -78,13 +78,13 @@ async def main():
 
         await call("stop_profile", name="mcp-demo")
         r, txt = await call("create_profile", name="mcp-demo", os_type="macos")
-        check("create_profile", not r.isError and "mcp-demo" in txt, txt)
+        check("create_profile", not r.is_error and "mcp-demo" in txt, txt)
         r, txt = await call("create_profile", name="..", os_type="windows")
-        check("create_profile rejects '..'", r.isError, txt)
+        check("create_profile rejects '..'", r.is_error, txt)
         t0 = time.time()
         r, txt = await call("launch_profile", name="mcp-demo")
         check(
-            "launch_profile", not r.isError and "started" in txt, f"{txt} {time.time() - t0:.1f}s"
+            "launch_profile", not r.is_error and "started" in txt, f"{txt} {time.time() - t0:.1f}s"
         )
         r, txt = await call("browser_navigate", profile="mcp-demo", url="https://example.com")
         check("browser_navigate", "Example Domain" in txt, txt)
@@ -99,12 +99,12 @@ async def main():
         check(
             "browser_screenshot returns PNG image",
             img and base64.b64decode(img[0].data)[:4] == b"\x89PNG",
-            img and img[0].mimeType,
+            img and img[0].mime_type,
         )
         r, txt = await call(
             "browser_navigate", profile="mcp-demo", url="file:///C:/Windows/win.ini"
         )
-        check("file:// navigation refused", r.isError and "not allowed" in txt, txt)
+        check("file:// navigation refused", r.is_error and "not allowed" in txt, txt)
         r, txt = await call("browser_tab_new", profile="mcp-demo", url="https://example.org")
         check(
             "browser_tab_new",
@@ -112,11 +112,11 @@ async def main():
             txt[:120],
         )
         r, txt = await call("import_cookies", name="mcp-demo", content="[]")
-        check("cookie import blocked while running", r.isError and "Stop the browser" in txt, txt)
+        check("cookie import blocked while running", r.is_error and "Stop the browser" in txt, txt)
         r, txt = await call("stop_profile", name="mcp-demo")
-        check("stop_profile", not r.isError, txt)
+        check("stop_profile", not r.is_error, txt)
         r, txt = await call("browser_snapshot", profile="mcp-demo")
-        check("page control after stop -> error", r.isError and "not running" in txt, txt)
+        check("page control after stop -> error", r.is_error and "not running" in txt, txt)
         cookie = json.dumps(
             [
                 {

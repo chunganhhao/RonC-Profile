@@ -10,7 +10,6 @@ from __future__ import annotations
 import contextlib
 from collections.abc import AsyncIterator
 
-from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
 from mcp.server.transport_security import TransportSecuritySettings
 from starlette.responses import JSONResponse
 from starlette.routing import Route
@@ -36,13 +35,16 @@ def _bearer(scope: Scope) -> str:
 def build(self_url: str, token: str) -> tuple[Route, contextlib.AbstractAsyncContextManager]:
     """Return the /mcp route and the lifespan context that runs its sessions."""
     mcp_server.configure(self_url, token)
-    manager = StreamableHTTPSessionManager(
-        app=mcp_server.mcp._mcp_server,
-        stateless=True,
+    # Only the session manager is used: the route below adds the token check
+    # that the SDK's own Starlette app would not apply.
+    mcp_server.mcp.streamable_http_app(
+        streamable_http_path=MCP_PATH,
+        stateless_http=True,
         json_response=True,
         # Host/Origin checks are done by LocalOnlyGuard (token-less) or the token.
-        security_settings=TransportSecuritySettings(enable_dns_rebinding_protection=False),
+        transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False),
     )
+    manager = mcp_server.mcp.session_manager
 
     class Endpoint:
         # A class instance, not a function: Starlette then passes raw ASGI

@@ -91,6 +91,22 @@ def test_mcp_server_registers_expected_tools():
     assert "delete_profile" not in names  # deliberately not exposed to agents
 
 
+def test_mcp_tool_reports_api_error_text_to_agent(monkeypatch):
+    import asyncio
+
+    from mcp.server.mcpserver.exceptions import ToolError, UnexpectedToolError
+
+    from src.mcp_server import server
+
+    monkeypatch.setattr(server, "BASE_URL", "http://127.0.0.1:1")
+    with pytest.raises(ToolError) as caught:
+        asyncio.run(server.mcp.call_tool("list_profiles", {}))
+    # mcp 2.x replaces the text of an unexpected exception with a bare
+    # "Error executing tool"; the API's own message has to reach the agent.
+    assert not isinstance(caught.value, UnexpectedToolError)
+    assert "Cannot reach RonC Profile" in str(caught.value)
+
+
 def _guarded_client():
     from src.api.guard import LocalOnlyGuard
 
