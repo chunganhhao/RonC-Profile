@@ -1278,6 +1278,13 @@ class WarmingSchedulerService:
             except OSError as exc:
                 logger.error("Failed to load warming tasks from %s: %s", self.file_path, exc)
                 return list(self._tasks.values())
+            for tid, saved in tasks.items():
+                if saved.status == "running" and tid not in self._cancel_flags:
+                    try:
+                        with profile_lease(self._run_lease_path(tid)):
+                            saved.status = "idle"
+                    except OSError:
+                        pass
             for tid in tasks.keys() & self._tasks.keys():
                 task = self._tasks[tid]
                 changes = {}
@@ -1554,7 +1561,8 @@ class WarmingSchedulerService:
             self._forget_manual_peer_task(task_id)
             run_lease.close()
             raise
-        return replace(task), cancel_ev, previous_state, run_lease
+        run_task = replace(saved, status=task.status, last_triggered_slot=task.last_triggered_slot)
+        return run_task, cancel_ev, previous_state, run_lease
 
     @staticmethod
     def _safe_step_error(exc: Exception) -> str:

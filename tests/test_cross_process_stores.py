@@ -306,6 +306,23 @@ def test_warming_runs_with_profile_created_by_peer(tmp_path, monkeypatch):
     assert task.status == "completed"
 
 
+def test_warming_runs_with_target_renamed_by_peer(tmp_path):
+    path = str(tmp_path / "warming.json")
+    owner = WarmingSchedulerService(file_path=path)
+    task = _add_task(owner, "Renamed target")
+    peer = WarmingSchedulerService(file_path=path)
+    with peer.retarget_profile("warm", "renamed"):
+        pass
+
+    class RenamedProfiles(_Profiles):
+        profiles = {"renamed": Profile(name="renamed", engine="chrome")}
+
+    launcher = _Launcher()
+    assert owner.list_tasks()[0].profile_names == ["renamed"]
+    assert owner.execute_task_sync(task.id, RenamedProfiles(), launcher, step_dwell_seconds=0)
+    assert launcher.visits == task.custom_urls
+
+
 @pytest.mark.parametrize("action", ["list", "stop"])
 def test_warming_can_manage_tasks_after_snapshot_failure(tmp_path, monkeypatch, action):
     path = str(tmp_path / "warming.json")
