@@ -376,6 +376,7 @@ def test_apply_cross_os_dpr_pref_sets_dev_pixels_when_compact_skipped(monkeypatc
 def test_cross_os_dpr_clears_stale_persisted_pref_after_os_switch(
     monkeypatch, tmp_path, synthetic_bundle
 ):
+    from src.services.browser import cores, session
     from src.services.browser import runner as runner_mod
 
     monkeypatch.delenv("FOXPROFILE_WINDOW_SCALE", raising=False)
@@ -385,8 +386,9 @@ def test_cross_os_dpr_clears_stale_persisted_pref_after_os_switch(
     profile_dir = tmp_path / "profile"
     profile_dir.mkdir()
     prefs_js = profile_dir / "prefs.js"
+    marker = profile_dir / session.LAUNCHER_DPR_FILE
 
-    # Launch 1: Windows profile on macOS host pins devPixelsPerPx to "1".
+    # Launch 1: Windows profile on macOS host pins devPixelsPerPx to "1" and records it.
     win_fp = _sample_fp(width=1920, height=1080, dpr=1)
     win_fp["navigator"]["platform"] = "Win32"
     win_fp["navigator"]["userAgent"] = (
@@ -400,8 +402,14 @@ def test_cross_os_dpr_clears_stale_persisted_pref_after_os_switch(
         "headless": False,
         "user_data_dir": str(profile_dir),
     }
-    _apply_compact_camoufox_window(win_lc, win_fp, "os-switch")
-    runner_mod._apply_cross_os_dpr_pref(win_lc, win_fp, "windows")
+    compact_pin = _apply_compact_camoufox_window(win_lc, win_fp, "os-switch")
+    assert compact_pin == "1"
+    action = runner_mod._apply_cross_os_dpr_pref(
+        win_lc, win_fp, "windows", compact_pinned_dpr=compact_pin
+    )
+    assert action == "1"
+    assert marker.exists()
+    assert runner_mod._read_pinned_dpr(profile_dir) == "1"
     win_opts = launch_options(
         os="windows",
         fingerprint=win_fp,
@@ -414,21 +422,26 @@ def test_cross_os_dpr_clears_stale_persisted_pref_after_os_switch(
     )
     assert win_opts["firefox_user_prefs"]["layout.css.devPixelsPerPx"] == "1"
 
-    # Simulate Firefox persisting the pinned scale in prefs.js across sessions.
-    prefs_js.write_text('user_pref("layout.css.devPixelsPerPx", "1");\n', encoding="utf-8")
-
-    # Launch 2: Same persistent profile switched to macOS (plausible dpr=2.0) clears stale "1".
+    # Launch 2: Same persistent profile switched to macOS (plausible dpr=2.0) clears stale "1"
+    # and removes launcher_dpr.json for both headed and headless launches.
     mac_fp = _sample_fp(width=1512, height=982, dpr=2.0)
     for headless in (False, True):
+        prefs_js.write_text('user_pref("layout.css.devPixelsPerPx", "1");\n', encoding="utf-8")
+        runner_mod._write_pinned_dpr(profile_dir, "1")
         mac_lc: dict = {
             "os": "macos",
             "fingerprint": mac_fp,
             "headless": headless,
             "user_data_dir": str(profile_dir),
         }
+        compact_pin = None
         if not headless:
-            _apply_compact_camoufox_window(mac_lc, mac_fp, "os-switch")
-        runner_mod._apply_cross_os_dpr_pref(mac_lc, mac_fp, "macos")
+            compact_pin = _apply_compact_camoufox_window(mac_lc, mac_fp, "os-switch")
+        action = runner_mod._apply_cross_os_dpr_pref(
+            mac_lc, mac_fp, "macos", compact_pinned_dpr=compact_pin
+        )
+        assert action == ""
+        assert not marker.exists()
         assert mac_lc["firefox_user_prefs"]["layout.css.devPixelsPerPx"] == "-1.0"
         mac_opts = launch_options(
             os="macos",
@@ -443,7 +456,7 @@ def test_cross_os_dpr_clears_stale_persisted_pref_after_os_switch(
         )
         assert mac_opts["firefox_user_prefs"]["layout.css.devPixelsPerPx"] == "-1.0"
 
-    # Launch 3: Once prefs.js holds stock "-1.0", the helper becomes a no-op.
+    # Launch 3: Once prefs.js holds stock "-1.0" and marker is gone, the helper is a no-op.
     prefs_js.write_text('user_pref("layout.css.devPixelsPerPx", "-1.0");\n', encoding="utf-8")
     clean_lc: dict = {
         "os": "macos",
@@ -451,13 +464,61 @@ def test_cross_os_dpr_clears_stale_persisted_pref_after_os_switch(
         "headless": True,
         "user_data_dir": str(profile_dir),
     }
-    runner_mod._apply_cross_os_dpr_pref(clean_lc, mac_fp, "macos")
+    assert runner_mod._apply_cross_os_dpr_pref(clean_lc, mac_fp, "macos") is None
     assert "firefox_user_prefs" not in clean_lc
 
-    # Guard cases with stale "1" in prefs.js.
-    prefs_js.write_text('user_pref("layout.css.devPixelsPerPx", "1");\n', encoding="utf-8")
+    # New profile dir containing only IDENTITY_FILES + tabs.json + launcher_dpr.json is accepted.
+    fresh_dir = tmp_path / "fresh"
+    fresh_dir.mkdir()
+    for name in ("fingerprint.json", "chrome_persona.json", "geo_locale.json", "tabs.json"):
+        (fresh_dir / name).write_text("{}", encoding="utf-8")
+    (fresh_dir / session.LAUNCHER_DPR_FILE).write_text('{"devPixelsPerPx": "1"}', encoding="utf-8")
+    assert cores.inspect_camoufox_profile_version(fresh_dir) is None
 
-    # 1) Explicit caller devPixelsPerPx is preserved.
+
+def test_cross_os_dpr_preserves_user_saved_about_config_scale(
+    monkeypatch, tmp_path, synthetic_bundle
+):
+    from src.services.browser import runner as runner_mod
+    from src.services.browser import session
+
+    monkeypatch.delenv("FOXPROFILE_WINDOW_SCALE", raising=False)
+    monkeypatch.setattr("camoucat.utils.has_display", lambda _env: False)
+    monkeypatch.setattr(runner_mod.sys, "platform", "darwin")
+
+    profile_dir = tmp_path / "profile"
+    profile_dir.mkdir()
+    prefs_js = profile_dir / "prefs.js"
+    marker = profile_dir / session.LAUNCHER_DPR_FILE
+    mac_fp = _sample_fp(width=1512, height=982, dpr=2.0)
+
+    # 1) Same-OS macOS profile with no launcher_dpr.json preserves user about:config scale "1.5".
+    prefs_js.write_text('user_pref("layout.css.devPixelsPerPx", "1.5");\n', encoding="utf-8")
+    user_lc: dict = {
+        "os": "macos",
+        "fingerprint": mac_fp,
+        "headless": True,
+        "user_data_dir": str(profile_dir),
+    }
+    assert runner_mod._apply_cross_os_dpr_pref(user_lc, mac_fp, "macos") is None
+    assert "firefox_user_prefs" not in user_lc
+
+    # 2) Recorded pin "1", but user changed about:config to "1.5": preserve "1.5" and delete marker.
+    runner_mod._write_pinned_dpr(profile_dir, "1")
+    diverged_lc: dict = {
+        "os": "macos",
+        "fingerprint": mac_fp,
+        "headless": True,
+        "user_data_dir": str(profile_dir),
+    }
+    assert runner_mod._apply_cross_os_dpr_pref(diverged_lc, mac_fp, "macos") == ""
+    assert "firefox_user_prefs" not in diverged_lc
+    assert not marker.exists()
+
+    # 3) Explicit caller overrides are preserved and clear launcher_dpr.json;
+    #    config["window.devicePixelRatio"] = None is not treated as an active override.
+    runner_mod._write_pinned_dpr(profile_dir, "1")
+    prefs_js.write_text('user_pref("layout.css.devPixelsPerPx", "1");\n', encoding="utf-8")
     caller_lc: dict = {
         "os": "macos",
         "fingerprint": mac_fp,
@@ -465,10 +526,36 @@ def test_cross_os_dpr_clears_stale_persisted_pref_after_os_switch(
         "user_data_dir": str(profile_dir),
         "firefox_user_prefs": {"layout.css.devPixelsPerPx": "1.5"},
     }
-    runner_mod._apply_cross_os_dpr_pref(caller_lc, mac_fp, "macos")
+    assert runner_mod._apply_cross_os_dpr_pref(caller_lc, mac_fp, "macos") == ""
     assert caller_lc["firefox_user_prefs"]["layout.css.devPixelsPerPx"] == "1.5"
+    assert not marker.exists()
 
-    # 2) Zoomed macOS fingerprint (dpr=1.25) is left alone so upstream repair runs.
+    runner_mod._write_pinned_dpr(profile_dir, "1")
+    cfg_override_lc: dict = {
+        "os": "macos",
+        "fingerprint": mac_fp,
+        "headless": True,
+        "user_data_dir": str(profile_dir),
+        "config": {"window.devicePixelRatio": 2.0},
+    }
+    assert runner_mod._apply_cross_os_dpr_pref(cfg_override_lc, mac_fp, "macos") == ""
+    assert "firefox_user_prefs" not in cfg_override_lc
+    assert not marker.exists()
+
+    runner_mod._write_pinned_dpr(profile_dir, "1")
+    none_cfg_lc: dict = {
+        "os": "macos",
+        "fingerprint": mac_fp,
+        "headless": True,
+        "user_data_dir": str(profile_dir),
+        "config": {"window.devicePixelRatio": None},
+    }
+    assert runner_mod._apply_cross_os_dpr_pref(none_cfg_lc, mac_fp, "macos") == ""
+    assert none_cfg_lc["firefox_user_prefs"]["layout.css.devPixelsPerPx"] == "-1.0"
+    assert not marker.exists()
+
+    # 4) Zoomed macOS fingerprint (dpr=1.25) is left alone and keeps launcher_dpr.json intact.
+    runner_mod._write_pinned_dpr(profile_dir, "1")
     zoom_fp = _sample_fp(width=1920, height=1080, dpr=1.25)
     zoom_lc: dict = {
         "os": "macos",
@@ -476,8 +563,9 @@ def test_cross_os_dpr_clears_stale_persisted_pref_after_os_switch(
         "headless": True,
         "user_data_dir": str(profile_dir),
     }
-    runner_mod._apply_cross_os_dpr_pref(zoom_lc, zoom_fp, "macos")
+    assert runner_mod._apply_cross_os_dpr_pref(zoom_lc, zoom_fp, "macos") is None
     assert "firefox_user_prefs" not in zoom_lc
+    assert runner_mod._read_pinned_dpr(profile_dir) == "1"
     zoom_opts = launch_options(
         os="macos",
         fingerprint=zoom_fp,
@@ -488,24 +576,45 @@ def test_cross_os_dpr_clears_stale_persisted_pref_after_os_switch(
     )
     assert zoom_opts["firefox_user_prefs"]["layout.css.devPixelsPerPx"] == "1"
 
-    # 3) Linux headful full-scale launch with stale "1.25" resets cleanly to "-1.0".
-    prefs_js.write_text('user_pref("layout.css.devPixelsPerPx", "1.25");\n', encoding="utf-8")
+    # 5) Headful Linux full-scale launch clears matching recorded pin ("1.25" -> "-1.0")
+    #    and preserves unrecorded user scale ("1.5").
     monkeypatch.setattr(runner_mod.sys, "platform", "linux")
-    lin_lc2: dict = {
+    win_fp = _sample_fp(width=1920, height=1080, dpr=1)
+    win_fp["navigator"]["platform"] = "Win32"
+    win_fp["navigator"]["userAgent"] = (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:159.0) Gecko/20100101 Firefox/159.0"
+    )
+    win_fp["screen"]["availTop"] = 0
+    win_fp["screen"]["availHeight"] = 1032
+
+    prefs_js.write_text('user_pref("layout.css.devPixelsPerPx", "1.25");\n', encoding="utf-8")
+    runner_mod._write_pinned_dpr(profile_dir, "1.25")
+    lin_lc_match: dict = {
         "os": "windows",
         "fingerprint": win_fp,
         "headless": False,
         "user_data_dir": str(profile_dir),
     }
-    runner_mod._apply_cross_os_dpr_pref(lin_lc2, win_fp, "windows")
-    assert lin_lc2["firefox_user_prefs"]["layout.css.devPixelsPerPx"] == "-1.0"
+    assert runner_mod._apply_cross_os_dpr_pref(lin_lc_match, win_fp, "windows") == ""
+    assert lin_lc_match["firefox_user_prefs"]["layout.css.devPixelsPerPx"] == "-1.0"
+    assert not marker.exists()
     lin_opts = launch_options(
         os="windows",
         fingerprint=win_fp,
         headless=False,
-        firefox_user_prefs=lin_lc2["firefox_user_prefs"],
+        firefox_user_prefs=lin_lc_match["firefox_user_prefs"],
         user_data_dir=str(profile_dir),
         executable_path=synthetic_bundle,
         exclude_addons=[DefaultAddons.UBO],
     )
     assert lin_opts["firefox_user_prefs"]["layout.css.devPixelsPerPx"] == "-1.0"
+
+    prefs_js.write_text('user_pref("layout.css.devPixelsPerPx", "1.5");\n', encoding="utf-8")
+    lin_lc_user: dict = {
+        "os": "windows",
+        "fingerprint": win_fp,
+        "headless": False,
+        "user_data_dir": str(profile_dir),
+    }
+    assert runner_mod._apply_cross_os_dpr_pref(lin_lc_user, win_fp, "windows") is None
+    assert "firefox_user_prefs" not in lin_lc_user

@@ -489,26 +489,93 @@ def _plausible_cross_os_dpr(
     return allowed[0]
 
 
-def _is_stock_dev_pixels(value: Any) -> bool:
+def _parse_positive_dpr(value: Any) -> float | None:
+    if isinstance(value, bool):
+        return None
     try:
         parsed = float(value)
     except (TypeError, ValueError):
+        return None
+    if math.isfinite(parsed) and parsed > 0:
+        return parsed
+    return None
+
+
+def _dpr_values_match(saved: Any, pinned: str) -> bool:
+    saved_num = _parse_positive_dpr(saved)
+    pinned_num = _parse_positive_dpr(pinned)
+    if saved_num is None or pinned_num is None:
         return False
-    return math.isfinite(parsed) and parsed <= 0
+    return math.isclose(saved_num, pinned_num, rel_tol=0.0, abs_tol=1e-6)
+
+
+def _read_pinned_dpr(profile_dir: str | os.PathLike[str] | None) -> str | None:
+    if not profile_dir:
+        return None
+    path = pathlib.Path(profile_dir) / session.LAUNCHER_DPR_FILE
+    try:
+        if path.is_symlink() or not path.is_file():
+            return None
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    val = data.get("devPixelsPerPx")
+    if isinstance(val, str) and _parse_positive_dpr(val) is not None:
+        return val.strip()
+    return None
+
+
+def _write_pinned_dpr(profile_dir: str | os.PathLike[str] | None, value: str | None) -> None:
+    if not profile_dir:
+        return
+    parent = pathlib.Path(profile_dir)
+    path = parent / session.LAUNCHER_DPR_FILE
+    try:
+        if parent.is_symlink() or path.is_symlink():
+            return
+        if value is None:
+            path.unlink(missing_ok=True)
+            return
+        if not parent.is_dir():
+            return
+        tmp = path.with_suffix(".json.tmp")
+        if tmp.is_symlink():
+            return
+        tmp.write_text(json.dumps({"devPixelsPerPx": value}), encoding="utf-8")
+        os.replace(tmp, path)
+    except OSError:
+        return
 
 
 def _apply_cross_os_dpr_pref(
     launch_config: dict[str, Any],
     fp: dict[str, Any],
     os_type: str,
-) -> None:
-    """Pin devPixelsPerPx for cross-OS non-compact launches without setting config keys."""
+    *,
+    compact_pinned_dpr: str | None = None,
+    persist: bool = True,
+) -> str | None:
+    """Pin devPixelsPerPx for cross-OS non-compact launches without setting config keys.
+
+    Returns a non-empty scale string to record as launcher-managed, ``""`` to clear
+    a previous record, or ``None`` to leave the record unchanged.
+    """
     if not isinstance(fp, dict) or not fp:
-        return
-    if "window.devicePixelRatio" in (launch_config.get("config") or {}):
-        return
-    if "layout.css.devPixelsPerPx" in (launch_config.get("firefox_user_prefs") or {}):
-        return
+        return None
+    user_data_dir = launch_config.get("user_data_dir")
+    if compact_pinned_dpr is not None:
+        if persist:
+            _write_pinned_dpr(user_data_dir, compact_pinned_dpr)
+        return compact_pinned_dpr
+    cfg_dpr = (launch_config.get("config") or {}).get("window.devicePixelRatio")
+    if _parse_positive_dpr(cfg_dpr) is not None or "layout.css.devPixelsPerPx" in (
+        launch_config.get("firefox_user_prefs") or {}
+    ):
+        if persist:
+            _write_pinned_dpr(user_data_dir, None)
+        return ""
     from camoucat import coherence
     from camoucat.utils import saved_pref
 
@@ -516,7 +583,7 @@ def _apply_cross_os_dpr_pref(
     drawn_dpr = (fp.get("window") or {}).get("devicePixelRatio")
     # Return before resetting any persisted pref so upstream zoom repair can run.
     if coherence.is_zoomed_ratio(drawn_dpr, target_os):
-        return
+        return None
     host_os = _camoufox_host_os_key()
     # On headful Linux full-scale launches (no config["window.devicePixelRatio"]),
     # camoucat clamps with _physical_scale(config) before checking outer size with
@@ -524,24 +591,33 @@ def _apply_cross_os_dpr_pref(
     if target_os != host_os and not (host_os == "lin" and launch_config.get("headless") is False):
         cross_dpr = _plausible_cross_os_dpr(drawn_dpr, target_os, coherence.PLAUSIBLE_DPR)
         if cross_dpr is not None:
+            pinned_str = f"{float(cross_dpr):g}"
             launch_config.setdefault("firefox_user_prefs", {})["layout.css.devPixelsPerPx"] = (
-                f"{float(cross_dpr):g}"
+                pinned_str
             )
-            return
-    # Clear a scale pinned by an earlier cross-OS launch once this profile no longer pins one.
-    saved = saved_pref(launch_config.get("user_data_dir"), "layout.css.devPixelsPerPx")
-    if saved is not None and not _is_stock_dev_pixels(saved):
+            if persist:
+                _write_pinned_dpr(user_data_dir, pinned_str)
+            return pinned_str
+    # Clear a scale pinned by an earlier cross-OS launch only if it still matches our record.
+    recorded = _read_pinned_dpr(user_data_dir)
+    if recorded is None:
+        return None
+    saved = saved_pref(user_data_dir, "layout.css.devPixelsPerPx")
+    if _dpr_values_match(saved, recorded):
         launch_config.setdefault("firefox_user_prefs", {})["layout.css.devPixelsPerPx"] = "-1.0"
+    if persist:
+        _write_pinned_dpr(user_data_dir, None)
+    return ""
 
 
 def _apply_compact_camoufox_window(
     launch_config: dict[str, Any],
     fp: dict[str, Any],
     profile_name: str,
-) -> None:
+) -> str | None:
     """Override Camoufox headed window geometry via config without mutating fp."""
     if headed_window_scale() >= 0.99:
-        return
+        return None
 
     from camoucat import coherence
     from camoucat.fingerprints import (
@@ -691,6 +767,9 @@ def _apply_compact_camoufox_window(
     cfg_override["window.screenX"] = screen_x
     cfg_override["window.screenY"] = screen_y
     launch_config["i_know_what_im_doing"] = True
+    if dpr_pinned and not has_caller_scale and proj.get("window.devicePixelRatio") is not None:
+        return f"{float(proj['window.devicePixelRatio']):g}"
+    return None
 
 
 async def run_browser(
@@ -810,10 +889,18 @@ async def run_browser(
                 launch_config["webgl_config"] = (vendor, renderer)
                 launch_config["i_know_what_im_doing"] = True
 
+    compact_pinned_dpr: str | None = None
     if HEADLESS is False and isinstance(fp, dict) and fp:
-        _apply_compact_camoufox_window(launch_config, fp, profile_name)
+        compact_pinned_dpr = _apply_compact_camoufox_window(launch_config, fp, profile_name)
+    dpr_pin_action: str | None = None
     if isinstance(fp, dict) and fp:
-        _apply_cross_os_dpr_pref(launch_config, fp, os_type)
+        dpr_pin_action = _apply_cross_os_dpr_pref(
+            launch_config,
+            fp,
+            os_type,
+            compact_pinned_dpr=compact_pinned_dpr,
+            persist=False,
+        )
 
     if extra.get("webrtc_mode") == "disable":
         launch_config["block_webrtc"] = True
@@ -870,6 +957,8 @@ async def run_browser(
             # Time entry only: the browser context stays open for the session.
             with launch_stage("browser_start"):
                 context = await stack.enter_async_context(_async_camoucat(**launch_config))
+            if dpr_pin_action is not None:
+                _write_pinned_dpr(profile_dir, dpr_pin_action or None)
             if pending_migration:
                 if not had_fp and isinstance(fp, dict):
                     save_fingerprint(profile_dir, os_type, fp)
