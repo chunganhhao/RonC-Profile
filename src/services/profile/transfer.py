@@ -195,6 +195,11 @@ def _read_profile_json(zipf: zipfile.ZipFile) -> bytes:
     return zipf.read("profile.json")
 
 
+def _is_extracted(entry_name: str) -> bool:
+    rel_parts = _safe_archive_rel_parts(entry_name)
+    return rel_parts is not None and not is_widevine_cdm_dir_name(rel_parts[0])
+
+
 def _free_bytes(path: str) -> int:
     target = pathlib.Path(path).resolve()
     while not target.exists():
@@ -303,7 +308,9 @@ def import_from_zip(
             data_files = [f for f in zipf.namelist() if f.startswith("data/")]
             if data_files:
                 needed = sum(
-                    info.file_size for info in zipf.infolist() if info.filename.startswith("data/")
+                    info.file_size
+                    for info in zipf.infolist()
+                    if info.filename.startswith("data/") and _is_extracted(info.filename)
                 )
                 free = _free_bytes(data_dir)
                 if needed > free:

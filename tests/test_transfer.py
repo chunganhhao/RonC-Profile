@@ -66,7 +66,11 @@ def test_import_rejects_oversized_profile_json_before_reading_it(tmp_path, monke
 def test_import_rejects_archive_larger_than_free_disk_space(tmp_path, monkeypatch):
     from src.services.profile import transfer
 
-    zip_path = _archive(tmp_path / "p.zip", "big", {"data/a.bin": "x" * 6, "data/b.bin": "y" * 5})
+    zip_path = _archive(
+        tmp_path / "p.zip",
+        "big",
+        {"data/a.bin": "x" * 6, "data/b.bin": "y" * 5, "data/WidevineCdm/skipped.bin": "z" * 50},
+    )
     monkeypatch.setattr(
         transfer.shutil, "disk_usage", lambda _path: SimpleNamespace(total=100, used=90, free=10)
     )
