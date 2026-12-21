@@ -136,10 +136,13 @@ def test_apply_compact_camoufox_window_clamps_to_smaller_display_and_preserves_b
     fp["screen"]["height"] = 2160
     fp["screen"]["availWidth"] = 3840
     fp["screen"]["availHeight"] = 2160
+    fp["screen"]["availLeft"] = 0
+    fp["screen"]["availTop"] = 0
     fp["window"]["outerWidth"] = 3840
     fp["window"]["outerHeight"] = 2160
     fp["window"]["innerWidth"] = 3824
     fp["window"]["innerHeight"] = 2120  # 40px delta < BROWSER_CHROME_HEIGHT
+    fp["window"]["devicePixelRatio"] = 1
     fp["navigator"]["maxTouchPoints"] = 10
     fp_snapshot = copy.deepcopy(fp)
 
@@ -368,3 +371,141 @@ def test_apply_cross_os_dpr_pref_sets_dev_pixels_when_compact_skipped(monkeypatc
     lin_lc: dict = {"os": "windows", "fingerprint": fp, "headless": False}
     runner_mod._apply_cross_os_dpr_pref(lin_lc, fp, "windows")
     assert "firefox_user_prefs" not in lin_lc
+
+
+def test_cross_os_dpr_clears_stale_persisted_pref_after_os_switch(
+    monkeypatch, tmp_path, synthetic_bundle
+):
+    from src.services.browser import runner as runner_mod
+
+    monkeypatch.delenv("FOXPROFILE_WINDOW_SCALE", raising=False)
+    monkeypatch.setattr("camoucat.utils.has_display", lambda _env: False)
+    monkeypatch.setattr(runner_mod.sys, "platform", "darwin")
+
+    profile_dir = tmp_path / "profile"
+    profile_dir.mkdir()
+    prefs_js = profile_dir / "prefs.js"
+
+    # Launch 1: Windows profile on macOS host pins devPixelsPerPx to "1".
+    win_fp = _sample_fp(width=1920, height=1080, dpr=1)
+    win_fp["navigator"]["platform"] = "Win32"
+    win_fp["navigator"]["userAgent"] = (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:159.0) Gecko/20100101 Firefox/159.0"
+    )
+    win_fp["screen"]["availTop"] = 0
+    win_fp["screen"]["availHeight"] = 1032
+    win_lc: dict = {
+        "os": "windows",
+        "fingerprint": win_fp,
+        "headless": False,
+        "user_data_dir": str(profile_dir),
+    }
+    _apply_compact_camoufox_window(win_lc, win_fp, "os-switch")
+    runner_mod._apply_cross_os_dpr_pref(win_lc, win_fp, "windows")
+    win_opts = launch_options(
+        os="windows",
+        fingerprint=win_fp,
+        headless=False,
+        config=win_lc["config"],
+        i_know_what_im_doing=True,
+        user_data_dir=str(profile_dir),
+        executable_path=synthetic_bundle,
+        exclude_addons=[DefaultAddons.UBO],
+    )
+    assert win_opts["firefox_user_prefs"]["layout.css.devPixelsPerPx"] == "1"
+
+    # Simulate Firefox persisting the pinned scale in prefs.js across sessions.
+    prefs_js.write_text('user_pref("layout.css.devPixelsPerPx", "1");\n', encoding="utf-8")
+
+    # Launch 2: Same persistent profile switched to macOS (plausible dpr=2.0) clears stale "1".
+    mac_fp = _sample_fp(width=1512, height=982, dpr=2.0)
+    for headless in (False, True):
+        mac_lc: dict = {
+            "os": "macos",
+            "fingerprint": mac_fp,
+            "headless": headless,
+            "user_data_dir": str(profile_dir),
+        }
+        if not headless:
+            _apply_compact_camoufox_window(mac_lc, mac_fp, "os-switch")
+        runner_mod._apply_cross_os_dpr_pref(mac_lc, mac_fp, "macos")
+        assert mac_lc["firefox_user_prefs"]["layout.css.devPixelsPerPx"] == "-1.0"
+        mac_opts = launch_options(
+            os="macos",
+            fingerprint=mac_fp,
+            headless=headless,
+            config=mac_lc.get("config"),
+            firefox_user_prefs=mac_lc["firefox_user_prefs"],
+            i_know_what_im_doing=bool(mac_lc.get("i_know_what_im_doing")),
+            user_data_dir=str(profile_dir),
+            executable_path=synthetic_bundle,
+            exclude_addons=[DefaultAddons.UBO],
+        )
+        assert mac_opts["firefox_user_prefs"]["layout.css.devPixelsPerPx"] == "-1.0"
+
+    # Launch 3: Once prefs.js holds stock "-1.0", the helper becomes a no-op.
+    prefs_js.write_text('user_pref("layout.css.devPixelsPerPx", "-1.0");\n', encoding="utf-8")
+    clean_lc: dict = {
+        "os": "macos",
+        "fingerprint": mac_fp,
+        "headless": True,
+        "user_data_dir": str(profile_dir),
+    }
+    runner_mod._apply_cross_os_dpr_pref(clean_lc, mac_fp, "macos")
+    assert "firefox_user_prefs" not in clean_lc
+
+    # Guard cases with stale "1" in prefs.js.
+    prefs_js.write_text('user_pref("layout.css.devPixelsPerPx", "1");\n', encoding="utf-8")
+
+    # 1) Explicit caller devPixelsPerPx is preserved.
+    caller_lc: dict = {
+        "os": "macos",
+        "fingerprint": mac_fp,
+        "headless": True,
+        "user_data_dir": str(profile_dir),
+        "firefox_user_prefs": {"layout.css.devPixelsPerPx": "1.5"},
+    }
+    runner_mod._apply_cross_os_dpr_pref(caller_lc, mac_fp, "macos")
+    assert caller_lc["firefox_user_prefs"]["layout.css.devPixelsPerPx"] == "1.5"
+
+    # 2) Zoomed macOS fingerprint (dpr=1.25) is left alone so upstream repair runs.
+    zoom_fp = _sample_fp(width=1920, height=1080, dpr=1.25)
+    zoom_lc: dict = {
+        "os": "macos",
+        "fingerprint": zoom_fp,
+        "headless": True,
+        "user_data_dir": str(profile_dir),
+    }
+    runner_mod._apply_cross_os_dpr_pref(zoom_lc, zoom_fp, "macos")
+    assert "firefox_user_prefs" not in zoom_lc
+    zoom_opts = launch_options(
+        os="macos",
+        fingerprint=zoom_fp,
+        headless=True,
+        user_data_dir=str(profile_dir),
+        executable_path=synthetic_bundle,
+        exclude_addons=[DefaultAddons.UBO],
+    )
+    assert zoom_opts["firefox_user_prefs"]["layout.css.devPixelsPerPx"] == "1"
+
+    # 3) Linux headful full-scale launch with stale "1.25" resets cleanly to "-1.0".
+    prefs_js.write_text('user_pref("layout.css.devPixelsPerPx", "1.25");\n', encoding="utf-8")
+    monkeypatch.setattr(runner_mod.sys, "platform", "linux")
+    lin_lc2: dict = {
+        "os": "windows",
+        "fingerprint": win_fp,
+        "headless": False,
+        "user_data_dir": str(profile_dir),
+    }
+    runner_mod._apply_cross_os_dpr_pref(lin_lc2, win_fp, "windows")
+    assert lin_lc2["firefox_user_prefs"]["layout.css.devPixelsPerPx"] == "-1.0"
+    lin_opts = launch_options(
+        os="windows",
+        fingerprint=win_fp,
+        headless=False,
+        firefox_user_prefs=lin_lc2["firefox_user_prefs"],
+        user_data_dir=str(profile_dir),
+        executable_path=synthetic_bundle,
+        exclude_addons=[DefaultAddons.UBO],
+    )
+    assert lin_opts["firefox_user_prefs"]["layout.css.devPixelsPerPx"] == "-1.0"

@@ -489,6 +489,14 @@ def _plausible_cross_os_dpr(
     return allowed[0]
 
 
+def _is_stock_dev_pixels(value: Any) -> bool:
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return False
+    return math.isfinite(parsed) and parsed <= 0
+
+
 def _apply_cross_os_dpr_pref(
     launch_config: dict[str, Any],
     fp: dict[str, Any],
@@ -497,29 +505,33 @@ def _apply_cross_os_dpr_pref(
     """Pin devPixelsPerPx for cross-OS non-compact launches without setting config keys."""
     if not isinstance(fp, dict) or not fp:
         return
-    target_os = {"windows": "win", "macos": "mac", "linux": "lin"}.get(os_type, "win")
-    host_os = _camoufox_host_os_key()
-    if target_os == host_os:
-        return
-    # On headful Linux full-scale launches (no config["window.devicePixelRatio"]),
-    # camoucat clamps with _physical_scale(config) before checking outer size with
-    # _physical_scale(config, prefs), so setting devPixelsPerPx alone would raise ValueError.
-    if host_os == "lin" and launch_config.get("headless") is False:
-        return
     if "window.devicePixelRatio" in (launch_config.get("config") or {}):
         return
     if "layout.css.devPixelsPerPx" in (launch_config.get("firefox_user_prefs") or {}):
         return
     from camoucat import coherence
+    from camoucat.utils import saved_pref
 
+    target_os = {"windows": "win", "macos": "mac", "linux": "lin"}.get(os_type, "win")
     drawn_dpr = (fp.get("window") or {}).get("devicePixelRatio")
+    # Return before resetting any persisted pref so upstream zoom repair can run.
     if coherence.is_zoomed_ratio(drawn_dpr, target_os):
         return
-    cross_dpr = _plausible_cross_os_dpr(drawn_dpr, target_os, coherence.PLAUSIBLE_DPR)
-    if cross_dpr is not None:
-        launch_config.setdefault("firefox_user_prefs", {})["layout.css.devPixelsPerPx"] = (
-            f"{float(cross_dpr):g}"
-        )
+    host_os = _camoufox_host_os_key()
+    # On headful Linux full-scale launches (no config["window.devicePixelRatio"]),
+    # camoucat clamps with _physical_scale(config) before checking outer size with
+    # _physical_scale(config, prefs), so setting devPixelsPerPx alone would raise ValueError.
+    if target_os != host_os and not (host_os == "lin" and launch_config.get("headless") is False):
+        cross_dpr = _plausible_cross_os_dpr(drawn_dpr, target_os, coherence.PLAUSIBLE_DPR)
+        if cross_dpr is not None:
+            launch_config.setdefault("firefox_user_prefs", {})["layout.css.devPixelsPerPx"] = (
+                f"{float(cross_dpr):g}"
+            )
+            return
+    # Clear a scale pinned by an earlier cross-OS launch once this profile no longer pins one.
+    saved = saved_pref(launch_config.get("user_data_dir"), "layout.css.devPixelsPerPx")
+    if saved is not None and not _is_stock_dev_pixels(saved):
+        launch_config.setdefault("firefox_user_prefs", {})["layout.css.devPixelsPerPx"] = "-1.0"
 
 
 def _apply_compact_camoufox_window(
