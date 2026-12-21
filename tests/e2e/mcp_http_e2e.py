@@ -7,8 +7,9 @@ import time
 import urllib.error
 import urllib.request
 
+import httpx2
 from mcp import ClientSession
-from mcp.client.streamable_http import streamablehttp_client
+from mcp.client.streamable_http import streamable_http_client
 
 URL = os.getenv("FOXPROFILE_URL", "http://127.0.0.1:8000").rstrip("/") + "/mcp"
 TOKEN = os.environ.get("FOXPROFILE_API_TOKEN", "")
@@ -45,15 +46,19 @@ def text(r):
 
 
 async def main():
-    headers = {"Authorization": f"Bearer {TOKEN}"}
+    http_client = httpx2.AsyncClient(
+        headers={"Authorization": f"Bearer {TOKEN}"},
+        timeout=httpx2.Timeout(30, read=300),
+    )
     async with (
-        streamablehttp_client(URL, headers=headers) as (read, write, _),
+        http_client,
+        streamable_http_client(URL, http_client=http_client) as (read, write),
         ClientSession(read, write) as s,
     ):
         init = await s.initialize()
-        check("initialize over HTTP", init.serverInfo.name == "RonC Profile")
+        check("initialize over HTTP", init.server_info.name == "RonC Profile")
         tools = (await s.list_tools()).tools
-        check("27 tools over HTTP", len(tools) == 27, len(tools))
+        check("29 tools over HTTP", len(tools) == 29, len(tools))
 
         async def call(tool, **args):
             r = await s.call_tool(tool, args)
@@ -65,7 +70,7 @@ async def main():
         r, txt = await call("launch_profile", name="http-demo")
         check(
             "launch_profile (tool calls back into same server, no deadlock)",
-            not r.isError,
+            not r.is_error,
             f"{txt[:60]} {time.time() - t0:.1f}s",
         )
         r, txt = await call("browser_navigate", profile="http-demo", url="https://example.com")
@@ -74,7 +79,7 @@ async def main():
         img = [c for c in r.content if c.type == "image"]
         check("browser_screenshot image", img and base64.b64decode(img[0].data)[:4] == b"\x89PNG")
         r, txt = await call("stop_profile", name="http-demo")
-        check("stop_profile", not r.isError, txt[:60])
+        check("stop_profile", not r.is_error, txt[:60])
 
 
 asyncio.run(main())

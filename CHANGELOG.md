@@ -20,6 +20,7 @@
 
 ### Sửa
 
+- Nâng MCP SDK lên `mcp>=2.3.0,<3` (`FastMCP` → `MCPServer`, Streamable HTTP `/mcp` dùng API công khai của SDK); danh sách tool, xác thực token và hành vi không đổi.
 - Tác vụ ngâm dùng tên profile mới khi profile được đổi tên từ tiến trình khác.
 - Hàng đợi ngâm trên desktop và web panel không còn báo đang chạy khi tiến trình thực thi đã thoát.
 - Web panel giữ tiêu điểm bàn phím trên nút Cài đặt của extension sau khi lưu.
