@@ -68,7 +68,7 @@ jobs:
               print("DIAG test passed")
           except BaseException as e:
               print("DIAG test failed", repr(e)[:300])
-          print("DIAG STACK", Path(diag2).read_text()[-6000:] if Path(diag2).exists() else None)
+          print("DIAG STACK", Path(diag2).read_text()[:5000] if Path(diag2).exists() else None)
           print("DIAG OUT", Path(diag).read_text(encoding="utf-8")[-4000:] if Path(diag).exists() else None)
           PY
       - name: Run full test suite (Windows)
