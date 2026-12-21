@@ -21,12 +21,14 @@
 ### Sửa
 
 - Nâng MCP SDK lên `mcp>=2.3.0,<3` (`FastMCP` → `MCPServer`, Streamable HTTP `/mcp` dùng API công khai của SDK); danh sách tool, xác thực token và hành vi không đổi.
+- Web panel trả tiêu điểm về nút Giao diện khi nhấn Esc, đóng danh sách ngôn ngữ cùng bảng Giao diện và giữ tiêu điểm ở nút chọn ngôn ngữ sau khi chọn.
 - App desktop: ô nhập và dropdown dùng `border=OutlineInputBorder(...)` theo từng trạng thái thay cho `border_color` / `focused_border_color` / `border_radius` đã bị Flet 1.x đánh dấu deprecated (sẽ bị gỡ ở Flet 1.3); giao diện giữ nguyên. Nâng yêu cầu tối thiểu `flet>=1.1.4`, `fastapi>=0.162.5`, `httpx>=0.29.0`, `ruff>=0.17.7` và `actions/download-artifact@v8`.
 - Tác vụ ngâm dùng tên profile mới khi profile được đổi tên từ tiến trình khác.
 - Hàng đợi ngâm trên desktop và web panel không còn báo đang chạy khi tiến trình thực thi đã thoát.
 - Web panel giữ tiêu điểm bàn phím trên nút Cài đặt của extension sau khi lưu.
 - Hiển thị tác vụ ngâm từ kho dùng chung, cho phép chạy thủ công, dừng hoặc xóa tác vụ do tiến trình khác tạo, và không bỏ sót profile mới được tiến trình khác tạo khi chạy tác vụ.
 - Chấp nhận mật khẩu chứa `://` khi nhập proxy theo định dạng `host:port:user:pass`.
+- API không còn lỗi 500 với token hoặc `Origin` có ký tự lạ, từ chối văn bản profile chứa Unicode hỏng thay vì lưu rồi làm hỏng danh sách profile, trả lời ngay lệnh launch đang chờ khi trình duyệt bị dừng trước lúc sẵn sàng, và kênh điều khiển trang không còn đi qua proxy của hệ thống.
 - API trả lỗi 400 khi nhận giá trị `preset` không được hỗ trợ thay vì âm thầm dùng mẫu ngâm mặc định.
 - Chặn mở chồng hộp thoại bất đồng bộ (Browser cores, MCP, Extensions), trả tiêu điểm về nút mở khi nhấn Esc, và giữ tiêu điểm bàn phím khi đổi chip MCP, xóa tag hoặc bật/xóa extension trên web panel.
 - Giữ tiêu điểm bàn phím trên nút Hiện kết quả Mail khôi phục khi danh sách profile trên app desktop tự cập nhật.

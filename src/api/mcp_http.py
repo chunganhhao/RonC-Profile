@@ -8,7 +8,6 @@ The tools call back into this process's REST API over loopback.
 from __future__ import annotations
 
 import contextlib
-import secrets
 from collections.abc import AsyncIterator
 
 from mcp.server.transport_security import TransportSecuritySettings
@@ -17,6 +16,7 @@ from starlette.routing import Route
 from starlette.types import Receive, Scope, Send
 
 from ..mcp_server import server as mcp_server
+from .auth import HEADER_SPACE, token_matches
 
 MCP_PATH = "/mcp"
 
@@ -26,9 +26,9 @@ def _bearer(scope: Scope) -> str:
         if key == b"authorization":
             text = value.decode("latin-1")
             if text.lower().startswith("bearer "):
-                return text[7:].strip()
+                return text[7:].strip(HEADER_SPACE)
         if key == b"x-api-key":
-            return value.decode("latin-1").strip()
+            return value.decode("latin-1").strip(HEADER_SPACE)
     return ""
 
 
@@ -50,7 +50,7 @@ def build(self_url: str, token: str) -> tuple[Route, contextlib.AbstractAsyncCon
         # A class instance, not a function: Starlette then passes raw ASGI
         # (scope, receive, send) instead of wrapping it as a Request handler.
         async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-            if token and not secrets.compare_digest(_bearer(scope), token):
+            if token and not token_matches(_bearer(scope), token):
                 response = JSONResponse(
                     {"detail": "Missing or invalid API token"},
                     status_code=401,

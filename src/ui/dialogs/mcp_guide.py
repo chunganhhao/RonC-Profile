@@ -14,6 +14,8 @@ from .responsive import bind_responsive_dialog
 
 _API_URL = f"http://127.0.0.1:{API_PORT}"
 _MCP_URL = f"{_API_URL}/mcp"
+# Health check targets loopback only; never route it through env/system proxies.
+_LOOPBACK_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
 def _code_box(text: ft.Text) -> ft.Container:
@@ -90,7 +92,7 @@ def open_mcp_guide(page: ft.Page, clipboard: ft.Clipboard) -> None:
 
     def check_health() -> None:
         try:
-            with urllib.request.urlopen(f"{_API_URL}/api/v1/health", timeout=3):
+            with _LOOPBACK_OPENER.open(f"{_API_URL}/api/v1/health", timeout=3):
                 health.value = get_string("mcp_status_ok")
                 health.color = COLORS["success"]
         except OSError as e:

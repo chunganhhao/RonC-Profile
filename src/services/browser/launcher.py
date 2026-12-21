@@ -24,6 +24,10 @@ from .process import STOP_TIMEOUT_SECONDS, spawn_browser, terminate, wait_for_ex
 
 logger = get_logger("browser.launcher")
 
+# The control channel is loopback only: never route it (and its token) through
+# a proxy taken from the environment or the system settings.
+_LOOPBACK_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
 
 def _timestamp_timeout(pm: Any) -> float:
     raw = getattr(pm, "timestamp_lock_timeout", 2.0)
@@ -190,6 +194,8 @@ def create_session_timestamp_hooks(
     return _on_session_ready, record_launch_ready, record_session_stop
 
 
+_STOPPED_BEFORE_READY = "Browser was stopped before it was ready"
+
 _NOISY_PREFIXES = (
     "- [pid=",
     "console.error:",
@@ -257,6 +263,7 @@ class BrowserLauncher:
         self._launcher_id = uuid.uuid4().hex
         self._latest_ready_session_id: dict[str, int] = {}
         self._stop_finalizers: dict[str, Callable[..., None]] = {}
+        self._stop_cancellers: dict[str, Callable[[], None]] = {}
         atexit.register(self.shutdown_all)
 
     @contextlib.contextmanager
@@ -300,14 +307,17 @@ class BrowserLauncher:
                     proc,
                     self._stop_notifiers.pop(name, None),
                     self._stop_finalizers.pop(name, None),
+                    self._stop_cancellers.pop(name, None),
                 )
                 for name, proc in self._active_sessions.items()
             ]
             self._active_sessions.clear()
             self._controls.clear()
             self._no_control.clear()
-        for name, proc, notifier, finalizer in sessions:
-            if notifier:
+        for name, proc, notifier, finalizer, canceller in sessions:
+            if canceller:
+                canceller()
+            elif notifier:
                 notifier.set()
             terminate(proc, name)
             stopped_at = time.time()
@@ -401,6 +411,11 @@ class BrowserLauncher:
             except Exception as exc:
                 logger.warning("Failed to record stop timestamp for %s: %s", profile.name, exc)
 
+        def cancel_before_ready() -> None:
+            with notify_lock:
+                stop_event.set()
+                result.settle(False, _STOPPED_BEFORE_READY)
+
         def notify_stopped() -> None:
             stopped_at = time.time()
             with notify_lock:
@@ -416,6 +431,7 @@ class BrowserLauncher:
                         self._active_sessions.pop(profile.name, None)
                         self._stop_notifiers.pop(profile.name, None)
                         self._stop_finalizers.pop(profile.name, None)
+                        self._stop_cancellers.pop(profile.name, None)
             record_stop_once(stopped_at)
             log_callback(get_string("session_ended", name=profile.name))
             logger.info(f"Session ended for profile: {profile.name}")
@@ -445,6 +461,7 @@ class BrowserLauncher:
                     self._active_sessions[profile.name] = proc
                     self._stop_notifiers[profile.name] = stop_event
                     self._stop_finalizers[profile.name] = record_stop_once
+                    self._stop_cancellers[profile.name] = cancel_before_ready
                     self._busy.discard(profile.name)
                     registered = True
 
@@ -489,9 +506,13 @@ class BrowserLauncher:
             proc = self._active_sessions.pop(profile_name)
             notifier = self._stop_notifiers.pop(profile_name, None)
             finalizer = self._stop_finalizers.pop(profile_name, None)
+            canceller = self._stop_cancellers.pop(profile_name, None)
             self._controls.pop(profile_name, None)
             self._no_control.discard(profile_name)
-        if notifier:
+        if canceller:
+            # Run under notify_lock so stop cannot override an in-flight ready publish.
+            canceller()
+        elif notifier:
             notifier.set()
         terminate(proc, profile_name, timeout)
         stopped_at = time.time()
@@ -544,7 +565,7 @@ class BrowserLauncher:
             method="POST",
         )
         try:
-            with urllib.request.urlopen(request, timeout=socket_timeout) as response:
+            with _LOOPBACK_OPENER.open(request, timeout=socket_timeout) as response:
                 body = json.loads(response.read())
         except urllib.error.HTTPError as e:
             raw_err = e.read() or b"{}"
@@ -578,6 +599,7 @@ class BrowserLauncher:
                 self._active_sessions.pop(n, None)
                 self._stop_notifiers.pop(n, None)
                 self._stop_finalizers.pop(n, None)
+                self._stop_cancellers.pop(n, None)
                 self._controls.pop(n, None)
                 self._no_control.discard(n)
             return set(self._active_sessions.keys())
@@ -594,6 +616,7 @@ class BrowserLauncher:
             del self._active_sessions[profile_name]
             self._stop_notifiers.pop(profile_name, None)
             self._stop_finalizers.pop(profile_name, None)
+            self._stop_cancellers.pop(profile_name, None)
             self._controls.pop(profile_name, None)
             self._no_control.discard(profile_name)
             return False

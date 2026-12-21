@@ -102,3 +102,13 @@ def test_mcp_endpoint_requires_token():
         )
         assert ok.status_code == 200
         assert ok.json()["result"]["serverInfo"]["name"] == "RonC Profile"
+
+
+def test_mcp_endpoint_answers_401_to_a_non_ascii_token():
+    with _mcp_client("x" * 32) as client:
+        headers = {**_HEADERS, "Authorization": "Bearer mật-khẩu".encode()}
+        assert client.post("/mcp", json=_INIT, headers=headers).status_code == 401
+    token = "token-kết-thúc-bằng-chữ-à"
+    with _mcp_client(token) as client:
+        headers = {**_HEADERS, "Authorization": f"Bearer {token}".encode()}
+        assert client.post("/mcp", json=_INIT, headers=headers).status_code == 200
