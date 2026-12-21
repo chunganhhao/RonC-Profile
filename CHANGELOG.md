@@ -20,6 +20,7 @@
 
 ### Sửa
 
+- Web panel trả tiêu điểm về nút Giao diện khi nhấn Esc, đóng danh sách ngôn ngữ cùng bảng Giao diện và giữ tiêu điểm ở nút chọn ngôn ngữ sau khi chọn.
 - App desktop: ô nhập và dropdown dùng `border=OutlineInputBorder(...)` theo từng trạng thái thay cho `border_color` / `focused_border_color` / `border_radius` đã bị Flet 1.x đánh dấu deprecated (sẽ bị gỡ ở Flet 1.3); giao diện giữ nguyên. Nâng yêu cầu tối thiểu `flet>=1.1.4`, `fastapi>=0.162.5`, `httpx>=0.29.0`, `ruff>=0.17.7` và `actions/download-artifact@v8`.
 - Tác vụ ngâm dùng tên profile mới khi profile được đổi tên từ tiến trình khác.
 - Hàng đợi ngâm trên desktop và web panel không còn báo đang chạy khi tiến trình thực thi đã thoát.
