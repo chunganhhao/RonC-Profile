@@ -1,6 +1,6 @@
 import pytest
 
-from src.utils.proxy_parser import normalize_proxy, parse_proxy
+from src.utils.proxy_parser import parse_proxy
 from src.utils.validation import normalize_start_url, validate_profile_name, validate_proxy_format
 
 
@@ -90,7 +90,7 @@ def test_provider_proxy_password_can_contain_scheme_delimiter(prefix, scheme):
     }
 
 
-@pytest.mark.parametrize("password", ["p#ss", "p?ss", "p/ss", "p@ss", "@:#%?", "8080:tail"])
+@pytest.mark.parametrize("password", ["p#ss", "p?ss", "p/ss", "p@ss", "@:#%?"])
 @pytest.mark.parametrize(
     ("template", "server"),
     [
@@ -110,14 +110,11 @@ def test_proxy_password_can_contain_url_delimiters(template, server, password):
     assert upstream.host == server.split("://")[1].rsplit(":", 1)[0].strip("[]")
 
 
-def test_url_proxy_with_numeric_password_prefix_keeps_its_host():
-    # user:8080:tail@host:port also fits host:port:user:pass; the trailing @host:port decides.
-    proxy = "user:8080:tail@192.0.2.10:3128"
-    assert normalize_proxy(proxy) == proxy
-    assert parse_proxy(proxy) == {
-        "server": "http://192.0.2.10:3128",
+def test_provider_proxy_password_ending_in_host_port_keeps_its_endpoint():
+    assert parse_proxy("192.0.2.10:8080:user:p@198.51.100.7:99") == {
+        "server": "http://192.0.2.10:8080",
         "username": "user",
-        "password": "8080:tail",
+        "password": "p@198.51.100.7:99",
     }
 
 

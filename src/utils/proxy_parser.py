@@ -12,23 +12,23 @@ def normalize_proxy(proxy_str: str) -> str:
 
     Other values keep their contents; URL schemes are normalized to lowercase.
     Passwords may contain '@', ':', '/', '?' or '#'; they are percent-encoded
-    so urlparse can decode them correctly. A value ending in @host:port is
-    always user:pass@host:port, whatever its password looks like.
+    so urlparse can decode them correctly, in both formats. A value that fits
+    both formats is read as host:port:user:pass.
     """
     proxy_str = proxy_str.strip()
     match = _SCHEME_PREFIX.match(proxy_str)
     prefix = match.group().lower() if match else ""
     rest = proxy_str[match.end() :] if match else proxy_str
-    userinfo, at, host_port = rest.rpartition("@")
-    if at and _HOST_PORT.match(host_port):
-        userinfo = _USERINFO_DELIMITERS.sub(lambda m: quote(m.group(), safe=""), userinfo)
-        return f"{prefix}{userinfo}@{host_port}"
     parts = rest.split(":", 3)
     if len(parts) == 4 and parts[1].isdigit() and all(parts) and "@" not in parts[0]:
         host, port, user, password = parts
         quoted_user = quote(user, safe="")
         quoted_pass = quote(password, safe="")
         return f"{prefix}{quoted_user}:{quoted_pass}@{host}:{port}"
+    userinfo, at, host_port = rest.rpartition("@")
+    if at and _HOST_PORT.match(host_port):
+        userinfo = _USERINFO_DELIMITERS.sub(lambda m: quote(m.group(), safe=""), userinfo)
+        return f"{prefix}{userinfo}@{host_port}"
     return f"{prefix}{rest}"
 
 
