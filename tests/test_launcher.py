@@ -1608,6 +1608,7 @@ def test_same_launcher_session_order_never_inverts_when_claim_gated(tmp_path, mo
         bl.shutdown_all()
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="Fake runner stops via a POSIX SIGTERM handler")
 def test_cross_process_delayed_stop_never_overwrites_newer_session_and_zip_cannot_forge_gen(
     tmp_path, monkeypatch
 ):
@@ -2404,6 +2405,7 @@ print(f"ATEXIT_BEGIN {{time.monotonic():.4f}}", flush=True)
     assert row["last_stopped_at"] >= row["last_launched_at"]
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="Fake runner stops via a POSIX SIGTERM handler")
 def test_readonly_cookie_export_between_child_exit_and_stop_preserves_stop_timestamp(
     tmp_path, monkeypatch
 ):

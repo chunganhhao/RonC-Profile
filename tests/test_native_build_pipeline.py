@@ -242,6 +242,7 @@ def test_manual_workflow_contract():
     assert "notarytool" not in build and "rm -rf" not in build
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="Runs a POSIX bash script")
 def test_low_memory_flags_and_upstream_override_order(tmp_path):
     # Execute the actual composition command with conflicting upstream defaults.
     build = (KIT / "build.sh").read_text()
@@ -525,13 +526,16 @@ def test_verify_matrix_targets_macos_only_and_covers_023_gates():
         "sameOriginClosePopup",
     ):
         assert gate in verify_src
-    assert (
-        'std::string platform = "macos";'
-        in (KIT / "patches/023-macos-antidetect-complete.patch").read_text()
+    assert 'std::string platform = "macos";' in (
+        KIT / "patches/023-macos-antidetect-complete.patch"
+    ).read_text(encoding="utf-8")
+    assert "ReadFingerprintPixels" in (KIT / "patches/024-webgl-readback-parity.patch").read_text(
+        encoding="utf-8"
     )
-    assert "ReadFingerprintPixels" in (KIT / "patches/024-webgl-readback-parity.patch").read_text()
-    assert "PerturbAudioSample" in (KIT / "patches/025-audio-clientrects-parity.patch").read_text()
-    patch025 = (KIT / "patches/025-audio-clientrects-parity.patch").read_text()
+    assert "PerturbAudioSample" in (KIT / "patches/025-audio-clientrects-parity.patch").read_text(
+        encoding="utf-8"
+    )
+    patch025 = (KIT / "patches/025-audio-clientrects-parity.patch").read_text(encoding="utf-8")
     assert "OffsetNonEmptyClientRect" in patch025
     assert "OffsetNonEmptyClientRects" in patch025
     assert "OffsetRangeClientQuads" in patch025

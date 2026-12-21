@@ -28,6 +28,9 @@ jobs:
         python-version: ["3.12"]
     runs-on: ${{ matrix.os }}
     steps:
+      # Patch files are pinned by SHA-256, so Windows must not rewrite LF to CRLF.
+      - if: runner.os == 'Windows'
+        run: git config --global core.autocrlf false
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:

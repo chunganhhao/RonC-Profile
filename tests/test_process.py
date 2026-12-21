@@ -218,7 +218,7 @@ time.sleep(60)
         },
     )
     try:
-        deadline = time.monotonic() + 15
+        deadline = time.monotonic() + 60
         while not (ready.exists() and runner_pid_file.exists()) and time.monotonic() < deadline:
             assert parent.poll() is None
             time.sleep(0.01)

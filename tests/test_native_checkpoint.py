@@ -129,6 +129,10 @@ def test_compile_success_and_failure_are_not_partial():
         checkpoint.run_bounded([], 0)
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="checkpoint.run_bounded reads the process table from /bin/ps",
+)
 def test_uncooperative_compiler_is_failure_not_checkpoint():
     command = [
         sys.executable,
@@ -139,6 +143,10 @@ def test_uncooperative_compiler_is_failure_not_checkpoint():
         checkpoint.run_bounded(command, 0.5, grace=0.1)
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="checkpoint.run_bounded reads the process table from /bin/ps",
+)
 @pytest.mark.parametrize("group_mode", ["inherited", "separate-group", "separate-session"])
 def test_surviving_child_prevents_snapshot_even_if_supervisor_exits(group_mode):
     child = "import signal,time; signal.signal(signal.SIGINT, signal.SIG_IGN); time.sleep(10)"
@@ -156,6 +164,10 @@ def test_surviving_child_prevents_snapshot_even_if_supervisor_exits(group_mode):
         checkpoint.run_bounded([sys.executable, "-c", parent], 0.5, grace=0.1)
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="checkpoint.run_bounded reads the process table from /bin/ps",
+)
 def test_separate_ninja_command_group_must_exit_before_partial(tmp_path):
     stopped = tmp_path / "stopped"
     child = f"import pathlib,signal,sys,time; signal.signal(signal.SIGINT, lambda *_: (pathlib.Path({str(stopped)!r}).touch(), sys.exit(130))); time.sleep(10)"
@@ -170,6 +182,10 @@ def test_separate_ninja_command_group_must_exit_before_partial(tmp_path):
     assert stopped.exists()
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="checkpoint.run_bounded reads the process table from /bin/ps",
+)
 def test_bounded_fixture_work_transfer_and_incremental_resume(tmp_path):
     source = tmp_path / "src"
     source.mkdir()
@@ -199,6 +215,10 @@ def test_bounded_fixture_work_transfer_and_incremental_resume(tmp_path):
     assert all((restored / name).stat().st_mtime_ns == stamp for name, stamp in before.items())
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="os.utime(follow_symlinks=False) is unavailable on Windows",
+)
 def test_legacy_ninja_log_mtime_repair_and_migration_compatibility(tmp_path):
     source = tmp_path / "src"
     out = source / "out/Default"
@@ -290,6 +310,10 @@ def test_legacy_ninja_log_mtime_repair_and_migration_compatibility(tmp_path):
         checkpoint.unpack(tmp_path / "bad-prep", post_ckpt, bad_prepare)
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="os.utime(follow_symlinks=False) is unavailable on Windows",
+)
 def test_cli_restore_applies_incremental_patches_for_legacy_checkpoint(tmp_path, monkeypatch):
     source = tmp_path / "legacy-src"
     source.mkdir()
@@ -663,8 +687,8 @@ def test_validate_rejects_stale_identity_flags_and_low_ram(tmp_path, monkeypatch
     monkeypatch.setattr(checkpoint.subprocess, "check_output", lambda *a, **k: str(7 * 1024**3))
     (root / "native-ready.json").write_text(json.dumps(context))
     (root / "ungoogled-chromium").mkdir()
-    (root / "ungoogled-chromium/flags.gn").write_text("pgo = 0\n")
-    (root / "flags.macos.gn").write_text("symbol_level = 1\n")
+    (root / "ungoogled-chromium/flags.gn").write_bytes(b"pgo = 0\n")
+    (root / "flags.macos.gn").write_bytes(b"symbol_level = 1\n")
     args = root / "build/src/out/Default/args.gn"
     args.parent.mkdir(parents=True)
     args.write_bytes(b"pgo = 0\nsymbol_level = 1\n" + (KIT / "ci-build.gn").read_bytes())
