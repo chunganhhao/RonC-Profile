@@ -379,7 +379,7 @@ def test_windows_personas_cover_all_13_slots_and_match_dawn_pci_arch():
         match = re.search(r"\((0x[0-9A-F]{8})\)", slot.webgl_renderer)
         assert match is not None
         assert dawn_pci_arch[match.group(1)] == slot.webgpu_arch
-        gpu = webgpu_profile_for("windows", seed)
+        gpu = webgpu_profile_for("windows", seed, fury=True)
         assert gpu["vendor"] == slot.webgpu_vendor
         assert gpu["architecture"] == slot.webgpu_arch
         assert gpu["device"] == slot.webgpu_device

@@ -511,8 +511,10 @@ def _has_026_fields(persona_data: dict[str, Any] | None) -> bool:
 def _selected_chrome_supports_026(
     core_version: str | None = None,
     executable: str | pathlib.Path | None = None,
+    *,
+    target_os: str = "macos",
 ) -> bool:
-    """True when the selected or installed Chromium bundle verifies for patch 026."""
+    """True when the selected or installed Chromium bundle supports coherent display presets."""
     from chrome_engine import engine as engine_mod
     from chrome_engine import fetch
 
@@ -527,11 +529,13 @@ def _selected_chrome_supports_026(
     else:
         env_exe = os.environ.get("FOXPROFILE_CHROME_EXECUTABLE")
         exe = pathlib.Path(env_exe) if env_exe else fetch.installed_executable()
-    return bool(
-        exe is not None
-        and exe.is_file()
-        and engine_mod._has_verified_apple_silicon_026(exe, "macos")
-    )
+    if exe is None or not exe.is_file():
+        return False
+    if target_os == "windows":
+        return bool(engine_mod.is_verified_fury_bundle(exe))
+    if target_os == "macos":
+        return bool(engine_mod._has_verified_apple_silicon_026(exe, "macos"))
+    return False
 
 
 def _resolve_use_026(
@@ -543,19 +547,15 @@ def _resolve_use_026(
     core_version: str | None = None,
     executable: str | pathlib.Path | None = None,
 ) -> bool:
-    if target_os == "windows":
-        if coherence_026 is not None:
-            return bool(coherence_026)
-        if base_persona is not None and not _has_026_fields(persona_data):
-            return _has_026_fields(base_persona)
-        return True
-    if target_os != "macos":
+    if target_os not in ("macos", "windows"):
         return False
     if coherence_026 is not None:
         return bool(coherence_026)
     if base_persona is not None and not _has_026_fields(persona_data):
         return _has_026_fields(base_persona)
-    return _selected_chrome_supports_026(core_version=core_version, executable=executable)
+    return _selected_chrome_supports_026(
+        core_version=core_version, executable=executable, target_os=target_os
+    )
 
 
 def generate_chrome_persona(
@@ -939,7 +939,18 @@ def extract_chrome_details(
     plat_ver = str(persona_data.get("platform_version") or "15.0.0")
     cores = int(persona_data.get("hardware_concurrency") or 8)
     brand = str(persona_data.get("brand") or "Chrome")
-    gpu_info = webgpu_profile_for(target_os, seed)
+    resolved_version: str | None
+    if core_version:
+        resolved_version = core_version
+    elif profile_dir is not None:
+        try:
+            resolved_version = infer_unbound_chrome_version(pathlib.Path(profile_dir))
+        except ValueError:
+            resolved_version = None
+    else:
+        resolved_version = default_version()
+    is_fury = bool(resolved_version and resolved_version in FURY_VERSIONS)
+    gpu_info = webgpu_profile_for(target_os, seed, fury=is_fury)
     vendor_map = {
         "apple": "Apple Inc. (Metal 3)",
         "intel": "Intel Inc.",
@@ -947,7 +958,7 @@ def extract_chrome_details(
         "amd": "AMD",
     }
     device_model = persona_data.get("device_model")
-    if target_os == "windows":
+    if target_os == "windows" and is_fury:
         win_slot = windows_slot_for_seed(seed)
         gpu_vendor = win_slot.webgl_vendor
         gpu_desc = f"{device_model or win_slot.name} · Seed #{seed}"
@@ -970,16 +981,6 @@ def extract_chrome_details(
         "windows": "Windows NT 10.0; Win64; x64",
         "linux": "X11; Linux x86_64",
     }.get(target_os, "Windows NT 10.0; Win64; x64")
-    resolved_version: str | None
-    if core_version:
-        resolved_version = core_version
-    elif profile_dir is not None:
-        try:
-            resolved_version = infer_unbound_chrome_version(pathlib.Path(profile_dir))
-        except ValueError:
-            resolved_version = None
-    else:
-        resolved_version = default_version()
     if resolved_version:
         chrome_major = resolved_version.split(".", 1)[0]
         ua = f"Mozilla/5.0 ({ua_os_token}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{chrome_major}.0.0.0 Safari/537.36"

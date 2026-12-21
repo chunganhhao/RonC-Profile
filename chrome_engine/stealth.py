@@ -45,6 +45,22 @@ _LINUX_WEBGPU_PROFILE: dict[str, str] = {
 }
 
 _WIN_WEBGPU_TABLE: tuple[tuple[str, str, str, str], ...] = (
+    ("intel", "gen-12lp", "uhd-graphics-770", "Intel(R) Iris(R) Xe Graphics"),
+    ("intel", "gen-12lp", "uhd-graphics-770", "Intel(R) Iris(R) Xe Graphics"),
+    ("nvidia", "ampere", "rtx-3060", "NVIDIA GeForce RTX 3060 Laptop GPU"),
+    ("intel", "gen-12lp", "uhd-graphics-770", "Intel(R) Iris(R) Xe Graphics"),
+    ("intel", "gen-12lp", "uhd-graphics-770", "Intel(R) Iris(R) Xe Graphics"),
+    ("amd", "gcn-5", "radeon-graphics", "AMD Radeon(TM) Graphics"),
+    ("intel", "gen-9", "uhd-graphics", "Intel(R) UHD Graphics"),
+    ("intel", "gen-12lp", "uhd-graphics-770", "Intel(R) Iris(R) Xe Graphics"),
+    ("intel", "xe-lpg", "arc-graphics", "Intel(R) Arc(TM) Graphics"),
+    ("intel", "gen-12lp", "uhd-graphics-770", "Intel(R) Iris(R) Xe Graphics"),
+    ("intel", "gen-9", "uhd-graphics-620", "Intel(R) UHD Graphics 620"),
+    ("nvidia", "lovelace", "rtx-4060", "NVIDIA GeForce RTX 4060 Laptop GPU"),
+    ("intel", "gen-12lp", "uhd-graphics", "Intel(R) UHD Graphics"),
+)
+
+_WIN_FURY_WEBGPU_TABLE: tuple[tuple[str, str, str, str], ...] = (
     ("nvidia", "lovelace", "rtx-4060", "NVIDIA GeForce RTX 4060"),
     ("intel", "gen-12lp", "iris-xe", "Intel(R) Iris(R) Xe Graphics"),
     ("nvidia", "ampere", "rtx-3060", "NVIDIA GeForce RTX 3060"),
@@ -78,7 +94,7 @@ _MACOS_WEBGPU_TABLE: tuple[tuple[str, str, str, str], ...] = (
 )
 
 
-def webgpu_profile_for(platform: str, seed: int = 3) -> dict[str, str]:
+def webgpu_profile_for(platform: str, seed: int = 3, *, fury: bool = False) -> dict[str, str]:
     """Deterministic, platform-coherent WebGPU adapter info matching C++ webgl_config_data.h."""
     aligned = align_seed_for_device_memory(seed)
     if platform == "macos":
@@ -90,7 +106,8 @@ def webgpu_profile_for(platform: str, seed: int = 3) -> dict[str, str]:
             "description": choice[3],
         }
     if platform == "windows":
-        choice = _WIN_WEBGPU_TABLE[aligned % len(_WIN_WEBGPU_TABLE)]
+        table = _WIN_FURY_WEBGPU_TABLE if fury else _WIN_WEBGPU_TABLE
+        choice = table[aligned % len(table)]
         return {
             "vendor": choice[0],
             "architecture": choice[1],

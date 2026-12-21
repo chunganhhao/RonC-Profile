@@ -130,9 +130,7 @@ def terminate(proc: subprocess.Popen, name: str, timeout: int = STOP_TIMEOUT_SEC
                 logger.warning("Browser %s did not exit after pipe EOF; terminating", name)
         proc.terminate()
         try:
-            rc = proc.wait(
-                timeout=1 if sys.platform == "win32" and stdin is not None else timeout
-            )
+            rc = proc.wait(timeout=1 if sys.platform == "win32" and stdin is not None else timeout)
             if rc in (0, None):
                 logger.info("Browser %s terminated gracefully", name)
             else:

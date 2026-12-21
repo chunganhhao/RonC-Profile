@@ -1808,3 +1808,40 @@ def test_api_and_extract_chrome_details_report_effective_version_for_unbound_leg
         "Chrome (unknown)"
         in fingerprint.extract_chrome_details(cp, "macos", profile_dir=ambig_dir)["user_agent"]
     )
+
+
+def test_windows_display_presets_and_gpu_preview_follow_effective_core(monkeypatch):
+    from chrome_engine import release as release_mod
+
+    monkeypatch.setattr(fingerprint, "_selected_chrome_supports_026", lambda **_: False)
+    rolled_148 = fingerprint.generate_chrome_persona("windows", roll_new=True)
+    assert rolled_148.get("device_model") is None
+    assert rolled_148.get("screen_width") is None
+
+    monkeypatch.setattr(fingerprint, "_selected_chrome_supports_026", lambda **_: True)
+    rolled_159 = fingerprint.generate_chrome_persona("windows", roll_new=True)
+    assert rolled_159.get("device_model") is not None
+    assert rolled_159.get("screen_width") is not None
+
+    legacy_details = fingerprint.extract_chrome_details(
+        {
+            "seed": 39,
+            "platform": "windows",
+            "platform_version": "15.0.0",
+            "hardware_concurrency": 8,
+        },
+        "windows",
+        core_version=release_mod.LEGACY_148_VERSION,
+    )
+    fury_details = fingerprint.extract_chrome_details(
+        {
+            "seed": 39,
+            "platform": "windows",
+            "platform_version": "19.0.0",
+            "hardware_concurrency": 12,
+        },
+        "windows",
+        core_version=release_mod.FURY_159_VERSION,
+    )
+    assert "Intel(R) Iris(R) Xe Graphics" in legacy_details["gpu_renderer"]
+    assert "NVIDIA GeForce RTX 4060" in fury_details["gpu_renderer"]

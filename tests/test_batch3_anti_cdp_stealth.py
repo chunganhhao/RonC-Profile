@@ -79,6 +79,26 @@ def test_anti_cdp_init_script_and_webgpu_profiles():
             "device": d,
             "description": desc,
         }
+        fv, fa, fd, fdesc = stealth._WIN_FURY_WEBGPU_TABLE[(3 * i) % 13]
+        assert stealth.webgpu_profile_for("windows", 3 * i, fury=True) == {
+            "vendor": fv,
+            "architecture": fa,
+            "device": fd,
+            "description": fdesc,
+        }
+    # Regression guard: seed 39 (slot 0) must stay aligned with Chromium 148 by default.
+    assert stealth.webgpu_profile_for("windows", 39) == {
+        "vendor": "intel",
+        "architecture": "gen-12lp",
+        "device": "uhd-graphics-770",
+        "description": "Intel(R) Iris(R) Xe Graphics",
+    }
+    assert stealth.webgpu_profile_for("windows", 39, fury=True) == {
+        "vendor": "nvidia",
+        "architecture": "lovelace",
+        "device": "rtx-4060",
+        "description": "NVIDIA GeForce RTX 4060",
+    }
 
 
 def test_bezier_curve_and_keystroke_delays():

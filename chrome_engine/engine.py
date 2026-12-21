@@ -1736,16 +1736,20 @@ class ChromeEngine:
             }
             persona = replace(self._persona, **pinned)
         else:
-            has_026 = (
-                _has_verified_apple_silicon_026(
+            if target_platform == "macos" and self._selected_executable is not None:
+                has_026 = _has_verified_apple_silicon_026(
                     self._selected_executable,
                     target_platform,
                     cache=self._verified_bundle_cache,
                     fury_cache=self._fury_bundle_cache,
                 )
-                if (target_platform == "macos" and self._selected_executable is not None)
-                else True
-            )
+            elif target_platform == "windows" and self._selected_executable is not None:
+                has_026 = is_verified_fury_bundle(
+                    self._selected_executable,
+                    cache=self._fury_bundle_cache,
+                )
+            else:
+                has_026 = True
             if self._selected_executable is not None and target_platform == "macos":
                 existing = personas.load(self.profile_dir)
                 if (

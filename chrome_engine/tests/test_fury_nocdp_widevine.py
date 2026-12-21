@@ -3675,3 +3675,40 @@ def test_cancellable_socket_aborts_header_stall_and_downloads_normally():
         release_stall.set()
         server.shutdown()
         server.server_close()
+
+
+def test_find_system_widevine_cdm_windows_prefers_newer_component_update(tmp_path, monkeypatch):
+    from chrome_engine.release import FURY_159_VERSION
+
+    app_root = tmp_path / "ProgramFiles" / "Google" / "Chrome" / "Application"
+    app_wv = app_root / "159.0.8154.113" / "WidevineCdm"
+    app_lib = app_wv / "_platform_specific" / "win_x64"
+    app_lib.mkdir(parents=True)
+    (app_wv / "manifest.json").write_text(
+        json.dumps(_widevine_manifest_dict("4.10.2891.0", plat="win_x64")),
+        encoding="utf-8",
+    )
+    (app_lib / "widevinecdm.dll").write_bytes(b"MZ-app")
+
+    ud_root = tmp_path / "LocalAppData" / "Google" / "Chrome" / "User Data" / "WidevineCdm"
+    ud_wv = ud_root / "4.10.2900.0"
+    ud_lib = ud_wv / "_platform_specific" / "win_x64"
+    ud_lib.mkdir(parents=True)
+    (ud_wv / "manifest.json").write_text(
+        json.dumps(_widevine_manifest_dict("4.10.2900.0", plat="win_x64")),
+        encoding="utf-8",
+    )
+    (ud_lib / "widevinecdm.dll").write_bytes(b"MZ-component")
+
+    monkeypatch.setattr(
+        fury_mod,
+        "_windows_widevine_candidates",
+        lambda: [("app", app_root), ("user_data", ud_root)],
+    )
+    monkeypatch.setattr(fury_mod, "_is_valid_widevine_binary", lambda *_a, **_k: True)
+    monkeypatch.setattr(fury_mod, "_verify_widevine_codesign", lambda _p: True)
+
+    src = fury_mod.find_system_widevine_cdm(platform_dir="win_x64", chrome_version=FURY_159_VERSION)
+    assert src is not None
+    assert src.version == "4.10.2900.0"
+    assert src.library_path == ud_lib / "widevinecdm.dll"

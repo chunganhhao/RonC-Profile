@@ -1955,6 +1955,7 @@ def find_system_widevine_cdm(
             typed_candidates = [("app", Path(p)) for p in chrome_candidates]
         else:
             typed_candidates = _windows_widevine_candidates()
+        best: tuple[tuple[int, ...], WidevineSource] | None = None
         for layout, root in typed_candidates:
             if root.is_symlink() or not root.is_dir():
                 continue
@@ -1973,8 +1974,11 @@ def find_system_widevine_cdm(
                 wv_dir = ver_dir / "WidevineCdm" if layout == "app" else ver_dir
                 found = _validate_widevine_dir(wv_dir, plat, chrome_version=chrome_version)
                 if found is not None:
-                    return found
-        return None
+                    cdm_key = _parse_version_key(found.version) or ()
+                    if best is None or cdm_key > best[0]:
+                        best = (cdm_key, found)
+                    break
+        return best[1] if best is not None else None
 
     candidates = _MACOS_CHROME_CANDIDATES if chrome_candidates is None else chrome_candidates
     for chrome in candidates:
@@ -2520,7 +2524,14 @@ def build_windows_cdp_fury_args(
     disable_keychain_udir_protection: bool = False,
     prevalidated_features: tuple[bool, list[str], list[str]] | None = None,
 ) -> list[str]:
-    """Build Chromium CLI switches for controlled Playwright CDP attach on Windows Fury."""
+    """Build Chromium CLI switches for controlled Playwright CDP attach on Windows Fury.
+
+    Controlled Windows launches use loopback `--remote-debugging-port=0` because
+    Playwright `connect_over_cdp` requires an HTTP/WS endpoint when `chrome.exe` is
+    spawned via Python with `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` for the inheritable
+    `--fury-fp-file-handle`. Interactive desktop launches use No-CDP
+    `build_native_fury_args` with no DevTools listener.
+    """
     base_args = build_fury_args(
         persona,
         proxy_url=proxy_url,
