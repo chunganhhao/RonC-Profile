@@ -1028,8 +1028,10 @@ def test_ready_publish_and_exit_race_never_returns_502_after_owner_bound(tmp_pat
         assert launch_responses[0].status_code == 200
         assert launch_responses[0].json()["success"] is True
 
-        deadline = time.monotonic() + 2
-        while pm.profiles["PublishRace"].last_stopped_at is None and time.monotonic() < deadline:
+        # get_profile takes the manager lock, so it only returns committed timestamps;
+        # pm.profiles is updated before the file is written.
+        deadline = time.monotonic() + 5
+        while pm.get_profile("PublishRace").last_stopped_at is None and time.monotonic() < deadline:
             time.sleep(0.01)
 
         reloaded = pm_mod.ProfileManager().profiles["PublishRace"]
@@ -1049,6 +1051,66 @@ def test_ready_publish_and_exit_race_never_returns_502_after_owner_bound(tmp_pat
     finally:
         release_publish.set()
         bl.shutdown_all()
+
+
+def test_locked_reader_waits_for_stop_timestamp_to_reach_the_store(tmp_path, monkeypatch):
+    import json
+
+    from src.services.profile import manager as pm_mod
+
+    profiles_file = tmp_path / "profiles.json"
+    monkeypatch.setattr(pm_mod, "PROFILES_FILE", str(profiles_file))
+    monkeypatch.setattr(pm_mod, "DATA_DIR", str(tmp_path / "data"))
+
+    pm = pm_mod.ProfileManager()
+    assert pm.add_profile("DurableStop", "", "macos", engine="chrome")
+
+    write_entered = threading.Event()
+    release_write = threading.Event()
+    orig_replace = pm_mod._replace
+
+    def gated_replace(src, dst, *args, **kwargs):
+        write_entered.set()
+        assert release_write.wait(5)
+        orig_replace(src, dst, *args, **kwargs)
+
+    monkeypatch.setattr(pm_mod, "_replace", gated_replace)
+
+    stop_results: list[bool] = []
+    writer = threading.Thread(
+        target=lambda: stop_results.append(
+            pm.record_stop("DurableStop", timestamp=200.0, launched_at=100.0)
+        ),
+        daemon=True,
+    )
+    seen: list[Profile | None] = []
+    reader = threading.Thread(
+        target=lambda: seen.append(pm.get_profile("DurableStop")), daemon=True
+    )
+    try:
+        writer.start()
+        assert write_entered.wait(5)
+
+        # The write is paused just before the atomic rename: nothing is on disk yet.
+        on_disk = json.loads(profiles_file.read_text(encoding="utf-8"))["DurableStop"]
+        assert on_disk.get("last_launched_at") is None
+        assert on_disk.get("last_stopped_at") is None
+
+        reader.start()
+        reader.join(timeout=0.2)
+        assert reader.is_alive(), "get_profile returned while the stop write was still pending"
+        assert seen == []
+    finally:
+        release_write.set()
+        writer.join(timeout=5)
+        if reader.ident is not None:
+            reader.join(timeout=5)
+
+    assert stop_results == [True]
+    assert len(seen) == 1 and seen[0] is not None
+    assert (seen[0].last_launched_at, seen[0].last_stopped_at) == (100.0, 200.0)
+    reloaded = pm_mod.ProfileManager().profiles["DurableStop"]
+    assert (reloaded.last_launched_at, reloaded.last_stopped_at) == (100.0, 200.0)
 
 
 def test_clock_rollback_and_future_zip_timestamps_update_on_new_session(tmp_path, monkeypatch):

@@ -37,6 +37,7 @@
 - Hiển thị kết quả ngâm tài khoản bằng ngôn ngữ đang chọn trên app desktop và web panel, không thay đổi dữ liệu đã lưu.
 - Web panel hướng dẫn mở lại profile từ web panel hoặc API để xem màn hình khi profile được mở từ app desktop, thay vì báo nhầm là trình duyệt đã dừng.
 - Khôi phục bước kiểm tra định dạng Ruff trong CI cho thay đổi cửa sổ trình duyệt; không đổi hành vi.
+- Test `test_ready_publish_and_exit_race_never_returns_502_after_owner_bound` không còn lỗi ngẫu nhiên trên CI: test chờ mốc dừng được ghi xong vào kho rồi mới đọc lại; không đổi hành vi.
 - Trên macOS, các cách viết Unicode tương đương của cùng một đường dẫn dùng chung khóa cho profile và kho dữ liệu.
 - Giữ thời điểm dừng của phiên trình duyệt trước nếu lần mở lại profile thất bại trước khi trình duyệt sẵn sàng.
 - Bỏ qua bài kiểm thử Fury dùng shell POSIX và truyền file descriptor khi chạy CI trên Windows.
