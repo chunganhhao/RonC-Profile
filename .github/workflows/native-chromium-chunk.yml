@@ -35,10 +35,10 @@ jobs:
     steps:
       - name: Start four-hour wall-clock compile window
         run: echo "NATIVE_CHUNK_STARTED_AT=$(date +%s)" >> "$GITHUB_ENV"
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
       - name: Validate public repository and checkpoint source
@@ -63,7 +63,7 @@ jobs:
       - name: Reject insufficient runner before downloads
         run: python3 native/chromium-148/prepare.py --preflight "$GITHUB_WORKSPACE"
       - name: Checkout pinned macOS build scaffold
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           repository: ungoogled-software/ungoogled-chromium-macos
           ref: 6a00dfe08591a15cfb0aed0edd292ba789d9a0d7
@@ -71,7 +71,7 @@ jobs:
           submodules: false
           persist-credentials: false
       - name: Checkout fingerprint fork
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           repository: adryfish/fingerprint-chromium
           ref: 13b89eae304123f0710f2d33fd0816a2f61d7ffc
@@ -104,7 +104,7 @@ jobs:
           if [[ -n "$CHECKPOINT_NAME" ]]; then mode=resume; fi
           bash native/chromium-148/build.sh "$GITHUB_WORKSPACE/.native-build/platform" "$mode" 2>&1 | tee native-build.log
       - name: Keep accepted experimental archive only
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         if: ${{ steps.build.outputs.state == 'complete' }}
         with:
           name: EXPERIMENTAL-chromium-148-macos-arm64-${{ github.run_id }}-${{ github.run_attempt }}
@@ -118,7 +118,7 @@ jobs:
           rm -rf "$GITHUB_WORKSPACE/.native-build/platform/package"
           python3 native/chromium-148/checkpoint.py save "$GITHUB_WORKSPACE/.native-build/platform" "$GITHUB_WORKSPACE/checkpoint"
       - name: Upload rolling intermediate checkpoint
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         if: ${{ success() && steps.build.outputs.state == 'partial' && !inputs.last_chunk }}
         with:
           name: native-checkpoint-${{ github.run_id }}-${{ github.run_attempt }}-${{ inputs.chunk }}
@@ -127,7 +127,7 @@ jobs:
           compression-level: 0
           retention-days: 7
       - name: Upload reusable terminal checkpoint (90 days)
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         if: ${{ (success() && (steps.build.outputs.state == 'complete' || (inputs.last_chunk && steps.build.outputs.state == 'partial'))) || (failure() && steps.build.outputs.state == 'verify_failed' && steps.save_checkpoint.outcome == 'success') }}
         with:
           name: native-checkpoint-${{ github.run_id }}-${{ github.run_attempt }}-${{ inputs.chunk }}
@@ -137,7 +137,7 @@ jobs:
           retention-days: 90
       - name: Keep logs and effective build inputs
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: native-build-logs-${{ github.run_id }}-${{ github.run_attempt }}-${{ inputs.chunk }}
           path: |

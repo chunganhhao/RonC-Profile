@@ -85,7 +85,7 @@ Declared in [`requirements.txt`](requirements.txt), [`requirements-dev.txt`](req
 | `maxminddb` | https://github.com/maxmind/MaxMind-DB-Reader-python | MaxMind, Inc. | Apache-2.0 | GeoIP `.mmdb` reader (`camoufox[geoip]`) |
 | `pytest` *(dev)* | https://github.com/pytest-dev/pytest | pytest-dev | MIT | Test runner |
 | `ruff` *(dev)* | https://github.com/astral-sh/ruff | Astral Software Inc. | MIT | Linter & formatter |
-| `httpx` *(dev)* | https://github.com/encode/httpx | Encode / Tom Christie | BSD-3-Clause | HTTP test client |
+| `httpx2` *(dev)* | https://github.com/pydantic/httpx2 | Pydantic / Tom Christie | BSD-3-Clause | HTTP test client |
 | `e2e`, `@e2e-dev/web` *(dev)* | https://github.com/tester-army/e2e | tester-army | Apache-2.0 | Agentic web E2E test runner |
 
 ---
