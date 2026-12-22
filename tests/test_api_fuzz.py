@@ -7,6 +7,7 @@ POST/PATCH/DELETE route is fuzzed without touching this file.
 from __future__ import annotations
 
 import base64
+import contextlib
 import io
 import itertools
 import json
@@ -249,14 +250,20 @@ def make_api(tmp_path, monkeypatch):
 
     monkeypatch.setattr(cookies, "_call_tool", no_cookie_tool)
 
-    def build(token: str = "") -> Api:
-        monkeypatch.setattr(auth, "API_TOKEN", token)
-        api = Api(token)
-        monkeypatch.setattr(api.container.browser_launcher, "start_thread", lambda *a, **k: False)
-        api.seed()
-        return api
+    with contextlib.ExitStack() as stack:
 
-    return build
+        def build(token: str = "") -> Api:
+            monkeypatch.setattr(auth, "API_TOKEN", token)
+            api = Api(token)
+            monkeypatch.setattr(
+                api.container.browser_launcher, "start_thread", lambda *a, **k: False
+            )
+            # Reuse one portal/event loop per test instead of spawning one per fuzzed request.
+            stack.enter_context(api.client)
+            api.seed()
+            return api
+
+        yield build
 
 
 def _report(failures: list[str]) -> str:
