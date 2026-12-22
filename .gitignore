@@ -192,7 +192,7 @@ uv.lock
 e2e-output/
 .omc/
 artifacts/
-HANDOFF_CODEX_REVIEW_BATCH*.md
+HANDOFF_CODEX_*.md
 
 # Impeccable design run artifacts (screenshots, decision payloads)
 .impeccable/review/

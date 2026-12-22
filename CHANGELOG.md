@@ -4,12 +4,18 @@
 
 ## Unreleased
 
+## 2.5.0 - 2026-12-22
+
 ### Thêm
 
 - Bổ sung ghi công đầy đủ cho **[Fury](https://github.com/furyteamtop/fury-antidetect-browser)** (`furyteamtop`, AGPL-3.0) trong `THIRD_PARTY_NOTICES.md`, `README.md`, `README.vi.md` và `chrome_engine/README.md`.
 - Bổ sung tệp [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) và cập nhật ghi công đầy đủ các nguồn upstream, tác giả, bản vá, font và thư viện phụ thuộc trong `LICENSE`, `README.md`, `README.vi.md`, `pyproject.toml`, `native/chromium-148/README.md` và `chrome_engine/README.md`.
 
 ### Thay đổi
+
+- Chuẩn hóa tên maintainer/bản quyền thành `RonC (@chunganhhao)` (`LICENSE`, `pyproject.toml`, `CODE_OF_CONDUCT.md`, `README.md`, `README.vi.md`) và đồng bộ phiên bản phát hành `2.5.0` (`pyproject.toml`, `src/api/app.py`).
+- Cập nhật ghi công `camoucat` / `camoucore`, `Fury 0.10.3 (159)` và `mcp` (Model Context Protocol / LF Projects, LLC) trong `THIRD_PARTY_NOTICES.md`, `README.md`, `README.vi.md` và `chrome_engine/README.md`.
+- Dọn tài liệu handoff nội bộ (`HANDOFF_CODEX_PONYTAIL_REVIEW.md`) khỏi thư mục gốc repo, mở rộng `.gitignore` cho `HANDOFF_CODEX_*.md`, đưa mục Quản lý core an toàn ra đúng cấp tiêu đề trong `README.md`/`README.vi.md`, và cập nhật lệnh `camoucat fetch` trong `docs/DEPLOY.md`.
 
 - Nâng cấp stack Camoufox lên `camoucat[geoip]==0.5.12`, `camoucore==0.8.3`, `playwright==1.62.0` và bản phát hành trình duyệt Firefox `v159.0-beta.48` (giữ nguyên định danh lưu trữ `engine="camoufox"`, `camoufox_data/` và định dạng ZIP backup).
 - Tắt mặc định telemetry (`telemetry=False`) trên toàn bộ 6 điểm khởi chạy (`runner.py`, `cookie_tool.py`, và 4 script E2E Python).

@@ -2,7 +2,7 @@
   <img src="src/assets/icon.png" width="112" alt="RonC Profile logo" />
   <h1>RonC Profile</h1>
   <p><strong>Free, open-source manager for anti-detect browser profiles</strong></p>
-  <p>Per-profile device fingerprint, cookies and proxy · Two engines: Camoufox (Firefox) and Chrome · English and Vietnamese UI · REST API and MCP for automation</p>
+  <p>Per-profile device fingerprint, cookies and proxy · Two engines: Camoufox/Camoucat (Firefox) and Chrome (Fury / fingerprint-chromium) · English and Vietnamese UI · REST API and MCP for automation</p>
 
   <p>
     <a href="https://github.com/chunganhhao/RonC-Profile/actions/workflows/ci.yml"><img src="https://github.com/chunganhhao/RonC-Profile/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
@@ -22,11 +22,12 @@
   </p>
 </div>
 
-RonC Profile is forked from [FoxProfile](https://github.com/chienbm98/foxprofile) by [chienbm98](https://github.com/chienbm98) (MIT License). Original authorship, copyright notices, and MIT license terms are preserved; see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for all upstream sources and third-party licenses. Configuration keys (`FOXPROFILE_*`), data paths, and the `origin` remote remain compatible.
-
 ![RonC Profile](docs/images/en/main.png)
 
-RonC Profile manages anti-detect browser profiles: each profile is a separate identity with its own device fingerprint, cookies, proxy, timezone and locale. The default browser is [Camoufox](https://github.com/daijro/camoufox), a Firefox build that spoofs fingerprints at the engine level; a Chrome engine powered by [Fury](https://github.com/furyteamtop/fury-antidetect-browser) (Chromium 158, default on macOS Apple Silicon) and [fingerprint-chromium](https://github.com/adryfish/fingerprint-chromium) (Chromium 148, Windows/Linux and legacy) is also available. It is a self-hosted alternative, on your machine or a VPS, to paid anti-detect browsers such as GoLogin, GPM or MoreLogin.
+RonC Profile manages anti-detect browser profiles: each profile is a separate identity with its own device fingerprint, cookies, proxy, timezone and locale. The default browser runs on **Camoufox / Camoucat** ([camoucat](https://github.com/daijro/camoucat) + [camoucore](https://github.com/CamouBrowser/camoucore), Firefox 159) that spoofs fingerprints at the engine level; a Chrome engine powered by [Fury](https://github.com/furyteamtop/fury-antidetect-browser) (Chromium 158 default on macOS Apple Silicon, 159 staged) and [fingerprint-chromium](https://github.com/adryfish/fingerprint-chromium) (Chromium 148, Windows/Linux and legacy) is also available. It is a self-hosted alternative, on your machine or a VPS, to paid anti-detect browsers such as GoLogin, GPM or MoreLogin.
+
+> [!NOTE]
+> RonC Profile is forked from [FoxProfile](https://github.com/chienbm98/foxprofile) by [chienbm98](https://github.com/chienbm98) (MIT License). Original authorship, copyright notices, and MIT license terms are preserved; see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for all upstream sources and third-party licenses. Configuration keys (`FOXPROFILE_*`), data paths, and the `origin` remote remain compatible.
 
 ## Contents
 
@@ -37,6 +38,7 @@ RonC Profile manages anti-detect browser profiles: each profile is a separate id
 - [Server mode and web panel](#server-mode-and-web-panel)
 - [MCP: let AI agents drive the browser](#mcp-let-ai-agents-drive-the-browser)
 - [Chrome engine](#chrome-engine)
+- [Safe core management](#safe-core-management)
 - [Cookies and fingerprints](#cookies-and-fingerprints)
 - [Configuration](#configuration)
 - [REST API](#rest-api)
@@ -49,7 +51,7 @@ RonC Profile manages anti-detect browser profiles: each profile is a separate id
 ## Features
 
 - **Persistent per-profile fingerprint.** The first launch generates a device (screen, GPU, CPU cores, fonts, canvas/audio noise) and stores it; later launches reuse the same device. Generate a new one on demand.
-- **Two engines.** Camoufox (Firefox, default) or Chrome ([Fury](https://github.com/furyteamtop/fury-antidetect-browser) 158 on macOS Apple Silicon / [fingerprint-chromium](https://github.com/adryfish/fingerprint-chromium) 148 on Windows and Linux), chosen when the profile is created. The Chrome build is downloaded automatically when needed.
+- **Two engines.** Camoufox/Camoucat (Firefox 159, default) or Chrome ([Fury](https://github.com/furyteamtop/fury-antidetect-browser) 158 default on macOS Apple Silicon / 159 staged; [fingerprint-chromium](https://github.com/adryfish/fingerprint-chromium) 148 on Windows and Linux), chosen when the profile is created. The Chrome build is downloaded automatically when needed.
 - **Sessions that stick.** History, cookies and logins live in the profile directory; the tabs that were open are reopened on the next launch.
 - **Per-profile proxy**: HTTP/HTTPS/SOCKS4/SOCKS5, with or without auth, including the `host:port:user:pass` format, plus a proxy checker.
 - **Timezone and locale** follow the exit IP or can be pinned per profile. **Check IP** compares the exit IP across Cloudflare, ipinfo and ip-api and warns about country/timezone mismatches and datacenter IPs.
@@ -184,6 +186,16 @@ Known limitations:
 - **It trails the current Chrome by a few versions.** RonC Profile pins fingerprint-chromium 148 because 150 crashes when a page draws emoji on a canvas.
 - **WebRTC behind a proxy sends no UDP at all**, the same policy as the WebRTC Leak Prevent extension: no address leaks, but WebRTC calls only work through a TURN server over TCP.
 
+## Safe core management
+
+Open **Browser cores** in the desktop or web sidebar. Inventory is read-only. Explicit downloads use an approved version list and SHA-256 verification, in a separate staging cache; no automatic activation or arbitrary `latest`/URL installs.
+
+Applying requires a **stopped profile**, a staged core of the **same engine**, and separate **local backup** and **apply** confirmations. The app verifies the private backup before changing only the profile's future `core_version` binding. It never launches the browser or resets its device identity. Busy profiles, native browser lock artifacts, concurrent data/metadata changes, missing recovery runtime, and downgrades are refused. Existing profiles are not modified by opening this feature.
+
+Backups contain account/session data: never commit or upload them. Defaults are local `core-backups` beside the engine cache (0700 directories, 0600 archives/manifests on POSIX). `FOXPROFILE_CORE_HOME` and `FOXPROFILE_CORE_BACKUP_HOME` can relocate staging and backups, but not into profile data/active core caches. Recovery needs the **old data snapshot and matching old runtime**; automatic restore is intentionally not provided. The allowlist is reviewed, not necessarily upstream-latest. Camoufox/Camoucat staging currently supports the reviewed macOS arm64 asset and paired library stack only. Bound profiles fail closed when the approved core/runtime is missing rather than silently falling back.
+
+Windows currently supports inventory/staging only: Apply fails closed until private backup ACL verification is implemented. POSIX chmod checks are not treated as Windows ACL checks.
+
 ## Cookies and fingerprints
 
 ![Cookies & fingerprint](docs/images/en/cookies.png)
@@ -285,8 +297,8 @@ curl "http://127.0.0.1:8000/api/v1/profiles/tiktok-us-02/cookies?format=netscape
 
 ```bash
 pip install -r requirements-dev.txt
-ruff check src tests chrome_engine
-ruff format --check src tests chrome_engine
+ruff check conftest.py src tests chrome_engine native
+ruff format --check conftest.py src tests chrome_engine native
 pytest                  # real-browser tests skip unless the browsers are fetched
 ```
 
@@ -309,26 +321,16 @@ Anti-detect browsers are legitimate tools for privacy, web testing and agencies 
 
 ## License
 
-Released under the [MIT License](LICENSE): `Copyright (c) 2026 chienbm98`; RonC Profile modifications `Copyright (c) 2026 chunganhhao`.
+Released under the [MIT License](LICENSE): `Copyright (c) 2026 chienbm98`; RonC Profile modifications `Copyright (c) 2026 RonC (@chunganhhao)`.
 
-Third-party code, patches, fonts, and upstream browser engines retain their respective licenses (including AGPL-3.0 for the runtime-downloaded Fury browser core, BSD-3-Clause in [`native/chromium-148/LICENSE`](native/chromium-148/LICENSE), SIL Open Font License 1.1 in `src/assets/fonts/`, MPL-2.0 for the Camoufox browser binary, and BSD-3-Clause for `fingerprint-chromium` / `ungoogled-chromium`). See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for the complete inventory and full license notices.
+Third-party code, patches, fonts, and upstream browser engines retain their respective licenses (including AGPL-3.0 for the runtime-downloaded Fury browser core, BSD-3-Clause in [`native/chromium-148/LICENSE`](native/chromium-148/LICENSE), SIL Open Font License 1.1 in `src/assets/fonts/`, MPL-2.0 for the Camoufox/Camoucat browser binary, and BSD-3-Clause for `fingerprint-chromium` / `ungoogled-chromium`). See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for the complete inventory and full license notices.
 
 ## Acknowledgements
 
 - **[FoxProfile](https://github.com/chienbm98/foxprofile)** by **[chienbm98](https://github.com/chienbm98)** (MIT) — upstream base project that RonC Profile is forked from.
-- **[Fury](https://github.com/furyteamtop/fury-antidetect-browser)** by **furyteamtop** (AGPL-3.0, [furybrowser.dev](https://furybrowser.dev)) — Chromium 158 anti-detect browser core used as the default Chrome engine runtime on macOS Apple Silicon (downloaded at runtime, pinned by SHA-256).
-- **[Camoufox](https://github.com/daijro/camoufox)** by **daijro** (browser engine MPL-2.0; Python client MIT; runtime GeoIP bundles via [`daijro/geoip-all-in-one`](https://github.com/daijro/geoip-all-in-one)).
+- **[Fury](https://github.com/furyteamtop/fury-antidetect-browser)** by **furyteamtop** (AGPL-3.0, [furybrowser.dev](https://furybrowser.dev)) — Chromium 158 (default on macOS Apple Silicon) and 159 (staged) anti-detect browser core (downloaded at runtime, pinned by SHA-256).
+- **[Camoucat](https://github.com/daijro/camoucat)** & **[Camoufox](https://github.com/daijro/camoufox)** by **daijro**, paired with **[camoucore](https://github.com/CamouBrowser/camoucore)** by **JWriter20** and **daijro** (browser engine MPL-2.0; Python client/launcher MIT; runtime GeoIP bundles via [`daijro/geoip-all-in-one`](https://github.com/daijro/geoip-all-in-one)).
 - **[fingerprint-chromium](https://github.com/adryfish/fingerprint-chromium)** by **adryfish** (BSD-3-Clause) for the Chrome engine, including **[PR #109](https://github.com/adryfish/fingerprint-chromium/pull/109)** by **woolong900** (canvas pixel-addressing fix on the **[Bromite](https://github.com/bromite/bromite)** canvas-noise patch by **csagan5** / **Slaviro**).
 - **[ungoogled-chromium](https://github.com/ungoogled-software/ungoogled-chromium)** and **[ungoogled-chromium-macos](https://github.com/ungoogled-software/ungoogled-chromium-macos)** by The ungoogled-chromium Authors (BSD-3-Clause), together with **[Chromium](https://chromium.googlesource.com/chromium/src)** and **[Google Dawn](https://dawn.googlesource.com/dawn)** (BSD-3-Clause).
 - **[Be Vietnam Pro](https://github.com/bettergui/BeVietnamPro)** and **[JetBrains Mono](https://github.com/JetBrains/JetBrainsMono)** fonts, SIL Open Font License 1.1 (`src/assets/fonts/`).
 - Core Python and automation stack (**Flet**, **Playwright**, **FastAPI**, **Uvicorn**, **aiohttp**, **MCP Python SDK**, and others) — full list and license notices in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
-
-### Safe core management
-
-Open **Browser cores** in the desktop or web sidebar. Inventory is read-only. Explicit downloads use an approved version list and SHA-256 verification, in a separate staging cache; no automatic activation or arbitrary `latest`/URL installs.
-
-Applying requires a **stopped profile**, a staged core of the **same engine**, and separate **local backup** and **apply** confirmations. The app verifies the private backup before changing only the profile's future `core_version` binding. It never launches the browser or resets its device identity. Busy profiles, native browser lock artifacts, concurrent data/metadata changes, missing recovery runtime, and downgrades are refused. Existing profiles are not modified by opening this feature.
-
-Backups contain account/session data: never commit or upload them. Defaults are local `core-backups` beside the engine cache (0700 directories, 0600 archives/manifests on POSIX). `FOXPROFILE_CORE_HOME` and `FOXPROFILE_CORE_BACKUP_HOME` can relocate staging and backups, but not into profile data/active core caches. Recovery needs the **old data snapshot and matching old runtime**; automatic restore is intentionally not provided. The allowlist is reviewed, not necessarily upstream-latest. Camoufox staging currently supports the reviewed macOS arm64 asset and paired library stack only. Bound profiles fail closed when the approved core/runtime is missing rather than silently falling back.
-
-Windows currently supports inventory/staging only: Apply fails closed until private backup ACL verification is implemented. POSIX chmod checks are not treated as Windows ACL checks.

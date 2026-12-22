@@ -2,7 +2,7 @@
   <img src="src/assets/icon.png" width="112" alt="RonC Profile logo" />
   <h1>RonC Profile</h1>
   <p><strong>Quản lý nhiều profile trình duyệt chống phát hiện, miễn phí và mã nguồn mở</strong></p>
-  <p>Mỗi profile có fingerprint thiết bị, cookie và proxy riêng · Hai engine: Camoufox (Firefox) và Chrome · Giao diện tiếng Anh và tiếng Việt · REST API và MCP cho tự động hóa</p>
+  <p>Mỗi profile có fingerprint thiết bị, cookie và proxy riêng · Hai engine: Camoufox/Camoucat (Firefox) và Chrome (Fury / fingerprint-chromium) · Giao diện tiếng Anh và tiếng Việt · REST API và MCP cho tự động hóa</p>
 
   <p>
     <a href="https://github.com/chunganhhao/RonC-Profile/actions/workflows/ci.yml"><img src="https://github.com/chunganhhao/RonC-Profile/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
@@ -22,11 +22,12 @@
   </p>
 </div>
 
-RonC Profile được fork từ [FoxProfile](https://github.com/chienbm98/foxprofile) của [chienbm98](https://github.com/chienbm98) (giấy phép MIT). Thông tin tác giả gốc, bản quyền và giấy phép MIT được giữ nguyên; xem [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) để biết đầy đủ các nguồn upstream và license bên thứ ba. Các biến cấu hình (`FOXPROFILE_*`), đường dẫn dữ liệu và remote `origin` vẫn giữ tương thích.
-
 ![RonC Profile](docs/images/main.png)
 
-RonC Profile quản lý các profile trình duyệt chống phát hiện: mỗi profile là một danh tính riêng với fingerprint thiết bị, cookie, proxy, timezone và locale của nó. Trình duyệt mặc định là [Camoufox](https://github.com/daijro/camoufox), một bản Firefox được chỉnh sửa ở tầng mã nguồn để giả lập fingerprint; ngoài ra có engine Chrome dùng [Fury](https://github.com/furyteamtop/fury-antidetect-browser) (Chromium 158, mặc định trên macOS Apple Silicon) và [fingerprint-chromium](https://github.com/adryfish/fingerprint-chromium) (Chromium 148, Windows/Linux và legacy). RonC Profile là lựa chọn tự host, chạy trên máy bạn hoặc VPS, thay cho các antidetect browser trả phí như GoLogin, GPM hay MoreLogin.
+RonC Profile quản lý các profile trình duyệt chống phát hiện: mỗi profile là một danh tính riêng với fingerprint thiết bị, cookie, proxy, timezone và locale của nó. Trình duyệt mặc định chạy trên **Camoufox / Camoucat** ([camoucat](https://github.com/daijro/camoucat) + [camoucore](https://github.com/CamouBrowser/camoucore), Firefox 159), bản Firefox được chỉnh sửa ở tầng mã nguồn để giả lập fingerprint; ngoài ra có engine Chrome dùng [Fury](https://github.com/furyteamtop/fury-antidetect-browser) (Chromium 158 mặc định trên macOS Apple Silicon, 159 đã staging) và [fingerprint-chromium](https://github.com/adryfish/fingerprint-chromium) (Chromium 148, Windows/Linux và legacy). RonC Profile là lựa chọn tự host, chạy trên máy bạn hoặc VPS, thay cho các antidetect browser trả phí như GoLogin, GPM hay MoreLogin.
+
+> [!NOTE]
+> RonC Profile được fork từ [FoxProfile](https://github.com/chienbm98/foxprofile) của [chienbm98](https://github.com/chienbm98) (giấy phép MIT). Thông tin tác giả gốc, bản quyền và giấy phép MIT được giữ nguyên; xem [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) để biết đầy đủ các nguồn upstream và license bên thứ ba. Các biến cấu hình (`FOXPROFILE_*`), đường dẫn dữ liệu và remote `origin` vẫn giữ tương thích.
 
 ## Mục lục
 
@@ -37,6 +38,7 @@ RonC Profile quản lý các profile trình duyệt chống phát hiện: mỗi 
 - [Chế độ server và web panel](#chế-độ-server-và-web-panel)
 - [MCP: cho AI điều khiển trình duyệt](#mcp-cho-ai-điều-khiển-trình-duyệt)
 - [Engine Chrome](#engine-chrome)
+- [Quản lý core an toàn](#quản-lý-core-an-toàn)
 - [Cookie và fingerprint](#cookie-và-fingerprint)
 - [Cấu hình](#cấu-hình)
 - [REST API](#rest-api)
@@ -49,7 +51,7 @@ RonC Profile quản lý các profile trình duyệt chống phát hiện: mỗi 
 ## Tính năng
 
 - **Fingerprint cố định cho từng profile.** Lần mở đầu tiên sinh ra một thiết bị (màn hình, GPU, số nhân CPU, font, nhiễu canvas/audio) và lưu lại; các lần sau mở lại đúng thiết bị đó. Có thể chủ động tạo fingerprint mới.
-- **Hai engine.** Camoufox (Firefox, mặc định) hoặc Chrome ([Fury](https://github.com/furyteamtop/fury-antidetect-browser) 158 trên macOS Apple Silicon / [fingerprint-chromium](https://github.com/adryfish/fingerprint-chromium) 148 trên Windows và Linux), chọn khi tạo profile. Bản Chrome được tự tải về khi cần.
+- **Hai engine.** Camoufox/Camoucat (Firefox 159, mặc định) hoặc Chrome ([Fury](https://github.com/furyteamtop/fury-antidetect-browser) 158 mặc định trên macOS Apple Silicon / 159 đã staging; [fingerprint-chromium](https://github.com/adryfish/fingerprint-chromium) 148 trên Windows và Linux), chọn khi tạo profile. Bản Chrome được tự tải về khi cần.
 - **Giữ phiên làm việc.** Lịch sử, cookie và đăng nhập nằm trong thư mục của profile; các tab đang mở được mở lại ở lần khởi động sau.
 - **Mỗi profile một proxy riêng**, hỗ trợ HTTP/HTTPS/SOCKS4/SOCKS5 có hoặc không có mật khẩu, kể cả dạng `host:port:user:pass`, có nút kiểm tra proxy.
 - **Timezone và locale** tự khớp theo IP hoặc đặt cố định cho từng profile. Nút **Kiểm tra IP** đối chiếu IP ra với Cloudflare, ipinfo, ip-api và cảnh báo khi lệch quốc gia/timezone hoặc IP bị gắn datacenter.
@@ -180,6 +182,22 @@ Giới hạn đã biết:
 - **Chậm hơn Chrome hiện hành vài phiên bản.** RonC Profile ghim fingerprint-chromium 148 vì bản 150 bị crash khi trang vẽ emoji lên canvas.
 - **WebRTC khi có proxy không gửi UDP**, giống chính sách của extension WebRTC Leak Prevent: không lộ địa chỉ nào, nhưng cuộc gọi WebRTC chỉ chạy được qua TURN server dùng TCP.
 
+## Quản lý core an toàn
+
+Mở **Quản lý core** ở thanh bên (desktop hoặc web):
+
+1. Xem phiên bản binary được cấu hình, thư viện đi kèm và core đã staging. Mở màn hình này không tải hay kích hoạt core.
+2. Chọn bản trong danh sách đã duyệt, xác nhận tải. App kiểm SHA-256 và lưu riêng vào `core-staging`; không ghi đè core đang dùng. Không nhận URL hoặc phiên bản `latest` tùy ý.
+3. Muốn áp dụng: chọn **profile đã dừng**, chọn core **cùng engine** đã staging, xác nhận **backup cục bộ** và **áp dụng** riêng. App kiểm backup trước, chỉ đổi `core_version` cho lần mở kế tiếp; không mở browser hay reset fingerprint.
+
+Backup chứa cookies, phiên đăng nhập và thông tin tài khoản: giữ cục bộ, không đưa vào Git/cloud. Trên macOS/Linux, thư mục backup riêng tư `0700`, ZIP/manifest `0600`. Có thể đổi vị trí bằng `FOXPROFILE_CORE_BACKUP_HOME`; vùng staging bằng `FOXPROFILE_CORE_HOME`. Không đặt chúng trong thư mục dữ liệu profile hay cache core đang dùng.
+
+App từ chối khi profile đang chạy/bận, có dấu khóa browser, dữ liệu thay đổi lúc backup, thiếu core cũ để phục hồi, hoặc thiếu dung lượng. Không tự xóa khóa. Chặn đổi Firefox ↔ Chromium và hạ phiên bản. Nếu cần phục hồi, phải dùng **snapshot dữ liệu trước cập nhật + runtime cũ tương ứng**; chưa có thao tác phục hồi tự động. Không mở dữ liệu đã nâng cấp bằng core cũ.
+
+Danh sách hiện tại chỉ gồm các bản đã duyệt trong source; không có nghĩa đó là phiên bản mới nhất upstream. Camoufox/Camoucat staging hiện được duyệt cho macOS arm64 với bộ thư viện đã pin. Runtime lệch bộ đã duyệt sẽ bị chặn thay vì tự nâng dependency. Profile chưa chọn core vẫn dùng cơ chế cũ; profile đã chọn sẽ fail-closed nếu thiếu core đã staging, không tự fallback/tải bản khác.
+
+Windows hiện chỉ hỗ trợ xem/tải staging; Apply bị chặn cho tới khi có kiểm tra ACL backup riêng tư. Không coi chmod POSIX là kiểm tra ACL Windows.
+
 ## Cookie và fingerprint
 
 ![Cookie & fingerprint](docs/images/cookies.png)
@@ -281,8 +299,8 @@ curl "http://127.0.0.1:8000/api/v1/profiles/tiktok-us-02/cookies?format=netscape
 
 ```bash
 pip install -r requirements-dev.txt
-ruff check src tests chrome_engine
-ruff format --check src tests chrome_engine
+ruff check conftest.py src tests chrome_engine native
+ruff format --check conftest.py src tests chrome_engine native
 pytest                  # test cần trình duyệt thật sẽ tự bỏ qua nếu chưa tải
 ```
 
@@ -305,32 +323,16 @@ Antidetect browser là công cụ hợp pháp, thường dùng để bảo vệ 
 
 ## Giấy phép
 
-Phát hành theo [giấy phép MIT](LICENSE): `Copyright (c) 2026 chienbm98`; phần chỉnh sửa của RonC Profile `Copyright (c) 2026 chunganhhao`.
+Phát hành theo [giấy phép MIT](LICENSE): `Copyright (c) 2026 chienbm98`; phần chỉnh sửa của RonC Profile `Copyright (c) 2026 RonC (@chunganhhao)`.
 
-Mã nguồn, patch, font và browser engine bên thứ ba giữ nguyên license tương ứng của từng nguồn (bao gồm AGPL-3.0 cho lõi trình duyệt Fury tải lúc chạy, BSD-3-Clause trong [`native/chromium-148/LICENSE`](native/chromium-148/LICENSE), SIL Open Font License 1.1 trong `src/assets/fonts/`, MPL-2.0 cho binary trình duyệt Camoufox và BSD-3-Clause cho `fingerprint-chromium` / `ungoogled-chromium`). Xem [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) để đọc danh sách đầy đủ và toàn văn các thông báo license.
+Mã nguồn, patch, font và browser engine bên thứ ba giữ nguyên license tương ứng của từng nguồn (bao gồm AGPL-3.0 cho lõi trình duyệt Fury tải lúc chạy, BSD-3-Clause trong [`native/chromium-148/LICENSE`](native/chromium-148/LICENSE), SIL Open Font License 1.1 trong `src/assets/fonts/`, MPL-2.0 cho binary trình duyệt Camoufox/Camoucat và BSD-3-Clause cho `fingerprint-chromium` / `ungoogled-chromium`). Xem [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) để đọc danh sách đầy đủ và toàn văn các thông báo license.
 
 ## Ghi công
 
 - **[FoxProfile](https://github.com/chienbm98/foxprofile)** của **[chienbm98](https://github.com/chienbm98)** (MIT) — dự án gốc upstream mà RonC Profile được fork từ đó.
-- **[Fury](https://github.com/furyteamtop/fury-antidetect-browser)** của **furyteamtop** (AGPL-3.0, [furybrowser.dev](https://furybrowser.dev)) — lõi trình duyệt chống phát hiện Chromium 158 dùng làm runtime mặc định cho engine Chrome trên macOS Apple Silicon (tải lúc chạy, ghim SHA-256).
-- **[Camoufox](https://github.com/daijro/camoufox)** của **daijro** (browser engine MPL-2.0; thư viện Python MIT; dữ liệu GeoIP tải lúc chạy qua [`daijro/geoip-all-in-one`](https://github.com/daijro/geoip-all-in-one)).
+- **[Fury](https://github.com/furyteamtop/fury-antidetect-browser)** của **furyteamtop** (AGPL-3.0, [furybrowser.dev](https://furybrowser.dev)) — lõi trình duyệt chống phát hiện Chromium 158 (mặc định trên macOS Apple Silicon) và 159 (đã staging; tải lúc chạy, ghim SHA-256).
+- **[Camoucat](https://github.com/daijro/camoucat)** & **[Camoufox](https://github.com/daijro/camoufox)** của **daijro**, đi kèm **[camoucore](https://github.com/CamouBrowser/camoucore)** của **JWriter20** và **daijro** (browser engine MPL-2.0; thư viện Python/launcher MIT; dữ liệu GeoIP tải lúc chạy qua [`daijro/geoip-all-in-one`](https://github.com/daijro/geoip-all-in-one)).
 - **[fingerprint-chromium](https://github.com/adryfish/fingerprint-chromium)** của **adryfish** (BSD-3-Clause) cho engine Chrome, bao gồm **[PR #109](https://github.com/adryfish/fingerprint-chromium/pull/109)** của **woolong900** (sửa tính địa chỉ pixel canvas trên patch nhiễu canvas của **[Bromite](https://github.com/bromite/bromite)** do **csagan5** / **Slaviro** viết).
 - **[ungoogled-chromium](https://github.com/ungoogled-software/ungoogled-chromium)** và **[ungoogled-chromium-macos](https://github.com/ungoogled-software/ungoogled-chromium-macos)** của The ungoogled-chromium Authors (BSD-3-Clause), cùng **[Chromium](https://chromium.googlesource.com/chromium/src)** và **[Google Dawn](https://dawn.googlesource.com/dawn)** (BSD-3-Clause).
 - Font **[Be Vietnam Pro](https://github.com/bettergui/BeVietnamPro)** và **[JetBrains Mono](https://github.com/JetBrains/JetBrainsMono)**, giấy phép SIL Open Font License 1.1 (`src/assets/fonts/`).
 - Hệ sinh thái thư viện Python và tự động hoá cốt lõi (**Flet**, **Playwright**, **FastAPI**, **Uvicorn**, **aiohttp**, **MCP Python SDK**, v.v.) — danh sách đầy đủ và license xem tại [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
-
-### Quản lý core an toàn
-
-Mở **Quản lý core** ở thanh bên (desktop hoặc web):
-
-1. Xem phiên bản binary được cấu hình, thư viện đi kèm và core đã staging. Mở màn hình này không tải hay kích hoạt core.
-2. Chọn bản trong danh sách đã duyệt, xác nhận tải. App kiểm SHA-256 và lưu riêng vào `core-staging`; không ghi đè core đang dùng. Không nhận URL hoặc phiên bản `latest` tùy ý.
-3. Muốn áp dụng: chọn **profile đã dừng**, chọn core **cùng engine** đã staging, xác nhận **backup cục bộ** và **áp dụng** riêng. App kiểm backup trước, chỉ đổi `core_version` cho lần mở kế tiếp; không mở browser hay reset fingerprint.
-
-Backup chứa cookies, phiên đăng nhập và thông tin tài khoản: giữ cục bộ, không đưa vào Git/cloud. Trên macOS/Linux, thư mục backup riêng tư `0700`, ZIP/manifest `0600`. Có thể đổi vị trí bằng `FOXPROFILE_CORE_BACKUP_HOME`; vùng staging bằng `FOXPROFILE_CORE_HOME`. Không đặt chúng trong thư mục dữ liệu profile hay cache core đang dùng.
-
-App từ chối khi profile đang chạy/bận, có dấu khóa browser, dữ liệu thay đổi lúc backup, thiếu core cũ để phục hồi, hoặc thiếu dung lượng. Không tự xóa khóa. Chặn đổi Firefox ↔ Chromium và hạ phiên bản. Nếu cần phục hồi, phải dùng **snapshot dữ liệu trước cập nhật + runtime cũ tương ứng**; chưa có thao tác phục hồi tự động. Không mở dữ liệu đã nâng cấp bằng core cũ.
-
-Danh sách hiện tại chỉ gồm các bản đã duyệt trong source; không có nghĩa đó là phiên bản mới nhất upstream. Camoufox staging hiện được duyệt cho macOS arm64 với bộ thư viện đã pin. Runtime lệch bộ đã duyệt sẽ bị chặn thay vì tự nâng dependency. Profile chưa chọn core vẫn dùng cơ chế cũ; profile đã chọn sẽ fail-closed nếu thiếu core đã staging, không tự fallback/tải bản khác.
-
-Windows hiện chỉ hỗ trợ xem/tải staging; Apply bị chặn cho tới khi có kiểm tra ACL backup riêng tư. Không coi chmod POSIX là kiểm tra ACL Windows.

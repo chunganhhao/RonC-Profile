@@ -20,7 +20,9 @@ def test_ronc_branding_and_public_logo():
     )
     # These public routes do not need a profile manager or a running scheduler.
     client = TestClient(create_app(SimpleNamespace()), base_url="http://127.0.0.1")
-    assert client.get("/api/v1/info").json()["name"] == "RonC Profile"
+    info = client.get("/api/v1/info").json()
+    assert info["name"] == "RonC Profile"
+    assert info["version"] == "2.5.0"
     assert client.get("/openapi.json").json()["info"]["title"] == "RonC Profile API"
     logo = client.get("/assets/icon.png")
     assert logo.status_code == 200
@@ -65,3 +67,21 @@ def test_docs_rebrand_and_fury_attribution():
         assert "furyteamtop/fury-antidetect-browser" in text
         assert "AGPL-3.0" in text
         assert "chienbm98/foxprofile" in text
+
+    for rel in ("THIRD_PARTY_NOTICES.md", "README.md", "README.vi.md"):
+        text = (root / rel).read_text(encoding="utf-8")
+        assert "daijro/camoucat" in text
+        assert "CamouBrowser/camoucore" in text
+
+    for rel in ("LICENSE", "pyproject.toml", "README.md", "README.vi.md"):
+        text = (root / rel).read_text(encoding="utf-8")
+        assert "RonC (@chunganhhao)" in text
+        assert "chienbm98" in text
+
+    assert 'version = "2.5.0"' in (root / "pyproject.toml").read_text(encoding="utf-8")
+    assert not (root / "HANDOFF_CODEX_PONYTAIL_REVIEW.md").exists()
+
+    readme_en = (root / "README.md").read_text(encoding="utf-8")
+    assert readme_en.index("## Safe core management") < readme_en.index("## Acknowledgements")
+    readme_vi = (root / "README.vi.md").read_text(encoding="utf-8")
+    assert readme_vi.index("## Quản lý core an toàn") < readme_vi.index("## Ghi công")

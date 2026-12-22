@@ -41,14 +41,16 @@ The following third-party files or unmodified patches/fixtures are stored direct
 
 These upstream projects are not vendored in full inside this repository; they are fetched by the user, by the application at runtime (verified by SHA-256 where pinned), or by CI build workflows:
 
-- **[Camoufox](https://github.com/daijro/camoufox)** by **daijro**
-  - **Browser Engine & Firefox Source Patches:** **MPL-2.0** — downloaded at runtime via `python -m camoufox fetch` or Core Manager (for example, the pinned macOS arm64 staging build `v158.0.1-beta.41` in [`src/services/browser/cores.py`](src/services/browser/cores.py)).
-  - **Python Client (`camoufox`):** **MIT License**.
+- **[Camoucat](https://github.com/daijro/camoucat)** & **[Camoufox](https://github.com/daijro/camoufox)** by **daijro**, paired with **[camoucore](https://github.com/CamouBrowser/camoucore)** by **JWriter20** and **daijro**
+  - **Browser Engine & Firefox Source Patches:** **MPL-2.0** — downloaded at runtime via `python -m camoucat fetch` or Core Manager (approved macOS arm64 staging build `v159.0-beta.48` via `daijro/camoucat`, with legacy recovery-only `v158.0.1-beta.41` via `daijro/camoufox` in [`src/services/browser/cores.py`](src/services/browser/cores.py)).
+  - **Python Client (`camoucat==0.5.12`) & Launcher (`camoucore==0.8.3`):** **MIT License**.
   - **Upstream Issue/PR References in Source:** [`daijro/camoufox#985`](https://github.com/daijro/camoufox/pull/985) referenced in [`src/services/browser/gpu_probe.py`](src/services/browser/gpu_probe.py); [`daijro/camoufox#737`](https://github.com/daijro/camoufox/issues/737) referenced in [`src/services/browser/search.py`](src/services/browser/search.py).
-  - **GeoIP Databases (`camoufox[geoip]`):** Downloaded at runtime by `camoufox` from [`daijro/geoip-all-in-one`](https://github.com/daijro/geoip-all-in-one) in MaxMind DB (`.mmdb`) format and read via [`maxminddb`](https://github.com/maxmind/MaxMind-DB-Reader-python) (Apache-2.0).
+  - **GeoIP Databases (`camoucat[geoip]`):** Downloaded at runtime by `camoucat` from [`daijro/geoip-all-in-one`](https://github.com/daijro/geoip-all-in-one) in MaxMind DB (`.mmdb`) format and read via [`maxminddb`](https://github.com/maxmind/MaxMind-DB-Reader-python) (Apache-2.0).
 - **[Fury (`fury-antidetect-browser`)](https://github.com/furyteamtop/fury-antidetect-browser)** by **furyteamtop** ([furybrowser.dev](https://furybrowser.dev))
   - **License:** **AGPL-3.0** (GNU Affero General Public License v3.0 — [`furyteamtop/fury-antidetect-browser/LICENSE`](https://github.com/furyteamtop/fury-antidetect-browser/blob/main/LICENSE)).
-  - **Usage:** Pinned release `Fury 0.7.5` (Chromium `158.0.8127.89`), macOS arm64 asset `v0.7.5/fury-core-0.7.5-macos-arm64.tar.xz` (archive SHA-256 `8503663f768c5a9d04593e84cec8598edf1f9f9d9abc13b8489cb89c2cf0a509`, bundle SHA-256 `7d95d3767e35cab34955117d07a3370c5ce4b7aa28b799bc89db18709d686374`) declared in [`chrome_engine/release.py`](chrome_engine/release.py). Downloaded at runtime and executed as an external browser subprocess via [`chrome_engine/fury.py`](chrome_engine/fury.py) (not vendored inside this repository).
+  - **Usage:** Pinned releases declared in [`chrome_engine/release.py`](chrome_engine/release.py), downloaded at runtime and executed as an external browser subprocess via [`chrome_engine/fury.py`](chrome_engine/fury.py) (not vendored inside this repository):
+    - `Fury 0.7.5` (Chromium `158.0.8127.89`, default on macOS arm64): `v0.7.5/fury-core-0.7.5-macos-arm64.tar.xz` (archive SHA-256 `8503663f768c5a9d04593e84cec8598edf1f9f9d9abc13b8489cb89c2cf0a509`, bundle SHA-256 `7d95d3767e35cab34955117d07a3370c5ce4b7aa28b799bc89db18709d686374`).
+    - `Fury 0.10.3` (Chromium `159.0.8154.59`, staged Windows x64 and macOS arm64 builds, pending Wave 3 activation signoff): `v0.10.3/fury-core-0.10.3-windows-x64.tar.xz` (archive SHA-256 `3928d3e9c8d844781e70b893ddd562aeb7914a8c1a686aa141b325116e31f9c1`, bundle SHA-256 `834777204c10625c7eee3242bd3da2cb09398f6c0d80d6e605d5ae9a45e06b08`) and `v0.10.3/fury-core-0.10.3-macos-arm64.tar.xz` (archive SHA-256 `ffa3f378181db6986f177bc26b97659c59c8493e72e921533bf40161b7a195ae`, bundle SHA-256 `dd375ac233801cf7a03f91e3f935929399ab6bf16769fe952cb8a786b37725ec`).
 - **[fingerprint-chromium](https://github.com/adryfish/fingerprint-chromium)** by **adryfish**
   - **License:** **BSD-3-Clause** ([`native/chromium-148/LICENSE`](native/chromium-148/LICENSE)).
   - **Usage:** SHA-256 pinned runtime builds (`148.0.7778.215`) declared in [`chrome_engine/release.py`](chrome_engine/release.py), and pinned source base (`13b89eae304123f0710f2d33fd0816a2f61d7ffc`) used by [`native/chromium-148/`](native/chromium-148/README.md). Upstream issue [`adryfish/fingerprint-chromium#100`](https://github.com/adryfish/fingerprint-chromium/issues/100) is referenced in [`chrome_engine/persona.py`](chrome_engine/persona.py) and [`chrome_engine/stealth.py`](chrome_engine/stealth.py).
@@ -74,15 +76,16 @@ Declared in [`requirements.txt`](requirements.txt), [`requirements-dev.txt`](req
 | Component | Upstream URL | Author / Organization | License | Role |
 | --- | --- | --- | --- | --- |
 | `flet` | https://github.com/flet-dev/flet | Appveyor Systems Inc. | Apache-2.0 | Desktop UI (Flutter renderer) |
-| `camoufox` | https://github.com/daijro/camoufox | daijro | MIT (browser MPL-2.0) | Firefox anti-detect engine client |
+| `camoucat` | https://github.com/daijro/camoucat | daijro | MIT (browser MPL-2.0) | Firefox anti-detect engine client |
+| `camoucore` | https://github.com/CamouBrowser/camoucore | JWriter20 / daijro | MIT | Browser launcher paired with `camoucat` |
 | `playwright` | https://github.com/microsoft/playwright-python | Microsoft Corporation | Apache-2.0 | Browser automation driver |
 | `fastapi` | https://github.com/fastapi/fastapi | Sebastián Ramírez | MIT | REST API framework |
-| `uvicorn` | https://github.com/encode/uvicorn | Encode / Tom Christie | BSD-3-Clause | ASGI HTTP server |
+| `uvicorn` | https://github.com/Kludex/uvicorn | Encode / Tom Christie | BSD-3-Clause | ASGI HTTP server |
 | `aiohttp` | https://github.com/aio-libs/aiohttp | aio-libs | Apache-2.0 AND MIT | Async HTTP client & loopback control server |
-| `mcp` | https://github.com/modelcontextprotocol/python-sdk | Anthropic, PBC | MIT | Model Context Protocol (MCP) SDK |
+| `mcp` | https://github.com/modelcontextprotocol/python-sdk | Model Context Protocol (LF Projects, LLC) | MIT | Model Context Protocol (MCP) SDK |
 | `python-dotenv` | https://github.com/theskumar/python-dotenv | Saurabh Kumar | BSD-3-Clause | `.env` configuration loader |
 | `tzdata` | https://github.com/python/tzdata | Python Software Foundation / IANA | Apache-2.0 (data: Public Domain) | Timezone database (Windows/Linux) |
-| `maxminddb` | https://github.com/maxmind/MaxMind-DB-Reader-python | MaxMind, Inc. | Apache-2.0 | GeoIP `.mmdb` reader (`camoufox[geoip]`) |
+| `maxminddb` | https://github.com/maxmind/MaxMind-DB-Reader-python | MaxMind, Inc. | Apache-2.0 | GeoIP `.mmdb` reader (`camoucat[geoip]`) |
 | `pytest` *(dev)* | https://github.com/pytest-dev/pytest | pytest-dev | MIT | Test runner |
 | `ruff` *(dev)* | https://github.com/astral-sh/ruff | Astral Software Inc. | MIT | Linter & formatter |
 | `httpx2` *(dev)* | https://github.com/pydantic/httpx2 | Pydantic / Tom Christie | BSD-3-Clause | HTTP test client |

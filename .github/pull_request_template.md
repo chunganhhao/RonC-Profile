@@ -12,7 +12,7 @@
 
 ## Đã kiểm tra
 
-- [ ] `ruff check src tests` và `ruff format --check src tests` không báo lỗi
+- [ ] `ruff check conftest.py src tests chrome_engine native` và `ruff format --check conftest.py src tests chrome_engine native` không báo lỗi
 - [ ] `pytest` chạy qua hết
 - [ ] Đã thêm test cho thay đổi (nếu là logic)
 - [ ] Đã chạy thử app và mô tả cách test bên dưới
