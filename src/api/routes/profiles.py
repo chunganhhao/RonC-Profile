@@ -1,10 +1,9 @@
 from __future__ import annotations
 
 import contextlib
-import json
 import os
 import pathlib
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from fastapi.responses import PlainTextResponse
@@ -43,7 +42,12 @@ from ...utils.validation import (
     validate_timezone,
 )
 from ..dependencies import get_browser_launcher, get_event_bus, get_profile_manager
-from ..helpers import build_profile_response, profile_response, require_profile
+from ..helpers import (
+    build_profile_response,
+    profile_response,
+    require_encodable,
+    require_profile,
+)
 from ..schemas.common import ErrorResponse, SuccessResponse
 from ..schemas.profiles import (
     BackupCodesResponse,
@@ -114,17 +118,6 @@ def _require_geo(timezone: str | None, locale: str | None) -> None:
         valid, msg = validate(value or "")
         if not valid:
             raise HTTPException(status_code=400, detail=msg)
-
-
-def _require_encodable(fields: dict[str, Any]) -> None:
-    """Refuse text with unpaired surrogates: once stored, no response can encode it."""
-    for field, value in fields.items():
-        try:
-            json.dumps(value, ensure_ascii=False).encode("utf-8")
-        except UnicodeEncodeError as exc:
-            raise HTTPException(
-                status_code=400, detail=f"{field} contains invalid Unicode characters"
-            ) from exc
 
 
 def _require_start_url(value: str | None) -> None:
@@ -207,7 +200,7 @@ def create_profile(
     bl: IBrowserLauncher = Depends(get_browser_launcher),
     bus: EventBus = Depends(get_event_bus),
 ) -> ProfileResponse:
-    _require_encodable(body.model_dump())
+    require_encodable(body.model_dump())
     valid, msg = validate_profile_name(body.name)
     if not valid:
         raise HTTPException(status_code=400, detail=msg)
@@ -323,7 +316,7 @@ def update_profile(
 ) -> ProfileResponse:
     profile = require_profile(name, pm)
     supplied = body.model_dump(exclude_unset=True)
-    _require_encodable(supplied)
+    require_encodable(supplied)
     _require_tags(body.tags)
     _require_backup_codes(body.backup_codes)
 
@@ -469,7 +462,8 @@ def export_profile(
     pm: IProfileManager = Depends(get_profile_manager),
 ) -> ExportResponse:
     require_profile(name, pm)
-    if not pathlib.Path(body.export_dir).is_dir():
+    # "" is the working directory for pathlib; os.path.isdir("") would refuse it.
+    if not os.path.isdir(pathlib.Path(body.export_dir)):
         raise HTTPException(status_code=400, detail="export_dir is not a directory")
 
     success, result = pm.export_profile(name, body.export_dir, body.include_data)
@@ -489,7 +483,7 @@ def import_profile(
     pm: IProfileManager = Depends(get_profile_manager),
     bus: EventBus = Depends(get_event_bus),
 ) -> ImportResponse:
-    if not pathlib.Path(body.zip_path).is_file():
+    if not os.path.isfile(body.zip_path):
         raise HTTPException(status_code=400, detail="zip_path is not a file")
 
     success, result = pm.import_profile(body.zip_path, body.overwrite)

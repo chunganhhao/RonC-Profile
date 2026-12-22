@@ -451,3 +451,24 @@ def test_control_server_rejects_closed_target_on_tab_select_and_require_current(
         bl._controls.clear()
         stop_loop.set()
         srv.join(3)
+
+
+@pytest.mark.parametrize("presented", ["mật-khẩu", "\udcff\udcfe", "wrong", ""])
+def test_control_server_answers_401_to_a_wrong_or_non_ascii_token(presented):
+    from aiohttp.test_utils import TestClient as AioClient
+    from aiohttp.test_utils import TestServer
+
+    from src.services.browser import control
+
+    async def post() -> tuple[int, int]:
+        app = control.build_app(control.PageController(SimpleNamespace(pages=[])), "s3cret")
+        async with AioClient(TestServer(app)) as client:
+            route = next(r.resource.canonical for r in app.router.routes())
+            headers = {control.TOKEN_HEADER: presented} if presented else {}
+            wrong = await client.post(route, json={}, headers=headers)
+            right = await client.post(route, json={}, headers={control.TOKEN_HEADER: "s3cret"})
+            return wrong.status, right.status
+
+    wrong, right = asyncio.run(post())
+    assert wrong == 401
+    assert right != 401

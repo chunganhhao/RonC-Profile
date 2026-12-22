@@ -56,6 +56,15 @@ class RonCProfileError(ToolError):
 FoxProfileError = RonCProfileError
 
 
+# A loopback API is never behind the env/system proxy (HTTP_PROXY, macOS/Windows settings).
+_DIRECT = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
+def _is_loopback(url: str) -> bool:
+    return (urllib.parse.urlsplit(url).hostname or "").lower() in _LOOPBACK_HOSTS
+
+
 def _request(
     method: str,
     path: str,
@@ -71,8 +80,9 @@ def _request(
         headers["Authorization"] = f"Bearer {TOKEN}"
     data = json.dumps(body).encode() if body is not None else None
     request = urllib.request.Request(url, data=data, headers=headers, method=method)
+    urlopen = _DIRECT.open if _is_loopback(url) else urllib.request.urlopen
     try:
-        with urllib.request.urlopen(request, timeout=TIMEOUT) as response:
+        with urlopen(request, timeout=TIMEOUT) as response:
             payload = response.read()
     except urllib.error.HTTPError as e:
         raise RonCProfileError(f"RonC Profile API {e.code}: {_error_detail(e.read())}") from e

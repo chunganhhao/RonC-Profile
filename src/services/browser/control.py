@@ -508,7 +508,9 @@ def build_app(controller: PageController, token: str) -> web.Application:
             action_lock.release()
 
     async def handle(request: web.Request) -> web.Response:
-        if not secrets.compare_digest(request.headers.get(TOKEN_HEADER, ""), token):
+        # compare_digest raises TypeError on non-ASCII str, so compare the raw bytes.
+        presented = request.headers.get(TOKEN_HEADER, "").encode("utf-8", "surrogateescape")
+        if not secrets.compare_digest(presented, token.encode("utf-8")):
             return web.json_response({"ok": False, "error": "unauthorized"}, status=401)
         try:
             body = await request.json()
