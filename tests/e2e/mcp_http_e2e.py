@@ -3,6 +3,7 @@
 import asyncio
 import base64
 import os
+import sys
 import time
 import urllib.error
 import urllib.request
@@ -13,6 +14,9 @@ from mcp.client.streamable_http import streamable_http_client
 
 URL = os.getenv("FOXPROFILE_URL", "http://127.0.0.1:8000").rstrip("/") + "/mcp"
 TOKEN = os.environ.get("FOXPROFILE_API_TOKEN", "")
+ENGINE = os.getenv("E2E_ENGINE", "chrome")
+HOST_OS = {"win32": "windows", "darwin": "macos"}.get(sys.platform, "linux")
+OS_TYPE = os.getenv("E2E_OS_TYPE", HOST_OS)
 results = []
 
 
@@ -65,7 +69,7 @@ async def main():
             return r, text(r)
 
         await call("stop_profile", name="http-demo")
-        await call("create_profile", name="http-demo", os_type="windows")
+        await call("create_profile", name="http-demo", os_type=OS_TYPE, engine=ENGINE)
         t0 = time.time()
         r, txt = await call("launch_profile", name="http-demo")
         check(
@@ -75,12 +79,25 @@ async def main():
         )
         r, txt = await call("browser_navigate", profile="http-demo", url="https://example.com")
         check("browser_navigate", "Example Domain" in txt, txt)
+        r, txt = await call("browser_snapshot", profile="http-demo")
+        check("browser_snapshot has link", "link" in txt and "Learn more" in txt, txt[:160])
+        r, txt = await call("browser_click", profile="http-demo", selector="role=link")
+        check("browser_click follows link", "iana.org" in txt, txt)
         r, _ = await call("browser_screenshot", profile="http-demo")
         img = [c for c in r.content if c.type == "image"]
-        check("browser_screenshot image", img and base64.b64decode(img[0].data)[:4] == b"\x89PNG")
+        check(
+            "browser_screenshot returns PNG image",
+            img
+            and img[0].mime_type == "image/png"
+            and base64.b64decode(img[0].data)[:8] == b"\x89PNG\r\n\x1a\n",
+            img and img[0].mime_type,
+        )
+        r, txt = await call("browser_tab_new", profile="http-demo", url="https://example.org")
+        check("browser_tab_new", not r.is_error and "example.org" in txt, txt[:120])
         r, txt = await call("stop_profile", name="http-demo")
         check("stop_profile", not r.is_error, txt[:60])
 
 
 asyncio.run(main())
 print(f"\n{sum(results)}/{len(results)} checks passed")
+sys.exit(0 if all(results) else 1)

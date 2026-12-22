@@ -5,6 +5,7 @@ import base64
 import json
 import os
 import pathlib
+import sys
 import time
 import urllib.error
 import urllib.request
@@ -15,6 +16,10 @@ from mcp.client.stdio import stdio_client
 BASE = os.getenv("FOXPROFILE_URL", "http://127.0.0.1:8000").rstrip("/")
 TOKEN = os.environ.get("FOXPROFILE_API_TOKEN", "")
 ROOT = str(pathlib.Path(__file__).resolve().parents[2])
+ENGINE = os.getenv("E2E_ENGINE", "chrome")
+HOST_OS = {"win32": "windows", "darwin": "macos"}.get(sys.platform, "linux")
+OS_TYPE = os.getenv("E2E_OS_TYPE", HOST_OS)
+PLATFORM = {"windows": "Win32", "macos": "MacIntel", "linux": "Linux"}[OS_TYPE]
 results = []
 
 
@@ -61,7 +66,7 @@ def text_of(result):
 
 async def main():
     params = StdioServerParameters(
-        command=os.path.join(ROOT, ".venv", "Scripts", "python.exe"),
+        command=sys.executable,
         args=["-m", "src.mcp_server"],
         cwd=ROOT,
         env={**os.environ, "FOXPROFILE_URL": BASE, "FOXPROFILE_API_TOKEN": TOKEN},
@@ -77,8 +82,13 @@ async def main():
             return r, text_of(r)
 
         await call("stop_profile", name="mcp-demo")
-        r, txt = await call("create_profile", name="mcp-demo", os_type="macos")
-        check("create_profile", not r.is_error and "mcp-demo" in txt, txt)
+        r, txt = await call("create_profile", name="mcp-demo", os_type=OS_TYPE, engine=ENGINE)
+        # MCP has no delete tool, so a rerun finds the profile from the earlier run.
+        check(
+            "create_profile",
+            (not r.is_error and "mcp-demo" in txt) or "already exists" in txt,
+            txt,
+        )
         r, txt = await call("create_profile", name="..", os_type="windows")
         check("create_profile rejects '..'", r.is_error, txt)
         t0 = time.time()
@@ -93,12 +103,14 @@ async def main():
         r, txt = await call("browser_click", profile="mcp-demo", selector="role=link")
         check("browser_click follows link", "iana.org" in txt, txt)
         r, txt = await call("browser_evaluate", profile="mcp-demo", script="navigator.platform")
-        check("evaluate shows macOS platform", "MacIntel" in txt, txt)
+        check(f"evaluate shows {OS_TYPE} platform", PLATFORM in txt, txt)
         r, _ = await call("browser_screenshot", profile="mcp-demo")
         img = [c for c in r.content if c.type == "image"]
         check(
             "browser_screenshot returns PNG image",
-            img and base64.b64decode(img[0].data)[:4] == b"\x89PNG",
+            img
+            and img[0].mime_type == "image/png"
+            and base64.b64decode(img[0].data)[:8] == b"\x89PNG\r\n\x1a\n",
             img and img[0].mime_type,
         )
         r, txt = await call(
@@ -133,8 +145,9 @@ async def main():
         r, txt = await call("export_cookies", name="mcp-demo", format="netscape")
         check("export_cookies netscape", "\tmcp\t1" in txt, txt[:120])
         r, txt = await call("get_fingerprint", name="mcp-demo")
-        check("get_fingerprint", "MacIntel" in txt, txt)
+        check("get_fingerprint", PLATFORM in txt, txt)
 
 
 asyncio.run(main())
 print(f"\n{sum(results)}/{len(results)} checks passed")
+sys.exit(0 if all(results) else 1)
