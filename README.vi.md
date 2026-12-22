@@ -131,7 +131,7 @@ python -c "import secrets; print(secrets.token_urlsafe(32))"
 
 Khi đưa lên VPS, nên đặt server sau reverse proxy có HTTPS (Caddy, Nginx) để token không bị gửi đi dưới dạng chữ thường. Trên Linux không có màn hình, đặt `FOXPROFILE_HEADLESS=virtual` (cần cài `xvfb`) để trình duyệt chạy trên màn hình ảo, khó bị phát hiện hơn chế độ headless thường.
 
-Hướng dẫn triển khai đầy đủ (Ubuntu, systemd, nginx, HTTPS): [docs/DEPLOY.md](docs/DEPLOY.md).
+Hướng dẫn triển khai đầy đủ (Ubuntu, systemd, nginx, HTTPS): [docs/DEPLOY.vi.md](docs/DEPLOY.vi.md).
 
 ## MCP: cho AI điều khiển trình duyệt
 
@@ -172,7 +172,7 @@ MCP **không** có tool xóa profile, để AI không thể vô tình xóa cooki
 
 Ngoài Camoufox (Firefox), profile có thể chạy trên engine **Chrome**: bản Chromium đã vá fingerprint ở tầng C++ ([Fury](https://github.com/furyteamtop/fury-antidetect-browser) 158, giấy phép AGPL-3.0, mặc định trên macOS Apple Silicon; và [fingerprint-chromium](https://github.com/adryfish/fingerprint-chromium) 148, giấy phép BSD-3-Clause, cho Windows/Linux và legacy). Chọn ở ô **Engine** khi tạo profile; không đổi được sau khi tạo. Bản trình duyệt (~110-190 MB tuỳ hệ điều hành, tải từ GitHub release upstream và kiểm tra SHA-256) được tự tải ở nền ngay khi tạo profile Chrome đầu tiên, hoặc lúc mở profile nếu chưa có; tiến độ hiện trong log. Muốn tải trước bằng tay: `python -m chrome_engine fetch`.
 
-Nên chọn đúng hệ điều hành của máy đang chạy RonC Profile: persona khác hệ điều hành sẽ lộ font của máy, và persona Linux trên Windows/macOS bị từ chối vì WebGL lộ GPU thật. Hỗ trợ Windows x64, macOS Apple Silicon và Linux x64 (hiện ít kiểm thử trên máy thật hơn). Chi tiết và kết quả kiểm thử: [chrome_engine/README.md](chrome_engine/README.md).
+Nên chọn đúng hệ điều hành của máy đang chạy RonC Profile: persona khác hệ điều hành sẽ lộ font của máy, và persona Linux trên Windows/macOS bị từ chối vì WebGL lộ GPU thật. Hỗ trợ Windows x64, macOS Apple Silicon và Linux x64 (hiện ít kiểm thử trên máy thật hơn). Chi tiết và kết quả kiểm thử: [chrome_engine/README.vi.md](chrome_engine/README.vi.md).
 
 Giới hạn đã biết:
 
@@ -304,7 +304,7 @@ ruff format --check conftest.py src tests chrome_engine native
 pytest                  # test cần trình duyệt thật sẽ tự bỏ qua nếu chưa tải
 ```
 
-Cấu trúc thư mục, quy ước code và quy trình gửi PR nằm trong [CONTRIBUTING.md](CONTRIBUTING.md). Thay đổi giao diện theo [DESIGN.md](DESIGN.md) và sửa cả app desktop lẫn web panel. Lịch sử thay đổi: [CHANGELOG.md](CHANGELOG.md).
+Cấu trúc thư mục, quy ước code và quy trình gửi PR nằm trong [CONTRIBUTING.md](CONTRIBUTING.md). Thay đổi giao diện theo [DESIGN.md](DESIGN.md) và sửa cả app desktop lẫn web panel. Lịch sử thay đổi: [CHANGELOG.vi.md](CHANGELOG.vi.md).
 
 ## Đóng góp
 

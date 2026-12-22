@@ -1,8 +1,10 @@
-# Triển khai RonC Profile lên VPS (Ubuntu 24.04)
+# Deploying RonC Profile on a VPS (Ubuntu 24.04)
 
-Chạy RonC Profile ở chế độ server (API, web panel, MCP) phía sau nginx có HTTPS, dưới một user hệ thống riêng. Cổng 8000 chỉ nghe trên `127.0.0.1`; mọi truy cập từ ngoài đi qua nginx và cần API token.
+English · [Tiếng Việt](DEPLOY.vi.md)
 
-## 1. Gói hệ thống và user riêng
+Run RonC Profile in server mode (REST API, web panel, MCP) behind nginx with HTTPS under a dedicated system user. Port `8000` binds to `127.0.0.1` only; all external traffic goes through nginx and requires an API token.
+
+## 1. System Packages and Dedicated User
 
 ```bash
 apt-get update
@@ -11,9 +13,9 @@ apt-get install -y git python3-venv xvfb libgtk-3-0t64 libx11-xcb1 libasound2t64
 useradd --system --create-home --home-dir /opt/ronc-profile --shell /usr/sbin/nologin roncprofile
 ```
 
-Ubuntu 22.04: dùng `libgtk-3-0` và `libasound2` (không có hậu tố `t64`).
+On Ubuntu 22.04, install `libgtk-3-0` and `libasound2` (without the `t64` suffix).
 
-## 2. Code, thư viện, trình duyệt
+## 2. Source Code, Dependencies, and Browser
 
 ```bash
 runuser -u roncprofile -- bash -c '
@@ -26,7 +28,7 @@ python3 -m venv .venv
 '
 ```
 
-## 3. Cấu hình
+## 3. Configuration
 
 ```bash
 TOKEN=$(python3 -c "import secrets; print(secrets.token_urlsafe(32))")
@@ -38,10 +40,10 @@ FOXPROFILE_API_PORT=8000
 EOF
 chown roncprofile:roncprofile /opt/ronc-profile/app/.env && chmod 600 /opt/ronc-profile/app/.env
 chmod 750 /opt/ronc-profile
-echo "Token: $TOKEN"   # lưu vào trình quản lý mật khẩu
+echo "Token: $TOKEN"   # store in a password manager
 ```
 
-## 4. Service
+## 4. systemd Service
 
 ```bash
 cp deploy/ronc-profile.service /etc/systemd/system/
@@ -51,25 +53,25 @@ curl -s http://127.0.0.1:8000/api/v1/info    # "headless":"virtual", "auth_requi
 
 ## 5. nginx + HTTPS
 
-Xem [deploy/nginx-ronc-profile.conf](../deploy/nginx-ronc-profile.conf). Nếu máy đã có nginx phục vụ site khác, chỉ thêm file site mới, chạy `nginx -t` trước khi reload, và không bật firewall khi chưa kiểm tra các dịch vụ đang chạy.
+See [deploy/nginx-ronc-profile.conf](../deploy/nginx-ronc-profile.conf). If nginx already serves other sites on this host, add a separate site file, run `nginx -t` before reloading, and do not enable a firewall without verifying existing services.
 
-Kiểm tra:
+Verify:
 
 ```bash
 curl -s -o /dev/null -w "%{http_code}\n" https://<domain>/                  # 200
 curl -s -o /dev/null -w "%{http_code}\n" https://<domain>/api/v1/profiles   # 401
-curl -s -m 5 http://<ip>:8000/ || echo "8000 đóng với Internet (đúng)"
+curl -s -m 5 http://<ip>:8000/ || echo "Port 8000 closed to the internet (expected)"
 ```
 
-## Cập nhật
+## Updating
 
 ```bash
 runuser -u roncprofile -- git -C /opt/ronc-profile/app pull
 systemctl restart ronc-profile
 ```
 
-Chạy `git` bằng root trên thư mục của user `roncprofile` sẽ bị từ chối ("dubious ownership"), nên luôn dùng `runuser`.
+Running `git` as `root` inside the `roncprofile` user's directory triggers a "dubious ownership" error, so always use `runuser`.
 
-## Lưu ý về IP của VPS
+## Note on VPS IP Reputation
 
-IP của VPS thuộc dải datacenter. Cloudflare và nhiều trang khác nhận ra điều này, nên dù vân tay sạch và múi giờ khớp IP, Turnstile thường vẫn hiện checkbox thay vì tự qua. Profile chạy trên VPS nên dùng proxy residential hoặc 4G; nút **Kiểm tra IP** trong hộp thoại profile sẽ cảnh báo khi IP bị gắn nhãn datacenter/hosting.
+VPS IPs belong to datacenter ranges. Cloudflare and many websites detect this, so even with a clean fingerprint and matching timezone, Turnstile often shows a checkbox instead of auto-passing. Use residential or mobile (4G/5G) proxies for VPS profiles; the **Check IP** button in the profile dialog warns when an exit IP is flagged as datacenter/hosting.

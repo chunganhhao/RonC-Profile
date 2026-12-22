@@ -131,7 +131,7 @@ python -c "import secrets; print(secrets.token_urlsafe(32))"
 
 On a VPS, put the server behind an HTTPS reverse proxy (Caddy, Nginx) so the token is never sent in clear text. On a display-less Linux box, `FOXPROFILE_HEADLESS=virtual` (needs `xvfb`) runs browsers on a virtual display, which is harder to detect than plain headless.
 
-Full deployment guide (Ubuntu, systemd, nginx, HTTPS; in Vietnamese): [docs/DEPLOY.md](docs/DEPLOY.md).
+Full deployment guide (Ubuntu, systemd, nginx, HTTPS): [docs/DEPLOY.md](docs/DEPLOY.md).
 
 ## MCP: let AI agents drive the browser
 
@@ -176,7 +176,7 @@ New Chrome profiles initialize Google search through Chromium's own settings edi
 
 Besides Camoufox (Firefox), a profile can run on the **Chrome** engine: a Chromium build with fingerprint spoofing patched in C++ ([Fury](https://github.com/furyteamtop/fury-antidetect-browser) 158, AGPL-3.0, default on macOS Apple Silicon; and [fingerprint-chromium](https://github.com/adryfish/fingerprint-chromium) 148, BSD-3-Clause, for Windows/Linux and legacy). Pick it in **Engine** when creating a profile; it cannot be changed afterwards. The browser build (~110-190 MB depending on the OS, fetched from upstream GitHub releases and verified by SHA-256) is downloaded in the background as soon as the first Chrome profile is created, or on launch if it is still missing; progress shows in the log. To fetch it ahead of time: `python -m chrome_engine fetch`.
 
-Pick the OS of the machine running RonC Profile: a persona of another OS leaks the machine's fonts, and a Linux persona on Windows/macOS is refused because WebGL reveals the real GPU. Supported: Windows x64, macOS Apple Silicon, Linux x64 (fewer tests on real hardware so far). Details and test results (in Vietnamese): [chrome_engine/README.md](chrome_engine/README.md).
+Pick the OS of the machine running RonC Profile: a persona of another OS leaks the machine's fonts, and a Linux persona on Windows/macOS is refused because WebGL reveals the real GPU. Supported: Windows x64, macOS Apple Silicon, Linux x64 (fewer tests on real hardware so far). Details and test results: [chrome_engine/README.md](chrome_engine/README.md).
 
 Known limitations:
 
@@ -302,7 +302,7 @@ ruff format --check conftest.py src tests chrome_engine native
 pytest                  # real-browser tests skip unless the browsers are fetched
 ```
 
-Project layout, code conventions and the PR process are in [CONTRIBUTING.md](CONTRIBUTING.md) (Vietnamese; issues and PRs in English are welcome). UI changes follow [DESIGN.md](DESIGN.md) and touch both the desktop app and the web panel. Release notes: [CHANGELOG.md](CHANGELOG.md).
+Project layout, code conventions and the PR process are in [CONTRIBUTING.md](CONTRIBUTING.md). UI changes follow [DESIGN.md](DESIGN.md) and touch both the desktop app and the web panel. Release notes: [CHANGELOG.md](CHANGELOG.md).
 
 ## Contributing
 

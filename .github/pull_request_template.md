@@ -1,24 +1,25 @@
-## Mô tả
+## Description / Mô tả
 
+<!-- What changed and why. Link related issues if any: "Closes #123" -->
 <!-- Thay đổi gì và vì sao. Liên kết issue nếu có: "Closes #123" -->
 
-## Loại thay đổi
+## Type of change / Loại thay đổi
 
-- [ ] Sửa lỗi (fix)
-- [ ] Tính năng mới (feat)
-- [ ] Tài liệu (docs)
-- [ ] Refactor / dọn code
-- [ ] Thay đổi gây vỡ tương thích (breaking change)
+- [ ] Bug fix / Sửa lỗi (`fix`)
+- [ ] New feature / Tính năng mới (`feat`)
+- [ ] Documentation / Tài liệu (`docs`)
+- [ ] Refactor / Cleanup / Dọn code
+- [ ] Breaking change / Thay đổi gây vỡ tương thích
 
-## Đã kiểm tra
+## Checklist / Đã kiểm tra
 
-- [ ] `ruff check conftest.py src tests chrome_engine native` và `ruff format --check conftest.py src tests chrome_engine native` không báo lỗi
-- [ ] `pytest` chạy qua hết
-- [ ] Đã thêm test cho thay đổi (nếu là logic)
-- [ ] Đã chạy thử app và mô tả cách test bên dưới
-- [ ] Chữ mới trên giao diện đã thêm vào `src/core/strings.py` cho cả `vi` và `en`
-- [ ] Không có cookie, proxy hay thông tin tài khoản thật trong PR
+- [ ] `ruff check conftest.py src tests chrome_engine native` and `ruff format --check conftest.py src tests chrome_engine native` pass / không báo lỗi
+- [ ] `pytest` passes / chạy qua hết
+- [ ] Added tests for logic changes / Đã thêm test cho thay đổi (nếu là logic)
+- [ ] Tested locally and described steps below / Đã chạy thử app và mô tả cách test bên dưới
+- [ ] New UI strings added to `src/core/strings.py` for both `en` and `vi` / Chữ mới trên giao diện đã thêm cho cả `en` và `vi`
+- [ ] No real cookies, proxies, or account credentials in this PR / Không có cookie, proxy hay thông tin tài khoản thật trong PR
 
-## Cách test
+## How to test / Cách test
 
-<!-- Các bước để người review tự kiểm tra lại -->
+<!-- Steps for reviewers to verify this change / Các bước để người review tự kiểm tra lại -->

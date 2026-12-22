@@ -1,8 +1,88 @@
+# Contributing to RonC Profile
+
+English · [Tiếng Việt](#đóng-góp-cho-ronc-profile)
+
+Thank you for wanting to contribute! Every kind of contribution is welcome: bug reports, feature requests, documentation, translations, and code.
+
+## Bug Reports and Feature Requests
+
+- **Bugs:** open a [new issue](../../issues/new/choose) using the **Bug report** template. Include your OS, Python version, reproduction steps, and relevant excerpts from `logs/`.
+- **Features:** use the **Feature request** template. Open an issue to discuss large changes before writing code so effort is not wasted.
+- **Security issues:** do not open a public issue. See [SECURITY.md](SECURITY.md).
+
+> ⚠️ Remove cookies, proxy passwords, and any account data before attaching logs or files.
+
+## Pull Request Workflow
+
+1. **Fork** the repository to your account and clone it locally.
+2. **Create a branch** from `main`, named by change type:
+   - `feat/<description>`: new feature
+   - `fix/<description>`: bug fix
+   - `docs/<description>`: documentation
+   - `refactor/<description>`, `test/<description>`, `chore/<description>`
+3. **Set up the dev environment:**
+   ```bash
+   python -m venv .venv
+   .venv\Scripts\activate          # Windows
+   source .venv/bin/activate       # Linux/macOS
+   pip install -r requirements-dev.txt
+   python -m camoucat fetch        # only needed to actually launch profiles
+   ```
+4. **Write code and tests.** Bug fixes should include a regression test. New features should include tests for their logic.
+5. **Run checks before pushing:**
+   ```bash
+   ruff check conftest.py src tests chrome_engine native
+   ruff format --check conftest.py src tests chrome_engine native
+   pytest
+   ```
+6. **Commit** using [Conventional Commits](https://www.conventionalcommits.org/):
+   ```text
+   feat(cookies): export cookies as Netscape cookies.txt
+   fix(api): report failed launches with status 502
+   docs: add proxy format examples
+   ```
+7. **Open a Pull Request** against `main` and fill in the PR template. CI runs lint and tests on Windows, Linux, and macOS. PRs are merged once CI is green and at least one maintainer approves.
+
+## Code Conventions
+
+- Python ≥ 3.10 with type hints for new functions.
+- Lint and format with `ruff` (configured in `pyproject.toml`).
+- **Do not hardcode UI strings.** Add keys to `src/core/strings.py` for **both** `en` and `vi`, then call `get_string("key")`. Tests fail if a key is missing in either language.
+- Always pass profile names through `validate_profile_name` before using them in file paths.
+- Never commit `profiles.json`, `camoufox_data/`, `logs/`, or `.env`: they contain real cookies and proxies.
+
+## Directory Layout
+
+```text
+src/
+  api/          REST API (FastAPI): routes, schemas, token auth, /mcp over HTTP
+  mcp_server/   MCP tools (client of the REST API; stdio entry: ronc_profile_mcp.py)
+  web/          web panel (one HTML file, no build step)
+  server.py     server mode entry point (API + panel, no desktop UI)
+  core/         configuration, logging, i18n strings
+  models/       Profile dataclass
+  services/
+    browser/    Camoufox/Chrome launching, fingerprints, cookies, page control (control.py)
+    profile/    profile storage and ZIP export/import
+    proxy/      proxy checking and Check IP (GeoIP cross-check)
+  ui/           Flet desktop UI: components, dialogs, actions
+  utils/        name validation, proxy parsing
+tests/          pytest suite
+```
+
+## License
+
+By submitting a contribution, you agree that it will be released under the project's [MIT License](LICENSE).
+
+All participants are expected to follow the [Code of Conduct](CODE_OF_CONDUCT.md).
+
+---
+
 # Đóng góp cho RonC Profile
 
-Cảm ơn bạn đã muốn đóng góp! Mọi đóng góp đều được chào đón: báo lỗi, đề xuất tính năng, sửa tài liệu, dịch thuật hay viết code.
+[English](#contributing-to-ronc-profile) · Tiếng Việt
 
-*English speakers: issues and pull requests in English are welcome too.*
+Cảm ơn bạn đã muốn đóng góp! Mọi đóng góp đều được chào đón: báo lỗi, đề xuất tính năng, sửa tài liệu, dịch thuật hay viết code.
 
 ## Báo lỗi và đề xuất
 
@@ -31,8 +111,8 @@ Cảm ơn bạn đã muốn đóng góp! Mọi đóng góp đều được chào
 4. **Viết code và test.** Sửa lỗi thì thêm test tái hiện lỗi đó. Thêm tính năng thì thêm test cho phần logic.
 5. **Kiểm tra trước khi đẩy lên:**
    ```bash
-   ruff check src tests
-   ruff format --check src tests
+   ruff check conftest.py src tests chrome_engine native
+   ruff format --check conftest.py src tests chrome_engine native
    pytest
    ```
 6. **Commit** theo chuẩn [Conventional Commits](https://www.conventionalcommits.org/):
@@ -62,7 +142,7 @@ src/
   core/         cấu hình, log, chuỗi đa ngôn ngữ
   models/       dataclass Profile
   services/
-    browser/    khởi chạy Camoufox, vân tay, cookie, điều khiển trang (control.py)
+    browser/    khởi chạy Camoufox/Chrome, vân tay, cookie, điều khiển trang (control.py)
     profile/    lưu, xuất/nhập profile
     proxy/      kiểm tra proxy, Kiểm tra IP (đối chiếu GeoIP)
   ui/           giao diện Flet: components, dialogs, actions

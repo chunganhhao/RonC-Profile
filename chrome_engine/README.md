@@ -1,19 +1,21 @@
-# Chrome engine
+# Chrome Engine
 
-Engine trình duyệt thứ hai cho RonC Profile, chạy song song với Camoufox/Camoucat: hỗ trợ [Fury](https://github.com/furyteamtop/fury-antidetect-browser) (AGPL-3.0; 158 mặc định trên macOS Apple Silicon, 159 đã staging chờ kích hoạt) và [fingerprint-chromium](https://github.com/adryfish/fingerprint-chromium) 148 (BSD-3-Clause, dựa trên ungoogled-chromium, Windows/Linux và legacy). Engine không tự build Chromium. Nó tải bản build đã ghim checksum rồi thêm những phần mà fork chưa có.
+English · [Tiếng Việt](README.vi.md)
 
-Engine đã được nối vào RonC Profile: profile có trường `engine` (`camoufox` hoặc `chrome`, cố định sau khi tạo). `BrowserLauncher` chạy `python -m chrome_engine.runner` cho profile Chrome (cùng protocol với runner Camoufox), cookie đi qua `cookie_tool.py` với engine `chrome`, và vân tay của profile Chrome là `chrome_persona.json`.
+The second browser engine for RonC Profile, running alongside Camoufox/Camoucat: supports [Fury](https://github.com/furyteamtop/fury-antidetect-browser) (AGPL-3.0; 158 default on macOS Apple Silicon, 159 staged pending activation) and [fingerprint-chromium](https://github.com/adryfish/fingerprint-chromium) 148 (BSD-3-Clause, based on ungoogled-chromium, Windows/Linux and legacy). This engine does not compile Chromium at runtime; it downloads checksum-pinned builds and layers the missing runtime pieces on top.
 
-## Cài và dùng
+The engine is wired directly into RonC Profile: each profile stores an immutable `engine` field (`camoufox` or `chrome`). `BrowserLauncher` runs `python -m chrome_engine.runner` for Chrome profiles (using the same control protocol as the Camoufox runner), cookies go through `cookie_tool.py` with engine `chrome`, and the Chrome fingerprint persona is saved in `chrome_persona.json`.
+
+## Setup and Usage
 
 ```bash
-python -m chrome_engine fetch            # tải ~190 MB, kiểm SHA-256, giải nén vào cache
-python -m chrome_engine info             # đường dẫn đã cài
+python -m chrome_engine fetch            # download (~110-190 MB), verify SHA-256, extract to cache
+python -m chrome_engine info             # show installed path
 python -m chrome_engine probe data/alice --timezone Asia/Ho_Chi_Minh --locale vi-VN
 python -m chrome_engine open  data/alice --proxy "socks5://user:pass@host:1080" --url https://example.com
 ```
 
-Thư mục cache mặc định là `%LOCALAPPDATA%\foxprofile\chrome`, `~/Library/Caches/foxprofile/chrome` hoặc `~/.cache/foxprofile/chrome`. Đặt `FOXPROFILE_CHROME_HOME` để đổi.
+Default cache directories are `%LOCALAPPDATA%\foxprofile\chrome`, `~/Library/Caches/foxprofile/chrome`, or `~/.cache/foxprofile/chrome`. Set `FOXPROFILE_CHROME_HOME` to override.
 
 ```python
 from chrome_engine import ChromeEngine
@@ -23,79 +25,79 @@ async with ChromeEngine("data/alice", proxy="http://u:p@1.2.3.4:8080") as contex
     await page.goto("https://example.com")
 ```
 
-`context` là một `BrowserContext` Playwright bình thường. Runner cho RonC Profile:
+`context` is a standard Playwright `BrowserContext`. Runner invocation used by RonC Profile:
 
 ```bash
-python -m chrome_engine.runner <tên> <proxy|None> <windows|macos|linux> [timezone] [locale]
-# in ra CONTROL:<port>:<token>, BROWSER_STARTED, BROWSER_CLOSED / LAUNCH_FAILED: ...
+python -m chrome_engine.runner <name> <proxy|None> <windows|macos|linux> [timezone] [locale]
+# prints CONTROL:<port>:<token>, BROWSER_STARTED, BROWSER_CLOSED / LAUNCH_FAILED: ...
 ```
 
-## Engine thêm gì vào fork
+## What the Engine Adds Over Upstream Builds
 
-| Vấn đề của fork / Playwright | Cách engine xử lý | File |
+| Upstream / Playwright Gap | How `chrome_engine` Handles It | Module |
 |---|---|---|
-| Bản 150.0.7871.186 crash renderer khi vẽ emoji lên canvas (đo được ~50% số lần mở) | Ghim bản 148.0.7778.215 (16/16 lần không crash), có test hồi quy | `release.py` |
-| Không có danh tính cố định theo profile | Persona (seed, OS, phiên bản OS, brand, số nhân, timezone, locale) lưu `chrome_persona.json` | `persona.py` |
-| `--proxy-server` không nhận mật khẩu, không hỗ trợ SOCKS5 có auth | Proxy bridge trên loopback, chuyển qua upstream HTTP/HTTPS/SOCKS5 có auth; tên miền gửi cho proxy, không phân giải tại máy (không rò DNS) | `proxy_bridge.py` |
-| Timezone/locale không theo IP proxy | Tra IP thoát qua bridge, dùng GeoIP của Camoufox; tra thất bại thì **từ chối mở** (thay vì lộ timezone máy thật) | `geo.py`, `engine.py` |
-| Playwright thêm các switch mà trang web đo được (`--enable-automation`, `--disable-popup-blocking`, `--hide-scrollbars`, `--force-color-profile=srgb`, tắt bfcache, tắt throttling, `--no-sandbox`, tắt storage partitioning…) | Bỏ chọn lọc, gồm cả đúng chuỗi `--disable-features` đọc từ driver Playwright đang cài | `engine.py` |
-| Headless báo màn hình 800x600, scrollbar 0px | `--screen-info`/`--window-size` 1920x1080, giữ scrollbar | `engine.py` |
-| WebRTC: fork chặn hết UDP; nếu mở lại thì lộ IP LAN (fork không che bằng mDNS) | Có proxy: chặn UDP. Không proxy: chỉ lộ IP public (`default_public_interface_only`), không bao giờ lộ IP LAN | `engine.py` |
-| Persona OS khác host tự mâu thuẫn | Bảng tương thích; persona Linux trên host Windows hoặc macOS bị từ chối (WebGL vẫn báo GPU thật của máy) | `persona.py` |
-| Cần biết trang web thực sự thấy gì | Probe đọc từ window, worker, iframe, ServiceWorker, SharedWorker, header HTTP; `check()` liệt kê mọi chỗ lệch | `probe.py` |
+| Build `150.0.7871.186` crashes the renderer when drawing emoji onto canvas (~50% of launches) | Pins `148.0.7778.215` (16/16 passes) with a regression test | `release.py` |
+| No persistent per-profile identity | Persona (`seed`, OS, OS version, brand, CPU cores, timezone, locale) persisted in `chrome_persona.json` | `persona.py` |
+| `--proxy-server` rejects credentials and authenticated SOCKS5 | Loopback proxy bridge forwarding to upstream HTTP/HTTPS/SOCKS5 with auth; hostnames resolved remotely (no DNS leak) | `proxy_bridge.py` |
+| Timezone/locale do not follow proxy exit IP | Looks up exit IP through the bridge using Camoufox GeoIP; fails closed instead of leaking the host timezone | `geo.py`, `engine.py` |
+| Playwright injects detectable switches (`--enable-automation`, `--disable-popup-blocking`, `--hide-scrollbars`, `--force-color-profile=srgb`, disabling bfcache/throttling, `--no-sandbox`, disabling storage partitioning, etc.) | Selectively strips them, including exact `--disable-features` entries read from the installed Playwright driver | `engine.py` |
+| Headless reports `800x600` screen and `0px` scrollbars | Sets `--screen-info`/`--window-size` to `1920x1080` and preserves scrollbars | `engine.py` |
+| WebRTC: upstream blocks all UDP; re-enabling leaks LAN IPs (no mDNS masking) | With proxy: blocks UDP. Without proxy: `default_public_interface_only` (never leaks LAN IPs) | `engine.py` |
+| Cross-OS personas contradict host hardware | Compatibility matrix; Linux persona on Windows/macOS is refused because WebGL exposes the real GPU | `persona.py` |
+| Need visibility into what pages actually observe | Probe inspects window, worker, iframe, ServiceWorker, SharedWorker, and HTTP headers; `check()` flags mismatches | `probe.py` |
 
-## Tương thích persona ↔ máy chủ
+## Persona ↔ Host Compatibility
 
-| Máy chủ \ Persona | Windows | macOS | Linux |
+| Host \ Persona | Windows | macOS | Linux |
 |---|---|---|---|
-| Windows | ok | cảnh báo: font Windows lộ qua đo font | **từ chối**: WebGL báo Direct3D 11 |
-| Linux | cảnh báo: font Linux | cảnh báo: font Linux | ok |
-| macOS | cảnh báo: font macOS, scrollbar overlay 0px | ok | **từ chối**: WebGL báo GPU Apple thật |
+| Windows | ok | warning: Windows fonts leak via font probing | **refused**: WebGL reports Direct3D 11 |
+| Linux | warning: Linux fonts leak | warning: Linux fonts leak | ok |
+| macOS | warning: macOS fonts, 0px overlay scrollbars | ok | **refused**: WebGL reports real Apple GPU |
 
-Hàng Windows và macOS được đo trực tiếp; hàng Linux là suy luận và chưa kiểm chứng.
+Windows and macOS rows were measured directly; the Linux row is inferred and not yet verified on bare metal.
 
-Bản macOS của fork chỉ có arm64: Mac Intel không được hỗ trợ (`fetch` báo lỗi thay vì tải về một bản không chạy được). Python x86_64 chạy qua Rosetta trên Mac Apple Silicon vẫn được nhận là arm64.
+The upstream macOS build is arm64-only: Intel Macs are unsupported (`fetch` errors instead of downloading an unusable build). x86_64 Python running under Rosetta on Apple Silicon is still detected as arm64.
 
-## Kết quả kiểm thử (2026-10-09, Windows 11, fingerprint-chromium 148.0.7778.215)
+## Test Results (2026-10-09, Windows 11, fingerprint-chromium 148.0.7778.215)
 
 ```bash
-pytest chrome_engine/tests                 # 191 test; test cần browser tự skip nếu chưa fetch
+pytest chrome_engine/tests                 # browser tests skip automatically if not fetched
 pytest chrome_engine/tests -m "not browser"
-python chrome_engine/e2e/detection_e2e.py headed headless   # cần internet
+python chrome_engine/e2e/detection_e2e.py headed headless   # requires internet
 ```
 
-- Test đơn vị: release, fetch (checksum, rollback, path traversal), persona, proxy bridge (HTTP/SOCKS5 có auth, sai mật khẩu, upstream chết, 25 tunnel song song, body 3 MB), probe check (mỗi loại lệch đều bị bắt).
-- Test tích hợp với browser thật: fingerprint nhất quán ở headed/headless/offscreen, brand Chrome/Edge, persona macOS trên Windows, emoji canvas không crash, cùng seed = cùng thiết bị, khác seed = khác thiết bị, cookie/localStorage/persona giữ qua lần mở sau, proxy HTTP và SOCKS5 có auth (không rò DNS), sai mật khẩu proxy không bao giờ đi thẳng, geoip, popup blocker hoạt động, storage partitioning bật, `Runtime.enable` không lộ, WebRTC theo proxy, 3 profile song song cách ly nhau.
-- Runner: đúng thứ tự `CONTROL` → `BROWSER_STARTED`, điều khiển qua control server, lưu/khôi phục tab, runner bị kill cứng vẫn mở lại được profile, đóng tab cuối → `BROWSER_CLOSED`.
-- Trang kiểm tra công khai, cả headed và headless: sannysoft pass toàn bộ, vượt Cloudflare challenge, BrowserScan "Normal", CreepJS 0% headless (Chrome thật chạy dưới Playwright: 33% headless).
+- Unit tests: release metadata, fetch (checksum, rollback, path traversal), persona, proxy bridge (HTTP/SOCKS5 auth, bad credentials, dead upstream, 25 concurrent tunnels, 3 MB payload), probe check.
+- Real-browser integration tests: consistent fingerprint across headed/headless/offscreen, Chrome/Edge brand, macOS persona on Windows, emoji canvas non-crash, seed determinism, cookie/localStorage/persona persistence, authenticated HTTP/SOCKS5 proxy (no DNS leak), bad proxy never falls back direct, GeoIP, popup blocker, storage partitioning, no `Runtime.enable` leak, proxy WebRTC policy, 3 isolated concurrent profiles.
+- Runner: `CONTROL` → `BROWSER_STARTED` ordering, control server actions, tab save/restore, hard-kill recovery, closing last tab → `BROWSER_CLOSED`.
+- Public detection sites (headed & headless): sannysoft green, passes Cloudflare challenge, BrowserScan "Normal", CreepJS 0% headless (stock Chrome under Playwright: 33% headless).
 
-## Kết quả kiểm thử (2026-10-09, macOS 15.3, Apple M1 Pro, fingerprint-chromium 148.0.7778.215)
+## Test Results (2026-10-09, macOS 15.3, Apple M1 Pro, fingerprint-chromium 148.0.7778.215)
 
-- `fetch`: tải `.dmg`, kiểm SHA-256, giải nén bằng `hdiutil`; binary arm64 ký ad-hoc chạy được.
-- Test tích hợp với browser thật: 23 pass, 1 skip (`test_macos_persona_on_windows_host`, chỉ chạy trên Windows).
-- Probe persona macOS (headed và headless): 0 issue; WebGL báo GPU đã giả (vd. Apple M4), không lộ chip thật.
-- Probe persona Windows: scrollbar 0px (scrollbar overlay của macOS khi cài đặt "Tự động"); font macOS lộ.
-- Probe persona Linux: WebGL lộ `ANGLE Metal Renderer: Apple M1 Pro`, nên tổ hợp này bị từ chối.
-- Trang kiểm tra công khai (headed và headless, persona macOS): sannysoft pass toàn bộ, vượt Cloudflare challenge, BrowserScan "Normal", CreepJS 0% headless.
+- `fetch`: downloaded `.dmg`, verified SHA-256, extracted via `hdiutil`; ad-hoc signed arm64 binary launches cleanly.
+- Real-browser integration tests: 23 passed, 1 skipped (`test_macos_persona_on_windows_host`, Windows-only).
+- macOS persona probe (headed & headless): 0 issues; WebGL reports spoofed GPU (e.g. Apple M4), not the real chip.
+- Windows persona probe: 0px scrollbars (macOS overlay scrollbars on "Automatic"); macOS fonts exposed.
+- Linux persona probe: WebGL exposes `ANGLE Metal Renderer: Apple M1 Pro`, so this combination is refused.
+- Public detection sites (headed & headless, macOS persona): sannysoft green, passes Cloudflare challenge, BrowserScan "Normal", CreepJS 0% headless.
 
-## Giới hạn đã biết
+## Known Limitations
 
-- Font là font của máy chủ. Persona khác OS sẽ lộ qua đo font.
-- Ảnh render WebGL (pixel) vẫn từ GPU thật; chỉ chuỗi vendor/renderer và tham số được giả.
-- WebRTC không có candidate host dạng mDNS như Chrome thật (fork tắt). Không lộ IP, nhưng là một điểm khác biệt nhỏ.
-- `userAgentData.fullVersionList` báo bản vá do fork chọn (vd. 148.0.7778.97), không phải số build thật.
-- Chưa kiểm chứng trên Linux; bản `.dmg` chỉ giải nén được trên macOS và chỉ chạy trên Apple Silicon.
-- Persona macOS luôn báo `devicePixelRatio` 1, trong khi MacBook thật gần như luôn là 2 (Retina). Ở headless, `availHeight` bằng `height` (không trừ thanh menu).
-- Persona Windows trên macOS: scrollbar 0px. Đặt `defaults write org.chromium.Chromium AppleShowScrollBars Always` đưa về 15px (Windows thật 17px), nhưng cài đặt đó áp dụng cho mọi Chromium cùng bundle id trên máy.
-- Phát hiện qua thời gian phản hồi CDP chưa được xử lý.
-- Proxy bridge nghe trên `127.0.0.1` cổng ngẫu nhiên, không có mật khẩu (Chromium không gửi được). Trang web không dùng được nó (không gửi được `CONNECT`, request thường bị trả 400), nhưng tiến trình khác trên cùng máy có thể đi ra ngoài qua proxy của profile trong lúc profile đang mở.
-- Phụ thuộc fork bên ngoài: nâng phiên bản phải chạy lại toàn bộ test (đặc biệt `test_emoji_canvas_does_not_crash`) trước khi đổi `DEFAULT_VERSION`.
+- Fonts come from the host OS. Cross-OS personas leak host fonts through font measurement.
+- WebGL rendered pixels still come from the real GPU; only vendor/renderer strings and parameters are spoofed.
+- WebRTC does not emit mDNS host candidates like stock Chrome (disabled upstream). No IP leaks, but a minor fingerprint delta.
+- `userAgentData.fullVersionList` reports the upstream patch version (e.g. `148.0.7778.97`), not the actual build number.
+- Not yet validated on Linux hardware; `.dmg` extraction works on macOS Apple Silicon only.
+- macOS personas always report `devicePixelRatio` 1, whereas real MacBooks are almost always 2 (Retina). In headless mode, `availHeight` equals `height` (menu bar not subtracted).
+- Windows persona on macOS: 0px scrollbars. Setting `defaults write org.chromium.Chromium AppleShowScrollBars Always` restores 15px (stock Windows is 17px), but applies globally to Chromium with the same bundle id.
+- CDP response-timing detection is not mitigated.
+- The loopback proxy bridge listens on a random `127.0.0.1` port without auth (Chromium cannot send bridge auth). Web pages cannot use it (no `CONNECT`, plain requests return 400), but other local processes can egress through the profile's proxy while the profile is open.
+- External fork dependency: upgrading pinned versions requires re-running the full test suite (especially `test_emoji_canvas_does_not_crash`) before updating `DEFAULT_VERSION`.
 
-## Ghi công & Giấy phép
+## Attribution & Licenses
 
-- **[FoxProfile](https://github.com/chienbm98/foxprofile)** (`chienbm98`, giấy phép MIT) — nguồn gốc kiến trúc `chrome_engine` ban đầu.
-- **[Fury](https://github.com/furyteamtop/fury-antidetect-browser)** (`furyteamtop`, AGPL-3.0, [furybrowser.dev](https://furybrowser.dev)) — lõi Chromium 158 (mặc định trên macOS Apple Silicon) và 159 (đã staging, chờ kích hoạt; tải lúc chạy, ghim SHA-256).
-- **[fingerprint-chromium](https://github.com/adryfish/fingerprint-chromium)** (`adryfish`, BSD-3-Clause) — binary Chromium vá fingerprint được ghim SHA-256 và tải lúc chạy.
-- **[ungoogled-chromium](https://github.com/ungoogled-software/ungoogled-chromium)** (BSD-3-Clause) — nền tảng gốc của `fingerprint-chromium`.
-- **[Playwright](https://github.com/microsoft/playwright-python)** (`Microsoft Corporation`, Apache-2.0) — driver điều khiển trình duyệt.
-- Xem [`../THIRD_PARTY_NOTICES.md`](../THIRD_PARTY_NOTICES.md) để biết đầy đủ thông tin bản quyền và license.
+- **[FoxProfile](https://github.com/chienbm98/foxprofile)** (`chienbm98`, MIT License) — original `chrome_engine` architecture.
+- **[Fury](https://github.com/furyteamtop/fury-antidetect-browser)** (`furyteamtop`, AGPL-3.0, [furybrowser.dev](https://furybrowser.dev)) — Chromium 158 core (default on macOS Apple Silicon) and 159 (staged, pending activation; downloaded at runtime, SHA-256 pinned).
+- **[fingerprint-chromium](https://github.com/adryfish/fingerprint-chromium)** (`adryfish`, BSD-3-Clause) — SHA-256 pinned fingerprint-patched Chromium binary downloaded at runtime.
+- **[ungoogled-chromium](https://github.com/ungoogled-software/ungoogled-chromium)** (BSD-3-Clause) — upstream foundation for `fingerprint-chromium`.
+- **[Playwright](https://github.com/microsoft/playwright-python)** (`Microsoft Corporation`, Apache-2.0) — browser automation driver.
+- See [`../THIRD_PARTY_NOTICES.md`](../THIRD_PARTY_NOTICES.md) for complete copyright and license notices.

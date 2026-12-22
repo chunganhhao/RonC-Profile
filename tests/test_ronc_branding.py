@@ -62,11 +62,31 @@ def test_docs_rebrand_and_fury_attribution():
         "README.md",
         "README.vi.md",
         "chrome_engine/README.md",
+        "chrome_engine/README.vi.md",
     ):
         text = (root / rel).read_text(encoding="utf-8")
         assert "furyteamtop/fury-antidetect-browser" in text
         assert "AGPL-3.0" in text
         assert "chienbm98/foxprofile" in text
+
+    for paired in (
+        "CHANGELOG.md",
+        "CHANGELOG.vi.md",
+        "docs/DEPLOY.md",
+        "docs/DEPLOY.vi.md",
+        "chrome_engine/README.md",
+        "chrome_engine/README.vi.md",
+    ):
+        assert (root / paired).is_file()
+
+    for rel, (en_heading, vi_heading) in (
+        ("SECURITY.md", ("# Security Policy", "# Chính sách bảo mật")),
+        ("CODE_OF_CONDUCT.md", ("# Code of Conduct", "# Quy tắc ứng xử")),
+        ("CONTRIBUTING.md", ("# Contributing to RonC Profile", "# Đóng góp cho RonC Profile")),
+    ):
+        text = (root / rel).read_text(encoding="utf-8")
+        assert en_heading in text
+        assert vi_heading in text
 
     for rel in ("THIRD_PARTY_NOTICES.md", "README.md", "README.vi.md"):
         text = (root / rel).read_text(encoding="utf-8")

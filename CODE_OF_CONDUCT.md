@@ -1,4 +1,23 @@
+# Code of Conduct
+
+English · [Tiếng Việt](#quy-tắc-ứng-xử)
+
+This project follows the [Contributor Covenant, version 2.1](https://www.contributor-covenant.org/version/2/1/code_of_conduct/).
+
+Summary:
+
+- Respect everyone regardless of experience, gender, sexual orientation, disability, appearance, ethnicity, religion, or nationality.
+- Critique ideas and code, not people.
+- No harassment, offensive content, or publishing someone else's private information.
+- Do not use issues or discussions to advertise or sell accounts, proxies, or services.
+
+Violations may result in comment removal, locked issues, or being blocked from the project. Report violations confidentially to the maintainer via GitHub (**RonC** — [@chunganhhao](https://github.com/chunganhhao)).
+
+---
+
 # Quy tắc ứng xử
+
+[English](#code-of-conduct) · Tiếng Việt
 
 Dự án áp dụng [Contributor Covenant phiên bản 2.1](https://www.contributor-covenant.org/version/2/1/code_of_conduct/).
 
