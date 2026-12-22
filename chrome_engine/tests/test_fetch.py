@@ -3,6 +3,7 @@ import io
 import json
 import os
 import struct
+import sys
 import tarfile
 import time
 import zipfile
@@ -266,6 +267,7 @@ def test_unpack_never_removes_a_finished_install(tmp_path, fake_release, monkeyp
     assert first.read_bytes() == b"MZ"
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="macOS /Volumes mount guard needs POSIX paths")
 def test_external_volume_unmounted_refused(tmp_path, fake_release, monkeypatch):
     from pathlib import Path
 

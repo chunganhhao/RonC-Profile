@@ -1,6 +1,7 @@
 """Native capability requires the pinned whole payload, not a self-authorized launcher."""
 
 import json
+import sys
 
 import pytest
 
@@ -55,7 +56,20 @@ def test_complete_pinned_bundle_is_accepted_and_portable(accepted_bundle, tmp_pa
     assert accepted(clone / executable.relative_to(tmp_path))
 
 
-@pytest.mark.parametrize("change", ["missing", "framework", "helper", "extra", "mode", "link"])
+@pytest.mark.parametrize(
+    "change",
+    [
+        "missing",
+        "framework",
+        "helper",
+        "extra",
+        pytest.param(
+            "mode",
+            marks=pytest.mark.skipif(sys.platform == "win32", reason="POSIX executable mode bits"),
+        ),
+        "link",
+    ],
+)
 def test_changed_payload_is_not_accepted(accepted_bundle, tmp_path, change):
     app, executable, framework, helper, _ = accepted_bundle
     if change == "missing":

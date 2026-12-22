@@ -1,4 +1,5 @@
 import re
+import sys
 
 import pytest
 
@@ -275,6 +276,10 @@ def test_infer_unbound_chrome_version_protects_legacy_profiles(tmp_path, monkeyp
         release.infer_unbound_chrome_version(marker_link)
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="Windows strips trailing spaces from directory names",
+)
 def test_infer_unbound_chrome_version_rejects_corrupt_stamps_and_unlisted_symlinks(
     tmp_path, monkeypatch
 ):

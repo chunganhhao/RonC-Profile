@@ -16,7 +16,18 @@ class FakeProc:
         return None
 
 
-@pytest.mark.parametrize("blocked_log", [False, True])
+@pytest.mark.parametrize(
+    "blocked_log",
+    [
+        False,
+        pytest.param(
+            True,
+            marks=pytest.mark.skipif(
+                sys.platform == "win32", reason="chmod cannot make a directory unwritable"
+            ),
+        ),
+    ],
+)
 @pytest.mark.parametrize("error_type", ["EngineError", "RuntimeError"])
 def test_chrome_traceback_stays_in_file_not_launcher_callback(
     monkeypatch, tmp_path, error_type, blocked_log
@@ -424,6 +435,7 @@ def test_api_launch_answers_409_when_the_browser_appeared_meanwhile(tmp_path, mo
     assert r.json()["detail"] == "Browser already running"
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="Fake runner stops via a POSIX SIGTERM handler")
 def test_session_scoped_stop_handles_shutdown_all_pre_ready_and_stale_stop_race(
     tmp_path, monkeypatch
 ):
@@ -667,6 +679,7 @@ def test_exit_during_on_ready_keeps_http_200_and_persists_stop_timestamp(tmp_pat
         bl.shutdown_all()
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="Fake runner stops via a POSIX SIGTERM handler")
 def test_failed_relaunch_does_not_cancel_valid_stop_of_previous_session(tmp_path, monkeypatch):
     import time
 
@@ -751,6 +764,7 @@ def test_failed_relaunch_does_not_cancel_valid_stop_of_previous_session(tmp_path
         bl.shutdown_all()
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="Fake runner stops via a POSIX SIGTERM handler")
 @pytest.mark.parametrize("engine", ["chrome", "camoufox"])
 def test_relaunch_failing_inside_runner_lease_keeps_previous_stop(tmp_path, monkeypatch, engine):
     from fastapi.testclient import TestClient
@@ -955,6 +969,7 @@ def test_late_ready_from_dead_session_cannot_reclaim_ownership_from_newer_sessio
         bl.shutdown_all()
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="os.kill(pid, 0) liveness probe is POSIX-only")
 def test_clean_process_exit_atexit_persists_stop_when_on_ready_is_slow(tmp_path):
     import os
     import subprocess
@@ -1043,6 +1058,7 @@ print(f"ATEXIT_BEGIN {{time.monotonic():.4f}}", flush=True)
     assert effective_idle_timestamp(reloaded)[1] == "last_stopped_tooltip"
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="os.kill(pid, 0) liveness probe is POSIX-only")
 def test_ready_publish_and_exit_race_never_returns_502_after_owner_bound(tmp_path, monkeypatch):
     import os
     import time
@@ -1316,6 +1332,7 @@ def test_clock_rollback_and_future_zip_timestamps_update_on_new_session(tmp_path
         bl2.shutdown_all()
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="os.kill(pid, 0) liveness probe is POSIX-only")
 def test_atexit_bounds_wait_when_manager_rlock_held_by_slow_fsync(tmp_path, monkeypatch):
     import json
     import os
@@ -1440,6 +1457,7 @@ print(f"ATEXIT_BEGIN {{time.monotonic():.4f}}", flush=True)
     assert "SlowFsync" in parsed
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="os.kill(pid, 0) liveness probe is POSIX-only")
 def test_same_launcher_session_order_never_inverts_when_claim_gated(tmp_path, monkeypatch):
     import os
     import time
@@ -1590,6 +1608,7 @@ def test_same_launcher_session_order_never_inverts_when_claim_gated(tmp_path, mo
         bl.shutdown_all()
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="Fake runner stops via a POSIX SIGTERM handler")
 def test_cross_process_delayed_stop_never_overwrites_newer_session_and_zip_cannot_forge_gen(
     tmp_path, monkeypatch
 ):
@@ -1845,6 +1864,7 @@ print(f"B_DONE {{reloaded.last_launched_at}} {{reloaded.last_stopped_at}}", flus
         container2.browser_launcher.shutdown_all()
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="os.kill(pid, 0) liveness probe is POSIX-only")
 def test_cross_process_delayed_claim_never_overwrites_newer_session_after_lease_loss(
     tmp_path, monkeypatch
 ):
@@ -2042,6 +2062,7 @@ print(f"B_DONE {{reloaded.last_launched_at}} {{reloaded.last_stopped_at}}", flus
     assert effective_idle_timestamp(reloaded)[1] == "last_stopped_tooltip"
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="os.kill(pid, 0) liveness probe is POSIX-only")
 def test_atexit_bounds_wait_when_seq_generation_write_stalls(tmp_path):
     import json
     import os
@@ -2160,6 +2181,7 @@ print(f"ATEXIT_BEGIN {{time.monotonic():.4f}}", flush=True)
     assert parsed["FastOther"].get("last_stopped_at") is not None
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="os.kill(pid, 0) liveness probe is POSIX-only")
 def test_atexit_stop_first_bounds_wait_when_seq_write_stalls_and_backfills_when_fast(tmp_path):
     import json
     import os
@@ -2383,6 +2405,7 @@ print(f"ATEXIT_BEGIN {{time.monotonic():.4f}}", flush=True)
     assert row["last_stopped_at"] >= row["last_launched_at"]
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="Fake runner stops via a POSIX SIGTERM handler")
 def test_readonly_cookie_export_between_child_exit_and_stop_preserves_stop_timestamp(
     tmp_path, monkeypatch
 ):
@@ -2661,6 +2684,7 @@ def test_transient_claim_timeout_on_launch_recovers_on_stop_after_seq_lease_rele
         bl.shutdown_all()
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="os.kill(pid, 0) liveness probe is POSIX-only")
 def test_rename_or_delete_and_name_reuse_blocks_stale_unclaimed_and_claimed_callbacks(
     tmp_path, monkeypatch
 ):
@@ -3109,6 +3133,7 @@ def test_owner_marker_write_failure_rolls_back_rename_delete_and_import_and_save
         bl.shutdown_all()
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="os.kill(pid, 0) liveness probe is POSIX-only")
 def test_cross_process_owner_write_enospc_rolls_back_and_retry_blocks_stale_callback(
     tmp_path, monkeypatch
 ):
@@ -3494,6 +3519,7 @@ finally:
     )
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="os.kill(pid, 0) liveness probe is POSIX-only")
 def test_mid_rename_callback_survives_enospc_rollback_and_double_enospc_and_blocks_on_commit(
     tmp_path, monkeypatch
 ):

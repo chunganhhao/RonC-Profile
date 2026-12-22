@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import stat
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -120,6 +121,7 @@ def test_build_fury_config_rejects_non_macos_or_bad_webrtc_and_handles_edge_fall
     assert cfg["screen"]["width"] > 0 and cfg["screen"]["height"] > 0
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX file mode bits")
 def test_prepare_fury_launch_uses_private_perms_instant_unlink_and_no_env_vars(tmp_path):
     exe, _ = _make_fake_fury_app(tmp_path)
     wrapper = fury_mod.prepare_fury_launch(exe, {"schema_version": 1, "secret": "ok"})
@@ -168,6 +170,10 @@ def test_tampered_fury_bundle_fails_closed(tmp_path, monkeypatch):
         asyncio.run(eng_default.start())
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="Covers the POSIX wrapper-script launch; Windows launches Fury over CDP",
+)
 def test_chrome_engine_fury_start_defense_in_depth_and_cleanup(tmp_path, monkeypatch):
     exe, digest = _make_fake_fury_app(tmp_path)
     monkeypatch.setattr(engine_mod, "host_os", lambda: "macos")
@@ -296,6 +302,10 @@ def test_chrome_engine_fury_start_defense_in_depth_and_cleanup(tmp_path, monkeyp
         assert not seen_wrapper_dirs[-1].exists()
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="Covers the POSIX wrapper-script launch; Windows launches Fury over CDP",
+)
 def test_fury_launch_color_scheme_matches_persona_and_preserves_legacy_null(tmp_path, monkeypatch):
     fury_exe, digest = _make_fake_fury_app(tmp_path)
     legacy_exe = tmp_path / "Chromium.app" / "Contents" / "MacOS" / "Chromium"
@@ -405,6 +415,10 @@ def test_fury_launch_color_scheme_matches_persona_and_preserves_legacy_null(tmp_
             asyncio.run(eng.stop())
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="Core apply/prune is blocked on Windows until backup ACL verification is supported",
+)
 def test_p1_1_activation_and_runner_gate_block_unreleased_fury(tmp_path, monkeypatch):
     from src.api import app, auth
     from src.core import config
@@ -619,6 +633,10 @@ def _make_fake_chromium_148_app(root: Path) -> Path:
     return exe
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="Core apply/prune is blocked on Windows until backup ACL verification is supported",
+)
 def test_p1_2_default_unbound_managed_paths_and_core_manager_reject_mismatched_fury(
     tmp_path, monkeypatch
 ):
@@ -1163,7 +1181,7 @@ def test_p2_3_late_init_failed_graceful_stop_falls_back_to_forced_cleanup(stop_m
         async def start(self) -> FakePW:
             self.run_task = asyncio.create_task(run(self._connection, self._transport))
             self.started.set()
-            await asyncio.sleep(0.03)
+            await asyncio.sleep(0.005)
             return self._pw
 
     created_mgrs: list[LateInitManager] = []
@@ -1596,6 +1614,10 @@ def test_detect_cookie_key_mode_and_engine_fail_closed(tmp_path, monkeypatch):
         con.close()
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="Core apply/prune is blocked on Windows until backup ACL verification is supported",
+)
 def test_unbound_legacy_148_provenance_preserved_across_runner_cookie_tool_and_backup(
     tmp_path, monkeypatch
 ):
@@ -1839,6 +1861,10 @@ def test_detect_cookie_key_mode_subprofiles_wal_sidecars_and_malformed(tmp_path)
         fury_mod.detect_cookie_key_mode(p_custom_link)
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="Core apply/prune is blocked on Windows until backup ACL verification is supported",
+)
 def test_staging_only_legacy_148_resolves_for_runner_cookie_tool_and_backup(tmp_path, monkeypatch):
     from src.core import config
     from src.models.profile import Profile
@@ -1955,6 +1981,10 @@ def test_staging_only_legacy_148_resolves_for_runner_cookie_tool_and_backup(tmp_
     assert recovery["previous_executable"] == str(staged_148_exe)
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="Core apply/prune is blocked on Windows until backup ACL verification is supported",
+)
 def test_unbound_ambiguous_or_corrupt_provenance_fails_closed_across_callers(
     tmp_path, monkeypatch, capsys
 ):
@@ -2335,6 +2365,10 @@ def test_end_of_options_marker_and_v11_feature_rejection_leave_persona_and_files
     assert json.loads((v11_saved / "chrome_persona.json").read_text("utf-8"))["locale"] == "en-US"
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="Windows strips trailing spaces from directory names",
+)
 def test_outer_whitespace_cli_tokens_rejected_before_profile_access_or_startup(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):

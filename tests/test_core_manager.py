@@ -1,6 +1,7 @@
 import errno
 import hashlib
 import json
+import sys
 import zipfile
 from contextlib import contextmanager
 from pathlib import Path
@@ -34,6 +35,10 @@ def fixture_core(tmp_path, monkeypatch):
     return release, asset
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="Core apply/prune is blocked on Windows until backup ACL verification is supported",
+)
 def test_inventory_is_readonly_even_with_incomplete_stage(tmp_path, fixture_core, monkeypatch):
     monkeypatch.setattr(fetch, "installed_executable", lambda: None)
     before = sorted(str(p) for p in tmp_path.rglob("*"))
@@ -287,6 +292,10 @@ def apply_call(fixture, **kwargs):
     )
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="Core apply/prune is blocked on Windows until backup ACL verification is supported",
+)
 def test_backed_up_apply_only_changes_future_binding(apply_fixture, tmp_path):
     from src.services.profile import manager
 
@@ -312,6 +321,10 @@ def test_backed_up_apply_only_changes_future_binding(apply_fixture, tmp_path):
     assert not bl.running_profile_names()
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="Core apply/prune is blocked on Windows until backup ACL verification is supported",
+)
 @pytest.mark.parametrize("dirname", ["WidevineCdm", "widevinecdm"])
 def test_backup_and_apply_excludes_root_widevine_cdm_without_removing_it(apply_fixture, dirname):
     _, _, source, _ = apply_fixture
@@ -341,6 +354,10 @@ def test_apply_needs_both_confirmations(apply_fixture, tmp_path, backup, apply):
     assert not (tmp_path / "backups").exists()
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="Core apply/prune is blocked on Windows until backup ACL verification is supported",
+)
 @pytest.mark.parametrize("artifact", [".parentlock", "SingletonLock"])
 def test_apply_refuses_native_browser_lock(apply_fixture, tmp_path, artifact):
     pm, bl, source, release = apply_fixture
@@ -352,6 +369,10 @@ def test_apply_refuses_native_browser_lock(apply_fixture, tmp_path, artifact):
     assert not (tmp_path / "backups").exists()
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="Core apply/prune is blocked on Windows until backup ACL verification is supported",
+)
 def test_apply_refuses_running_or_busy_profile(apply_fixture, tmp_path):
     from src.services.browser.launcher import ProfileBusyError
 
@@ -361,6 +382,10 @@ def test_apply_refuses_running_or_busy_profile(apply_fixture, tmp_path):
     assert not (tmp_path / "backups").exists()
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="Core apply/prune is blocked on Windows until backup ACL verification is supported",
+)
 def test_apply_refuses_shared_process_lease(apply_fixture, tmp_path):
     from src.services.browser.lease import profile_lease
 
@@ -371,6 +396,10 @@ def test_apply_refuses_shared_process_lease(apply_fixture, tmp_path):
     assert not (tmp_path / "backups").exists()
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="Core apply/prune is blocked on Windows until backup ACL verification is supported",
+)
 def test_apply_rolls_back_binding_when_persistence_fails(apply_fixture, tmp_path, monkeypatch):
     from src.services.profile import manager
 
@@ -388,6 +417,10 @@ def test_apply_rolls_back_binding_when_persistence_fails(apply_fixture, tmp_path
     assert list((tmp_path / "backups").rglob("*.zip"))  # recovery retained
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="Core apply/prune is blocked on Windows until backup ACL verification is supported",
+)
 def test_apply_refuses_changed_metadata_from_other_process(apply_fixture, tmp_path):
     from src.services.profile import manager
 
@@ -402,6 +435,10 @@ def test_apply_refuses_changed_metadata_from_other_process(apply_fixture, tmp_pa
     assert Path(manager.PROFILES_FILE).read_bytes() == before
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="Core apply/prune is blocked on Windows until backup ACL verification is supported",
+)
 def test_apply_refuses_downgrade_or_different_engine(apply_fixture, tmp_path):
     pm, bl, source, release = apply_fixture
     pm.profiles["qa"].engine = "camoufox"
@@ -415,6 +452,10 @@ def test_apply_refuses_downgrade_or_different_engine(apply_fixture, tmp_path):
     assert not (tmp_path / "backups").exists()
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="Core apply/prune is blocked on Windows until backup ACL verification is supported",
+)
 def test_apply_refuses_symlinked_profile_content(apply_fixture, tmp_path):
     pm, bl, source, release = apply_fixture
     (source / "outside").symlink_to(tmp_path / "secret")
@@ -423,6 +464,10 @@ def test_apply_refuses_symlinked_profile_content(apply_fixture, tmp_path):
     assert not (tmp_path / "backups").exists()
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="Core apply/prune is blocked on Windows until backup ACL verification is supported",
+)
 def test_binding_survives_edit_rename_and_export_import(apply_fixture, tmp_path):
     from src.services.profile.transfer import export_to_zip, import_from_zip
 
@@ -462,6 +507,10 @@ def test_missing_bound_core_does_not_touch_fingerprint_or_download(tmp_path, mon
     assert not (tmp_path / "missing").exists()
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="Core apply/prune is blocked on Windows until backup ACL verification is supported",
+)
 def test_stale_normal_save_cannot_erase_applied_core(apply_fixture):
     from src.services.profile import manager
 
@@ -593,6 +642,10 @@ def test_timed_store_lease_expires_while_another_thread_owns_mutex(tmp_path):
         pool.submit(try_timed_lease).result(timeout=2)
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="Core apply/prune is blocked on Windows until backup ACL verification is supported",
+)
 def test_stale_rename_rejected_before_moving_data(apply_fixture):
     from src.services.profile import manager
 
@@ -645,6 +698,10 @@ def test_firefox_persistent_lock_allows_stopped_and_refuses_held(tmp_path):
     assert child.returncode == 0
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="Core apply/prune is blocked on Windows until backup ACL verification is supported",
+)
 def test_backup_excludes_persistent_native_lock_without_removing_it(
     apply_fixture, tmp_path, monkeypatch
 ):
@@ -695,6 +752,10 @@ def test_store_lease_spans_filesystem_rename_transaction(apply_fixture, monkeypa
     assert source.with_name("renamed").exists() and not source.exists()
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="Core apply/prune is blocked on Windows until backup ACL verification is supported",
+)
 def test_crlf_store_load_edit_and_apply_is_not_stale(apply_fixture):
     from src.services.profile import manager
 
@@ -808,6 +869,10 @@ def test_external_storage_root_selected_when_mounted_and_writable(tmp_path, monk
     assert cores.backup_home() == fetch.engine_home().parent / "core-backups"
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="Core apply/prune is blocked on Windows until backup ACL verification is supported",
+)
 def test_prune_unused_removes_superseded_backups_and_unbound_cores(
     apply_fixture, tmp_path, monkeypatch
 ):
@@ -866,6 +931,10 @@ def test_prune_unused_removes_superseded_backups_and_unbound_cores(
     assert len(remaining_backups) == 1
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="Core apply/prune is blocked on Windows until backup ACL verification is supported",
+)
 def test_prune_refuses_corrupt_backup_without_deleting_anything(apply_fixture, tmp_path):
     pm, bl, source, release = apply_fixture
     apply_call(apply_fixture)
@@ -878,6 +947,10 @@ def test_prune_refuses_corrupt_backup_without_deleting_anything(apply_fixture, t
     assert (cores.staging_home() / "chrome" / release.version).is_dir()
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="Core apply/prune is blocked on Windows until backup ACL verification is supported",
+)
 def test_prune_rejects_corrupt_payload_and_preserves_all_recovery(apply_fixture):
     import shutil
     import struct
@@ -920,6 +993,10 @@ def test_prune_rejects_corrupt_payload_and_preserves_all_recovery(apply_fixture)
     assert (cores.staging_home() / "chrome" / release.version).is_dir()
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="Core apply/prune is blocked on Windows until backup ACL verification is supported",
+)
 @pytest.mark.parametrize("operation", ["stage", "prune"])
 def test_storage_operations_refuse_other_process_lease(apply_fixture, operation, tmp_path):
     import os
@@ -963,6 +1040,7 @@ with profile_lease(sys.argv[1]):
     assert cores.prune_unused(pm, bl, confirm_prune=True)["pruned"]
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="macOS /Volumes mount guard needs POSIX paths")
 def test_cores_api_unmounted_external_volume_get_200_and_stage_409(tmp_path, monkeypatch):
     from fastapi.testclient import TestClient
 
@@ -1095,6 +1173,10 @@ def test_new_profile_import_rejects_prebound_core_version_and_preserves_overwrit
     assert pm.profiles["unbound-rt"].core_version is None
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="Core apply/prune is blocked on Windows until backup ACL verification is supported",
+)
 def test_prune_unused_protects_staged_legacy_148_for_unbound_profile_without_backup(
     tmp_path, monkeypatch
 ):
@@ -1327,6 +1409,10 @@ def test_camoufox_strict_provenance_and_stage_marker_mismatch(tmp_path, monkeypa
         cores.bound_executable("camoufox", cores.CAMOUFOX_VERSION)
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="Core apply/prune is blocked on Windows until backup ACL verification is supported",
+)
 def test_camoufox_apply_receipt_prune_11tuple_retry_and_cutover(tmp_path, monkeypatch):
     import shutil
 
@@ -1490,6 +1576,10 @@ def test_camoufox_apply_receipt_prune_11tuple_retry_and_cutover(tmp_path, monkey
     assert pm.update_profile("alice", "alice-moved", "", "macos")
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="Core apply/prune is blocked on Windows until backup ACL verification is supported",
+)
 def test_camoufox_unchanged_data_changed_override_11field_key(tmp_path, monkeypatch):
     from src.models.profile import Profile
 
@@ -1588,6 +1678,10 @@ def test_lease_dir_shared_across_split_tmpdir_and_validation(tmp_path, monkeypat
     assert out_c == out_d
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="Core apply/prune is blocked on Windows until backup ACL verification is supported",
+)
 def test_camoufox_prune_refuses_while_profile_lease_held(tmp_path, monkeypatch):
     from src.models.profile import Profile
     from src.services.browser.lease import profile_lease
@@ -1602,6 +1696,10 @@ def test_camoufox_prune_refuses_while_profile_lease_held(tmp_path, monkeypatch):
     assert (staging / "camoufox" / cores.CAMOUFOX_LEGACY_VERSION).is_dir()
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="Core apply/prune is blocked on Windows until backup ACL verification is supported",
+)
 def test_split_store_lease_allows_unrelated_launch_and_rechecks_mutation(tmp_path, monkeypatch):
     from concurrent.futures import ThreadPoolExecutor
 
@@ -1712,6 +1810,10 @@ def test_camoufox_cache_shadow_and_linux_binary_resolution(tmp_path, monkeypatch
         p.unlink()
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="Core apply/prune is blocked on Windows until backup ACL verification is supported",
+)
 def test_pending_migration_blocks_api_reset_fingerprint_and_activate_158(tmp_path, monkeypatch):
     from types import SimpleNamespace
 
@@ -1760,6 +1862,10 @@ def test_pending_migration_blocks_api_reset_fingerprint_and_activate_158(tmp_pat
     assert "recovery-only" in r_act.json()["detail"]
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="Core apply/prune is blocked on Windows until backup ACL verification is supported",
+)
 def test_pending_migration_runner_retry_and_desktop_reset_guard(tmp_path, monkeypatch):
     import asyncio
     from types import SimpleNamespace
@@ -1891,6 +1997,10 @@ def test_resolve_launch_target_rejects_unrecognized_version_on_new_profile(tmp_p
         cores.resolve_camoufox_launch_target("brand_new", new_dir, "")
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="Core apply/prune is blocked on Windows until backup ACL verification is supported",
+)
 def test_backup_and_apply_rejects_symlinked_backup_home(tmp_path, monkeypatch):
     from src.models.profile import Profile
 
