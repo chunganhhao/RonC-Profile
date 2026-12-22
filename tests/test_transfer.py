@@ -46,6 +46,46 @@ def test_import_extracts_normal_archive(tmp_path):
     assert (tmp_path / "data" / "good" / "fingerprint.json").read_text() == "{}"
 
 
+def test_import_rejects_oversized_profile_json_before_reading_it(tmp_path, monkeypatch):
+    from src.services.profile import transfer
+
+    zip_path = tmp_path / "bomb.zip"
+    padding = " " * (transfer._MAX_PROFILE_JSON_BYTES + 1)
+    with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr("profile.json", json.dumps({"name": "bomb"}) + padding)
+    monkeypatch.setattr(
+        zipfile.ZipFile, "read", lambda *_a, **_kw: pytest.fail("profile.json was inflated")
+    )
+
+    assert transfer.read_profile_meta(str(zip_path)) is None
+    ok, msg = import_from_zip(str(zip_path), str(tmp_path / "data"))
+    assert not ok and "too large" in msg
+    assert not (tmp_path / "data").exists()
+
+
+def test_import_rejects_archive_larger_than_free_disk_space(tmp_path, monkeypatch):
+    from src.services.profile import transfer
+
+    zip_path = _archive(
+        tmp_path / "p.zip",
+        "big",
+        {"data/a.bin": "x" * 6, "data/b.bin": "y" * 5, "data/WidevineCdm/skipped.bin": "z" * 50},
+    )
+    monkeypatch.setattr(
+        transfer.shutil, "disk_usage", lambda _path: SimpleNamespace(total=100, used=90, free=10)
+    )
+
+    ok, msg = import_from_zip(zip_path, str(tmp_path / "data"))
+    assert not ok and "free disk space" in msg
+    assert not (tmp_path / "data").exists()
+
+    monkeypatch.setattr(
+        transfer.shutil, "disk_usage", lambda _path: SimpleNamespace(total=100, used=89, free=11)
+    )
+    ok, profile = import_from_zip(zip_path, str(tmp_path / "data"))
+    assert ok and (tmp_path / "data" / "big" / "b.bin").read_text() == "y" * 5
+
+
 def test_exclusive_blocks_second_holder():
     bl = BrowserLauncher()
     with bl.exclusive("p"), pytest.raises(ProfileBusyError), bl.exclusive("p"):
