@@ -1,3 +1,7 @@
+import sys
+
+import pytest
+
 from src.services.browser import fingerprint
 from src.services.profile.manager import ProfileManager
 from src.utils.totp import clean_totp_secret, generate_totp, parse_account_line
@@ -952,6 +956,7 @@ def test_extension_relocation_fallback_after_workspace_rename(tmp_path):
     assert expected_dir.is_dir()
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="Runs a POSIX bash script")
 def test_rename_workspace_script_blocks_keyless_extensions_without_confirmation(tmp_path):
     """rename_workspace_to_ronc.sh must refuse keyless extensions unless explicitly confirmed."""
     import base64

@@ -527,3 +527,43 @@ def test_cookie_tool_camoufox_lease_require_store_and_telemetry(monkeypatch, tmp
     )
     with pytest.raises(cores.CoreError, match="sibling zip mismatch"):
         asyncio.run(cookie_tool._run("export", "p", "macos", [], "camoufox"))
+
+
+@pytest.mark.parametrize(
+    "expires",
+    ["\u00b2", "9" * 400, "-1", "1.5", ""],
+    ids=["superscript", "overflow", "negative", "float", "empty"],
+)
+def test_netscape_unusable_expiry_becomes_session_cookie(expires):
+    before = time.time()
+    [cookie] = cookies.parse_cookies(f".example.com\tTRUE\t/\tFALSE\t{expires}\tsid\tv")
+    assert before + cookies._SESSION_COOKIE_TTL <= cookie["expires"] < float("inf")
+
+
+@pytest.mark.parametrize("expiry", ["1e400", "Infinity", "-Infinity", "NaN", '"1e999"', '"inf"'])
+@pytest.mark.parametrize("field", ["expirationDate", "expires"])
+def test_json_non_finite_expiry_becomes_session_cookie(field, expiry):
+    before = time.time()
+    [cookie] = cookies.parse_cookies(
+        f'[{{"name": "sid", "value": "v", "domain": "example.com", "{field}": {expiry}}}]'
+    )
+    assert before + cookies._SESSION_COOKIE_TTL <= cookie["expires"] < float("inf")
+    json.dumps(cookie, allow_nan=False)
+
+
+def test_deeply_nested_cookie_json_is_reported_as_invalid_json():
+    with pytest.raises(cookies.InvalidCookieJSONError):
+        cookies.parse_cookies("[" * 100_000)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        '\ufeff[{"name": "sid", "value": "v", "domain": ".example.com"}]',
+        "\ufeff.example.com\tTRUE\t/\tFALSE\t0\tsid\tv",
+    ],
+    ids=["json", "netscape"],
+)
+def test_cookie_text_with_byte_order_mark(text):
+    [cookie] = cookies.parse_cookies(text)
+    assert (cookie["name"], cookie["domain"]) == ("sid", ".example.com")

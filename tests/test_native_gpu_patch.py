@@ -19,11 +19,15 @@ verify = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(verify)
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="Compiles against libc++; the Windows runner's clang++ is rejected by the MSVC STL (STL1000)",
+)
 def test_native_selector_compiles_and_shares_exact_seed_config(tmp_path):
     compiler = shutil.which("clang++") or shutil.which("c++")
     if not compiler:
         pytest.skip("C++ compiler required")
-    patch = PATCH.read_text()
+    patch = PATCH.read_text(encoding="utf-8")
     block = patch.split("+++ b/components/ungoogled/fingerprint_gpu.h\n", 1)[1].split(
         "diff --git", 1
     )[0]
@@ -105,7 +109,7 @@ inline constexpr char kDisableSpoofing[]="disable-spoofing";
     for name, text in stubs.items():
         path = tmp_path / name
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(text)
+        path.write_text(text, encoding="utf-8")
     source = tmp_path / "selector.cc"
     source.write_text(r"""
 #include <cassert>
@@ -147,7 +151,7 @@ def test_overlay_applies_after_upstream_020_timing_include(tmp_path):
     target.parent.mkdir(parents=True)
     fixture = Path(__file__).with_name("fixtures") / "native148/webgl-prefix.cc.txt"
     target.write_bytes(fixture.read_bytes())
-    assert '#include "base/time/time.h"' in target.read_text()
+    assert '#include "base/time/time.h"' in target.read_text(encoding="utf-8")
     subprocess.run(
         ["git", "apply", "--check", "--include=" + relative, str(PATCH)],
         cwd=tmp_path,
@@ -209,13 +213,13 @@ def test_native_acceptance_refuses_host_gpu_and_developer_strings(sample):
 
 
 def test_native_patch_preserves_real_capabilities_and_redacts_developer_branch():
-    patch = PATCH.read_text()
+    patch = PATCH.read_text(encoding="utf-8")
     assert "if (!fingerprint && RuntimeEnabledFeatures::WebGPUDeveloperFeaturesEnabled())" in patch
     assert "if (fingerprint && !is_fallback_adapter)" in patch
     assert "+    return 8.0f;" in patch
     assert "gpu_supported_limits.cc" not in patch and "gpu_supported_features.cc" not in patch
     assert "return ungoogled::fingerprint::GetActiveGPUConfig();" in patch
-    build = (KIT / "build.sh").read_text()
+    build = (KIT / "build.sh").read_text(encoding="utf-8")
     assert build.index('"$kit/verify.py"') < build.index("ditto -c -k")
 
 
@@ -337,9 +341,13 @@ inline constexpr char kFingerprintDisplayProfile[] = "fingerprint-display-profil
     for rel, content in stubs.items():
         p = tmp_path / rel
         p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(content)
+        p.write_text(content, encoding="utf-8")
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="Compiles against libc++; the Windows runner's clang++ is rejected by the MSVC STL (STL1000)",
+)
 def test_026_patch_preserves_024_025_shas_and_compiles_under_strict_cpp20(tmp_path):
     import hashlib
 
@@ -358,10 +366,10 @@ def test_026_patch_preserves_024_025_shas_and_compiles_under_strict_cpp20(tmp_pa
         hashlib.sha256(patch025.read_bytes()).hexdigest()
         == "9a369414029f7b3b7811d01a31d8cbfb915b381ad08876e4b39e87cf7128f881"
     )
-    txt026 = patch026.read_text()
+    txt026 = patch026.read_text(encoding="utf-8")
 
     # Verify 022 ([0..1]) + 026 ([2..12]) compose cleanly to 13 macOS Apple Silicon slots.
-    txt022 = PATCH.read_text()
+    txt022 = PATCH.read_text(encoding="utf-8")
     mac026 = txt026.split("+++ b/components/ungoogled/webgl_config_data.h\n", 1)[1].split(
         "diff --git", 1
     )[0]
@@ -521,18 +529,24 @@ int main() {
         text=True,
         timeout=60,
     )
-    asm_text = asm.read_text()
+    asm_text = asm.read_text(encoding="utf-8")
     assert "cxa_guard" not in asm_text
     assert "ZGVZN9ungoogled11fingerprint23GetActiveDisplayProfile" not in asm_text
     subprocess.run([str(exe)], check=True, capture_output=True, timeout=10)
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="Compiles against libc++; the Windows runner's clang++ is rejected by the MSVC STL (STL1000)",
+)
 def test_026_media_and_two_screen_topology_under_strict_cpp20(tmp_path):
     compiler = shutil.which("clang++") or shutil.which("c++")
     if not compiler:
         pytest.skip("C++ compiler required")
 
-    patch026 = (KIT / "patches/026-apple-silicon-device-coherence.patch").read_text()
+    patch026 = (KIT / "patches/026-apple-silicon-device-coherence.patch").read_text(
+        encoding="utf-8"
+    )
 
     # Extract exact ProjectWebExposedMediaDevices + FinalizeDevicesEnumerated snippet from 026.
     mdm_chunk = patch026.split(
@@ -863,6 +877,10 @@ int main() {{
         subprocess.run([str(exe)], env=env, check=True, capture_output=True, timeout=10)
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="Compiles against libc++; the Windows runner's clang++ is rejected by the MSVC STL (STL1000)",
+)
 def test_027_patch_applies_cleanly_and_compiles_under_strict_cpp20(tmp_path):
     import hashlib
 
@@ -881,7 +899,9 @@ def test_027_patch_applies_cleanly_and_compiles_under_strict_cpp20(tmp_path):
     for name, expected in expected_shas.items():
         assert hashlib.sha256((KIT / "patches" / name).read_bytes()).hexdigest() == expected
 
-    patch027 = (KIT / "patches/027-macos-locale-speech-font-coherence.patch").read_text()
+    patch027 = (KIT / "patches/027-macos-locale-speech-font-coherence.patch").read_text(
+        encoding="utf-8"
+    )
 
     def section(rel: str) -> str:
         marker = f"+++ b/{rel}\n"
@@ -1205,7 +1225,7 @@ int main() {
     )
 
     test_cc = tmp_path / "test_027.cc"
-    test_cc.write_text(cpp_src)
+    test_cc.write_text(cpp_src, encoding="utf-8")
     exe = tmp_path / "test_027"
     subprocess.run(
         [
@@ -1231,6 +1251,10 @@ int main() {
     subprocess.run([str(exe)], check=True, capture_output=True, timeout=10)
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="Compiles against libc++; the Windows runner's clang++ is rejected by the MSVC STL (STL1000)",
+)
 def test_028_patch_applies_on_post_027_and_compiles_under_strict_cpp20(tmp_path):
     import hashlib
 
@@ -1250,9 +1274,13 @@ def test_028_patch_applies_on_post_027_and_compiles_under_strict_cpp20(tmp_path)
     for name, expected in expected_shas.items():
         assert hashlib.sha256((KIT / "patches" / name).read_bytes()).hexdigest() == expected
 
-    patch024 = (KIT / "patches/024-webgl-readback-parity.patch").read_text()
-    patch027 = (KIT / "patches/027-macos-locale-speech-font-coherence.patch").read_text()
-    patch028 = (KIT / "patches/028-pixelscan-noise-font-coherence.patch").read_text()
+    patch024 = (KIT / "patches/024-webgl-readback-parity.patch").read_text(encoding="utf-8")
+    patch027 = (KIT / "patches/027-macos-locale-speech-font-coherence.patch").read_text(
+        encoding="utf-8"
+    )
+    patch028 = (KIT / "patches/028-pixelscan-noise-font-coherence.patch").read_text(
+        encoding="utf-8"
+    )
     assert "BUILD.gn" not in patch028
 
     def section(patch_text: str, rel: str) -> str:
@@ -2111,7 +2139,7 @@ int main() {
     )
 
     test_cc = tmp_path / "test_028.cc"
-    test_cc.write_text(cpp_src)
+    test_cc.write_text(cpp_src, encoding="utf-8")
     exe = tmp_path / "test_028"
     subprocess.run(
         [
@@ -2137,6 +2165,10 @@ int main() {
     subprocess.run([str(exe)], check=True, capture_output=True, timeout=10)
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="Compiles against libc++; the Windows runner's clang++ is rejected by the MSVC STL (STL1000)",
+)
 def test_029_patch_applies_cleanly_and_compiles_under_strict_cpp20(tmp_path):
     import hashlib
 
@@ -2158,8 +2190,12 @@ def test_029_patch_applies_cleanly_and_compiles_under_strict_cpp20(tmp_path):
     for name, expected in expected_shas.items():
         assert hashlib.sha256((KIT / "patches" / name).read_bytes()).hexdigest() == expected
 
-    patch027 = (KIT / "patches/027-macos-locale-speech-font-coherence.patch").read_text()
-    patch029 = (KIT / "patches/029-macos-renderer-locale-pak-coherence.patch").read_text()
+    patch027 = (KIT / "patches/027-macos-locale-speech-font-coherence.patch").read_text(
+        encoding="utf-8"
+    )
+    patch029 = (KIT / "patches/029-macos-renderer-locale-pak-coherence.patch").read_text(
+        encoding="utf-8"
+    )
 
     touched_files = [
         line.removeprefix("+++ b/") for line in patch029.splitlines() if line.startswith("+++ b/")
@@ -2591,7 +2627,7 @@ int main() {
     cpp_src = cpp_src.replace("__LC_029_INIT__", lc_029_init).replace("__RPH_BLOCK__", rph_block)
 
     test_cc = tmp_path / "test_029.cc"
-    test_cc.write_text(cpp_src)
+    test_cc.write_text(cpp_src, encoding="utf-8")
     exe = tmp_path / "test_029"
     subprocess.run(
         [

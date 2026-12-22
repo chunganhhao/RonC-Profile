@@ -1274,6 +1274,9 @@ function searchPartition() {
 }
 
 let lastRender = "";
+function carrySelection(oldName, newName) {
+  if (selected.delete(oldName)) selected.add(newName);
+}
 function rowActionSelector(control, profile = control?.closest("[data-row-profile]")?.dataset.rowProfile) {
   const action = control?.dataset.rowAction;
   if (profile === undefined || !action) return null;
@@ -1702,6 +1705,7 @@ function openFieldEditor(p, key) {
         const updated = await api("PATCH", `/profiles/${enc(p.name)}`, body);
         const nextName = key === "name" ? updated.name : p.name;
         const renamed = nextName !== p.name;
+        if (renamed) carrySelection(p.name, nextName);
         if (!renamed) close();
         flashFeedback(nextName, "edit_" + key);
         toast(t("saved"));
@@ -1805,7 +1809,10 @@ function modal(build, { wide = false, onDismiss = null, opener: customOpener = n
   });
   bg.append(box);
   root.append(bg);
-  const first = box.querySelector("input:not([type=checkbox]):not(:disabled), button.btn-act, button");
+  // A selector list matches in document order, which is always the header's Close button, so look for a text field first.
+  // Without one, focus stays on the first button (Close) so a held Enter cannot confirm an action.
+  const focusable = (selector) => [...box.querySelectorAll(selector)].find((el) => !el.disabled && el.getClientRects().length);
+  const first = focusable("input:not([type=checkbox]):not([type=file]), textarea") || focusable("button");
   if (first) first.focus();
   return close;
 }
@@ -2103,6 +2110,7 @@ function openEditor(p) {
           flashFeedback(nextName, "edit_profile");
           toast(t("saved"));
           if (nextName !== p.name) {
+            carrySelection(p.name, nextName);
             await refresh();
             close({ rowProfile: nextName });
             return;
@@ -2174,7 +2182,21 @@ function geoLines(r, useLocale, useTz, useBoth, curTz = "", curLoc = "") {
 async function removeProfile(p) {
   if (running.has(p.name)) return toast(t("stop_first"), true);
   if (!(await confirmDialog(t("confirm_delete", { name: p.name }), t("delete"), true))) return;
-  try { await api("DELETE", `/profiles/${enc(p.name)}`); selected.delete(p.name); toast(t("deleted", { name: p.name })); refresh(); }
+  const rows = [...$("sheet").querySelectorAll("[data-row-profile]")];
+  const index = rows.findIndex((el) => el.dataset.rowProfile === p.name);
+  const neighbor = (rows[index + 1] ?? rows[index - 1])?.dataset.rowProfile;
+  try {
+    await api("DELETE", `/profiles/${enc(p.name)}`);
+    selected.delete(p.name);
+    toast(t("deleted", { name: p.name }));
+    await refresh();
+    // The deleted row took the focused button with it; land on the row that replaced it.
+    if (document.activeElement === document.body) {
+      const next = neighbor === undefined ? null
+        : $("sheet").querySelector(`[data-row-profile="${CSS.escape(neighbor)}"] [data-row-action="delete"]:not(:disabled)`);
+      (next || $("search")).focus({ preventScroll: true });
+    }
+  }
   catch (e) { toast(e.message, true); }
 }
 

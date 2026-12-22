@@ -1565,7 +1565,7 @@ def open_profile_dialog(
                             spacing=6,
                             vertical_alignment=ft.CrossAxisAlignment.CENTER,
                             controls=[
-                                ft.Icon(ft.Icons.FINGERPRINT, size=17, color=COLORS["sidebar"]),
+                                ft.Icon(ft.Icons.FINGERPRINT, size=17, color=COLORS["accent"]),
                                 ft.Text(
                                     get_string("fp_preview_title"),
                                     size=12.5,

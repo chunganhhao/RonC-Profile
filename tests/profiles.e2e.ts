@@ -965,3 +965,100 @@ test('recovery email search shows contextual smart hint and empty-state reveal o
     }, { tok: token, names: createdNames });
   }
 });
+
+test('keyboard create, rename and delete keep the dialog input, the selection and the list focused', async ({ app, browser }) => {
+  const token = 'fixture-token-' + 't'.repeat(32);
+  const name = 'Keyboard flow';
+  const renamed = 'Keyboard flow renamed';
+  const focused = () => browser.evaluate(() => {
+    const el = document.activeElement as HTMLElement | null;
+    return el?.id || el?.dataset.rowAction || el?.tagName;
+  });
+  const focusedRow = () => browser.evaluate(
+    () => (document.activeElement?.closest('[data-row-profile]') as HTMLElement | null)?.dataset.rowProfile);
+  const removeLeftovers = () => browser.evaluate(async ({ token, names }) => {
+    for (const leftover of names) {
+      await fetch('/api/v1/profiles/' + encodeURIComponent(leftover), {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${token}` },
+      }).catch(() => {});
+    }
+  }, { token, names: [name, renamed] });
+
+  for (const viewport of [{ width: 900, height: 600 }, { width: 1440, height: 900 }]) {
+    await browser.setViewport(viewport);
+    await app.open('/');
+    if (await browser.locator('#token').isVisible()) {
+      await browser.locator('#token').fill(token);
+      await browser.locator('#login-form button').click();
+    }
+    await expect(browser.locator('#app')).toBeVisible();
+    try {
+      // Create: the dialog opens on the name field, so typing and Enter create the profile.
+      await browser.locator('#new-btn').focus();
+      await browser.keyboard.press('Enter');
+      await expect(browser.locator('#f-name')).toBeVisible();
+      expect(await focused()).toBe('f-name');
+      await browser.keyboard.type(name);
+      await browser.keyboard.press('Enter');
+      const rowSel = `[data-row-profile="${name}"]`;
+      const row = browser.locator(rowSel);
+      await expect(row).toBeVisible();
+      await expect(browser.locator('#modal-root .modal')).toHaveCount(0);
+
+      // Rename: the field editor opens on its input, and a selected profile stays selected.
+      await browser.locator(`${rowSel} [data-select-profile]`).check();
+      await browser.locator(`${rowSel} [data-row-action="field_name"]`).focus();
+      await browser.keyboard.press('Enter');
+      await expect(browser.locator('#field-value')).toBeVisible();
+      expect(await focused()).toBe('field-value');
+      await browser.locator('#field-value').fill(renamed);
+      await browser.keyboard.press('Enter');
+      const renamedSel = `[data-row-profile="${renamed}"]`;
+      const renamedRow = browser.locator(renamedSel);
+      await expect(renamedRow).toBeVisible();
+      await expect(row).toHaveCount(0);
+      await expect(browser.locator(`${renamedSel} [data-select-profile]`)).toBeChecked();
+      await expect(browser.locator('[data-bulk-action="delete"]')).toBeVisible();
+
+      // The full editor renames too: there and back, the selection follows the new name.
+      await browser.locator(`${renamedSel} [data-row-action="edit"]`).focus();
+      await browser.keyboard.press('Enter');
+      await expect(browser.locator('#f-name')).toBeVisible();
+      expect(await focused()).toBe('f-name');
+      await browser.locator('#f-name').fill(name);
+      await browser.keyboard.press('Enter');
+      await expect(row).toBeVisible();
+      await expect(browser.locator(`${rowSel} [data-select-profile]`)).toBeChecked();
+      await browser.locator(`${rowSel} [data-row-action="field_name"]`).focus();
+      await browser.keyboard.press('Enter');
+      await browser.locator('#field-value').fill(renamed);
+      await browser.keyboard.press('Enter');
+      await expect(renamedRow).toBeVisible();
+      await expect(browser.locator(`${renamedSel} [data-select-profile]`)).toBeChecked();
+
+      // Delete: Escape cancels, and confirming moves focus to the neighbouring row instead of dropping it.
+      const neighbour = await browser.evaluate((profile) => {
+        const rows = [...document.querySelectorAll<HTMLElement>('#sheet [data-row-profile]')];
+        const index = rows.findIndex((el) => el.dataset.rowProfile === profile);
+        return (rows[index + 1] ?? rows[index - 1])?.dataset.rowProfile;
+      }, renamed);
+      expect(neighbour).toBeTruthy();
+      await browser.locator(`${renamedSel} [data-row-action="delete"]`).focus();
+      await browser.keyboard.press('Enter');
+      await expect(browser.locator('#modal-root .btn-danger')).toBeVisible();
+      await browser.keyboard.press('Escape');
+      await expect(browser.locator('#modal-root .modal')).toHaveCount(0);
+      await expect(renamedRow).toBeVisible();
+      expect(await focusedRow()).toBe(renamed);
+      await browser.keyboard.press('Enter');
+      await browser.locator('#modal-root .btn-danger').focus();
+      await browser.keyboard.press('Enter');
+      await expect(renamedRow).toHaveCount(0);
+      await expect.poll(focusedRow).toBe(neighbour);
+      expect(await focused()).toBe('delete');
+    } finally {
+      await removeLeftovers();
+    }
+  }
+});

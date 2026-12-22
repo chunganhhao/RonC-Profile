@@ -1,4 +1,5 @@
 import json
+import sys
 
 import pytest
 
@@ -19,6 +20,7 @@ def policy(tmp_path, monkeypatch):
     return path
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX file mode bits")
 def test_legacy_policy_changes_only_search_and_is_idempotent(policy):
     other = {"DisableTelemetry": True, "ExtensionSettings": {"*": {"installation_mode": "blocked"}}}
     data = {

@@ -28,6 +28,9 @@ jobs:
         python-version: ["3.12"]
     runs-on: ${{ matrix.os }}
     steps:
+      # Patch files are pinned by SHA-256, so Windows must not rewrite LF to CRLF.
+      - if: runner.os == 'Windows'
+        run: git config --global core.autocrlf false
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
         with:
@@ -38,31 +41,7 @@ jobs:
       - name: Run full test suite (POSIX)
         if: runner.os != 'Windows'
         run: pytest -q
-      - name: Run Windows-compatible test suite
+      - name: Run full test suite (Windows)
         if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          pytest -q `
-            --ignore=tests/test_audit_storage_proxy.py `
-            --ignore=tests/test_browser_search.py `
-            --ignore=tests/test_core_manager.py `
-            --ignore=tests/test_launcher.py `
-            --ignore=tests/test_native_build_pipeline.py `
-            --ignore=tests/test_native_bundle_integrity.py `
-            --ignore=tests/test_native_canvas_patch.py `
-            --ignore=tests/test_native_checkpoint.py `
-            --ignore=tests/test_native_gpu_patch.py `
-            --ignore=tests/test_process.py `
-            --ignore=tests/test_totp_and_hardware.py `
-            --ignore=chrome_engine/tests/test_fetch.py `
-            --ignore=chrome_engine/tests/test_fury_adapter.py `
-            --ignore=chrome_engine/tests/test_fury_nocdp_widevine.py `
-            --ignore=chrome_engine/tests/test_release.py
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          pytest -q tests/test_audit_storage_proxy.py -k test_import_does_not_copy_persistent_firefox_lock_inode
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          pytest -q tests/test_process.py -k "not test_runner_releases_profile_after_launcher_is_killed"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          pytest -q chrome_engine/tests/test_fury_adapter.py -k "windows"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          pytest -q chrome_engine/tests/test_fury_nocdp_widevine.py -k "test_cancellable_socket_aborts_header_stall_and_downloads_normally or test_fetch_install_release_cancel_during_header_stall_and_lock_wait or test_chrome_runner_sigterm_during_cold or test_chrome_runner_nocdp_distinguishes_forced_stop_from_clean_stop or test_find_system_widevine_cdm_windows_prefers_newer_component_update"
+        timeout-minutes: 30
+        run: pytest -q -rf --tb=short

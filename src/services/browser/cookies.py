@@ -8,6 +8,7 @@ Cookies travel between three shapes:
 """
 
 import json
+import math
 import os
 import pathlib
 import subprocess
@@ -132,11 +133,12 @@ def _to_netscape(cookies: list[dict[str, Any]]) -> str:
 
 
 def _as_timestamp(value: Any) -> float:
-    """Expiry as epoch seconds, or -1 when missing or not a number."""
+    """Expiry as epoch seconds, or -1 when missing or not a finite number."""
     try:
-        return float(value)
-    except (TypeError, ValueError):
+        expiry = float(value)
+    except (TypeError, ValueError, OverflowError):
         return -1.0
+    return expiry if math.isfinite(expiry) else -1.0
 
 
 def _from_json(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -194,8 +196,9 @@ def _from_netscape(text: str) -> list[dict[str, Any]]:
             "secure": secure.upper() == "TRUE",
             "sameSite": "Lax",
         }
-        if expires.isdigit() and int(expires) > 0:
-            cookie["expires"] = float(expires)
+        expiry = _as_timestamp(expires) if expires.isdigit() else -1.0
+        if expiry > 0:
+            cookie["expires"] = expiry
         else:
             cookie["expires"] = time.time() + _SESSION_COOKIE_TTL
         cookies.append(cookie)
@@ -204,11 +207,12 @@ def _from_netscape(text: str) -> list[dict[str, Any]]:
 
 def parse_cookies(text: str) -> list[dict[str, Any]]:
     """Parse JSON (extension or Playwright layout) or Netscape cookies.txt."""
+    text = text.removeprefix("\ufeff")
     stripped = text.strip()
     if stripped.startswith(("[", "{")):
         try:
             data = json.loads(stripped)
-        except ValueError as e:
+        except (ValueError, RecursionError) as e:
             raise InvalidCookieJSONError(f"Invalid cookie JSON: {e}") from e
         if isinstance(data, dict):
             data = data.get("cookies", [data])

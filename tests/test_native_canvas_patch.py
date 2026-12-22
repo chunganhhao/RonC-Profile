@@ -5,6 +5,7 @@ This is source-level evidence only: it neither builds nor accepts a browser core
 
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -23,6 +24,10 @@ AUDIO_RECTS_PATCH = (
 )
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="Compiles against libc++; the Windows runner's clang++ is rejected by the MSVC STL (STL1000)",
+)
 @pytest.mark.parametrize(
     ("prefix", "expected"), [("-+", 1), ("++", 0)], ids=["upstream-bug", "corrected"]
 )
@@ -32,7 +37,7 @@ def test_canvas_pixel_address_expressions(tmp_path, prefix, expected):
         pytest.skip("C++ compiler required for native macro regression")
     macros = [
         line[2:]
-        for line in PATCH.read_text().splitlines()
+        for line in PATCH.read_text(encoding="utf-8").splitlines()
         if line.startswith(prefix + "#define writable_addr")
     ]
     assert len(macros) == 1
@@ -112,11 +117,15 @@ def _extract_added_block(patch_text: str, start_prefix: str, stop_prefix: str) -
     return "\n".join(out)
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="Compiles against libc++; the Windows runner's clang++ is rejected by the MSVC STL (STL1000)",
+)
 def test_compiled_read_fingerprint_pixels_parity_and_safety(tmp_path):
     compiler = shutil.which("clang++") or shutil.which("c++")
     if compiler is None:
         pytest.skip("C++ compiler required for native readback parity regression")
-    readback_text = READBACK_PATCH.read_text()
+    readback_text = READBACK_PATCH.read_text(encoding="utf-8")
     anon_helpers = _extract_added_block(readback_text, "float HalfToFloat(", "}  // namespace")
     fn_code = _extract_added_function(
         readback_text, "bool WebGLRenderingContextBase::ReadFingerprintPixels("
@@ -691,11 +700,15 @@ int main() {
     assert res.returncode == 0, res.stderr
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="Compiles against libc++; the Windows runner's clang++ is rejected by the MSVC STL (STL1000)",
+)
 def test_compiled_audio_and_client_rects_helpers(tmp_path):
     compiler = shutil.which("clang++") or shutil.which("c++")
     if compiler is None:
         pytest.skip("C++ compiler required for native audio/rect regression")
-    patch_text = AUDIO_RECTS_PATCH.read_text()
+    patch_text = AUDIO_RECTS_PATCH.read_text(encoding="utf-8")
     perturb_fn = _extract_added_function(patch_text, "float PerturbAudioSample(")
     element_diff = patch_text.split("diff --git a/third_party/blink/renderer/core/dom/range.cc")[0]
     range_diff = (

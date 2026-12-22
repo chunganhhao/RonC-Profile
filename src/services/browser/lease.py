@@ -189,6 +189,19 @@ _STORE_MUTEX = threading.RLock()
 _STORE_OWNER = threading.local()
 
 
+def replace_file(src, dst, attempts: int = 10) -> None:
+    """os.replace, retried briefly: on Windows it fails with a sharing violation
+    while another process (antivirus, indexer, a reader) has the target open."""
+    for i in range(attempts):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            if i == attempts - 1:
+                raise
+            time.sleep(0.02 * (i + 1))
+
+
 class StoreLeaseTimeout(TimeoutError):
     pass
 

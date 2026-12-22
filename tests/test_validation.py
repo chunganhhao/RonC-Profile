@@ -90,6 +90,34 @@ def test_provider_proxy_password_can_contain_scheme_delimiter(prefix, scheme):
     }
 
 
+@pytest.mark.parametrize("password", ["p#ss", "p?ss", "p/ss", "p@ss", "@:#%?"])
+@pytest.mark.parametrize(
+    ("template", "server"),
+    [
+        ("user:{}@192.0.2.10:8080", "http://192.0.2.10:8080"),
+        ("192.0.2.10:8080:user:{}", "http://192.0.2.10:8080"),
+        ("socks5://user:{}@[2001:db8::1]:1080", "socks5://[2001:db8::1]:1080"),
+    ],
+)
+def test_proxy_password_can_contain_url_delimiters(template, server, password):
+    from chrome_engine.proxy_bridge import Upstream
+
+    proxy = template.format(password)
+    assert validate_proxy_format(proxy)[0]
+    assert parse_proxy(proxy) == {"server": server, "username": "user", "password": password}
+    upstream = Upstream.parse(proxy)
+    assert (upstream.username, upstream.password) == ("user", password)
+    assert upstream.host == server.split("://")[1].rsplit(":", 1)[0].strip("[]")
+
+
+def test_provider_proxy_password_ending_in_host_port_keeps_its_endpoint():
+    assert parse_proxy("192.0.2.10:8080:user:p@198.51.100.7:99") == {
+        "server": "http://192.0.2.10:8080",
+        "username": "user",
+        "password": "p@198.51.100.7:99",
+    }
+
+
 def test_parse_proxy_empty():
     assert parse_proxy("") is None
 

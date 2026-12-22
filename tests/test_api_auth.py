@@ -136,3 +136,54 @@ def _guarded_client():
 )
 def test_local_only_guard(headers, status):
     assert _guarded_client().post("/launch", headers=headers).status_code == status
+
+
+@pytest.mark.parametrize("host", ["127.0.0.1", "localhost"])
+def test_mcp_client_reaches_loopback_api_without_the_env_proxy(monkeypatch, host):
+    import http.server
+    import threading
+
+    from src.mcp_server import server
+
+    class Api(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            body = b'{"profiles": [], "total": 0}'
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *_args):
+            pass
+
+    api = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Api)
+    threading.Thread(target=api.serve_forever, daemon=True).start()
+    # A dead proxy: any request routed through it fails.
+    for name in ("HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"):
+        monkeypatch.setenv(name, "http://127.0.0.1:1")
+    for name in ("NO_PROXY", "no_proxy"):
+        monkeypatch.delenv(name, raising=False)
+    # urlopen caches its opener, with the proxies read when it was first used.
+    monkeypatch.setattr(server.urllib.request, "_opener", None)
+    monkeypatch.setattr(server, "BASE_URL", f"http://{host}:{api.server_port}/api/v1")
+    try:
+        assert server._request("GET", "/profiles") == {"profiles": [], "total": 0}
+    finally:
+        api.shutdown()
+        api.server_close()
+
+
+@pytest.mark.parametrize(
+    ("url", "loopback"),
+    [
+        ("http://127.0.0.1:8000/api/v1", True),
+        ("http://LOCALHOST:8000/api/v1", True),
+        ("http://[::1]:8000/api/v1", True),
+        ("http://192.0.2.10:8000/api/v1", False),
+        ("https://localhost.example.test/api/v1", False),
+    ],
+)
+def test_mcp_client_only_bypasses_the_proxy_for_loopback(url, loopback):
+    from src.mcp_server import server
+
+    assert server._is_loopback(url) is loopback
