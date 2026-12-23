@@ -6,7 +6,7 @@ Run RonC Profile in server mode (REST API, web panel, MCP) behind nginx with HTT
 
 ## Option A — Docker Compose (recommended)
 
-Requires an x86_64 Linux host with Docker Engine and the Compose plugin. The image is Ubuntu 24.04 with Python, Xvfb, browser libraries, the pinned Camoucat browser and GeoIP data; it runs as non-root UID 1000. The Chrome engine downloads its browser on first use. Reserve a few GB of disk for the image and data volume.
+Requires an x86_64 Linux host with Docker Engine and the Compose plugin. The image is Ubuntu 24.04 with Python, Xvfb and browser libraries, and runs as non-root UID 1000. The pinned Camoucat browser, GeoIP data and fpgen model are downloaded into the `ronc-data` volume on first start, so the image stays small and rebuilds are fast; the Chrome engine downloads its browser on first use. Reserve a few GB of disk for the data volume.
 
 ```bash
 apt-get update
@@ -26,9 +26,9 @@ curl -s http://127.0.0.1:8000/api/v1/info    # "headless":"virtual", "auth_requi
 echo "Token: $TOKEN"   # store in a password manager
 ```
 
-The example binds port `8000` to `127.0.0.1` only, keeps profiles, logs and the browser cache in the `ronc-data` volume mounted at `/data`, and raises `/dev/shm` for the browsers. `FOXPROFILE_HEADLESS` defaults to `virtual`; override it under `environment` in `docker-compose.yml`. The Chrome engine's Chromium sandbox needs user namespaces, so the example sets `seccomp:unconfined` and `apparmor:unconfined`; remove those two lines if you only use Camoufox profiles.
+The example binds port `8000` to `127.0.0.1` only, keeps profiles, logs and the browser cache in the `ronc-data` volume mounted at `/data`, and raises `/dev/shm` for the browsers. `docker compose up -d` returns while the first start downloads the Camoucat browser (~1.3 GB); follow it with `docker compose logs -f` and wait for `docker compose ps` to show healthy. `FOXPROFILE_HEADLESS` defaults to `virtual`; override it under `environment` in `docker-compose.yml`. The Chrome engine's Chromium sandbox needs user namespaces, so the example sets `seccomp:unconfined` and `apparmor:unconfined`; remove those two lines if you only use Camoufox profiles.
 
-Follow the logs with `docker compose logs -f`. The `ronc-data` volume survives rebuilds and `docker compose down`; `docker compose down -v` deletes profiles and the browser cache. To use a host directory instead, change the volume line to `./data:/data` and run `mkdir -p data && chown -R 1000:1000 data` first.
+Follow the logs with `docker compose logs -f`. The `ronc-data` volume survives rebuilds and `docker compose down`, while `docker compose down -v` deletes profiles and the browser cache; restarts reuse the cached browser. To use a host directory instead, change the volume line to `./data:/data` and run `mkdir -p data && chown -R 1000:1000 data` first.
 
 ## Option B — Native install (systemd)
 

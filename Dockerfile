@@ -106,11 +106,9 @@ RUN FP_GEN_DATA="$(/app/.venv/bin/python -c 'from camoucore.fpgen_model import f
 
 USER ronc
 
-# Bake the pinned Camoucat build and GeoIP data into /data/.cache. A fresh
-# named volume mounted at /data inherits this cache; the entrypoint handles an
-# empty bind mount. The Chrome engine downloads on first use as on bare metal.
-RUN /app/.venv/bin/python -m camoucat fetch
-
+# The entrypoint downloads the pinned Camoucat build, GeoIP data and fpgen model
+# into the writable /data volume on first start. Keeping the browser out of the
+# image makes builds fast and the image small; restarts reuse the volume.
 COPY . .
 
 EXPOSE 8000

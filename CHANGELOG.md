@@ -8,7 +8,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); version
 
 ### Added
 
-- Added Docker deployment support: a `Dockerfile`, `deploy/docker-entrypoint.sh`, `docker-compose.example.yml`, and a Docker Compose section in `docs/DEPLOY.md` / `docs/DEPLOY.vi.md`.
+- Added Docker deployment support: a `Dockerfile`, `deploy/docker-entrypoint.sh`, `docker-compose.example.yml`, and a Docker Compose section in `docs/DEPLOY.md` / `docs/DEPLOY.vi.md`. The image downloads the pinned Camoucat browser into the `/data` volume on first start, keeping builds fast and the image small.
 
 ## 2.5.0 - 2026-12-22
 

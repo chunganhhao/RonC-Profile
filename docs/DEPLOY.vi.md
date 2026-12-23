@@ -6,7 +6,7 @@ Chạy RonC Profile ở chế độ server (REST API, web panel, MCP) phía sau 
 
 ## Cách A — Docker Compose (khuyến nghị)
 
-Cần VPS Linux x86_64 có Docker Engine và Compose plugin. Image dựng trên Ubuntu 24.04, kèm Python, Xvfb, thư viện trình duyệt, bản Camoucat cố định và dữ liệu GeoIP; tiến trình chạy bằng user không phải root (UID 1000). Engine Chrome sẽ tải trình duyệt ở lần dùng đầu tiên. Nên chừa vài GB ổ đĩa cho image và volume dữ liệu.
+Cần VPS Linux x86_64 có Docker Engine và Compose plugin. Image dựng trên Ubuntu 24.04, kèm Python, Xvfb và thư viện trình duyệt; tiến trình chạy bằng user không phải root (UID 1000). Bản Camoucat cố định, dữ liệu GeoIP và model fpgen sẽ được tải vào volume `ronc-data` ở lần khởi động đầu tiên, giúp image gọn và build lại nhanh; engine Chrome tải trình duyệt ở lần dùng đầu tiên. Nên chừa vài GB ổ đĩa cho volume dữ liệu.
 
 ```bash
 apt-get update
@@ -26,9 +26,9 @@ curl -s http://127.0.0.1:8000/api/v1/info    # "headless":"virtual", "auth_requi
 echo "Token: $TOKEN"   # lưu vào trình quản lý mật khẩu
 ```
 
-Ví dụ này chỉ mở cổng `8000` trên `127.0.0.1`, giữ profile, log và cache trình duyệt trong volume `ronc-data` gắn vào `/data`, và tăng `/dev/shm` cho trình duyệt. `FOXPROFILE_HEADLESS` mặc định là `virtual`; có thể đổi trong `environment` của `docker-compose.yml`. Sandbox Chromium của engine Chrome cần user namespace, nên file ví dụ bật `seccomp:unconfined` và `apparmor:unconfined`; bỏ hai dòng đó nếu chỉ dùng profile Camoufox.
+Ví dụ này chỉ mở cổng `8000` trên `127.0.0.1`, giữ profile, log và cache trình duyệt trong volume `ronc-data` gắn vào `/data`, và tăng `/dev/shm` cho trình duyệt. Lệnh `docker compose up -d` trả về ngay còn lần khởi động đầu tiên tải bản Camoucat (~1,3 GB); theo dõi bằng `docker compose logs -f` và chờ `docker compose ps` báo healthy. `FOXPROFILE_HEADLESS` mặc định là `virtual`; có thể đổi trong `environment` của `docker-compose.yml`. Sandbox Chromium của engine Chrome cần user namespace, nên file ví dụ bật `seccomp:unconfined` và `apparmor:unconfined`; bỏ hai dòng đó nếu chỉ dùng profile Camoufox.
 
-Xem log bằng `docker compose logs -f`. Volume `ronc-data` vẫn còn sau khi build lại và sau `docker compose down`; còn `docker compose down -v` sẽ xóa profile và cache trình duyệt. Nếu muốn dùng thư mục trên host thay cho volume, đổi dòng volume thành `./data:/data` và chạy trước `mkdir -p data && chown -R 1000:1000 data`.
+Xem log bằng `docker compose logs -f`. Volume `ronc-data` vẫn còn sau khi build lại và sau `docker compose down`; còn `docker compose down -v` sẽ xóa profile và cache trình duyệt, còn khởi động lại thì dùng lại bản trình duyệt đã cache. Nếu muốn dùng thư mục trên host thay cho volume, đổi dòng volume thành `./data:/data` và chạy trước `mkdir -p data && chown -R 1000:1000 data`.
 
 ## Cách B — Cài native (systemd)
 
