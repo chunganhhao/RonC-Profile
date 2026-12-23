@@ -62,6 +62,7 @@ from .dialogs.profile import (
     _ui_page_loop,
 )
 from .dialogs.proxy_pool import open_proxy_pool_dialog
+from .dialogs.totp_vault import open_totp_vault_dialog
 from .dialogs.warming import open_warming_dialog
 from .handlers import AppHandlers
 from .refs import UIRefs
@@ -187,6 +188,10 @@ class App:
         self.proxy_pool = c.proxy_pool
         self.extensions = c.extension_service
         self.warming = c.warming_scheduler
+        try:
+            self.totp_vault = getattr(c, "totp_vault", None)
+        except Exception:
+            self.totp_vault = None
         self.state = AppState()
         self.page: ft.Page | None = None
         self._empty_recovery_state: tuple[ft.Container, ft.Text, ft.Button] | None = None
@@ -228,6 +233,7 @@ class App:
         self._filter_cache_key: tuple | None = None
         self._search_seq: int = 0
         self._sidebar_extension_badge = ft.Text("0")
+        self._sidebar_totp_badge = ft.Text("0")
         self._total_count_text = ft.Text("", size=12, font_family=FONT_SEMIBOLD)
         self._footer_proxy_text = ft.Text("", size=11.5, font_family=FONT_DATA)
         self._footer_warming_text = ft.Text("", size=11.5, font_family=FONT_DATA)
@@ -351,6 +357,7 @@ class App:
         warming_count = len(self.warming.list_tasks())
         self._sidebar_proxy_badge = ft.Text(str(proxy_count))
         self._sidebar_extension_badge = ft.Text(str(len(self.extensions.list_entries())))
+        self._sidebar_totp_badge = ft.Text(self._totp_badge_label())
         self._sidebar_warming_badge = ft.Text(str(warming_count))
         self._footer_proxy_text = ft.Text(
             get_string("footer_proxy_pool", count=proxy_count),
@@ -772,8 +779,35 @@ class App:
             refresh_fn=self._refresh_profiles_and_extensions,
         )
 
+    def _totp_badge_label(self) -> str:
+        if self.totp_vault is None:
+            return "0"
+        try:
+            st = self.totp_vault.status()
+            if st.get("corrupted"):
+                return "!"
+            return f"🔒 {st['entry_count']}" if st["locked"] else str(st["entry_count"])
+        except Exception:
+            return "!"
+
+    def _open_totp_vault(self, _: object = None) -> None:
+        if not self.page or self.totp_vault is None:
+            return
+        open_totp_vault_dialog(
+            self.page,
+            self.totp_vault,
+            self.pm,
+            self.bl,
+            file_picker=getattr(self, "_file_picker", None),
+            clipboard=getattr(self, "clipboard", None),
+            log_fn=self._log,
+            refresh_fn=self._refresh_profiles_and_extensions,
+        )
+
     def _refresh_profiles_and_extensions(self) -> None:
         self._sidebar_extension_badge.value = str(len(self.extensions.list_entries()))
+        if hasattr(self, "_sidebar_totp_badge"):
+            self._sidebar_totp_badge.value = self._totp_badge_label()
         self._refresh_profiles()
 
     def _build_root_layout(self, r: UIRefs) -> ft.Row:
@@ -795,10 +829,12 @@ class App:
             on_language=self._set_language,
             on_open_proxy_pool=self._open_proxy_pool,
             on_open_extensions=self._open_extensions,
+            on_open_totp_vault=self._open_totp_vault,
             on_open_warming=self._open_warming,
             on_toggle_theme=self._set_theme,
             proxy_pool_count=self._sidebar_proxy_badge,
             extension_count=self._sidebar_extension_badge,
+            totp_vault_count=self._sidebar_totp_badge,
             warming_task_count=self._sidebar_warming_badge,
         )
         initial_table_width = self._profile_table_width
@@ -821,6 +857,7 @@ class App:
             header_slot=self._header_slot,
             on_open_warming=self._open_warming,
             on_open_proxy_pool=self._open_proxy_pool,
+            on_open_totp_vault=self._open_totp_vault,
             on_import=self.h.on_import,
             on_export=lambda _: self.h.on_export_open(),
             on_refresh=lambda _: self._refresh_profiles_and_extensions(),

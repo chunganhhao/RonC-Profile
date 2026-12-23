@@ -438,6 +438,319 @@ class PageController:
         self._current = target
         return await self._tabs_after_mutation(expected_current=target)
 
+    async def fill_otp(self, code: str, submit: bool = False) -> dict[str, Any]:
+        """Locate the active/best 2FA OTP field on the current tab and fill it via real input events."""
+        if not isinstance(code, str) or not re.fullmatch(r"\d{4,10}", code):
+            raise ControlError("OTP code must be 4-10 digits")
+        if not isinstance(submit, bool):
+            raise ControlError("submit must be a boolean")
+
+        page = await self._page()
+        marker = secrets.token_hex(8)
+        detect_script = r"""({ length, marker }) => {
+  const ALLOWED_TYPES = new Set(["", "text", "tel", "number", "password"]);
+  const OTP_RE = /(?:^|[^a-z])(otp|totp|2fa|mfa|one.?time|passcode|auth.?code|verif(?:y|ication)?.?code|security.?code|confirmation.?code|login.?code|two.?factor|2.?factor|authenticator|m[ãa]\s*(?:xác|otp|2fa))(?=$|[^a-z])/i;
+  const NON_OTP_RE = /(?:^|[^a-z])(user.?name|email|e-mail|login|passwd|password|search|query|phone|mobile|address|postal(?:.?code)?|post.?code|zip(?:.?code)?|credit.?card|card.?number|iban|ssn|date.?of.?birth)(?=$|[^a-z])/i;
+  const ANCESTOR_ID_NON_OTP_RE = /(?:^|[^a-z])(user.?name|email|e-mail|passwd|password|search|query|phone|mobile|address|postal(?:.?code)?|post.?code|zip(?:.?code)?|credit.?card|card.?number|iban|ssn|date.?of.?birth)(?=$|[^a-z])/i;
+  const NON_OTP_AC = new Set([
+    "username", "email", "current-password", "new-password", "name",
+    "given-name", "family-name", "organization", "street-address", "postal-code", "cc-number", "search"
+  ]);
+  const isVisible = (el) => {
+    if (!el || el.disabled || el.readOnly) return false;
+    const t = String(el.getAttribute("type") || "").toLowerCase();
+    if (!ALLOWED_TYPES.has(t)) return false;
+    const style = window.getComputedStyle(el);
+    if (!style || style.display === "none" || style.visibility === "hidden" || parseFloat(style.opacity || "1") === 0) {
+      return false;
+    }
+    const r = el.getBoundingClientRect();
+    return r.width > 4 && r.height > 4;
+  };
+  const normText = (s) =>
+    String(s || "")
+      .replace(/([a-z])([A-Z])/g, "$1 $2")
+      .replace(/([A-Z]+)([A-Z][a-z])/g, "$1 $2")
+      .replace(/\s+/g, " ")
+      .trim();
+  const readLabelledBy = (el) => {
+    const raw = el.getAttribute("aria-labelledby");
+    if (!raw) return "";
+    return raw.split(/\s+/).filter(Boolean).map((id) => {
+      const target = document.getElementById(id);
+      return target ? normText(target.textContent) : "";
+    }).filter(Boolean).join(" ");
+  };
+  const ownFieldMeta = (el) =>
+    [
+      el.name,
+      el.id,
+      el.getAttribute("placeholder"),
+      el.getAttribute("aria-label"),
+      el.getAttribute("title"),
+      readLabelledBy(el),
+      ...Array.from(el.labels || []).map((l) => l.textContent || ""),
+    ].map(normText).filter(Boolean).join(" ");
+  const isSingleCharBox = (el) => el.maxLength === 1;
+  const pushScope = (scopes, text, fromId = false) => {
+    const norm = normText(text);
+    if (norm) scopes.push({ text: norm, fromId });
+  };
+  const fieldScopes = (el) => {
+    const ownerForm = el.form || null;
+    const scopes = [];
+    let boundaryUnclear = false;
+    pushScope(scopes, ownFieldMeta(el));
+
+    let cur = el.parentElement;
+    while (cur && cur !== document.body && cur !== document.documentElement) {
+      if (cur.tagName === "FORM") {
+        if (cur !== ownerForm) boundaryUnclear = true;
+        break;
+      }
+      if (cur.tagName === "FIELDSET") {
+        if ((cur.form || null) !== ownerForm) {
+          boundaryUnclear = true;
+          break;
+        }
+        pushScope(scopes, readLabelledBy(cur));
+        pushScope(scopes, cur.getAttribute("aria-label"));
+        const legend = cur.querySelector(":scope > legend");
+        pushScope(scopes, legend ? legend.textContent : "");
+        pushScope(scopes, cur.getAttribute("title"));
+        pushScope(scopes, cur.getAttribute("name"));
+        pushScope(scopes, cur.id, true);
+      } else {
+        const curFs = cur.closest("fieldset");
+        const curForm = cur.closest("form") || null;
+        const inForeignFieldset = Boolean(curFs && (curFs.form || null) !== ownerForm);
+        if (inForeignFieldset || (!curFs && curForm && curForm !== ownerForm)) {
+          boundaryUnclear = true;
+          break;
+        }
+        pushScope(scopes, readLabelledBy(cur));
+        pushScope(scopes, cur.getAttribute("aria-label"));
+        pushScope(scopes, cur.getAttribute("title"));
+        pushScope(scopes, cur.id, true);
+      }
+      cur = cur.parentElement;
+    }
+    return { scopes, boundaryUnclear };
+  };
+  const classifyScopes = (scopes, allowIdOtp = true) => {
+    for (const s of scopes) {
+      if (OTP_RE.test(s.text) && (allowIdOtp || !s.fromId)) return "otp";
+      const nonOtpRe = s.fromId ? ANCESTOR_ID_NON_OTP_RE : NON_OTP_RE;
+      if (nonOtpRe.test(s.text)) return "non_otp";
+    }
+    return "neutral";
+  };
+  const hasOtpAc = (el) => String(el.getAttribute("autocomplete") || "").toLowerCase().split(/\s+/).includes("one-time-code");
+  const classifyField = (el) => {
+    if (hasOtpAc(el)) return "otp";
+    const t = String(el.getAttribute("type") || "").toLowerCase();
+    const acTokens = String(el.getAttribute("autocomplete") || "").toLowerCase().split(/\s+/).filter(Boolean);
+    if (acTokens.some((tok) => NON_OTP_AC.has(tok))) return "non_otp";
+    const { scopes, boundaryUnclear } = fieldScopes(el);
+    const cls = classifyScopes(scopes, t !== "password");
+    if (cls === "non_otp") return "non_otp";
+    if (cls === "neutral" && boundaryUnclear) return "non_otp";
+    if (t === "password" && cls !== "otp") return "non_otp";
+    return cls;
+  };
+  const isNonOtpField = (el) => classifyField(el) === "non_otp";
+  const hasOtpHeuristic = (el) => classifyField(el) === "otp";
+  const allInputs = Array.from(document.querySelectorAll("input")).filter(isVisible);
+  const splitBoxes = (el) => {
+    if (!isSingleCharBox(el)) return null;
+    const ownerForm = el.form || null;
+    let node = el.parentElement;
+    for (let depth = 0; depth < 3 && node; depth += 1) {
+      const group = Array.from(node.querySelectorAll("input")).filter(
+        (i) =>
+          isVisible(i) &&
+          isSingleCharBox(i) &&
+          (i.form || null) === ownerForm
+      );
+      if (group.length > length) return null;
+      if (group.length === length) {
+        if (group.some(isNonOtpField)) return null;
+        return {
+          els: group,
+          hasOtp: group.some(hasOtpHeuristic),
+        };
+      }
+      if (ownerForm && node === ownerForm) break;
+      node = node.parentElement;
+    }
+    return null;
+  };
+  const markSingle = (el, strategy) => {
+    el.setAttribute("data-ronc-otp-target", marker);
+    el.setAttribute("data-ronc-otp-idx", "0");
+    return { mode: "single", strategy };
+  };
+  const markSplit = (group, strategy) => {
+    group.forEach((el, idx) => {
+      el.setAttribute("data-ronc-otp-target", marker);
+      el.setAttribute("data-ronc-otp-idx", String(idx));
+    });
+    return { mode: "split", strategy };
+  };
+  const active = document.activeElement;
+  const activeInput = (active && active.tagName === "INPUT" && isVisible(active)) ? active : null;
+  const pickUnique = (candidates) => {
+    if (candidates.length === 0) return null;
+    if (activeInput) {
+      const focusedMatch = candidates.find((c) =>
+        c.mode === "split" ? c.els.includes(activeInput) : c.el === activeInput
+      );
+      if (focusedMatch) {
+        return focusedMatch.mode === "split"
+          ? markSplit(focusedMatch.els, focusedMatch.strategy)
+          : markSingle(focusedMatch.el, focusedMatch.strategy);
+      }
+    }
+    if (candidates.length === 1) {
+      const only = candidates[0];
+      return only.mode === "split"
+        ? markSplit(only.els, only.strategy)
+        : markSingle(only.el, only.strategy);
+    }
+    return { ambiguous: true };
+  };
+
+  const seenFirst = new Set();
+  const splitGroups = [];
+  for (const el of allInputs) {
+    const group = splitBoxes(el);
+    if (group && !seenFirst.has(group.els[0])) {
+      seenFirst.add(group.els[0]);
+      splitGroups.push(group);
+    }
+  }
+  const isSingleBoxCapable = (i) => !isSingleCharBox(i);
+  const splitMembers = new Set(splitGroups.flatMap((g) => g.els));
+  const singleInputs = allInputs.filter((i) => !splitMembers.has(i) && isSingleBoxCapable(i));
+
+  // 1. Explicit autocomplete="one-time-code" across both split groups and single inputs.
+  const acCandidates = [
+    ...splitGroups.filter((g) => g.els.some(hasOtpAc)).map((g) => ({ mode: "split", els: g.els, strategy: "autocomplete_split" })),
+    ...singleInputs.filter(hasOtpAc).map((el) => ({ mode: "single", el, strategy: "autocomplete" })),
+  ];
+  const acMatch = pickUnique(acCandidates);
+  if (acMatch) return acMatch;
+
+  // 2. Explicit OTP metadata heuristic across both split groups and single inputs.
+  const heuristicCandidates = [
+    ...splitGroups.filter((g) => g.hasOtp).map((g) => ({ mode: "split", els: g.els, strategy: "split_group_heuristic" })),
+    ...singleInputs.filter(hasOtpHeuristic).map((el) => ({ mode: "single", el, strategy: "heuristic" })),
+  ];
+  const heuristicMatch = pickUnique(heuristicCandidates);
+  if (heuristicMatch) return heuristicMatch;
+
+  // 3. Focused plausible target only when no explicit OTP field exists.
+  if (activeInput) {
+    const activeGroup = splitGroups.find((g) => g.els.includes(activeInput));
+    if (activeGroup) return markSplit(activeGroup.els, "focused_split");
+    if (!isNonOtpField(activeInput) && isSingleBoxCapable(activeInput)) {
+      const t = String(activeInput.getAttribute("type") || "").toLowerCase();
+      if (t !== "password") return markSingle(activeInput, "focused");
+    }
+  }
+
+  // 4. Unified unlabeled fallback across split groups and numeric OTP-length single inputs.
+  const numericInputs = singleInputs.filter((i) => {
+    if (isNonOtpField(i)) return false;
+    const im = String(i.getAttribute("inputmode") || "").toLowerCase();
+    const ml = parseInt(i.getAttribute("maxlength") || "0", 10);
+    return im === "numeric" && (!ml || (ml >= 4 && ml <= 12));
+  });
+  const fallbackCandidates = [
+    ...splitGroups.map((g) => ({ mode: "split", els: g.els, strategy: "split_group" })),
+    ...numericInputs.map((el) => ({ mode: "single", el, strategy: "numeric" })),
+  ];
+  const fallbackMatch = pickUnique(fallbackCandidates);
+  if (fallbackMatch) return fallbackMatch;
+
+  // 5. Sole visible input on the page (non-password, non-credential).
+  if (allInputs.length === 1 && !isNonOtpField(allInputs[0]) && isSingleBoxCapable(allInputs[0])) {
+    const t = String(allInputs[0].getAttribute("type") || "").toLowerCase();
+    if (t === "" || t === "text" || t === "tel" || t === "number") {
+      return markSingle(allInputs[0], "sole_input");
+    }
+  }
+  return null;
+}"""
+        target = await page.evaluate(detect_script, {"length": len(code), "marker": marker})
+        if not isinstance(target, dict) or target.get("ambiguous"):
+            raise ControlError(
+                "Could not uniquely identify a 2FA/OTP input field on the active tab; "
+                "click inside the code box first and retry"
+            )
+        if target.get("mode") not in ("single", "split"):
+            raise ControlError(
+                "No 2FA/OTP input field found on the active tab; click inside the code box first and retry"
+            )
+        mode = str(target["mode"])
+        strategy = str(target.get("strategy") or "unknown")
+        read_values_script = """({ marker, count }) => {
+  const vals = [];
+  for (let i = 0; i < count; i += 1) {
+    const el = document.querySelector(`[data-ronc-otp-target="${marker}"][data-ronc-otp-idx="${i}"]`);
+    vals.push(el ? String(el.value || "") : "");
+  }
+  return vals;
+}"""
+        try:
+            if mode == "single":
+                field = page.locator(
+                    f'[data-ronc-otp-target="{marker}"][data-ronc-otp-idx="0"]'
+                ).first
+                await field.click(timeout=5_000)
+                await field.fill(code, timeout=5_000)
+                actual_vals = await page.evaluate(
+                    read_values_script, {"marker": marker, "count": 1}
+                )
+                actual = re.sub(r"[\s\-]+", "", "".join(actual_vals or []))
+                if actual != code:
+                    raise ControlError("OTP field did not accept the full code")
+            else:
+                first_box = page.locator(
+                    f'[data-ronc-otp-target="{marker}"][data-ronc-otp-idx="0"]'
+                ).first
+                await first_box.click(timeout=5_000)
+                await page.keyboard.type(code, delay=20)
+                actual_vals = await page.evaluate(
+                    read_values_script, {"marker": marker, "count": len(code)}
+                )
+                if "".join(actual_vals or []) != code:
+                    for idx, ch in enumerate(code):
+                        box = page.locator(
+                            f'[data-ronc-otp-target="{marker}"][data-ronc-otp-idx="{idx}"]'
+                        ).first
+                        await box.click(timeout=5_000)
+                        await box.fill(ch, timeout=5_000)
+                    actual_vals = await page.evaluate(
+                        read_values_script, {"marker": marker, "count": len(code)}
+                    )
+                    if "".join(actual_vals or []) != code:
+                        raise ControlError("Split OTP inputs did not accept all digits")
+            if submit:
+                await page.keyboard.press("Enter")
+            return {
+                "filled": True,
+                "mode": mode,
+                "strategy": strategy,
+                **await self._describe_after_mutation(page),
+            }
+        finally:
+            with contextlib.suppress(Exception):
+                await page.evaluate(
+                    "(m) => document.querySelectorAll(`[data-ronc-otp-target=\"${m}\"]`).forEach((el) => { el.removeAttribute('data-ronc-otp-target'); el.removeAttribute('data-ronc-otp-idx'); })",
+                    marker,
+                )
+
     async def tab_close(self, index: int) -> dict[str, Any]:
         pages = self._open_pages()
         if not 0 <= index < len(pages):
@@ -468,6 +781,7 @@ class PageController:
         "tab_new",
         "tab_select",
         "tab_close",
+        "fill_otp",
     )
 
     async def dispatch(

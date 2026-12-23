@@ -64,3 +64,9 @@ class Container:
         from ..services.browser.extensions import ExtensionService
 
         return self._get("es", ExtensionService)
+
+    @property
+    def totp_vault(self):
+        from ..services.totp.vault import TotpVaultService
+
+        return self._get("tv", TotpVaultService)

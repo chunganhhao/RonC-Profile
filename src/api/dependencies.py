@@ -54,3 +54,9 @@ def get_extension_service(
     container: Container = Depends(_container),
 ):
     return container.extension_service
+
+
+def get_totp_vault(
+    container: Container = Depends(_container),
+):
+    return container.totp_vault

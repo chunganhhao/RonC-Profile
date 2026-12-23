@@ -163,6 +163,27 @@ class Api:
             assert created.status_code == 201, created.text
             extensions = [created.json()]
         self.ids["ext_id"] = extensions[0]["id"]
+        totp_status = c.get("/api/v1/totp/status").json()
+        if totp_status.get("encrypted") or totp_status.get("locked"):
+            vault_path = config.TOTP_VAULT_FILE
+            with contextlib.suppress(FileNotFoundError):
+                import os
+
+                os.unlink(vault_path)
+            self.container.totp_vault.reload()
+        totp_entries = c.get("/api/v1/totp/entries").json()["entries"]
+        if not totp_entries:
+            created = c.post(
+                "/api/v1/totp/entries",
+                json={
+                    "secret": "JBSWY3DPEHPK3PXP",
+                    "issuer": "seed",
+                    "account": "seed@example.test",
+                },
+            )
+            assert created.status_code == 201, created.text
+            totp_entries = [created.json()]
+        self.ids["entry_id"] = totp_entries[0]["id"]
 
     def url(self, path: str, **overrides: str) -> str:
         values = {"name": "seed", "index": "0", **self.ids, **overrides}
@@ -225,6 +246,7 @@ def make_api(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "WARMING_FILE", str(tmp_path / "warming.json"))
     monkeypatch.setattr(config, "EXTENSIONS_FILE", str(tmp_path / "extensions.json"))
     monkeypatch.setattr(config, "EXTENSIONS_DIR", str(tmp_path / "extensions"))
+    monkeypatch.setattr(config, "TOTP_VAULT_FILE", str(tmp_path / "totp_vault.json"))
     monkeypatch.setenv("FOXPROFILE_CORE_HOME", str(tmp_path / "core-staging"))
     monkeypatch.setenv("FOXPROFILE_CORE_BACKUP_HOME", str(tmp_path / "core-backups"))
     monkeypatch.setattr(chrome_prefetch, "start", lambda log=None: False)
@@ -277,7 +299,7 @@ def _short(value: Any) -> str:
 
 def test_every_router_is_fuzzed(make_api):
     paths = {path for _, path, _ in make_api().operations}
-    for prefix in ("profiles", "browser", "proxy", "extensions", "warming", "cores"):
+    for prefix in ("profiles", "browser", "proxy", "extensions", "warming", "cores", "totp"):
         assert any(p.startswith(f"/api/v1/{prefix}") for p in paths), prefix
 
 
@@ -350,6 +372,13 @@ def test_wrong_json_types_never_return_500(make_api):
         ("POST", "/api/v1/extensions/upload", {"filename": LONE_SURROGATE, "zip_base64": "QQ=="}),
         ("PATCH", "/api/v1/extensions/{ext_id}", {"profile_names": [LONE_SURROGATE]}),
         ("PATCH", "/api/v1/extensions/{ext_id}", {"pin_mode": LONE_SURROGATE}),
+        (
+            "POST",
+            "/api/v1/totp/entries",
+            {"secret": "JBSWY3DPEHPK3PXP", "issuer": LONE_SURROGATE},
+        ),
+        ("POST", "/api/v1/totp/import", {"text": LONE_SURROGATE}),
+        ("POST", "/api/v1/totp/password", {"new_password": LONE_SURROGATE + "abcdef"}),
     ],
 )
 def test_lone_surrogate_is_rejected_before_it_is_stored(make_api, method, path, payload):

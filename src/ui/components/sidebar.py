@@ -240,6 +240,8 @@ def build_sidebar(
     extension_count: int | ft.Text = 0,
     warming_task_count: int | ft.Text = 0,
     on_open_cores: Callable | None = None,
+    on_open_totp_vault: Callable | None = None,
+    totp_vault_count: int | ft.Text = 0,
 ) -> ft.Container:
     log_toggle_btn.on_click = on_toggle_log
     is_dark = current_theme_mode() == "dark"
@@ -300,6 +302,20 @@ def build_sidebar(
                     )
                 ]
                 if on_open_extensions
+                else []
+            ),
+            *(
+                [
+                    _nav_action_row(
+                        ft.Icons.VERIFIED_USER_OUTLINED,
+                        get_string("nav_totp_vault"),
+                        str(totp_vault_count)
+                        if isinstance(totp_vault_count, int)
+                        else totp_vault_count,
+                        on_open_totp_vault,
+                    )
+                ]
+                if on_open_totp_vault
                 else []
             ),
             _section_header(get_string("nav_automation_section")),

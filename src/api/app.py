@@ -37,6 +37,7 @@ from .routes import (
     page_router,
     profiles_router,
     proxy_router,
+    totp_router,
     warming_router,
 )
 from .routes.cores import router as cores_router
@@ -91,8 +92,22 @@ def create_app(container: Container, self_url: str | None = None) -> FastAPI:
     app.state.container = container
 
     @app.exception_handler(RequestValidationError)
-    async def invalid_request(_request, exc):
+    async def invalid_request(request, exc):
         errors = exc.errors()
+        if request.url.path.startswith("/api/v1/totp"):
+            # Never echo rejected vault secrets, passphrases, or request bodies in 422 responses.
+            detail = [
+                {
+                    "type": error["type"],
+                    "loc": [
+                        part.encode("utf-8", "replace").decode() if isinstance(part, str) else part
+                        for part in error["loc"]
+                    ],
+                    "msg": error["msg"].encode("utf-8", "replace").decode(),
+                }
+                for error in errors
+            ]
+            return JSONResponse(status_code=422, content={"detail": detail})
         try:
             detail = jsonable_encoder(errors)
             json.dumps(detail, ensure_ascii=False, allow_nan=False).encode("utf-8")
@@ -140,6 +155,7 @@ def create_app(container: Container, self_url: str | None = None) -> FastAPI:
     app.include_router(page_router, prefix=API_PREFIX, dependencies=protected)
     app.include_router(proxy_router, prefix=API_PREFIX, dependencies=protected)
     app.include_router(extensions_router, prefix=API_PREFIX, dependencies=protected)
+    app.include_router(totp_router, prefix=API_PREFIX, dependencies=protected)
     app.include_router(warming_router, prefix=API_PREFIX, dependencies=protected)
     app.include_router(mcp_setup_router, prefix=API_PREFIX, dependencies=protected)
     app.include_router(cores_router, prefix=API_PREFIX, dependencies=protected)

@@ -492,6 +492,53 @@ input.ext-switch:checked::after { transform: translateX(16px); background: var(-
   .login { grid-template-columns: minmax(0, 1fr); }
   .login .cover-side { padding: 24px; }
 }
+/* 2FA Vault */
+.totp-tabs { display: flex; gap: 18px; border-bottom: 1px solid var(--rule); padding: 0 24px; }
+.totp-tab { border: 0; background: transparent; padding: 10px 2px; font-size: 13px; font-weight: 500; color: var(--ink-2); cursor: pointer; border-bottom: 2px solid transparent; margin-bottom: -1px; }
+.totp-tab.active { color: var(--ink); font-weight: 600; border-bottom-color: var(--accent); }
+.totp-toolbar { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-bottom: 10px; }
+.totp-toolbar .totp-search { flex: 1 1 220px; }
+.totp-chips { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 10px; }
+.totp-chip { border: 1px solid var(--rule-strong); background: var(--paper-sunk); color: var(--ink-2); border-radius: 7px; padding: 4px 10px; font-size: 12px; font-weight: 500; cursor: pointer; }
+.totp-chip.active { background: var(--accent); border-color: var(--accent); color: var(--on-solid); font-weight: 600; }
+.totp-list { display: flex; flex-direction: column; gap: 8px; max-height: 52vh; overflow-y: auto; padding-right: 2px; }
+.totp-row { display: flex; align-items: center; gap: 12px; padding: 10px 12px; border-radius: 9px; border: 1px solid var(--rule); background: var(--paper-raised); }
+.totp-row.confirm-del { border-color: var(--err); }
+.totp-badge { width: 36px; height: 36px; border-radius: 8px; flex: none; display: grid; place-items: center; font-weight: 700; font-size: 13px; }
+.totp-meta { flex: 1 1 auto; min-width: 0; }
+.totp-issuer-line { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.totp-issuer { font-size: 13.5px; font-weight: 600; color: var(--ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.totp-account { font-size: 12px; color: var(--ink-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.totp-pill { display: inline-flex; align-items: center; gap: 4px; padding: 1px 6px; border-radius: 4px; border: 1px solid var(--rule); background: var(--paper-sunk); font-size: 10.5px; color: var(--ink-2); font-family: var(--data); }
+.totp-pill.live { border-color: var(--live); background: var(--live-tint); color: var(--live); }
+.totp-pill .dot { width: 6px; height: 6px; border-radius: 50%; background: var(--ink-3); }
+.totp-pill.live .dot { background: var(--live); }
+.totp-code-box { display: flex; flex-direction: column; align-items: flex-end; gap: 3px; cursor: pointer; padding: 2px 6px; border-radius: 6px; border: 0; background: transparent; }
+.totp-code-box:hover { background: var(--paper-sunk); }
+.totp-code-top { display: flex; align-items: baseline; gap: 6px; }
+.totp-code { font-family: var(--data); font-size: 19px; font-weight: 700; font-variant-numeric: tabular-nums; letter-spacing: .04em; color: var(--ink); }
+.totp-rem { font-family: var(--data); font-size: 11px; color: var(--ink-3); min-width: 28px; text-align: right; }
+.totp-code-box.urgent .totp-code, .totp-code-box.urgent .totp-rem { color: var(--err-ink); }
+.totp-bar { width: 92px; height: 3px; border-radius: 2px; background: var(--paper-sunk); overflow: hidden; }
+.totp-bar > span { display: block; height: 100%; background: var(--accent); transition: width .35s linear; }
+.totp-code-box.urgent .totp-bar > span { background: var(--err-ink); }
+.totp-acts { display: flex; align-items: center; gap: 2px; flex: none; }
+.totp-acts .icon-btn.fav-on { color: var(--warn); }
+.totp-panel { padding: 14px; border-radius: 10px; border: 1px solid var(--rule); background: var(--paper-sunk); margin-top: 12px; }
+.totp-panel:first-child { margin-top: 0; }
+.totp-panel h3 { margin: 0 0 8px; font-size: 14px; font-weight: 600; color: var(--ink); }
+.totp-grid-4 { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; }
+.totp-drop { border: 1.5px dashed var(--rule-strong); border-radius: 9px; padding: 12px; text-align: center; font-size: 12.5px; color: var(--ink-2); background: var(--paper-raised); margin-top: 10px; cursor: pointer; }
+.totp-drop.drag { border-color: var(--accent); background: var(--act-soft); color: var(--ink); }
+.totp-lock-card { max-width: 400px; margin: 28px auto; padding: 24px; border-radius: 12px; border: 1px solid var(--rule); background: var(--paper-sunk); text-align: center; }
+.totp-lock-ico { width: 46px; height: 46px; border-radius: 12px; background: var(--act-soft); color: var(--accent); display: inline-grid; place-items: center; margin-bottom: 10px; }
+.totp-pick-bar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 8px 12px; border-radius: 8px; border: 1px solid var(--accent); background: var(--act-soft); margin-bottom: 10px; font-size: 12.5px; }
+@media (max-width: 680px) {
+  .totp-row { flex-wrap: wrap; }
+  .totp-grid-4 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .totp-code-box { align-items: flex-start; }
+  .totp-acts { margin-left: auto; }
+}
 </style>
 </head>
 <body>
@@ -533,6 +580,12 @@ input.ext-switch:checked::after { transform: translateX(16px); background: var(-
   <symbol id="i-flame" viewBox="0 0 24 24"><path d="M12 2.5c.8 3.6-2.5 5.4-2.5 8.5a2.5 2.5 0 0 0 5 0c0-1.3-.5-2.4-1.2-3.3 2.8 1.3 4.7 4 4.7 7.1A6 6 0 0 1 6 14.8c0-3.7 2.8-6.4 6-12.3Z"/></symbol>
   <symbol id="i-up" viewBox="0 0 24 24"><path d="m18 15-6-6-6 6"/></symbol>
   <symbol id="i-down" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
+  <symbol id="i-shield" viewBox="0 0 24 24"><path d="M12 2.8 4.5 6v5.8c0 4.6 3.2 8.8 7.5 9.9 4.3-1.1 7.5-5.3 7.5-9.9V6Z"/><path d="m9 12 2 2 4-4"/></symbol>
+  <symbol id="i-lock" viewBox="0 0 24 24"><rect x="4.5" y="10.5" width="15" height="10" rx="2"/><path d="M8 10.5V7.5a4 4 0 1 1 8 0v3"/></symbol>
+  <symbol id="i-unlock" viewBox="0 0 24 24"><rect x="4.5" y="10.5" width="15" height="10" rx="2"/><path d="M8 10.5V7.5a4 4 0 0 1 7.8-1.2"/></symbol>
+  <symbol id="i-qr" viewBox="0 0 24 24"><rect x="3.5" y="3.5" width="6.5" height="6.5" rx="1"/><rect x="14" y="3.5" width="6.5" height="6.5" rx="1"/><rect x="3.5" y="14" width="6.5" height="6.5" rx="1"/><path d="M14 14h2.5v2.5H14zM18 18h2.5v2.5H18zM18 14h2.5v2M14 18.5v2h2"/></symbol>
+  <symbol id="i-star" viewBox="0 0 24 24"><path d="m12 3.2 2.7 5.5 6 .9-4.4 4.2 1 6-5.3-2.8-5.3 2.8 1-6-4.4-4.2 6-.9Z"/></symbol>
+  <symbol id="i-zap" viewBox="0 0 24 24"><path d="M13 2.5 4.5 13.5H12l-1 8 8.5-11H12Z"/></symbol>
 </svg>
 
 <div id="login" class="login hidden">
@@ -561,6 +614,7 @@ input.ext-switch:checked::after { transform: translateX(16px); background: var(-
     </nav>
     <div class="grow"></div>
     <div class="rail-foot">
+      <button class="rail-link" id="totp-btn"><svg class="i" aria-hidden="true"><use href="#i-shield"/></svg><span data-t="nav_totp"></span><span class="count data" id="totp-count" style="margin-left:auto;font-size:11.5px;opacity:.8">0</span></button>
       <button class="rail-link" id="warming-btn"><svg class="i" aria-hidden="true"><use href="#i-flame"/></svg><span data-t="nav_warming"></span></button>
       <button class="rail-link" id="ext-btn"><svg class="i" aria-hidden="true"><use href="#i-ext"/></svg><span data-t="nav_extensions"></span><span class="count data" id="ext-count" style="margin-left:auto;font-size:11.5px;opacity:.8">0</span></button>
       <button class="rail-link" id="cores-btn"><svg class="i" aria-hidden="true"><use href="#i-download"/></svg><span data-t="core_manager"></span></button>
@@ -958,6 +1012,92 @@ Object.assign(I18N.en, {
   warm_card_custom_desc: "Direct site list with scroll",
   warm_card_script_title: "Custom Script",
   warm_card_script_desc: "Step builder & local JSON",
+  nav_totp: "2FA Vault",
+  totp_title: "2FA Authenticator Vault",
+  totp_sub: "{n} code(s) stored locally",
+  totp_sub_locked: "Locked · {n} encrypted code(s)",
+  totp_tab_codes: "Codes",
+  totp_tab_add: "Add / Import",
+  totp_tab_security: "Security & Backup",
+  totp_search: "Search issuer, account, group, or profile...",
+  totp_scope_all: "All",
+  totp_scope_fav: "Favorites",
+  totp_scope_linked: "Linked",
+  totp_scope_standalone: "Standalone",
+  totp_sync: "Sync Profiles ({n})",
+  totp_sync_short: "Sync Profiles",
+  totp_synced: "Synced {imp} code(s) from profiles ({skip} skipped)",
+  totp_empty: "No 2FA codes yet. Add one in 'Add / Import' or sync from existing profiles.",
+  totp_no_match: "No 2FA entries match your filter.",
+  totp_standalone: "Standalone",
+  totp_copy: "Copy OTP",
+  totp_copied: "Copied OTP for {issuer}",
+  totp_copy_fail: "Could not copy OTP to clipboard.",
+  totp_autofill: "Auto-fill OTP",
+  totp_autofill_pick: "Choose running profile for {issuer}:",
+  totp_autofill_linked_stopped: "Profile '{linked}' is not running. Launch it or choose another running profile for {issuer}:",
+  totp_autofill_ok: "Auto-filled OTP for {issuer} into '{profile}'",
+  totp_autofill_none: "No running browser profile. Launch a profile first.",
+  totp_hotp_next: "Next +1",
+  totp_fav_tip: "Toggle favorite",
+  totp_edit_tip: "Edit entry",
+  totp_del_tip: "Delete entry",
+  totp_del_confirm: "Click again to delete '{issuer}'",
+  totp_deleted: "Deleted 2FA entry '{issuer}'",
+  totp_manual_title: "Add 2FA Entry",
+  totp_edit_title: "Edit 2FA Entry",
+  totp_issuer: "Service / Issuer",
+  totp_account: "Account / Email",
+  totp_secret: "Secret (Base32) or otpauth:// URI",
+  totp_secret_keep: "Leave blank to keep current secret",
+  totp_type: "Type",
+  totp_algo: "Algorithm",
+  totp_digits: "Digits",
+  totp_period: "Period (s)",
+  totp_group: "Group / Folder",
+  totp_profile: "Link to Profile",
+  totp_notes: "Notes",
+  totp_save: "Save Entry",
+  totp_update: "Update Entry",
+  totp_cancel_edit: "Cancel Edit",
+  totp_saved: "Saved 2FA entry '{issuer}'",
+  totp_updated: "Updated 2FA entry '{issuer}'",
+  totp_import_title: "Quick Import (Google Authenticator, Aegis, 2FAS, QR)",
+  totp_import_ph: "Paste otpauth://, Google Authenticator otpauth-migration://, Aegis/2FAS JSON, or Issuer|Account|BASE32...",
+  totp_import_btn: "Import Text / URIs",
+  totp_import_qr: "Choose QR Image",
+  totp_drop_qr: "Drop a QR image here, click to browse, or press Ctrl/Cmd+V to paste a screenshot",
+  totp_import_done: "Imported {imp} code(s) ({skip} duplicate/skipped)",
+  totp_import_none: "No valid codes imported.",
+  totp_qr_ok: "Decoded {n} QR code(s)",
+  totp_qr_fail: "QR decode failed: {err}",
+  totp_locked_title: "2FA Vault is Locked",
+  totp_locked_hint: "Enter your Master Password to decrypt and view your 2FA codes.",
+  totp_pw: "Master Password",
+  totp_pw_cur: "Current Master Password",
+  totp_pw_new: "New Master Password (min 6 chars)",
+  totp_pw_conf: "Confirm Password",
+  totp_unlock: "Unlock Vault",
+  totp_lock: "Lock Vault",
+  totp_pw_mismatch: "Passwords do not match.",
+  totp_pw_short: "Master Password must be at least 6 characters.",
+  totp_sec_title: "Master Password Encryption (AES-256-GCM)",
+  totp_sec_on: "Vault is encrypted with Scrypt + AES-256-GCM.",
+  totp_sec_off: "Vault is stored unencrypted on disk (0600). Set a Master Password to encrypt all secrets.",
+  totp_sec_save: "Enable / Update Encryption",
+  totp_sec_remove: "Remove Encryption",
+  totp_pw_saved: "Master Password updated — vault encrypted.",
+  totp_pw_removed: "Encryption removed from 2FA vault.",
+  totp_bk_title: "Encrypted Backup (.ronc2fa.json)",
+  totp_bk_hint: "Backups are encrypted with AES-256-GCM using your passphrase (min 8 chars).",
+  totp_bk_pass: "Backup Passphrase (min 8 chars)",
+  totp_bk_export: "Export Encrypted Backup",
+  totp_bk_import: "Import Encrypted Backup",
+  totp_bk_exported: "Exported encrypted backup ({n} codes)",
+  totp_bk_imported: "Imported {imp} code(s) from backup ({skip} skipped)",
+  totp_bk_short: "Backup passphrase must be at least 8 characters.",
+  totp_corrupted_title: "2FA Vault File Corrupted",
+  totp_corrupted_hint: "Original file was preserved untouched on disk. Fix or restore it before modifying entries: {err}",
   warm_invalid: "Enter a campaign name and select at least one target profile"
 });
 Object.assign(I18N.vi, {
@@ -1077,6 +1217,92 @@ Object.assign(I18N.vi, {
   warm_card_custom_desc: "Mở trang & cuộn đọc theo lượt",
   warm_card_script_title: "Kịch bản Tùy biến",
   warm_card_script_desc: "Thêm/sửa từng bước & JSON",
+  nav_totp: "Kho 2FA",
+  totp_title: "Kho 2FA Authenticator",
+  totp_sub: "{n} mã lưu cục bộ",
+  totp_sub_locked: "Đã khóa · {n} mã đã mã hóa",
+  totp_tab_codes: "Mã 2FA",
+  totp_tab_add: "Thêm / Nhập",
+  totp_tab_security: "Bảo mật & Sao lưu",
+  totp_search: "Tìm dịch vụ, tài khoản, nhóm hoặc profile...",
+  totp_scope_all: "Tất cả",
+  totp_scope_fav: "Yêu thích",
+  totp_scope_linked: "Gắn profile",
+  totp_scope_standalone: "Độc lập",
+  totp_sync: "Đồng bộ Profile ({n})",
+  totp_sync_short: "Đồng bộ Profile",
+  totp_synced: "Đã đồng bộ {imp} mã 2FA từ profile ({skip} bỏ qua)",
+  totp_empty: "Chưa có mã 2FA nào. Thêm ở tab 'Thêm / Nhập' hoặc đồng bộ từ profile sẵn có.",
+  totp_no_match: "Không có mã 2FA nào khớp bộ lọc.",
+  totp_standalone: "Độc lập",
+  totp_copy: "Copy OTP",
+  totp_copied: "Đã copy OTP của {issuer}",
+  totp_copy_fail: "Không thể copy OTP vào clipboard.",
+  totp_autofill: "Auto-fill OTP",
+  totp_autofill_pick: "Chọn profile đang chạy cho {issuer}:",
+  totp_autofill_linked_stopped: "Profile '{linked}' đang dừng. Hãy mở '{linked}' hoặc chọn profile đang chạy khác cho {issuer}:",
+  totp_autofill_ok: "Đã auto-fill OTP của {issuer} vào '{profile}'",
+  totp_autofill_none: "Chưa có profile nào đang chạy. Hãy mở trình duyệt trước.",
+  totp_hotp_next: "Mã +1",
+  totp_fav_tip: "Đánh dấu yêu thích",
+  totp_edit_tip: "Sửa mục 2FA",
+  totp_del_tip: "Xóa mục 2FA",
+  totp_del_confirm: "Bấm lần nữa để xóa '{issuer}'",
+  totp_deleted: "Đã xóa mã 2FA '{issuer}'",
+  totp_manual_title: "Thêm mã 2FA",
+  totp_edit_title: "Sửa mã 2FA",
+  totp_issuer: "Dịch vụ / Issuer",
+  totp_account: "Tài khoản / Email",
+  totp_secret: "Mã bí mật (Base32) hoặc URI otpauth://",
+  totp_secret_keep: "Để trống để giữ nguyên khóa hiện tại",
+  totp_type: "Loại",
+  totp_algo: "Thuật toán",
+  totp_digits: "Số chữ số",
+  totp_period: "Chu kỳ (s)",
+  totp_group: "Nhóm / Thư mục",
+  totp_profile: "Gắn với Profile",
+  totp_notes: "Ghi chú",
+  totp_save: "Lưu mã 2FA",
+  totp_update: "Cập nhật",
+  totp_cancel_edit: "Hủy sửa",
+  totp_saved: "Đã lưu mã 2FA '{issuer}'",
+  totp_updated: "Đã cập nhật mã 2FA '{issuer}'",
+  totp_import_title: "Nhập nhanh (Google Authenticator, Aegis, 2FAS, QR)",
+  totp_import_ph: "Dán URI otpauth://, Google Authenticator otpauth-migration://, JSON Aegis/2FAS, hoặc Issuer|Account|BASE32...",
+  totp_import_btn: "Nhập Text / URI",
+  totp_import_qr: "Chọn ảnh QR",
+  totp_drop_qr: "Kéo thả ảnh QR vào đây, bấm để chọn file, hoặc nhấn Ctrl/Cmd+V dán ảnh chụp màn hình",
+  totp_import_done: "Đã nhập {imp} mã ({skip} trùng/bỏ qua)",
+  totp_import_none: "Không nhập được mã hợp lệ.",
+  totp_qr_ok: "Đã đọc {n} mã QR",
+  totp_qr_fail: "Lỗi đọc QR: {err}",
+  totp_locked_title: "Kho 2FA đang khóa",
+  totp_locked_hint: "Nhập Master Password để giải mã và xem mã 2FA của bạn.",
+  totp_pw: "Master Password",
+  totp_pw_cur: "Master Password hiện tại",
+  totp_pw_new: "Master Password mới (tối thiểu 6 ký tự)",
+  totp_pw_conf: "Xác nhận mật khẩu",
+  totp_unlock: "Mở khóa Kho",
+  totp_lock: "Khóa Kho",
+  totp_pw_mismatch: "Mật khẩu xác nhận không khớp.",
+  totp_pw_short: "Master Password phải có ít nhất 6 ký tự.",
+  totp_sec_title: "Mã hóa Master Password (AES-256-GCM)",
+  totp_sec_on: "Kho đang được mã hóa bằng Scrypt + AES-256-GCM.",
+  totp_sec_off: "Kho hiện lưu dạng rõ trên đĩa (0600). Hãy đặt Master Password để mã hóa toàn bộ secret.",
+  totp_sec_save: "Bật / Đổi mã hóa",
+  totp_sec_remove: "Gỡ mã hóa",
+  totp_pw_saved: "Đã cập nhật Master Password — kho đã được mã hóa.",
+  totp_pw_removed: "Đã gỡ mã hóa khỏi kho 2FA.",
+  totp_bk_title: "Sao lưu mã hóa (.ronc2fa.json)",
+  totp_bk_hint: "File sao lưu được mã hóa bằng AES-256-GCM theo passphrase bạn nhập (tối thiểu 8 ký tự).",
+  totp_bk_pass: "Passphrase sao lưu (tối thiểu 8 ký tự)",
+  totp_bk_export: "Xuất Backup mã hóa",
+  totp_bk_import: "Nhập Backup mã hóa",
+  totp_bk_exported: "Đã xuất backup mã hóa ({n} mã)",
+  totp_bk_imported: "Đã nhập {imp} mã từ backup ({skip} bỏ qua)",
+  totp_bk_short: "Passphrase sao lưu phải có ít nhất 8 ký tự.",
+  totp_corrupted_title: "File Kho 2FA bị lỗi",
+  totp_corrupted_hint: "File gốc được giữ nguyên trên đĩa. Hãy sửa hoặc khôi phục trước khi chỉnh sửa: {err}",
   warm_invalid: "Hãy nhập tên chiến dịch và chọn ít nhất 1 hồ sơ mục tiêu"
 });
 const PAGE_SIZES = [5, 10, 20, 50, 100, 200];
@@ -1178,6 +1404,12 @@ function toast(msg, isError = false) {
   el.className = "toast" + (isError ? " error" : "");
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => el.classList.add("hidden"), isError ? 7000 : 3200);
+}
+function clearToast() {
+  const el = $("toast");
+  clearTimeout(toastTimer);
+  el.replaceChildren();
+  el.className = "toast hidden";
 }
 
 let authEpoch = 0;
@@ -2550,11 +2782,24 @@ function showLogin() {
   $("app").classList.add("hidden"); $("viewer").classList.add("hidden"); $("login").classList.remove("hidden");
   $("token").focus();
 }
+async function refreshTotpCount() {
+  try {
+    const totpRes = await api("GET", "/totp/status");
+    const totpCntEl = $("totp-count");
+    if (totpCntEl) {
+      totpCntEl.textContent = totpRes.corrupted
+        ? "!"
+        : (totpRes.locked ? `🔒 ${totpRes.entry_count || 0}` : String(totpRes.entry_count || 0));
+    }
+  } catch {}
+}
+
 async function showApp(authRequired) {
   const epoch = ++authEpoch;
   $("login").classList.add("hidden"); $("app").classList.remove("hidden");
   $("logout-btn").classList.toggle("hidden", !authRequired);
   await refresh();
+  refreshTotpCount();
   if (epoch === authEpoch && !listTimer) listTimer = setInterval(() => { if (!viewing && !document.hidden) refresh(); }, 4000);
 }
 let loginSeq = 0;
@@ -3606,6 +3851,901 @@ function openWarmingModal() {
     return dialogBox;
   }, { wide: true, onDismiss: closeDialog });
 }
+const MAX_QR_IMAGE_BYTES = 10 * 1024 * 1024;
+function parseOtpAuthUriClient(raw) {
+  try {
+    const u = new URL(String(raw || "").trim());
+    if (u.protocol !== "otpauth:") return null;
+    const otpType = (u.hostname || "").toLowerCase();
+    if (otpType !== "totp" && otpType !== "hotp") return null;
+    const secret = (u.searchParams.get("secret") || "").replace(/\s+/g, "");
+    if (!secret) return null;
+    let label = decodeURIComponent(u.pathname.replace(/^\/+/, ""));
+    let issuerFromLabel = "", account = label;
+    if (label.includes(":")) {
+      const idx = label.indexOf(":");
+      issuerFromLabel = label.slice(0, idx).trim();
+      account = label.slice(idx + 1).trim();
+    }
+    const issuer = (u.searchParams.get("issuer") || issuerFromLabel || "").trim();
+    const algoRaw = (u.searchParams.get("algorithm") || "SHA1").toUpperCase();
+    const algorithm = ["SHA1", "SHA256", "SHA512"].includes(algoRaw) ? algoRaw : "SHA1";
+    const digitsRaw = Number(u.searchParams.get("digits") || "6");
+    const digits = digitsRaw === 8 ? 8 : 6;
+    const periodRaw = Number(u.searchParams.get("period") || "30");
+    const period = Number.isFinite(periodRaw) && periodRaw >= 15 && periodRaw <= 300 ? Math.trunc(periodRaw) : 30;
+    return { otpType, secret, issuer, account, algorithm, digits, period };
+  } catch {
+    return null;
+  }
+}
+
+async function decodeQrImageFile(file) {
+  if (!file || file.size > MAX_QR_IMAGE_BYTES) {
+    throw new Error("Image exceeds 10 MB limit");
+  }
+  if ("BarcodeDetector" in window && typeof createImageBitmap === "function") {
+    try {
+      const det = new window.BarcodeDetector({ formats: ["qr_code"] });
+      const bmp = await createImageBitmap(file);
+      const found = await det.detect(bmp);
+      if (bmp.close) bmp.close();
+      const vals = found.map((c) => (c.rawValue || "").trim()).filter(Boolean);
+      if (vals.length) return vals;
+    } catch {}
+  }
+  const b64 = await new Promise((resolve, reject) => {
+    const r = new FileReader();
+    r.onload = () => resolve(String(r.result || ""));
+    r.onerror = () => reject(new Error("Could not read image"));
+    r.readAsDataURL(file);
+  });
+  const res = await api("POST", "/totp/decode-qr", { image_base64: b64, auto_import: false });
+  return res.payloads || [];
+}
+
+function openTotpVaultModal() {
+  if (pendingModals.has("totp")) return;
+  pendingModals.add("totp");
+  let tab = "codes";
+  let scope = "all";
+  let query = "";
+  let editId = null;
+  let editOrigProfile = "";
+  let delConfirmId = null;
+  let copiedId = null;
+  let copiedCode = null;
+  let copiedTimer = null;
+  let pickEntry = null;
+  let verifyingCodes = false;
+  let vaultStatus = { encrypted: false, locked: false, entry_count: 0, groups: [], unsynced_profiles: 0 };
+  let entries = [];
+  let runningProfs = [];
+  let tickTimer = null;
+  let searchTimer = null;
+  let loadSeq = 0;
+  let pollInFlight = false;
+  let closed = false;
+  let closeRef = null;
+
+  let listContainer = null;
+  let chipsContainer = null;
+  let pickContainer = null;
+  let renderedSig = "";
+  let rowWidgets = new Map();
+  let uriTouched = new Set();
+  let syncingUri = false;
+
+  const stopTick = () => {
+    if (tickTimer) { clearInterval(tickTimer); tickTimer = null; }
+  };
+  const clearCopied = () => {
+    if (copiedTimer) { clearTimeout(copiedTimer); copiedTimer = null; }
+    copiedId = null;
+    copiedCode = null;
+  };
+  const closeDialog = () => {
+    if (closed) return;
+    closed = true;
+    stopTick();
+    clearCopied();
+    if (searchTimer) { clearTimeout(searchTimer); searchTimer = null; }
+    pendingModals.delete("totp");
+    if (closeRef) closeRef();
+  };
+
+  modal((close) => {
+    closeRef = close;
+    const subEl = h("p", {}, "");
+    const headerActs = h("div", { style: "display:flex;align-items:center;gap:8px;margin-right:8px" });
+    const tabsBar = h("div", { class: "totp-tabs" });
+    const bodyEl = h("div", { class: "modal-body" });
+    const msgEl = h("div", { class: "msg", role: "status" });
+    const showMsg = (kind, text) => {
+      msgEl.className = "msg " + (kind === "err" ? "err" : "ok");
+      msgEl.textContent = text || "";
+      msgEl.style.display = text ? "block" : "none";
+    };
+    const clearMsg = () => showMsg("", "");
+
+    const issuerIn = h("input", { type: "text", id: "tv-issuer", placeholder: "Google, Facebook, Stripe...", oninput: () => { if (!syncingUri) uriTouched.add("issuer"); } });
+    const accountIn = h("input", { type: "text", id: "tv-account", placeholder: "user@example.com", oninput: () => { if (!syncingUri) uriTouched.add("account"); } });
+    const typeSel = h("select", { id: "tv-type", onchange: () => { if (!syncingUri) uriTouched.add("otp_type"); } }, h("option", { value: "totp" }, "TOTP"), h("option", { value: "hotp" }, "HOTP"));
+    const algoSel = h("select", { id: "tv-algo", onchange: () => { if (!syncingUri) uriTouched.add("algorithm"); } }, ["SHA1", "SHA256", "SHA512"].map((a) => h("option", { value: a }, a)));
+    const digitsSel = h("select", { id: "tv-digits", onchange: () => { if (!syncingUri) uriTouched.add("digits"); } }, h("option", { value: "6" }, "6"), h("option", { value: "8" }, "8"));
+    const periodIn = h("input", { type: "text", id: "tv-period", class: "data", value: "30", oninput: () => { if (!syncingUri) uriTouched.add("period"); } });
+    const secretIn = h("input", {
+      type: "text", id: "tv-secret", class: "data", placeholder: "JBSWY3DPEHPK3PXP or otpauth://...",
+      oninput: () => {
+        const raw = secretIn.value.trim();
+        if (!raw.toLowerCase().startsWith("otpauth://")) return;
+        const parsed = parseOtpAuthUriClient(raw);
+        if (!parsed) return;
+        syncingUri = true;
+        try {
+          typeSel.value = parsed.otpType;
+          algoSel.value = parsed.algorithm;
+          digitsSel.value = String(parsed.digits);
+          periodIn.value = String(parsed.period);
+          for (const k of ["otp_type", "algorithm", "digits", "period"]) uriTouched.delete(k);
+          if ((!editId || !issuerIn.value.trim()) && parsed.issuer) {
+            issuerIn.value = parsed.issuer;
+            uriTouched.delete("issuer");
+          }
+          if ((!editId || !accountIn.value.trim()) && parsed.account) {
+            accountIn.value = parsed.account;
+            uriTouched.delete("account");
+          }
+        } finally {
+          syncingUri = false;
+        }
+      }
+    });
+    const groupIn = h("input", { type: "text", id: "tv-group", placeholder: "Work, MMO, Crypto..." });
+    const profSel = h("select", { id: "tv-profile" });
+    const notesIn = h("textarea", { id: "tv-notes", rows: "2" });
+    const importBox = h("textarea", { id: "tv-import", rows: "4", class: "data", placeholder: t("totp_import_ph") });
+
+    const syncProfOptions = (keepProfile = "") => {
+      const cur = keepProfile || profSel.value;
+      const opts = [
+        h("option", { value: "" }, `— ${t("totp_standalone")} —`),
+        ...profiles.map((p) => h("option", { value: p.name }, p.name)),
+      ];
+      if (cur && !profiles.some((p) => p.name === cur)) {
+        opts.push(h("option", { value: cur }, `${cur} (unavailable)`));
+      }
+      profSel.replaceChildren(...opts);
+      if (cur) profSel.value = cur;
+    };
+
+    const clearSensitiveDrafts = () => {
+      importBox.value = "";
+      bodyEl.querySelectorAll('input[type="password"]').forEach((el) => { el.value = ""; });
+    };
+
+    const resetForm = () => {
+      editId = null;
+      editOrigProfile = "";
+      uriTouched.clear();
+      syncingUri = true;
+      try {
+        issuerIn.value = "";
+        accountIn.value = "";
+        secretIn.value = "";
+        secretIn.placeholder = "JBSWY3DPEHPK3PXP or otpauth://...";
+        typeSel.value = "totp";
+        algoSel.value = "SHA1";
+        digitsSel.value = "6";
+        periodIn.value = "30";
+        groupIn.value = "";
+        profSel.value = "";
+        notesIn.value = "";
+      } finally {
+        syncingUri = false;
+      }
+    };
+
+    const enterLockedView = (nextStatus = null) => {
+      stopTick();
+      if (searchTimer) { clearTimeout(searchTimer); searchTimer = null; }
+      ++loadSeq;
+      verifyingCodes = false;
+      vaultStatus = { ...vaultStatus, ...(nextStatus || {}), locked: true };
+      entries = [];
+      runningProfs = [];
+      rowWidgets.clear();
+      renderedSig = "";
+      clearCopied();
+      pickEntry = null;
+      delConfirmId = null;
+      resetForm();
+      clearSensitiveDrafts();
+      clearMsg();
+      clearToast();
+      const cntEl = $("totp-count");
+      if (cntEl) cntEl.textContent = `🔒 ${vaultStatus.entry_count || 0}`;
+      subEl.textContent = t("totp_sub_locked", { n: vaultStatus.entry_count || 0 });
+      drawShell();
+    };
+
+    const loadState = async ({ silent = false, fromPoll = false } = {}) => {
+      if (closed) return;
+      if (fromPoll && pollInFlight) return;
+      const mySeq = ++loadSeq;
+      if (fromPoll) pollInFlight = true;
+      try {
+        const nextStatus = await api("GET", "/totp/status");
+        if (closed || mySeq !== loadSeq) return;
+        if (nextStatus.corrupted) {
+          stopTick();
+          verifyingCodes = false;
+          vaultStatus = nextStatus;
+          entries = [];
+          runningProfs = [];
+          rowWidgets.clear();
+          renderedSig = "";
+          clearCopied();
+          resetForm();
+          clearSensitiveDrafts();
+          clearMsg();
+          clearToast();
+          const cntEl = $("totp-count");
+          if (cntEl) cntEl.textContent = "!";
+          subEl.textContent = t("totp_corrupted_title");
+          drawShell();
+          return;
+        }
+        if (nextStatus.locked) {
+          enterLockedView(nextStatus);
+          return;
+        }
+        vaultStatus = nextStatus;
+        if (silent && tab !== "codes") {
+          const cntEl = $("totp-count");
+          if (cntEl) cntEl.textContent = String(vaultStatus.entry_count || 0);
+          subEl.textContent = t("totp_sub", { n: vaultStatus.entry_count || 0 });
+          if (!tickTimer) startTick();
+          return;
+        }
+        const qs = new URLSearchParams();
+        if (query) qs.set("q", query);
+        if (scope === "favorites") qs.set("favorites_only", "true");
+        else if (scope === "linked") qs.set("scope", "linked");
+        else if (scope === "standalone") qs.set("scope", "standalone");
+        else if (scope.startsWith("group:")) qs.set("group", scope.slice(6));
+        const res = await api("GET", `/totp/entries?${qs.toString()}`);
+        if (closed || mySeq !== loadSeq) return;
+        verifyingCodes = false;
+        entries = res.entries || [];
+        runningProfs = res.running_profiles || [];
+        vaultStatus.encrypted = res.encrypted;
+        vaultStatus.groups = res.groups || [];
+        vaultStatus.unsynced_profiles = res.unsynced_profiles || 0;
+        vaultStatus.locked = false;
+        const cntEl = $("totp-count");
+        if (cntEl) cntEl.textContent = String(vaultStatus.entry_count || 0);
+        subEl.textContent = t("totp_sub", { n: vaultStatus.entry_count || 0 });
+        if (!silent) drawShell();
+        else if (tab === "codes") drawCodesOnly();
+        if (!tickTimer) startTick();
+      } catch (e) {
+        if (closed || mySeq !== loadSeq) return;
+        if (e.status === 423) {
+          enterLockedView();
+        } else if (!silent) {
+          showMsg("err", e.message);
+        }
+      } finally {
+        if (fromPoll) pollInFlight = false;
+      }
+    };
+
+    const startTick = () => {
+      stopTick();
+      tickTimer = setInterval(() => {
+        if (!closed && !vaultStatus.locked && !vaultStatus.corrupted) {
+          loadState({ silent: true, fromPoll: true });
+        }
+      }, 1000);
+    };
+
+    const doAutofill = async (item, targetProf) => {
+      try {
+        await api("POST", `/totp/entries/${enc(item.id)}/autofill`, { profile_name: targetProf, submit: false });
+        pickEntry = null;
+        showMsg("ok", t("totp_autofill_ok", { issuer: item.issuer, profile: targetProf }));
+        toast(t("totp_autofill_ok", { issuer: item.issuer, profile: targetProf }));
+        drawCodesOnly();
+      } catch (e) {
+        if (e?.status === 423) return enterLockedView();
+        showMsg("err", e.message);
+      }
+    };
+
+    const handleQrFiles = async (fileList) => {
+      const files = [...(fileList || [])].filter((f) => f && f.type.startsWith("image/"));
+      if (!files.length) return;
+      try {
+        const all = [];
+        for (const f of files) {
+          const decoded = await decodeQrImageFile(f);
+          all.push(...decoded);
+        }
+        if (!all.length) throw new Error("No QR code found");
+        const raw = all.join("\n");
+        const imp = await api("POST", "/totp/import", {
+          text: raw,
+          group: groupIn.value.trim(),
+          profile_name: profSel.value || null,
+        });
+        if (imp.imported > 0 || imp.skipped > 0) {
+          showMsg("ok", t("totp_import_done", { imp: imp.imported, skip: imp.skipped }));
+          tab = "codes";
+          await loadState();
+          refresh();
+        } else {
+          importBox.value = (importBox.value.trim() ? importBox.value.trim() + "\n" : "") + raw;
+          showMsg("ok", t("totp_qr_ok", { n: all.length }));
+        }
+      } catch (e) {
+        if (e?.status === 423) return enterLockedView();
+        showMsg("err", t("totp_qr_fail", { err: e.message }));
+      }
+    };
+
+    const drawCodesOnly = () => {
+      if (closed || !listContainer || !chipsContainer || !pickContainer) return;
+      const chipSpec = [
+        ["all", t("totp_scope_all")],
+        ["favorites", t("totp_scope_fav")],
+        ["linked", t("totp_scope_linked")],
+        ["standalone", t("totp_scope_standalone")],
+        ...(vaultStatus.groups || []).map((g) => [`group:${g}`, g]),
+      ];
+      const chipsSig = chipSpec.map(([id, lbl]) => `${id}:${lbl}`).join("|") + `::${scope}`;
+      if (chipsContainer.dataset.sig !== chipsSig) {
+        chipsContainer.dataset.sig = chipsSig;
+        chipsContainer.replaceChildren(...chipSpec.map(([id, lbl]) =>
+          h("button", {
+            type: "button",
+            class: "totp-chip" + (scope === id ? " active" : ""),
+            onclick: async () => { scope = id; await loadState({ silent: true }); },
+          }, lbl)
+        ));
+      }
+
+      if (pickEntry) {
+        pickContainer.style.display = "flex";
+        const pickPrompt = pickEntry.profile_name
+          ? t("totp_autofill_linked_stopped", { linked: pickEntry.profile_name, issuer: pickEntry.issuer })
+          : t("totp_autofill_pick", { issuer: pickEntry.issuer });
+        pickContainer.replaceChildren(
+          h("strong", {}, pickPrompt),
+          ...runningProfs.map((pn) =>
+            h("button", { type: "button", class: "btn btn-line", style: "height:28px;padding:0 10px;font-size:12px", onclick: () => doAutofill(pickEntry, pn) }, pn)
+          ),
+          h("button", { type: "button", class: "btn btn-ghost", style: "height:28px;padding:0 8px;font-size:12px", onclick: () => { pickEntry = null; drawCodesOnly(); } }, t("cancel"))
+        );
+      } else {
+        pickContainer.style.display = "none";
+        pickContainer.replaceChildren();
+      }
+
+      if (verifyingCodes) {
+        renderedSig = "__verifying__";
+        rowWidgets.clear();
+        listContainer.replaceChildren(
+          h("div", { style: "padding:36px 16px;text-align:center;color:var(--ink-3);font-size:13px" }, "…")
+        );
+        return;
+      }
+
+      if (!entries.length) {
+        clearCopied();
+        renderedSig = "__empty__:" + (query || scope !== "all" ? "filter" : "none");
+        rowWidgets.clear();
+        listContainer.replaceChildren(
+          h("div", { style: "padding:36px 16px;text-align:center;color:var(--ink-3);font-size:13px" },
+            query || scope !== "all" ? t("totp_no_match") : t("totp_empty"))
+        );
+        return;
+      }
+
+      if (copiedId) {
+        const cItem = entries.find((it) => it.id === copiedId);
+        if (!cItem || cItem.code !== copiedCode) clearCopied();
+      }
+
+      const nextSig = JSON.stringify([
+        copiedId,
+        copiedCode,
+        delConfirmId,
+        runningProfs,
+        entries.map((it) => [it.id, it.issuer, it.account, it.group, it.profile_name, it.favorite, it.otp_type, it.counter, it.algorithm, it.digits, it.period]),
+      ]);
+      if (nextSig === renderedSig && rowWidgets.size === entries.length) {
+        for (const item of entries) {
+          const w = rowWidgets.get(item.id);
+          if (!w) continue;
+          const urgent = item.remaining !== null && item.remaining !== undefined && item.remaining <= 5;
+          const pct = item.remaining !== null && item.remaining !== undefined ? Math.max(0, Math.min(100, (item.remaining / (item.period || 30)) * 100)) : 100;
+          w.box.className = "totp-code-box" + (urgent ? " urgent" : "");
+          w.code.textContent = item.formatted_code || "------";
+          w.rem.textContent = item.remaining !== null && item.remaining !== undefined ? `${item.remaining}s` : "HOTP";
+          w.bar.style.width = `${pct}%`;
+          w.item = item;
+        }
+        return;
+      }
+
+      renderedSig = nextSig;
+      rowWidgets = new Map();
+      listContainer.replaceChildren(...entries.map((item) => {
+        const b = item.badge || { glyph: "?", bg: "#334155", fg: "#FFFFFF" };
+        const urgent = item.remaining !== null && item.remaining !== undefined && item.remaining <= 5;
+        const pct = item.remaining !== null && item.remaining !== undefined ? Math.max(0, Math.min(100, (item.remaining / (item.period || 30)) * 100)) : 100;
+        const profLive = item.profile_name && runningProfs.includes(item.profile_name);
+        const isDelConfirm = delConfirmId === item.id;
+        const widget = { item };
+        const copyCode = async () => {
+          if (closed || vaultStatus.locked || verifyingCodes) return;
+          const cur = widget.item;
+          const ok = await copyText(cur.code);
+          if (closed || vaultStatus.locked || verifyingCodes) return;
+          if (!ok) {
+            const had = copiedId === cur.id;
+            if (had) clearCopied();
+            showMsg("err", t("totp_copy_fail"));
+            toast(t("totp_copy_fail"), true);
+            if (had) drawCodesOnly();
+            return;
+          }
+          clearCopied();
+          copiedId = cur.id;
+          copiedCode = cur.code;
+          toast(t("totp_copied", { issuer: cur.issuer }));
+          drawCodesOnly();
+          copiedTimer = setTimeout(() => {
+            copiedTimer = null;
+            if (copiedId === cur.id) {
+              copiedId = null;
+              copiedCode = null;
+              if (!closed && !vaultStatus.locked && tab === "codes") drawCodesOnly();
+            }
+          }, 1800);
+        };
+        const codeSpan = h("span", { class: "totp-code" }, item.formatted_code || "------");
+        const remSpan = h("span", { class: "totp-rem" }, item.remaining !== null && item.remaining !== undefined ? `${item.remaining}s` : "HOTP");
+        const barFill = h("span", { style: `width:${pct}%` });
+        const codeBox = h("button", { type: "button", class: "totp-code-box" + (urgent ? " urgent" : ""), title: t("totp_copy"), onclick: copyCode },
+          h("div", { class: "totp-code-top" }, codeSpan, remSpan),
+          h("span", { class: "totp-bar" }, barFill)
+        );
+        widget.box = codeBox;
+        widget.code = codeSpan;
+        widget.rem = remSpan;
+        widget.bar = barFill;
+        rowWidgets.set(item.id, widget);
+        return h("div", { class: "totp-row" + (isDelConfirm ? " confirm-del" : "") },
+          h("div", { class: "totp-badge", style: `background:${b.bg};color:${b.fg}` }, b.glyph),
+          h("div", { class: "totp-meta" },
+            h("div", { class: "totp-issuer-line" },
+              h("span", { class: "totp-issuer" }, item.issuer),
+              item.group ? h("span", { class: "totp-pill" }, item.group) : null,
+              item.profile_name
+                ? h("span", { class: "totp-pill" + (profLive ? " live" : "") }, h("span", { class: "dot" }), item.profile_name)
+                : h("span", { class: "totp-pill" }, t("totp_standalone")),
+              item.otp_type === "hotp"
+                ? h("span", { class: "totp-pill" }, `HOTP #${item.counter}`)
+                : (item.algorithm !== "SHA1" || item.digits !== 6 ? h("span", { class: "totp-pill" }, `${item.algorithm} · ${item.digits}d`) : null)
+            ),
+            h("div", { class: "totp-account" }, item.account || "—")
+          ),
+          codeBox,
+          h("div", { class: "totp-acts" },
+            item.otp_type === "hotp"
+              ? h("button", { type: "button", class: "btn btn-line", style: "height:28px;padding:0 8px;font-size:11.5px", onclick: async () => { try { await api("POST", `/totp/entries/${enc(item.id)}/hotp-next`); if (copiedId === item.id) clearCopied(); await loadState({ silent: true }); } catch (err) { if (err?.status === 423) return enterLockedView(); showMsg("err", err.message); } } }, t("totp_hotp_next"))
+              : null,
+            h("button", { type: "button", class: "icon-btn" + (copiedId === item.id ? " is-copied" : ""), title: t("totp_copy"), "aria-label": t("totp_copy"), onclick: copyCode }, icon(copiedId === item.id ? "check" : "copy", true)),
+            h("button", {
+              type: "button", class: "icon-btn", title: t("totp_autofill"), "aria-label": t("totp_autofill"),
+              disabled: !runningProfs.length,
+              onclick: () => {
+                const cur = widget.item;
+                if (!runningProfs.length) return showMsg("err", t("totp_autofill_none"));
+                if (cur.profile_name && runningProfs.includes(cur.profile_name)) return doAutofill(cur, cur.profile_name);
+                if (!cur.profile_name && runningProfs.length === 1) return doAutofill(cur, runningProfs[0]);
+                pickEntry = cur;
+                drawCodesOnly();
+              }
+            }, icon("zap", true)),
+            h("button", {
+              type: "button", class: "icon-btn" + (item.favorite ? " fav-on" : ""), title: t("totp_fav_tip"), "aria-label": t("totp_fav_tip"),
+              onclick: async () => { try { await api("PATCH", `/totp/entries/${enc(item.id)}`, { favorite: !widget.item.favorite }); await loadState({ silent: true }); } catch (err) { if (err?.status === 423) return enterLockedView(); showMsg("err", err.message); } }
+            }, icon("star", true)),
+            h("button", {
+              type: "button", class: "icon-btn", title: t("totp_edit_tip"), "aria-label": t("totp_edit_tip"),
+              onclick: () => {
+                const cur = widget.item;
+                editId = cur.id;
+                editOrigProfile = cur.profile_name || "";
+                syncProfOptions(editOrigProfile);
+                uriTouched.clear();
+                syncingUri = true;
+                try {
+                  issuerIn.value = cur.issuer || "";
+                  accountIn.value = cur.account || "";
+                  secretIn.value = "";
+                  secretIn.placeholder = t("totp_secret_keep");
+                  typeSel.value = cur.otp_type || "totp";
+                  algoSel.value = cur.algorithm || "SHA1";
+                  digitsSel.value = String(cur.digits || 6);
+                  periodIn.value = String(cur.period || 30);
+                  groupIn.value = cur.group || "";
+                  profSel.value = editOrigProfile;
+                  notesIn.value = cur.notes || "";
+                } finally {
+                  syncingUri = false;
+                }
+                tab = "add";
+                clearMsg();
+                drawShell();
+              }
+            }, icon("edit", true)),
+            h("button", {
+              type: "button", class: "icon-btn danger", title: isDelConfirm ? t("totp_del_confirm", { issuer: item.issuer }) : t("totp_del_tip"), "aria-label": t("totp_del_tip"),
+              onclick: async () => {
+                if (delConfirmId !== item.id) { delConfirmId = item.id; drawCodesOnly(); return; }
+                delConfirmId = null;
+                try {
+                  await api("DELETE", `/totp/entries/${enc(item.id)}`);
+                  showMsg("ok", t("totp_deleted", { issuer: item.issuer }));
+                  await loadState({ silent: true });
+                  refresh();
+                } catch (err) {
+                  if (err?.status === 423) return enterLockedView();
+                  showMsg("err", err.message);
+                }
+              }
+            }, icon(isDelConfirm ? "check" : "trash", true))
+          )
+        );
+      }));
+    };
+
+    const drawShell = () => {
+      if (closed) return;
+      if (vaultStatus.corrupted) {
+        stopTick();
+        listContainer = chipsContainer = pickContainer = null;
+        subEl.textContent = t("totp_corrupted_title");
+        headerActs.replaceChildren();
+        tabsBar.style.display = "none";
+        const errCard = h("div", { class: "totp-lock-card" },
+          h("div", { class: "totp-lock-ico" }, icon("alert")),
+          h("h3", { style: "margin:0 0 6px;font-size:17px;color:var(--err-ink)" }, t("totp_corrupted_title")),
+          h("p", { style: "margin:0;font-size:13px;color:var(--ink-2)" }, t("totp_corrupted_hint", { err: vaultStatus.error || "Invalid vault file" }))
+        );
+        bodyEl.replaceChildren(msgEl, errCard);
+        return;
+      }
+      if (vaultStatus.locked) {
+        stopTick();
+        listContainer = chipsContainer = pickContainer = null;
+        subEl.textContent = t("totp_sub_locked", { n: vaultStatus.entry_count || 0 });
+        headerActs.replaceChildren();
+        tabsBar.style.display = "none";
+        const pwIn = h("input", { type: "password", id: "tv-unlock-pw", placeholder: t("totp_pw"), autocomplete: "current-password" });
+        const form = h("form", {
+          class: "totp-lock-card",
+          onsubmit: async (e) => {
+            e.preventDefault();
+            try {
+              await api("POST", "/totp/unlock", { password: pwIn.value });
+              tab = "codes";
+              clearMsg();
+              await loadState();
+              refresh();
+            } catch (err) {
+              showMsg("err", err.message);
+            }
+          }
+        },
+          h("div", { class: "totp-lock-ico" }, icon("lock")),
+          h("h3", { style: "margin:0 0 6px;font-size:17px" }, t("totp_locked_title")),
+          h("p", { style: "margin:0 0 14px;font-size:13px;color:var(--ink-2)" }, t("totp_locked_hint")),
+          pwIn,
+          h("button", { type: "submit", class: "btn btn-act", style: "width:100%;margin-top:12px" }, icon("unlock", true), t("totp_unlock"))
+        );
+        bodyEl.replaceChildren(msgEl, form);
+        return;
+      }
+
+      subEl.textContent = t("totp_sub", { n: vaultStatus.entry_count || 0 });
+      headerActs.replaceChildren(
+        vaultStatus.encrypted
+          ? h("button", {
+            type: "button", class: "btn btn-line", style: "height:32px;padding:0 10px;font-size:12.5px",
+            onclick: async () => { try { await api("POST", "/totp/lock"); enterLockedView(); refresh(); } catch (err) { if (err?.status === 423) return enterLockedView(); showMsg("err", err.message); } }
+          }, icon("lock", true), t("totp_lock"))
+          : null
+      );
+      tabsBar.style.display = "flex";
+      tabsBar.replaceChildren(...[
+        ["codes", t("totp_tab_codes")],
+        ["add", t("totp_tab_add")],
+        ["security", t("totp_tab_security")],
+      ].map(([id, lbl]) => h("button", {
+        type: "button",
+        class: "totp-tab" + (tab === id ? " active" : ""),
+        onclick: () => {
+          if (tab === id) return;
+          tab = id;
+          delConfirmId = null;
+          entries = [];
+          rowWidgets.clear();
+          renderedSig = "";
+          if (id === "codes") verifyingCodes = true;
+          clearMsg();
+          drawShell();
+          loadState({ silent: true });
+        },
+      }, lbl)));
+
+      if (!tickTimer) startTick();
+
+      if (tab === "codes") {
+        renderedSig = "";
+        rowWidgets = new Map();
+        const searchIn = h("input", {
+          type: "search", class: "totp-search", value: query, placeholder: t("totp_search"),
+          oninput: (e) => {
+            query = e.target.value.trim();
+            if (searchTimer) clearTimeout(searchTimer);
+            searchTimer = setTimeout(() => { if (!closed && tab === "codes") loadState({ silent: true }); }, 150);
+          }
+        });
+        const syncLbl = vaultStatus.unsynced_profiles > 0 ? t("totp_sync", { n: vaultStatus.unsynced_profiles }) : t("totp_sync_short");
+        const syncBtn = h("button", {
+          type: "button", class: "btn btn-line",
+          onclick: async () => {
+            try {
+              const res = await api("POST", "/totp/import-profiles");
+              showMsg("ok", t("totp_synced", { imp: res.imported, skip: res.skipped }));
+              await loadState({ silent: true });
+              refresh();
+            } catch (err) {
+              if (err?.status === 423) return enterLockedView();
+              showMsg("err", err.message);
+            }
+          }
+        }, icon("reload", true), syncLbl);
+        chipsContainer = h("div", { class: "totp-chips" });
+        pickContainer = h("div", { class: "totp-pick-bar", style: "display:none" });
+        listContainer = h("div", { class: "totp-list" });
+        bodyEl.replaceChildren(h("div", { class: "totp-toolbar" }, searchIn, syncBtn), chipsContainer, pickContainer, msgEl, listContainer);
+        drawCodesOnly();
+      } else if (tab === "add") {
+        syncProfOptions(editId ? editOrigProfile : "");
+        const qrFileIn = h("input", { type: "file", accept: "image/*", multiple: true, class: "hidden", onchange: (e) => { handleQrFiles(e.target.files); e.target.value = ""; } });
+        const dropZone = h("div", {
+          class: "totp-drop",
+          onclick: () => qrFileIn.click(),
+          ondragover: (e) => { e.preventDefault(); dropZone.classList.add("drag"); },
+          ondragleave: () => dropZone.classList.remove("drag"),
+          ondrop: (e) => { e.preventDefault(); dropZone.classList.remove("drag"); handleQrFiles(e.dataTransfer?.files); },
+        }, icon("qr", true), " ", t("totp_drop_qr"));
+        const manualForm = h("form", {
+          class: "totp-panel",
+          onsubmit: async (e) => {
+            e.preventDefault();
+            try {
+              const secretVal = secretIn.value.trim();
+              const isUri = secretVal.toLowerCase().startsWith("otpauth://");
+              const body = {
+                group: groupIn.value.trim(),
+                profile_name: profSel.value || null,
+                notes: notesIn.value.trim(),
+              };
+              if (isUri) {
+                body.secret = secretVal;
+                if (uriTouched.has("issuer")) body.issuer = issuerIn.value.trim();
+                if (uriTouched.has("account")) body.account = accountIn.value.trim();
+                if (uriTouched.has("otp_type")) body.otp_type = typeSel.value;
+                if (uriTouched.has("algorithm")) body.algorithm = algoSel.value;
+                if (uriTouched.has("digits")) body.digits = Number(digitsSel.value);
+                if (uriTouched.has("period")) body.period = Number(periodIn.value) || 30;
+              } else {
+                body.issuer = issuerIn.value.trim();
+                body.account = accountIn.value.trim();
+                body.otp_type = typeSel.value;
+                body.algorithm = algoSel.value;
+                body.digits = Number(digitsSel.value);
+                body.period = Number(periodIn.value) || 30;
+                if (editId) {
+                  if (secretVal) body.secret = secretVal;
+                } else {
+                  body.secret = secretVal;
+                }
+              }
+              if (editId) {
+                const saved = await api("PATCH", `/totp/entries/${enc(editId)}`, body);
+                showMsg("ok", t("totp_updated", { issuer: saved.issuer }));
+              } else {
+                const saved = await api("POST", "/totp/entries", body);
+                showMsg("ok", t("totp_saved", { issuer: saved.issuer }));
+              }
+              resetForm();
+              tab = "codes";
+              await loadState();
+              refresh();
+            } catch (err) {
+              if (err?.status === 423) return enterLockedView();
+              showMsg("err", err.message);
+            }
+          }
+        },
+          h("h3", {}, editId ? t("totp_edit_title") : t("totp_manual_title")),
+          h("div", { class: "field-row" }, field(t("totp_issuer"), issuerIn), field(t("totp_account"), accountIn)),
+          field(t("totp_secret"), secretIn),
+          h("div", { class: "totp-grid-4" }, field(t("totp_type"), typeSel), field(t("totp_algo"), algoSel), field(t("totp_digits"), digitsSel), field(t("totp_period"), periodIn)),
+          h("div", { class: "field-row" }, field(t("totp_group"), groupIn), field(t("totp_profile"), profSel)),
+          field(t("totp_notes"), notesIn),
+          h("div", { style: "display:flex;gap:8px;margin-top:14px" },
+            h("button", { type: "submit", class: "btn btn-act" }, editId ? t("totp_update") : t("totp_save")),
+            editId ? h("button", { type: "button", class: "btn btn-line", onclick: () => { resetForm(); drawShell(); } }, t("totp_cancel_edit")) : null
+          )
+        );
+        const importPanel = h("div", {
+          class: "totp-panel",
+          onpaste: (e) => {
+            const items = [...(e.clipboardData?.items || [])];
+            const imgFiles = items.filter((it) => it.kind === "file" && it.type.startsWith("image/")).map((it) => it.getAsFile()).filter(Boolean);
+            if (imgFiles.length) { e.preventDefault(); handleQrFiles(imgFiles); }
+          }
+        },
+          h("h3", {}, t("totp_import_title")),
+          importBox,
+          qrFileIn,
+          dropZone,
+          h("div", { style: "display:flex;gap:8px;flex-wrap:wrap;margin-top:12px" },
+            h("button", {
+              type: "button", class: "btn btn-act",
+              onclick: async () => {
+                try {
+                  const res = await api("POST", "/totp/import", {
+                    text: importBox.value,
+                    group: groupIn.value.trim(),
+                    profile_name: profSel.value || null,
+                  });
+                  if (!res.imported && !res.skipped) return showMsg("err", (res.errors || []).join("; ") || t("totp_import_none"));
+                  importBox.value = "";
+                  showMsg("ok", t("totp_import_done", { imp: res.imported, skip: res.skipped }));
+                  tab = "codes";
+                  await loadState();
+                  refresh();
+                } catch (err) {
+                  if (err?.status === 423) return enterLockedView();
+                  showMsg("err", err.message);
+                }
+              }
+            }, t("totp_import_btn")),
+            h("button", { type: "button", class: "btn btn-line", onclick: () => qrFileIn.click() }, icon("qr", true), t("totp_import_qr"))
+          )
+        );
+        bodyEl.replaceChildren(msgEl, manualForm, importPanel);
+      } else {
+        const curPwIn = h("input", { type: "password", id: "tv-pw-cur", autocomplete: "current-password" });
+        const newPwIn = h("input", { type: "password", id: "tv-pw-new", autocomplete: "new-password" });
+        const confPwIn = h("input", { type: "password", id: "tv-pw-conf", autocomplete: "new-password" });
+        const bkPwIn = h("input", { type: "password", id: "tv-bk-pw", autocomplete: "new-password" });
+        const bkFileIn = h("input", {
+          type: "file", accept: ".json,application/json", class: "hidden",
+          onchange: async (e) => {
+            const f = e.target.files?.[0];
+            e.target.value = "";
+            if (!f) return;
+            if (!bkPwIn.value) return showMsg("err", t("totp_bk_short"));
+            try {
+              const text = await f.text();
+              const res = await api("POST", "/totp/backup/import", { backup: text, passphrase: bkPwIn.value });
+              showMsg("ok", t("totp_bk_imported", { imp: res.imported, skip: res.skipped }));
+              await loadState();
+              refresh();
+            } catch (err) {
+              if (err?.status === 423) return enterLockedView();
+              showMsg("err", err.message);
+            }
+          }
+        });
+        const secPanel = h("div", { class: "totp-panel" },
+          h("h3", {}, t("totp_sec_title")),
+          h("p", { style: "margin:0 0 10px;font-size:13px;color:var(--ink-2)" }, vaultStatus.encrypted ? t("totp_sec_on") : t("totp_sec_off")),
+          vaultStatus.encrypted ? field(t("totp_pw_cur"), curPwIn) : null,
+          h("div", { class: "field-row" }, field(t("totp_pw_new"), newPwIn), field(t("totp_pw_conf"), confPwIn)),
+          h("div", { style: "display:flex;gap:8px;flex-wrap:wrap;margin-top:14px" },
+            h("button", {
+              type: "button", class: "btn btn-act",
+              onclick: async () => {
+                if (newPwIn.value.length < 6) return showMsg("err", t("totp_pw_short"));
+                if (newPwIn.value !== confPwIn.value) return showMsg("err", t("totp_pw_mismatch"));
+                try {
+                  await api("POST", "/totp/password", { current_password: vaultStatus.encrypted ? curPwIn.value : null, new_password: newPwIn.value });
+                  curPwIn.value = newPwIn.value = confPwIn.value = "";
+                  showMsg("ok", t("totp_pw_saved"));
+                  await loadState();
+                  refresh();
+                } catch (err) {
+                  if (err?.status === 423) return enterLockedView();
+                  showMsg("err", err.message);
+                }
+              }
+            }, icon("lock", true), t("totp_sec_save")),
+            vaultStatus.encrypted ? h("button", {
+              type: "button", class: "btn btn-line",
+              onclick: async () => {
+                try {
+                  await api("POST", "/totp/password", { current_password: curPwIn.value, remove: true });
+                  curPwIn.value = "";
+                  showMsg("ok", t("totp_pw_removed"));
+                  await loadState();
+                  refresh();
+                } catch (err) {
+                  if (err?.status === 423) return enterLockedView();
+                  showMsg("err", err.message);
+                }
+              }
+            }, t("totp_sec_remove")) : null
+          )
+        );
+        const bkPanel = h("div", { class: "totp-panel" },
+          h("h3", {}, t("totp_bk_title")),
+          h("p", { style: "margin:0 0 10px;font-size:13px;color:var(--ink-2)" }, t("totp_bk_hint")),
+          field(t("totp_bk_pass"), bkPwIn),
+          bkFileIn,
+          h("div", { style: "display:flex;gap:8px;flex-wrap:wrap;margin-top:14px" },
+            h("button", {
+              type: "button", class: "btn btn-act",
+              onclick: async () => {
+                if (bkPwIn.value.length < 8) return showMsg("err", t("totp_bk_short"));
+                try {
+                  const res = await api("POST", "/totp/backup/export", { passphrase: bkPwIn.value });
+                  const blob = new Blob([JSON.stringify(res.backup, null, 2)], { type: "application/json" });
+                  const a = h("a", { href: URL.createObjectURL(blob), download: res.filename || "ronc-2fa-backup.ronc2fa.json" });
+                  a.click();
+                  setTimeout(() => URL.revokeObjectURL(a.href), 1500);
+                  showMsg("ok", t("totp_bk_exported", { n: res.backup.entry_count }));
+                } catch (err) {
+                  if (err?.status === 423) return enterLockedView();
+                  showMsg("err", err.message);
+                }
+              }
+            }, icon("download", true), t("totp_bk_export")),
+            h("button", { type: "button", class: "btn btn-line", onclick: () => bkFileIn.click() }, icon("upload", true), t("totp_bk_import"))
+          )
+        );
+        bodyEl.replaceChildren(msgEl, secPanel, bkPanel);
+      }
+    };
+
+    const head = h("div", { class: "modal-head" },
+      h("div", { style: "flex:1;min-width:0" }, h("h2", {}, t("totp_title")), subEl),
+      headerActs,
+      h("button", { type: "button", class: "icon-btn", title: t("close"), "aria-label": t("close"), onclick: closeDialog }, icon("x"))
+    );
+    const box = h("div", {},
+      head,
+      tabsBar,
+      bodyEl,
+      h("div", { class: "modal-foot" }, h("button", { type: "button", class: "btn btn-line", onclick: closeDialog }, t("close")))
+    );
+    loadState();
+    return box;
+  }, { wide: true, onDismiss: closeDialog });
+}
+
+$("totp-btn").onclick = openTotpVaultModal;
 $("warming-btn").onclick = openWarmingModal;
 $("ext-btn").onclick = () => openExtensionsModal();
 $("cores-btn").onclick = openCores;

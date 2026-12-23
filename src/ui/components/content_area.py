@@ -66,6 +66,7 @@ def build_content_area(
     header_slot: ft.Container | None = None,
     on_open_warming: Callable | None = None,
     on_open_proxy_pool: Callable | None = None,
+    on_open_totp_vault: Callable | None = None,
     on_import: Callable | None = None,
     on_export: Callable | None = None,
     on_refresh: Callable | None = None,
@@ -156,6 +157,14 @@ def build_content_area(
                 get_string("toolbar_proxy_pool"),
                 ft.Icons.WIFI_FIND_OUTLINED,
                 on_open_proxy_pool,
+            )
+        )
+    if on_open_totp_vault is not None:
+        toolbar_left.append(
+            _toolbar_btn(
+                get_string("toolbar_totp_vault"),
+                ft.Icons.VERIFIED_USER_OUTLINED,
+                on_open_totp_vault,
             )
         )
     if on_export is not None:

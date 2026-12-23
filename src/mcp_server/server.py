@@ -388,5 +388,63 @@ async def browser_tab_close(profile: str, index: int) -> dict:
     return await _arequest("DELETE", _page(profile, f"tabs/{index}"))
 
 
+# --- 2FA Vault (safe metadata + autofill; never exposes secrets, live codes, or notes) ---
+
+_MCP_TOTP_FIELDS = (
+    "id",
+    "issuer",
+    "account",
+    "otp_type",
+    "algorithm",
+    "digits",
+    "period",
+    "group",
+    "profile_name",
+    "favorite",
+    "remaining",
+)
+
+
+@mcp.tool(annotations=_READ)
+async def list_totp_entries(profile_name: str | None = None, query: str | None = None) -> dict:
+    """List 2FA Vault entry metadata (raw secrets, live OTP codes, and notes are never returned).
+
+    Use `autofill_totp` to fill a live code into a running browser tab.
+    """
+    data = await _arequest(
+        "GET",
+        "/totp/entries",
+        query={"profile_name": profile_name, "q": query},
+    )
+    raw_entries = data.get("entries") if isinstance(data, dict) else []
+    entries = [
+        {k: item[k] for k in _MCP_TOTP_FIELDS if k in item}
+        for item in (raw_entries or [])
+        if isinstance(item, dict)
+    ]
+    return {
+        "entries": entries,
+        "total": len(entries),
+        "locked": bool(data.get("locked", False)) if isinstance(data, dict) else False,
+        "groups": list(data.get("groups") or []) if isinstance(data, dict) else [],
+        "running_profiles": (
+            list(data.get("running_profiles") or []) if isinstance(data, dict) else []
+        ),
+    }
+
+
+@mcp.tool(annotations=_PAGE_ACT)
+async def autofill_totp(
+    entry_id: str,
+    profile_name: str | None = None,
+    submit: bool = False,
+) -> dict:
+    """Fill the live 2FA/OTP code for `entry_id` into the active tab of a running profile."""
+    body: dict[str, Any] = {"submit": submit}
+    if profile_name:
+        body["profile_name"] = profile_name
+    return await _arequest("POST", f"/totp/entries/{_quote(entry_id)}/autofill", body)
+
+
 def main() -> None:
     mcp.run(transport="stdio")
