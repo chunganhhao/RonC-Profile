@@ -1,0 +1,10 @@
+{
+  "permissions": {
+    "allow": [
+      "Shell(python3 -c import yaml; yaml.safe_load(open('.github/workflows/docker-publish.yml')); print('yaml ok'))",
+      "Shell(if command -v ruby >/dev/null; then ruby -ryaml -e \"YAML.load_file('.github/workflows/docker-publish.yml'); puts 'yaml ok'\"; elif [ -d .venv ]; then .venv/bin/python -c \"import yaml; yaml.safe_load(open('.github/workflows/docker-publish.yml')); print('yaml ok')\"; else echo \"no yaml parser\"; fi; git status --short)"
+    ],
+    "deny": [],
+    "defaultMode": "default"
+  }
+}
