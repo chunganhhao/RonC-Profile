@@ -28,6 +28,8 @@ echo "Token: $TOKEN"   # lưu vào trình quản lý mật khẩu
 
 Ví dụ này chỉ mở cổng `8000` trên `127.0.0.1`, giữ profile, log và cache trình duyệt trong volume `ronc-data` gắn vào `/data`, và tăng `/dev/shm` cho trình duyệt. Lệnh `docker compose up -d` trả về ngay còn lần khởi động đầu tiên tải bản Camoucat (~1,3 GB); theo dõi bằng `docker compose logs -f` và chờ `docker compose ps` báo healthy. `FOXPROFILE_HEADLESS` mặc định là `virtual`; có thể đổi trong `environment` của `docker-compose.yml`. Sandbox Chromium của engine Chrome cần user namespace, nên file ví dụ bật `seccomp:unconfined` và `apparmor:unconfined`; bỏ hai dòng đó nếu chỉ dùng profile Camoufox.
 
+Image dựng sẵn được workflow `Docker image` phát hành lên GHCR: `:latest` và `:main` khi push lên `main`, `:X.Y.Z` / `:X.Y` khi gắn tag `vX.Y.Z`. Muốn triển khai mà không build trên VPS, đặt `image: ghcr.io/chunganhhao/ronc-profile:latest` trong `docker-compose.yml`, bỏ khối `build:`, rồi chạy `docker compose pull && docker compose up -d`. Nếu package còn để private, hãy chạy `docker login ghcr.io` trước hoặc chuyển nó sang public trong mục Packages của repository.
+
 Xem log bằng `docker compose logs -f`. Volume `ronc-data` vẫn còn sau khi build lại và sau `docker compose down`; còn `docker compose down -v` sẽ xóa profile và cache trình duyệt, còn khởi động lại thì dùng lại bản trình duyệt đã cache. Nếu muốn dùng thư mục trên host thay cho volume, đổi dòng volume thành `./data:/data` và chạy trước `mkdir -p data && chown -R 1000:1000 data`.
 
 ## Cách B — Cài native (systemd)

@@ -28,6 +28,8 @@ echo "Token: $TOKEN"   # store in a password manager
 
 The example binds port `8000` to `127.0.0.1` only, keeps profiles, logs and the browser cache in the `ronc-data` volume mounted at `/data`, and raises `/dev/shm` for the browsers. `docker compose up -d` returns while the first start downloads the Camoucat browser (~1.3 GB); follow it with `docker compose logs -f` and wait for `docker compose ps` to show healthy. `FOXPROFILE_HEADLESS` defaults to `virtual`; override it under `environment` in `docker-compose.yml`. The Chrome engine's Chromium sandbox needs user namespaces, so the example sets `seccomp:unconfined` and `apparmor:unconfined`; remove those two lines if you only use Camoufox profiles.
 
+Prebuilt images are published to GHCR by the `Docker image` workflow: `:latest` and `:main` on pushes to `main`, and `:X.Y.Z` / `:X.Y` on `vX.Y.Z` tags. To deploy without building on the VPS, set `image: ghcr.io/chunganhhao/ronc-profile:latest` in `docker-compose.yml`, remove the `build:` block, then run `docker compose pull && docker compose up -d`. If the package is private, run `docker login ghcr.io` first or make it public in the repository's Packages settings.
+
 Follow the logs with `docker compose logs -f`. The `ronc-data` volume survives rebuilds and `docker compose down`, while `docker compose down -v` deletes profiles and the browser cache; restarts reuse the cached browser. To use a host directory instead, change the volume line to `./data:/data` and run `mkdir -p data && chown -R 1000:1000 data` first.
 
 ## Option B — Native install (systemd)
