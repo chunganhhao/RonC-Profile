@@ -102,19 +102,17 @@ def _redact_proxy(proxy: str | None) -> str | None:
     try:
         has_scheme = "://" in raw
         parts = urlsplit(raw if has_scheme else f"http://{raw}")
-        if parts.username is not None or parts.password is not None:
-            host = parts.hostname or ""
-            if ":" in host:
-                host = f"[{host}]"
-            port = f":{parts.port}" if parts.port else ""
+        if "@" in parts.netloc:
+            _, hostport = parts.netloc.rsplit("@", 1)
             if has_scheme:
                 return urlunsplit(
-                    (parts.scheme, f"***:***@{host}{port}", parts.path, parts.query, "")
+                    (parts.scheme, f"***:***@{hostport}", parts.path, parts.query, "")
                 )
-            return f"***:***@{host}{port}{parts.path}"
+            query = f"?{parts.query}" if parts.query else ""
+            return f"***:***@{hostport}{parts.path}{query}"
     except ValueError:
         pass
-    return re.sub(r"(://|^)[^/@\s]+@", r"\1***:***@", raw)
+    return re.sub(r"(://|^)[^/?#]*@", r"\1***:***@", raw)
 
 
 def _sha256_if_exists(path: pathlib.Path) -> str | None:
@@ -2049,6 +2047,44 @@ def render_report(payload: dict[str, Any]) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _cleanup_previous_screenshots(out_dir: pathlib.Path, screenshots_dir: pathlib.Path) -> None:
+    raw_path = out_dir / "raw.json"
+    if not raw_path.is_file():
+        return
+    try:
+        prev = json.loads(raw_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return
+    if not isinstance(prev, dict):
+        return
+    prev_cases = prev.get("cases")
+    if not isinstance(prev_cases, list):
+        return
+    shots_root = screenshots_dir.resolve()
+    for case in prev_cases:
+        if not isinstance(case, dict):
+            continue
+        sites = case.get("sites")
+        if not isinstance(sites, list):
+            continue
+        for site in sites:
+            if not isinstance(site, dict):
+                continue
+            shot = site.get("screenshot")
+            if not isinstance(shot, str) or not shot:
+                continue
+            candidate = pathlib.Path(shot)
+            if candidate.is_symlink() or candidate.suffix.lower() != ".png":
+                continue
+            try:
+                resolved = candidate.resolve()
+            except OSError:
+                continue
+            if resolved.parent == shots_root and resolved.is_file():
+                with contextlib.suppress(OSError):
+                    candidate.unlink()
+
+
 async def async_main(args: argparse.Namespace) -> int:
     host_baseline = collect_host_baseline()
     host_os = host_baseline["host_os"]
@@ -2057,9 +2093,7 @@ async def async_main(args: argparse.Namespace) -> int:
     ).resolve()
     screenshots_dir = out_dir / "screenshots"
     screenshots_dir.mkdir(parents=True, exist_ok=True)
-    for stale_png in screenshots_dir.glob("*.png"):
-        with contextlib.suppress(OSError):
-            stale_png.unlink()
+    _cleanup_previous_screenshots(out_dir, screenshots_dir)
 
     profiles_path = REPO_ROOT / "profiles.json"
     profiles_sha_before = _sha256_if_exists(profiles_path)
