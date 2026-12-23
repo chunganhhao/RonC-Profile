@@ -1,0 +1,42 @@
+# Example Docker Compose setup for a VPS. Copy to docker-compose.yml and create
+# .env with FOXPROFILE_API_TOKEN before `docker compose up -d --build`.
+# Port 8000 is published on loopback only; put nginx/Caddy in front for HTTPS.
+services:
+  ronc-profile:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: ronc-profile:latest
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${FOXPROFILE_PORT:-8000}:8000"
+    environment:
+      FOXPROFILE_API_HOST: 0.0.0.0
+      FOXPROFILE_API_PORT: "8000"
+      FOXPROFILE_API_TOKEN: "${FOXPROFILE_API_TOKEN:?Set FOXPROFILE_API_TOKEN in .env (at least 24 characters)}"
+      FOXPROFILE_HEADLESS: "${FOXPROFILE_HEADLESS:-virtual}"
+    volumes:
+      - ronc-data:/data
+    # Chromium/Firefox need more than Docker's default 64 MB /dev/shm.
+    shm_size: "1gb"
+    security_opt:
+      - no-new-privileges:true
+      # Chromium's sandbox needs unprivileged user namespaces, which Docker's
+      # default seccomp and Ubuntu 24.04's AppArmor policy block. Remove these
+      # two lines if you only use Camoufox profiles.
+      - seccomp:unconfined
+      - apparmor:unconfined
+    stop_grace_period: 30s
+    healthcheck:
+      test:
+        - CMD
+        - /app/.venv/bin/python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/v1/health', timeout=3)"
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+
+volumes:
+  ronc-data:

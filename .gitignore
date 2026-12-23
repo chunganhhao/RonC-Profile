@@ -205,6 +205,10 @@ HANDOFF_CODEX_*.md
 core-staging/
 core-backups/
 
+# Local Docker Compose file and optional bind-mounted /data directory
+docker-compose.yml
+/data/
+
 # Local UI test tooling
 node_modules/
 .e2e/

@@ -6,6 +6,10 @@
 
 ## Unreleased
 
+### Thêm
+
+- Bổ sung hỗ trợ triển khai bằng Docker: `Dockerfile`, `deploy/docker-entrypoint.sh`, `docker-compose.example.yml`, và mục Docker Compose trong `docs/DEPLOY.md` / `docs/DEPLOY.vi.md`.
+
 ## 2.5.0 - 2026-12-22
 
 ### Thêm
