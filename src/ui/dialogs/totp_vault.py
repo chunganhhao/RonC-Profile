@@ -82,6 +82,7 @@ def open_totp_vault_dialog(
         "edit_uri_touched": set(),
         "edit_orig_profile": "",
         "syncing_uri": False,
+        "adv_open": False,
         "delete_confirm_id": None,
         "copied_id": None,
         "copied_code": None,
@@ -966,24 +967,56 @@ def open_totp_vault_dialog(
     preview_text = ft.Text(
         "", size=12, font_family=FONT_DATA, color=COLORS["live_ink"], visible=False
     )
+    preview_icon = ft.Icon(ft.Icons.VERIFIED_OUTLINED, size=15, color=COLORS["live_ink"])
+    preview_wrap = ft.Container(
+        visible=False,
+        padding=ft.Padding.symmetric(horizontal=10, vertical=6),
+        border_radius=8,
+        bgcolor=COLORS["live_tint"],
+        border=ft.Border.all(1, COLORS["live_border"]),
+        content=ft.Row(
+            tight=True,
+            spacing=6,
+            vertical_alignment=ft.CrossAxisAlignment.CENTER,
+            controls=[preview_icon, preview_text],
+        ),
+    )
     type_dd = ft.Dropdown(
         value="totp",
-        options=[ft.dropdown.Option("totp", "TOTP"), ft.dropdown.Option("hotp", "HOTP")],
+        options=[
+            ft.dropdown.Option("totp", get_string("totp_type_totp_opt")),
+            ft.dropdown.Option("hotp", get_string("totp_type_hotp_opt")),
+        ],
         dense=True,
+        text_size=13,
+        color=COLORS["text_main"],
+        expanded_insets=ft.Padding.all(0),
         border=field_border(COLORS["rule_strong"], COLORS["accent"]),
         bgcolor=COLORS["input_bg"],
     )
     algo_dd = ft.Dropdown(
         value="SHA1",
-        options=[ft.dropdown.Option(a, a) for a in OTP_ALGORITHMS],
+        options=[
+            ft.dropdown.Option(a, get_string("totp_algo_default_opt") if a == "SHA1" else a)
+            for a in OTP_ALGORITHMS
+        ],
         dense=True,
+        text_size=13,
+        color=COLORS["text_main"],
+        expanded_insets=ft.Padding.all(0),
         border=field_border(COLORS["rule_strong"], COLORS["accent"]),
         bgcolor=COLORS["input_bg"],
     )
     digits_dd = ft.Dropdown(
         value="6",
-        options=[ft.dropdown.Option("6", "6"), ft.dropdown.Option("8", "8")],
+        options=[
+            ft.dropdown.Option("6", get_string("totp_digits_6_opt")),
+            ft.dropdown.Option("8", get_string("totp_digits_8_opt")),
+        ],
         dense=True,
+        text_size=13,
+        color=COLORS["text_main"],
+        expanded_insets=ft.Padding.all(0),
         border=field_border(COLORS["rule_strong"], COLORS["accent"]),
         bgcolor=COLORS["input_bg"],
     )
@@ -992,6 +1025,9 @@ def open_totp_vault_dialog(
     profile_dd = ft.Dropdown(
         value="",
         dense=True,
+        text_size=13,
+        color=COLORS["text_main"],
+        expanded_insets=ft.Padding.all(0),
         border=field_border(COLORS["rule_strong"], COLORS["accent"]),
         bgcolor=COLORS["input_bg"],
     )
@@ -1004,6 +1040,165 @@ def open_totp_vault_dialog(
         text_style=_DATA_STYLE,
         **DLG_FIELD_KWARGS,
     )
+
+    def _is_non_default_otp(
+        otp_type: str | None, algo: str | None, digits: Any, period: Any
+    ) -> bool:
+        try:
+            d = int(digits or 6)
+        except (TypeError, ValueError):
+            d = 6
+        raw_p = "" if period is None else str(period).strip()
+        try:
+            p = int(raw_p) if raw_p else 30
+        except (TypeError, ValueError):
+            p = 30
+        return (
+            (otp_type or "totp").lower() != "totp"
+            or (algo or "SHA1").upper() != "SHA1"
+            or d != 6
+            or p != 30
+        )
+
+    def _format_adv_summary() -> str:
+        otp_type = (type_dd.value or "totp").lower()
+        algo = (algo_dd.value or "SHA1").upper()
+        try:
+            digits = int(digits_dd.value or "6")
+        except (TypeError, ValueError):
+            digits = 6
+        raw_p = (period_field.value or "").strip()
+        try:
+            period = int(raw_p) if raw_p else 30
+        except ValueError:
+            period = 30
+        if not _is_non_default_otp(otp_type, algo, digits, period):
+            return get_string("totp_adv_default_summary")
+        parts = [otp_type.upper()]
+        if algo != "SHA1":
+            parts.append(algo)
+        parts.append(get_string("totp_digits_short", n=digits))
+        if otp_type == "totp" and period != 30:
+            parts.append(f"{period}s")
+        return ", ".join(parts)
+
+    adv_chevron = ft.Icon(ft.Icons.CHEVRON_RIGHT_ROUNDED, size=18, color=COLORS["text_sub"])
+    adv_summary_text = ft.Text(
+        get_string("totp_adv_default_summary"),
+        size=11.5,
+        font_family=FONT_DATA,
+        color=COLORS["text_dim"],
+    )
+    adv_panel = ft.Column(
+        key="totp_adv_panel",
+        visible=False,
+        tight=True,
+        spacing=10,
+        horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
+        controls=[
+            ft.Text(get_string("totp_adv_hint"), size=12, color=COLORS["text_sub"]),
+            ft.Row(
+                spacing=10,
+                controls=[
+                    ft.Column(
+                        expand=True,
+                        spacing=4,
+                        tight=True,
+                        horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
+                        controls=[
+                            _field_label(get_string("totp_type_label")),
+                            type_dd,
+                        ],
+                    ),
+                    ft.Column(
+                        expand=True,
+                        spacing=4,
+                        tight=True,
+                        horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
+                        controls=[
+                            _field_label(get_string("totp_algo_label")),
+                            algo_dd,
+                        ],
+                    ),
+                ],
+            ),
+            ft.Row(
+                spacing=10,
+                controls=[
+                    ft.Column(
+                        expand=True,
+                        spacing=4,
+                        tight=True,
+                        horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
+                        controls=[
+                            _field_label(get_string("totp_digits_label")),
+                            digits_dd,
+                        ],
+                    ),
+                    ft.Column(
+                        expand=True,
+                        spacing=4,
+                        tight=True,
+                        horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
+                        controls=[
+                            _field_label(get_string("totp_period_label")),
+                            period_field,
+                        ],
+                    ),
+                ],
+            ),
+        ],
+    )
+
+    def _sync_adv_ui(notify: bool = False) -> None:
+        is_open = bool(state["adv_open"])
+        adv_panel.visible = is_open
+        adv_chevron.icon = (
+            ft.Icons.EXPAND_MORE_ROUNDED if is_open else ft.Icons.CHEVRON_RIGHT_ROUNDED
+        )
+        adv_chevron.color = COLORS["text_main"] if is_open else COLORS["text_sub"]
+        adv_summary_text.value = _format_adv_summary()
+        if notify:
+            for ctrl in (adv_chevron, adv_summary_text, adv_panel):
+                _safe_update(ctrl)
+
+    def _toggle_adv(_: object = None) -> None:
+        state["adv_open"] = not state["adv_open"]
+        _sync_adv_ui(notify=True)
+
+    adv_toggle = ft.Container(
+        key="totp_adv_toggle",
+        padding=ft.Padding.symmetric(horizontal=4, vertical=6),
+        border_radius=6,
+        ink=True,
+        on_click=_toggle_adv,
+        content=ft.Row(
+            spacing=6,
+            vertical_alignment=ft.CrossAxisAlignment.CENTER,
+            controls=[
+                adv_chevron,
+                ft.Text(
+                    get_string("totp_adv_title"),
+                    size=12.5,
+                    font_family=FONT_SEMIBOLD,
+                    color=COLORS["text_sub"],
+                ),
+                ft.Container(expand=True),
+                adv_summary_text,
+            ],
+        ),
+    )
+
+    def _set_preview_style(is_error: bool) -> None:
+        preview_text.color = COLORS["error_ink"] if is_error else COLORS["live_ink"]
+        preview_icon.icon = (
+            ft.Icons.ERROR_OUTLINE_ROUNDED if is_error else ft.Icons.VERIFIED_OUTLINED
+        )
+        preview_icon.color = COLORS["error_ink"] if is_error else COLORS["live_ink"]
+        preview_wrap.bgcolor = COLORS["error_tint"] if is_error else COLORS["live_tint"]
+        preview_wrap.border = ft.Border.all(
+            1, COLORS["error_border"] if is_error else COLORS["live_border"]
+        )
 
     def _refresh_profile_options() -> None:
         profiles = pm.list_profiles()
@@ -1024,7 +1219,8 @@ def open_totp_vault_dialog(
         raw = (secret_field.value or "").strip()
         if not raw:
             preview_text.visible = False
-            _safe_update(preview_text)
+            preview_wrap.visible = False
+            _safe_update(preview_wrap)
             return
         try:
             per = int((period_field.value or "30").strip())
@@ -1034,9 +1230,10 @@ def open_totp_vault_dialog(
             parsed = parse_otpauth_uri(raw)
             if parsed is None:
                 preview_text.value = get_string("totp_invalid_secret")
-                preview_text.color = COLORS["error"]
+                _set_preview_style(is_error=True)
                 preview_text.visible = True
-                _safe_update(preview_text)
+                preview_wrap.visible = True
+                _safe_update(preview_wrap)
                 return
             res = generate_otp(
                 parsed.secret,
@@ -1056,17 +1253,18 @@ def open_totp_vault_dialog(
             )
         if not res:
             preview_text.value = get_string("totp_invalid_secret")
-            preview_text.color = COLORS["error"]
+            _set_preview_style(is_error=True)
         elif res[1] is None:
             preview_text.value = get_string("totp_live_preview_hotp", code=format_otp_code(res[0]))
-            preview_text.color = COLORS["live_ink"]
+            _set_preview_style(is_error=False)
         else:
             preview_text.value = get_string(
                 "totp_live_preview", code=format_otp_code(res[0]), rem=res[1]
             )
-            preview_text.color = COLORS["live_ink"]
+            _set_preview_style(is_error=False)
         preview_text.visible = True
-        _safe_update(preview_text)
+        preview_wrap.visible = True
+        _safe_update(preview_wrap)
 
     def _on_secret_change(_: object = None) -> None:
         raw = (secret_field.value or "").strip()
@@ -1081,6 +1279,10 @@ def open_totp_vault_dialog(
                     period_field.value = str(parsed.period)
                     for k in ("otp_type", "algorithm", "digits", "period"):
                         state["edit_uri_touched"].discard(k)
+                    if _is_non_default_otp(
+                        parsed.otp_type, parsed.algorithm, parsed.digits, parsed.period
+                    ):
+                        state["adv_open"] = True
                     if (
                         not state["edit_id"] or not (issuer_field.value or "").strip()
                     ) and parsed.issuer:
@@ -1102,10 +1304,12 @@ def open_totp_vault_dialog(
                     account_field,
                 ):
                     _safe_update(ctrl)
+                _sync_adv_ui(notify=True)
         _render_preview()
 
     def _on_param_change(field_name: str) -> None:
         _mark_uri_touched(field_name)
+        _sync_adv_ui(notify=True)
         _render_preview()
 
     secret_field.on_change = _on_secret_change
@@ -1120,6 +1324,7 @@ def open_totp_vault_dialog(
         state["edit_id"] = None
         state["edit_uri_touched"].clear()
         state["edit_orig_profile"] = ""
+        state["adv_open"] = False
         state["syncing_uri"] = True
         try:
             add_heading.value = get_string("totp_manual_title")
@@ -1135,8 +1340,10 @@ def open_totp_vault_dialog(
             profile_dd.value = ""
             notes_field.value = ""
             preview_text.visible = False
+            preview_wrap.visible = False
         finally:
             state["syncing_uri"] = False
+        _sync_adv_ui(notify=False)
 
     def _load_entry_for_edit(item: dict[str, Any]) -> None:
         state["edit_id"] = item["id"]
@@ -1154,12 +1361,17 @@ def open_totp_vault_dialog(
             algo_dd.value = item.get("algorithm") or "SHA1"
             digits_dd.value = str(item.get("digits") or 6)
             period_field.value = str(item.get("period") or 30)
+            state["adv_open"] = _is_non_default_otp(
+                type_dd.value, algo_dd.value, digits_dd.value, period_field.value
+            )
             group_field.value = item.get("group") or ""
             profile_dd.value = item.get("profile_name") or ""
             notes_field.value = item.get("notes") or ""
             preview_text.visible = False
+            preview_wrap.visible = False
         finally:
             state["syncing_uri"] = False
+        _sync_adv_ui(notify=False)
         state["tab"] = "add"
         _clear_feedback()
         _render_shell(notify=True)
@@ -1292,6 +1504,23 @@ def open_totp_vault_dialog(
         _notify_app()
         _render_shell(notify=True)
 
+    def _read_picked_file_bytes(
+        picked: Any, *, max_bytes: int, limit_label: str = "Image"
+    ) -> bytes | None:
+        raw = getattr(picked, "bytes", None)
+        if isinstance(raw, (bytes, bytearray)):
+            if len(raw) > max_bytes:
+                raise ValueError(f"{limit_label} exceeds 10 MB limit")
+            return bytes(raw)
+        path = getattr(picked, "path", None)
+        if not path:
+            return None
+        with open(path, "rb") as fp:
+            data = fp.read(max_bytes + 1)
+        if len(data) > max_bytes:
+            raise ValueError(f"{limit_label} exceeds 10 MB limit")
+        return data
+
     async def _do_import_qr_image(_: object = None) -> None:
         picker = _get_picker()
         if picker is None:
@@ -1299,22 +1528,23 @@ def open_totp_vault_dialog(
             return
         files = await picker.pick_files(
             allow_multiple=True,
+            file_type=ft.FilePickerFileType.CUSTOM,
             allowed_extensions=["png", "jpg", "jpeg", "webp", "bmp", "tif", "tiff"],
             dialog_title=get_string("totp_import_qr_btn"),
+            with_data=True,
         )
         if not files:
             return
         payloads: list[str] = []
         last_err = ""
         for f in files:
-            if not f.path:
-                continue
             try:
-                with open(f.path, "rb") as fp:
-                    data = fp.read(MAX_QR_IMAGE_BYTES + 1)
-                if len(data) > MAX_QR_IMAGE_BYTES:
-                    raise ValueError("Image exceeds 10 MB limit")
+                data = _read_picked_file_bytes(f, max_bytes=MAX_QR_IMAGE_BYTES, limit_label="Image")
+                if data is None:
+                    continue
                 payloads.extend(decode_qr_image_bytes(data))
+            except PermissionError:
+                last_err = get_string("totp_qr_permission_err")
             except (OSError, ValueError, QRDecodeError) as exc:
                 last_err = str(exc)
         if not payloads:
@@ -1400,21 +1630,35 @@ def open_totp_vault_dialog(
                     on_click=lambda _: (_reset_add_form(), _render_shell(notify=True)),
                 )
             )
+        _sync_adv_ui(notify=False)
         return ft.Column(
             expand=True,
             spacing=12,
             scroll=ft.ScrollMode.AUTO,
+            horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
             controls=[
                 ft.Container(
-                    padding=ft.Padding.all(14),
+                    padding=ft.Padding.all(16),
                     border_radius=10,
                     bgcolor=COLORS["paper_sunk"],
                     border=ft.Border.all(1, COLORS["card_border"]),
                     content=ft.Column(
                         tight=True,
-                        spacing=8,
+                        spacing=10,
+                        horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
                         controls=[
-                            add_heading,
+                            ft.Column(
+                                tight=True,
+                                spacing=2,
+                                controls=[
+                                    add_heading,
+                                    ft.Text(
+                                        get_string("totp_manual_subtitle"),
+                                        size=12,
+                                        color=COLORS["text_sub"],
+                                    ),
+                                ],
+                            ),
                             ft.Row(
                                 spacing=10,
                                 controls=[
@@ -1422,6 +1666,7 @@ def open_totp_vault_dialog(
                                         expand=True,
                                         spacing=4,
                                         tight=True,
+                                        horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
                                         controls=[
                                             _field_label(get_string("totp_issuer_label")),
                                             issuer_field,
@@ -1431,6 +1676,7 @@ def open_totp_vault_dialog(
                                         expand=True,
                                         spacing=4,
                                         tight=True,
+                                        horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
                                         controls=[
                                             _field_label(get_string("totp_account_label")),
                                             account_field,
@@ -1438,66 +1684,34 @@ def open_totp_vault_dialog(
                                     ),
                                 ],
                             ),
-                            _field_label(get_string("totp_secret_label")),
-                            secret_field,
-                            preview_text,
-                            ft.Row(
-                                spacing=10,
+                            ft.Column(
+                                tight=True,
+                                spacing=4,
+                                horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
                                 controls=[
-                                    ft.Column(
-                                        expand=1,
-                                        spacing=4,
-                                        tight=True,
-                                        controls=[
-                                            _field_label(get_string("totp_type_label")),
-                                            type_dd,
-                                        ],
-                                    ),
-                                    ft.Column(
-                                        expand=1,
-                                        spacing=4,
-                                        tight=True,
-                                        controls=[
-                                            _field_label(get_string("totp_algo_label")),
-                                            algo_dd,
-                                        ],
-                                    ),
-                                    ft.Column(
-                                        expand=1,
-                                        spacing=4,
-                                        tight=True,
-                                        controls=[
-                                            _field_label(get_string("totp_digits_label")),
-                                            digits_dd,
-                                        ],
-                                    ),
-                                    ft.Column(
-                                        expand=1,
-                                        spacing=4,
-                                        tight=True,
-                                        controls=[
-                                            _field_label(get_string("totp_period_label")),
-                                            period_field,
-                                        ],
-                                    ),
+                                    _field_label(get_string("totp_secret_label")),
+                                    secret_field,
                                 ],
                             ),
+                            preview_wrap,
                             ft.Row(
                                 spacing=10,
                                 controls=[
                                     ft.Column(
-                                        expand=1,
+                                        expand=True,
                                         spacing=4,
                                         tight=True,
+                                        horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
                                         controls=[
                                             _field_label(get_string("totp_group_label")),
                                             group_field,
                                         ],
                                     ),
                                     ft.Column(
-                                        expand=1,
+                                        expand=True,
                                         spacing=4,
                                         tight=True,
+                                        horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
                                         controls=[
                                             _field_label(get_string("totp_profile_label")),
                                             profile_dd,
@@ -1505,26 +1719,48 @@ def open_totp_vault_dialog(
                                     ),
                                 ],
                             ),
-                            _field_label(get_string("totp_notes_label")),
-                            notes_field,
+                            ft.Column(
+                                tight=True,
+                                spacing=4,
+                                horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
+                                controls=[
+                                    _field_label(get_string("totp_notes_label")),
+                                    notes_field,
+                                ],
+                            ),
+                            ft.Divider(height=1, thickness=1, color=COLORS["card_border"]),
+                            adv_toggle,
+                            adv_panel,
                             ft.Row(spacing=8, controls=btn_row),
                         ],
                     ),
                 ),
                 ft.Container(
-                    padding=ft.Padding.all(14),
+                    padding=ft.Padding.all(16),
                     border_radius=10,
                     bgcolor=COLORS["paper_sunk"],
                     border=ft.Border.all(1, COLORS["card_border"]),
                     content=ft.Column(
                         tight=True,
-                        spacing=8,
+                        spacing=10,
+                        horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
                         controls=[
-                            ft.Text(
-                                get_string("totp_import_title"),
-                                size=14,
-                                font_family=FONT_SEMIBOLD,
-                                color=COLORS["text_main"],
+                            ft.Column(
+                                tight=True,
+                                spacing=2,
+                                controls=[
+                                    ft.Text(
+                                        get_string("totp_import_title"),
+                                        size=14,
+                                        font_family=FONT_SEMIBOLD,
+                                        color=COLORS["text_main"],
+                                    ),
+                                    ft.Text(
+                                        get_string("totp_import_subtitle"),
+                                        size=12,
+                                        color=COLORS["text_sub"],
+                                    ),
+                                ],
                             ),
                             import_box,
                             ft.Row(
@@ -1668,15 +1904,26 @@ def open_totp_vault_dialog(
             return
         files = await picker.pick_files(
             allow_multiple=False,
+            file_type=ft.FilePickerFileType.CUSTOM,
             allowed_extensions=["json"],
             dialog_title=get_string("totp_backup_import_btn"),
+            with_data=True,
         )
-        if not files or not files[0].path:
+        if not files:
             return
         try:
-            with open(files[0].path, "rb") as fp:
-                raw = fp.read()
+            raw = _read_picked_file_bytes(
+                files[0], max_bytes=MAX_QR_IMAGE_BYTES, limit_label="Backup"
+            )
+            if raw is None:
+                return
             res = vault.import_encrypted_backup(raw, pw)
+        except PermissionError:
+            _show_feedback(
+                get_string("totp_backup_failed", error=get_string("totp_qr_permission_err")),
+                error=True,
+            )
+            return
         except Exception as exc:
             _show_feedback(get_string("totp_backup_failed", error=str(exc)), error=True)
             return
@@ -1730,6 +1977,7 @@ def open_totp_vault_dialog(
                             expand=True,
                             spacing=4,
                             tight=True,
+                            horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
                             controls=[
                                 _field_label(get_string("totp_new_password_label")),
                                 new_pw_field,
@@ -1739,6 +1987,7 @@ def open_totp_vault_dialog(
                             expand=True,
                             spacing=4,
                             tight=True,
+                            horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
                             controls=[
                                 _field_label(get_string("totp_confirm_password_label")),
                                 confirm_pw_field,
@@ -1786,22 +2035,29 @@ def open_totp_vault_dialog(
             expand=True,
             spacing=12,
             scroll=ft.ScrollMode.AUTO,
+            horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
             controls=[
                 ft.Container(
-                    padding=ft.Padding.all(14),
-                    border_radius=10,
-                    bgcolor=COLORS["paper_sunk"],
-                    border=ft.Border.all(1, COLORS["card_border"]),
-                    content=ft.Column(tight=True, spacing=8, controls=sec_controls),
-                ),
-                ft.Container(
-                    padding=ft.Padding.all(14),
+                    padding=ft.Padding.all(16),
                     border_radius=10,
                     bgcolor=COLORS["paper_sunk"],
                     border=ft.Border.all(1, COLORS["card_border"]),
                     content=ft.Column(
                         tight=True,
-                        spacing=8,
+                        spacing=10,
+                        horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
+                        controls=sec_controls,
+                    ),
+                ),
+                ft.Container(
+                    padding=ft.Padding.all(16),
+                    border_radius=10,
+                    bgcolor=COLORS["paper_sunk"],
+                    border=ft.Border.all(1, COLORS["card_border"]),
+                    content=ft.Column(
+                        tight=True,
+                        spacing=10,
+                        horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
                         controls=[
                             ft.Text(
                                 get_string("totp_backup_title"),

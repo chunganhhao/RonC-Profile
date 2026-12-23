@@ -524,10 +524,21 @@ input.ext-switch:checked::after { transform: translateX(16px); background: var(-
 .totp-code-box.urgent .totp-bar > span { background: var(--err-ink); }
 .totp-acts { display: flex; align-items: center; gap: 2px; flex: none; }
 .totp-acts .icon-btn.fav-on { color: var(--warn); }
-.totp-panel { padding: 14px; border-radius: 10px; border: 1px solid var(--rule); background: var(--paper-sunk); margin-top: 12px; }
+.totp-panel { padding: 16px; border-radius: 10px; border: 1px solid var(--rule); background: var(--paper-sunk); margin-top: 12px; }
 .totp-panel:first-child { margin-top: 0; }
-.totp-panel h3 { margin: 0 0 8px; font-size: 14px; font-weight: 600; color: var(--ink); }
-.totp-grid-4 { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; }
+.totp-panel h3 { margin: 0 0 6px; font-size: 14px; font-weight: 600; color: var(--ink); }
+.totp-panel-sub { margin: 0 0 12px; font-size: 12.5px; color: var(--ink-2); line-height: 1.45; }
+.totp-adv { margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--rule); }
+.totp-adv > summary { display: flex; align-items: center; gap: 6px; list-style: none; cursor: pointer; font-size: 12.5px; font-weight: 600; color: var(--ink-2); padding: 4px 2px; border-radius: 6px; user-select: none; }
+.totp-adv > summary::-webkit-details-marker { display: none; }
+.totp-adv > summary:hover { color: var(--ink); }
+.totp-adv > summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.totp-adv-chev { display: inline-flex; transition: transform .16s ease; color: var(--ink-3); }
+.totp-adv[open] > summary .totp-adv-chev { transform: rotate(90deg); color: var(--ink); }
+.totp-adv-sum { margin-left: auto; font-weight: 500; font-size: 11.5px; color: var(--ink-3); font-family: var(--data); }
+.totp-adv-body { padding-top: 10px; }
+.totp-adv-hint { margin: 0 0 10px; font-size: 12px; color: var(--ink-2); line-height: 1.45; }
+.totp-grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
 .totp-drop { border: 1.5px dashed var(--rule-strong); border-radius: 9px; padding: 12px; text-align: center; font-size: 12.5px; color: var(--ink-2); background: var(--paper-raised); margin-top: 10px; cursor: pointer; }
 .totp-drop.drag { border-color: var(--accent); background: var(--act-soft); color: var(--ink); }
 .totp-lock-card { max-width: 400px; margin: 28px auto; padding: 24px; border-radius: 12px; border: 1px solid var(--rule); background: var(--paper-sunk); text-align: center; }
@@ -535,9 +546,14 @@ input.ext-switch:checked::after { transform: translateX(16px); background: var(-
 .totp-pick-bar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 8px 12px; border-radius: 8px; border: 1px solid var(--accent); background: var(--act-soft); margin-bottom: 10px; font-size: 12.5px; }
 @media (max-width: 680px) {
   .totp-row { flex-wrap: wrap; }
-  .totp-grid-4 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .totp-code-box { align-items: flex-start; }
   .totp-acts { margin-left: auto; }
+}
+@media (max-width: 560px) {
+  .totp-grid-2 { grid-template-columns: minmax(0, 1fr); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .totp-adv-chev { transition: none; }
 }
 </style>
 </head>
@@ -1045,15 +1061,25 @@ Object.assign(I18N.en, {
   totp_del_confirm: "Click again to delete '{issuer}'",
   totp_deleted: "Deleted 2FA entry '{issuer}'",
   totp_manual_title: "Add 2FA Entry",
+  totp_manual_sub: "Paste the 2FA setup key or otpauth:// link from your site. Default settings work for 99% of accounts.",
   totp_edit_title: "Edit 2FA Entry",
   totp_issuer: "Service / Issuer",
   totp_account: "Account / Email",
-  totp_secret: "Secret (Base32) or otpauth:// URI",
+  totp_secret: "2FA Secret Key or otpauth:// link",
   totp_secret_keep: "Leave blank to keep current secret",
-  totp_type: "Type",
-  totp_algo: "Algorithm",
-  totp_digits: "Digits",
-  totp_period: "Period (s)",
+  totp_adv_title: "Advanced settings",
+  totp_adv_default: "Default (6 digits, 30s)",
+  totp_adv_hint: "Keep defaults for Google, Facebook, GitHub, Binance, 1Password, etc. Only change these if your service specifies different settings.",
+  totp_type: "Code refresh mode",
+  totp_type_totp: "Time-based — TOTP (every 30s)",
+  totp_type_hotp: "Counter — HOTP (manual +1)",
+  totp_algo: "Hash algorithm",
+  totp_algo_default: "SHA1 (Default)",
+  totp_digits: "Code length",
+  totp_digits_6: "6 digits (Default)",
+  totp_digits_8: "8 digits",
+  totp_digits_short: "{n} digits",
+  totp_period: "Refresh interval (seconds)",
   totp_group: "Group / Folder",
   totp_profile: "Link to Profile",
   totp_notes: "Notes",
@@ -1063,6 +1089,7 @@ Object.assign(I18N.en, {
   totp_saved: "Saved 2FA entry '{issuer}'",
   totp_updated: "Updated 2FA entry '{issuer}'",
   totp_import_title: "Quick Import (Google Authenticator, Aegis, 2FAS, QR)",
+  totp_import_sub: "Import multiple codes at once from Google Authenticator, Aegis, 2FAS, or a QR screenshot.",
   totp_import_ph: "Paste otpauth://, Google Authenticator otpauth-migration://, Aegis/2FAS JSON, or Issuer|Account|BASE32...",
   totp_import_btn: "Import Text / URIs",
   totp_import_qr: "Choose QR Image",
@@ -1250,15 +1277,25 @@ Object.assign(I18N.vi, {
   totp_del_confirm: "Bấm lần nữa để xóa '{issuer}'",
   totp_deleted: "Đã xóa mã 2FA '{issuer}'",
   totp_manual_title: "Thêm mã 2FA",
+  totp_manual_sub: "Dán khóa 2FA hoặc link otpauth:// từ trang web. Cài đặt mặc định dùng được cho 99% tài khoản.",
   totp_edit_title: "Sửa mã 2FA",
   totp_issuer: "Dịch vụ / Issuer",
   totp_account: "Tài khoản / Email",
-  totp_secret: "Mã bí mật (Base32) hoặc URI otpauth://",
+  totp_secret: "Khóa bí mật 2FA hoặc link otpauth://",
   totp_secret_keep: "Để trống để giữ nguyên khóa hiện tại",
-  totp_type: "Loại",
+  totp_adv_title: "Tùy chọn nâng cao",
+  totp_adv_default: "Mặc định (6 số, 30s)",
+  totp_adv_hint: "Giữ mặc định cho Google, Facebook, GitHub, Binance, 1Password... Chỉ đổi nếu trang web ghi rõ thông số khác khi bật 2FA.",
+  totp_type: "Kiểu đổi mã",
+  totp_type_totp: "Theo thời gian — TOTP (mỗi 30s)",
+  totp_type_hotp: "Theo lượt bấm — HOTP (+1)",
   totp_algo: "Thuật toán",
-  totp_digits: "Số chữ số",
-  totp_period: "Chu kỳ (s)",
+  totp_algo_default: "SHA1 (Mặc định)",
+  totp_digits: "Độ dài mã",
+  totp_digits_6: "6 số (Mặc định)",
+  totp_digits_8: "8 số",
+  totp_digits_short: "{n} số",
+  totp_period: "Chu kỳ đổi mã (giây)",
   totp_group: "Nhóm / Thư mục",
   totp_profile: "Gắn với Profile",
   totp_notes: "Ghi chú",
@@ -1268,6 +1305,7 @@ Object.assign(I18N.vi, {
   totp_saved: "Đã lưu mã 2FA '{issuer}'",
   totp_updated: "Đã cập nhật mã 2FA '{issuer}'",
   totp_import_title: "Nhập nhanh (Google Authenticator, Aegis, 2FAS, QR)",
+  totp_import_sub: "Nhập nhiều mã cùng lúc từ Google Authenticator, Aegis, 2FAS hoặc ảnh chụp mã QR.",
   totp_import_ph: "Dán URI otpauth://, Google Authenticator otpauth-migration://, JSON Aegis/2FAS, hoặc Issuer|Account|BASE32...",
   totp_import_btn: "Nhập Text / URI",
   totp_import_qr: "Chọn ảnh QR",
@@ -3935,6 +3973,9 @@ function openTotpVaultModal() {
   let rowWidgets = new Map();
   let uriTouched = new Set();
   let syncingUri = false;
+  let advOpen = false;
+  let advDetailsEl = null;
+  let advSummaryEl = null;
 
   const stopTick = () => {
     if (tickTimer) { clearInterval(tickTimer); tickTimer = null; }
@@ -3968,12 +4009,44 @@ function openTotpVaultModal() {
     };
     const clearMsg = () => showMsg("", "");
 
+    const parsePeriodVal = (raw) => {
+      const trimmed = String(raw ?? "").trim();
+      if (!trimmed) return 30;
+      const p = Number(trimmed);
+      return Number.isFinite(p) ? p : 30;
+    };
+    const isNonDefaultOtp = (otpType, algo, digits, period) => (
+      (otpType || "totp") !== "totp" ||
+      (algo || "SHA1") !== "SHA1" ||
+      Number(digits || 6) !== 6 ||
+      parsePeriodVal(period) !== 30
+    );
+    const formatAdvSummary = () => {
+      const otpType = typeSel.value || "totp";
+      const algo = algoSel.value || "SHA1";
+      const digits = Number(digitsSel.value || 6);
+      const period = parsePeriodVal(periodIn.value);
+      if (!isNonDefaultOtp(otpType, algo, digits, period)) return t("totp_adv_default");
+      const parts = [otpType.toUpperCase()];
+      if (algo !== "SHA1") parts.push(algo);
+      parts.push(t("totp_digits_short", { n: digits }));
+      if (otpType === "totp" && period !== 30) parts.push(`${period}s`);
+      return parts.join(", ");
+    };
+    const syncAdvUi = (forceOpen = false) => {
+      if (advSummaryEl) advSummaryEl.textContent = formatAdvSummary();
+      if (advDetailsEl) {
+        if (forceOpen) advDetailsEl.open = advOpen;
+        else if (advOpen) advDetailsEl.open = true;
+      }
+    };
+
     const issuerIn = h("input", { type: "text", id: "tv-issuer", placeholder: "Google, Facebook, Stripe...", oninput: () => { if (!syncingUri) uriTouched.add("issuer"); } });
     const accountIn = h("input", { type: "text", id: "tv-account", placeholder: "user@example.com", oninput: () => { if (!syncingUri) uriTouched.add("account"); } });
-    const typeSel = h("select", { id: "tv-type", onchange: () => { if (!syncingUri) uriTouched.add("otp_type"); } }, h("option", { value: "totp" }, "TOTP"), h("option", { value: "hotp" }, "HOTP"));
-    const algoSel = h("select", { id: "tv-algo", onchange: () => { if (!syncingUri) uriTouched.add("algorithm"); } }, ["SHA1", "SHA256", "SHA512"].map((a) => h("option", { value: a }, a)));
-    const digitsSel = h("select", { id: "tv-digits", onchange: () => { if (!syncingUri) uriTouched.add("digits"); } }, h("option", { value: "6" }, "6"), h("option", { value: "8" }, "8"));
-    const periodIn = h("input", { type: "text", id: "tv-period", class: "data", value: "30", oninput: () => { if (!syncingUri) uriTouched.add("period"); } });
+    const typeSel = h("select", { id: "tv-type", onchange: () => { if (!syncingUri) uriTouched.add("otp_type"); syncAdvUi(); } }, h("option", { value: "totp" }, t("totp_type_totp")), h("option", { value: "hotp" }, t("totp_type_hotp")));
+    const algoSel = h("select", { id: "tv-algo", onchange: () => { if (!syncingUri) uriTouched.add("algorithm"); syncAdvUi(); } }, ["SHA1", "SHA256", "SHA512"].map((a) => h("option", { value: a }, a === "SHA1" ? t("totp_algo_default") : a)));
+    const digitsSel = h("select", { id: "tv-digits", onchange: () => { if (!syncingUri) uriTouched.add("digits"); syncAdvUi(); } }, h("option", { value: "6" }, t("totp_digits_6")), h("option", { value: "8" }, t("totp_digits_8")));
+    const periodIn = h("input", { type: "text", id: "tv-period", class: "data", value: "30", oninput: () => { if (!syncingUri) uriTouched.add("period"); syncAdvUi(); } });
     const secretIn = h("input", {
       type: "text", id: "tv-secret", class: "data", placeholder: "JBSWY3DPEHPK3PXP or otpauth://...",
       oninput: () => {
@@ -3988,6 +4061,9 @@ function openTotpVaultModal() {
           digitsSel.value = String(parsed.digits);
           periodIn.value = String(parsed.period);
           for (const k of ["otp_type", "algorithm", "digits", "period"]) uriTouched.delete(k);
+          if (isNonDefaultOtp(parsed.otpType, parsed.algorithm, parsed.digits, parsed.period)) {
+            advOpen = true;
+          }
           if ((!editId || !issuerIn.value.trim()) && parsed.issuer) {
             issuerIn.value = parsed.issuer;
             uriTouched.delete("issuer");
@@ -3999,6 +4075,7 @@ function openTotpVaultModal() {
         } finally {
           syncingUri = false;
         }
+        syncAdvUi();
       }
     });
     const groupIn = h("input", { type: "text", id: "tv-group", placeholder: "Work, MMO, Crypto..." });
@@ -4027,6 +4104,7 @@ function openTotpVaultModal() {
     const resetForm = () => {
       editId = null;
       editOrigProfile = "";
+      advOpen = false;
       uriTouched.clear();
       syncingUri = true;
       try {
@@ -4044,6 +4122,7 @@ function openTotpVaultModal() {
       } finally {
         syncingUri = false;
       }
+      syncAdvUi(true);
     };
 
     const enterLockedView = (nextStatus = null) => {
@@ -4056,6 +4135,7 @@ function openTotpVaultModal() {
       runningProfs = [];
       rowWidgets.clear();
       renderedSig = "";
+      advDetailsEl = advSummaryEl = null;
       clearCopied();
       pickEntry = null;
       delConfirmId = null;
@@ -4382,12 +4462,14 @@ function openTotpVaultModal() {
                   algoSel.value = cur.algorithm || "SHA1";
                   digitsSel.value = String(cur.digits || 6);
                   periodIn.value = String(cur.period || 30);
+                  advOpen = isNonDefaultOtp(cur.otp_type, cur.algorithm, cur.digits, cur.period);
                   groupIn.value = cur.group || "";
                   profSel.value = editOrigProfile;
                   notesIn.value = cur.notes || "";
                 } finally {
                   syncingUri = false;
                 }
+                syncAdvUi(true);
                 tab = "add";
                 clearMsg();
                 drawShell();
@@ -4463,14 +4545,16 @@ function openTotpVaultModal() {
       }
 
       subEl.textContent = t("totp_sub", { n: vaultStatus.entry_count || 0 });
-      headerActs.replaceChildren(
-        vaultStatus.encrypted
-          ? h("button", {
+      if (vaultStatus.encrypted) {
+        headerActs.replaceChildren(
+          h("button", {
             type: "button", class: "btn btn-line", style: "height:32px;padding:0 10px;font-size:12.5px",
             onclick: async () => { try { await api("POST", "/totp/lock"); enterLockedView(); refresh(); } catch (err) { if (err?.status === 423) return enterLockedView(); showMsg("err", err.message); } }
           }, icon("lock", true), t("totp_lock"))
-          : null
-      );
+        );
+      } else {
+        headerActs.replaceChildren();
+      }
       tabsBar.style.display = "flex";
       tabsBar.replaceChildren(...[
         ["codes", t("totp_tab_codes")],
@@ -4495,6 +4579,7 @@ function openTotpVaultModal() {
 
       if (!tickTimer) startTick();
 
+      advDetailsEl = advSummaryEl = null;
       if (tab === "codes") {
         renderedSig = "";
         rowWidgets = new Map();
@@ -4536,6 +4621,27 @@ function openTotpVaultModal() {
           ondragleave: () => dropZone.classList.remove("drag"),
           ondrop: (e) => { e.preventDefault(); dropZone.classList.remove("drag"); handleQrFiles(e.dataTransfer?.files); },
         }, icon("qr", true), " ", t("totp_drop_qr"));
+        advSummaryEl = h("span", { class: "totp-adv-sum" }, formatAdvSummary());
+        advDetailsEl = h("details", {
+          class: "totp-adv",
+          ...(advOpen ? { open: "" } : {}),
+          ontoggle: () => { if (advDetailsEl) advOpen = advDetailsEl.open; },
+        },
+          h("summary", {},
+            h("span", { class: "totp-adv-chev", "aria-hidden": "true" }, icon("chev-r", true)),
+            h("span", {}, t("totp_adv_title")),
+            advSummaryEl
+          ),
+          h("div", { class: "totp-adv-body" },
+            h("p", { class: "totp-adv-hint" }, t("totp_adv_hint")),
+            h("div", { class: "totp-grid-2" },
+              field(t("totp_type"), typeSel),
+              field(t("totp_algo"), algoSel),
+              field(t("totp_digits"), digitsSel),
+              field(t("totp_period"), periodIn)
+            )
+          )
+        );
         const manualForm = h("form", {
           class: "totp-panel",
           onsubmit: async (e) => {
@@ -4587,11 +4693,12 @@ function openTotpVaultModal() {
           }
         },
           h("h3", {}, editId ? t("totp_edit_title") : t("totp_manual_title")),
+          h("p", { class: "totp-panel-sub" }, t("totp_manual_sub")),
           h("div", { class: "field-row" }, field(t("totp_issuer"), issuerIn), field(t("totp_account"), accountIn)),
           field(t("totp_secret"), secretIn),
-          h("div", { class: "totp-grid-4" }, field(t("totp_type"), typeSel), field(t("totp_algo"), algoSel), field(t("totp_digits"), digitsSel), field(t("totp_period"), periodIn)),
           h("div", { class: "field-row" }, field(t("totp_group"), groupIn), field(t("totp_profile"), profSel)),
           field(t("totp_notes"), notesIn),
+          advDetailsEl,
           h("div", { style: "display:flex;gap:8px;margin-top:14px" },
             h("button", { type: "submit", class: "btn btn-act" }, editId ? t("totp_update") : t("totp_save")),
             editId ? h("button", { type: "button", class: "btn btn-line", onclick: () => { resetForm(); drawShell(); } }, t("totp_cancel_edit")) : null
@@ -4606,6 +4713,7 @@ function openTotpVaultModal() {
           }
         },
           h("h3", {}, t("totp_import_title")),
+          h("p", { class: "totp-panel-sub" }, t("totp_import_sub")),
           importBox,
           qrFileIn,
           dropZone,

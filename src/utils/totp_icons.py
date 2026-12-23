@@ -67,14 +67,15 @@ _FALLBACK_PALETTE: tuple[tuple[str, str], ...] = (
 
 def resolve_service_badge(issuer: str, account: str = "") -> dict[str, str]:
     """Return an offline visual badge dict: {glyph, bg, fg, label}."""
-    hay = f"{issuer or ''} {account or ''}".strip().casefold()
-    for keys, glyph, bg, fg, label in _SERVICES:
-        if any(k in hay for k in keys):
-            return {"glyph": glyph, "bg": bg, "fg": fg, "label": label}
+    issuer_clean = (issuer or "").strip()
+    account_clean = (account or "").strip()
+    target = (issuer_clean or account_clean).casefold()
+    if target:
+        for keys, glyph, bg, fg, label in _SERVICES:
+            if any(k in target for k in keys):
+                return {"glyph": glyph, "bg": bg, "fg": fg, "label": label}
 
-    seed = (issuer or account or "?").strip()
-    if not seed:
-        seed = "?"
+    seed = issuer_clean or account_clean or "?"
     words = [w for w in seed.replace("@", " ").replace(".", " ").split() if w]
     glyph = (words[0][0] + words[1][0]).upper() if len(words) >= 2 else seed[:2].upper()
     digest = hashlib.blake2b(seed.casefold().encode("utf-8"), digest_size=2).digest()

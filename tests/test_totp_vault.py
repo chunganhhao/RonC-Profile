@@ -278,6 +278,14 @@ def test_external_2fa_json_and_mixed_import():
 def test_service_badges_offline():
     g = resolve_service_badge("Google Workspace", "alice@gmail.com")
     assert g["glyph"] == "G" and g["label"] == "Google"
+    op = resolve_service_badge("1password.eu", "chunganhhao@gmail.com")
+    assert op["glyph"] == "1P" and op["label"] == "1Password"
+    tl = resolve_service_badge("Too Lost", "chunganhhao@gmail.com")
+    assert tl["glyph"] == "TL" and tl["label"] == "Too Lost"
+    gh = resolve_service_badge("GitHub", "dev@outlook.com")
+    assert gh["glyph"] == "GH" and gh["label"] == "GitHub"
+    fb_email = resolve_service_badge("", "alice@gmail.com")
+    assert fb_email["glyph"] == "G" and fb_email["label"] == "Google"
     unknown = resolve_service_badge("Custom Vendor", "user@custom.test")
     assert len(unknown["glyph"]) == 2 and unknown["bg"].startswith("#")
 
@@ -1871,6 +1879,248 @@ def test_codex_r3_p2_2_api_create_uri_with_explicit_override_preserves_uint64_an
             algo_dd.on_select(None)
             save_btn.on_click(None)
             assert len(flet_vault.list_entries()) == 1
+    finally:
+        stop()
+
+
+def test_flet_add_tab_progressive_disclosure_and_stretch_layout(tmp_path):
+    from src.core.strings import get_string
+
+    vault = TotpVaultService(str(tmp_path / "vault_ux.json"))
+    e_default = vault.add_entry(
+        secret="JBSWY3DPEHPK3PXP", issuer="DefaultSvc", account="def@ex.com"
+    )
+    e_custom = vault.add_entry(
+        secret="otpauth://hotp/CustomSvc:cus@ex.com?secret=MFRGGZDFMZTWQ2LK&algorithm=SHA256&digits=8&counter=3",
+        issuer="CustomSvc",
+    )
+    assert e_default.id != e_custom.id
+    pm = SimpleNamespace(list_profiles=lambda: [])
+    bl = SimpleNamespace(running_profile_names=lambda: set(), control=Mock())
+    shown: list[ft.AlertDialog] = []
+    stop = open_totp_vault_dialog(_fake_page(shown), vault, pm, bl)  # type: ignore[arg-type]
+    try:
+        dlg = shown[0]
+        _click_tab(dlg.content, get_string("totp_tab_add"))
+
+        adv_panel = next(
+            c for c in _walk_controls(dlg.content) if getattr(c, "key", None) == "totp_adv_panel"
+        )
+        adv_toggle = next(
+            c for c in _walk_controls(dlg.content) if getattr(c, "key", None) == "totp_adv_toggle"
+        )
+        algo_dd = next(
+            c
+            for c in _walk_controls(dlg.content)
+            if isinstance(c, ft.Dropdown) and any(opt.key == "SHA512" for opt in c.options)
+        )
+        secret_in = next(
+            c
+            for c in _walk_controls(dlg.content)
+            if isinstance(c, ft.TextField) and c.hint_text == get_string("totp_secret_hint")
+        )
+        # Collapsed by default, dropdown stays mounted and stretched
+        assert adv_panel.visible is False
+        assert algo_dd.expanded_insets == ft.Padding.all(0)
+        summary_texts = [
+            c.value for c in _walk_controls(adv_toggle) if isinstance(c, ft.Text) and c.value
+        ]
+        assert get_string("totp_adv_default_summary") in summary_texts
+
+        # Outer Add column and card inner columns use CrossAxisAlignment.STRETCH
+        stretched_cols = [
+            c
+            for c in _walk_controls(dlg.content)
+            if isinstance(c, ft.Column) and c.horizontal_alignment == ft.CrossAxisAlignment.STRETCH
+        ]
+        assert len(stretched_cols) >= 3
+
+        # Clicking toggle expands then collapses
+        adv_toggle.on_click(None)
+        assert adv_panel.visible is True
+        adv_toggle.on_click(None)
+        assert adv_panel.visible is False
+
+        # Pasting non-default otpauth:// URI auto-expands and updates summary
+        secret_in.value = (
+            "otpauth://hotp/AutoSvc:a@ex.com"
+            "?secret=MFRGGZDFMZTWQ2LK&algorithm=SHA256&digits=8&counter=1"
+        )
+        secret_in.on_change(None)
+        assert adv_panel.visible is True
+        summary_after = [
+            c.value for c in _walk_controls(adv_toggle) if isinstance(c, ft.Text) and c.value
+        ]
+        assert any("HOTP" in s and "SHA256" in s for s in summary_after)
+
+        # Switching to Codes and editing default entry stays collapsed
+        _click_tab(dlg.content, get_string("totp_tab_codes"))
+        edit_btns = [
+            c
+            for c in _walk_controls(dlg.content)
+            if isinstance(c, ft.IconButton) and c.tooltip == get_string("totp_edit_tooltip")
+        ]
+        assert len(edit_btns) == 2
+        edit_btns[1].on_click(None)  # DefaultSvc (sorted alphabetically: CustomSvc, DefaultSvc)
+        adv_panel = next(
+            c for c in _walk_controls(dlg.content) if getattr(c, "key", None) == "totp_adv_panel"
+        )
+        assert adv_panel.visible is False
+
+        # Editing non-default entry auto-expands
+        _click_tab(dlg.content, get_string("totp_tab_codes"))
+        edit_btns = [
+            c
+            for c in _walk_controls(dlg.content)
+            if isinstance(c, ft.IconButton) and c.tooltip == get_string("totp_edit_tooltip")
+        ]
+        edit_btns[0].on_click(None)  # CustomSvc
+        adv_panel = next(
+            c for c in _walk_controls(dlg.content) if getattr(c, "key", None) == "totp_adv_panel"
+        )
+        assert adv_panel.visible is True
+
+        # Cancel edit collapses back to default
+        cancel_btn = next(
+            c
+            for c in _walk_controls(dlg.content)
+            if isinstance(c, ft.OutlinedButton) and c.content == get_string("totp_cancel_edit_btn")
+        )
+        cancel_btn.on_click(None)
+        adv_panel = next(
+            c for c in _walk_controls(dlg.content) if getattr(c, "key", None) == "totp_adv_panel"
+        )
+        assert adv_panel.visible is False
+
+        # Non-default period="0" uses localized digits label and reports 0s; clearing resets default
+        adv_toggle = next(
+            c for c in _walk_controls(dlg.content) if getattr(c, "key", None) == "totp_adv_toggle"
+        )
+        adv_panel = next(
+            c for c in _walk_controls(dlg.content) if getattr(c, "key", None) == "totp_adv_panel"
+        )
+        period_in = next(
+            c for c in _walk_controls(adv_panel) if isinstance(c, ft.TextField) and c.value == "30"
+        )
+        period_in.value = "0"
+        period_in.on_change(None)
+        summary_zero = [
+            c.value for c in _walk_controls(adv_toggle) if isinstance(c, ft.Text) and c.value
+        ]
+        assert f"TOTP, {get_string('totp_digits_short', n=6)}, 0s" in summary_zero
+        assert not any("6d" in s for s in summary_zero)
+
+        period_in.value = ""
+        period_in.on_change(None)
+        summary_empty = [
+            c.value for c in _walk_controls(adv_toggle) if isinstance(c, ft.Text) and c.value
+        ]
+        assert get_string("totp_adv_default_summary") in summary_empty
+    finally:
+        stop()
+
+
+def test_flet_qr_and_backup_picker_use_with_data_and_handle_bytes_and_eperm(tmp_path, monkeypatch):
+    from src.core.strings import get_string
+    from src.ui.dialogs import totp_vault as tv_dlg
+
+    uri = "otpauth://totp/MacQR:u@ex.com?secret=JBSWY3DPEHPK3PXP&issuer=MacQR"
+    monkeypatch.setattr(tv_dlg, "decode_qr_image_bytes", lambda data: [uri])
+
+    # Prepare an encrypted backup payload for backup import test
+    src_vault = TotpVaultService(str(tmp_path / "src_bk.json"))
+    src_vault.add_entry(secret="MFRGGZDFMZTWQ2LK", issuer="BackupSvc", account="bk@ex.com")
+    bk_bytes = json.dumps(src_vault.export_encrypted_backup("backup-pass-123")).encode("utf-8")
+
+    # 1. QR import reads f.bytes even when f.path is an unreadable macOS screenshot temp path
+    unreadable = "/private/var/folders/69/fake/T/TemporaryItems/NSIRD_screencaptureui_x/s.png"
+    picker = SimpleNamespace(
+        pick_files=AsyncMock(return_value=[SimpleNamespace(path=unreadable, bytes=b"\x89PNGdata")])
+    )
+    vault = TotpVaultService(str(tmp_path / "vault.json"))
+    pm = SimpleNamespace(list_profiles=lambda: [])
+    bl = SimpleNamespace(running_profile_names=lambda: set(), control=Mock())
+    shown: list[ft.AlertDialog] = []
+    stop = open_totp_vault_dialog(
+        _fake_page(shown),
+        vault,
+        pm,
+        bl,
+        file_picker=picker,  # type: ignore[arg-type]
+    )
+    try:
+        dlg = shown[0]
+        _click_tab(dlg.content, get_string("totp_tab_add"))
+        qr_btn = next(
+            c
+            for c in _walk_controls(dlg.content)
+            if isinstance(c, ft.OutlinedButton) and c.content == get_string("totp_import_qr_btn")
+        )
+        asyncio.run(qr_btn.on_click(None))
+        call_kwargs = picker.pick_files.call_args.kwargs
+        assert call_kwargs["with_data"] is True
+        assert call_kwargs["file_type"] == ft.FilePickerFileType.CUSTOM
+        assert len(vault.list_entries()) == 1
+        assert vault.list_entries()[0]["issuer"] == "MacQR"
+
+        # 2. Oversized f.bytes (> 10 MB) is rejected cleanly
+        picker.pick_files.return_value = [
+            SimpleNamespace(path=None, bytes=b"\x89PNG" + b"\x00" * (MAX_QR_IMAGE_BYTES + 1))
+        ]
+        _click_tab(dlg.content, get_string("totp_tab_add"))
+        qr_btn = next(
+            c
+            for c in _walk_controls(dlg.content)
+            if isinstance(c, ft.OutlinedButton) and c.content == get_string("totp_import_qr_btn")
+        )
+        asyncio.run(qr_btn.on_click(None))
+        texts = [
+            c.value
+            for c in _walk_controls(dlg.content)
+            if isinstance(c, ft.Text) and c.visible and c.value
+        ]
+        assert any("10 MB" in t for t in texts)
+
+        # 3. Fallback PermissionError (when f.bytes is None) shows friendly guidance
+        eperm_file = tmp_path / "blocked.png"
+        eperm_file.write_bytes(b"\x89PNG")
+        orig_open = open
+
+        def _deny_open(path, *args, **kwargs):
+            if str(path) == str(eperm_file):
+                raise PermissionError(1, "Operation not permitted", str(path))
+            return orig_open(path, *args, **kwargs)
+
+        monkeypatch.setattr("builtins.open", _deny_open)
+        picker.pick_files.return_value = [SimpleNamespace(path=str(eperm_file), bytes=None)]
+        asyncio.run(qr_btn.on_click(None))
+        texts = [
+            c.value
+            for c in _walk_controls(dlg.content)
+            if isinstance(c, ft.Text) and c.visible and c.value
+        ]
+        assert any(get_string("totp_qr_permission_err") in t for t in texts)
+
+        # 4. Backup import uses with_data=True and reads f.bytes with f.path=None
+        monkeypatch.setattr("builtins.open", orig_open)
+        picker.pick_files.reset_mock()
+        picker.pick_files.return_value = [SimpleNamespace(path=None, bytes=bk_bytes)]
+        _click_tab(dlg.content, get_string("totp_tab_security"))
+        pw_fields = [
+            c for c in _walk_controls(dlg.content) if isinstance(c, ft.TextField) and c.password
+        ]
+        pw_fields[-1].value = "backup-pass-123"
+        imp_bk_btn = next(
+            c
+            for c in _walk_controls(dlg.content)
+            if isinstance(c, ft.OutlinedButton)
+            and c.content == get_string("totp_backup_import_btn")
+        )
+        asyncio.run(imp_bk_btn.on_click(None))
+        bk_kwargs = picker.pick_files.call_args.kwargs
+        assert bk_kwargs["with_data"] is True
+        assert bk_kwargs["file_type"] == ft.FilePickerFileType.CUSTOM
+        assert {e["issuer"] for e in vault.list_entries()} == {"MacQR", "BackupSvc"}
     finally:
         stop()
 
