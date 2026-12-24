@@ -90,10 +90,14 @@ python -m camoucat fetch
 Run the app:
 
 ```bash
-python -m src.main
+python -m src.webview_app   # New native WebView desktop window (Obra UI + live remote viewer)
+python -m src.main          # Classic Flet desktop window
 ```
 
-On Windows you can also double-click `run_ronc_profile.bat`. The app opens the manager window and serves the API on `http://127.0.0.1:8000`; API docs are at `http://127.0.0.1:8000/docs`. Set `FOXPROFILE_LANG=vi` for the Vietnamese UI.
+- **macOS 1-click:** double-click `run_ronc_profile.command` (prefers `.venv`, opens `src.webview_app`, falls back to `src.main` if `pywebview` is not installed).
+- **Windows 1-click:** double-click `run_ronc_profile.bat` (defaults to classic Flet `src.main`; pass `--webview` to try `src.webview_app`).
+
+The app opens the manager window and serves the API on `http://127.0.0.1:8000` (random free loopback port in `src.webview_app`); API docs are at `/docs`. Set `FOXPROFILE_LANG=vi` for the Vietnamese UI.
 
 ## Timezone, locale and Check IP
 

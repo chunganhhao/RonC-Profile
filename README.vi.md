@@ -90,10 +90,14 @@ python -m camoucat fetch
 Chạy ứng dụng:
 
 ```bash
-python -m src.main
+python -m src.webview_app   # Cửa sổ desktop WebView mới (giao diện Obra + xem màn hình live)
+python -m src.main          # Cửa sổ desktop Flet cổ điển
 ```
 
-Trên Windows có thể bấm đúp `run_ronc_profile.bat`. Ứng dụng mở cửa sổ quản lý và đồng thời chạy API tại `http://127.0.0.1:8000`; tài liệu API ở `http://127.0.0.1:8000/docs`. Đặt `FOXPROFILE_LANG=vi` để dùng giao diện tiếng Việt.
+- **macOS bấm đúp:** mở `run_ronc_profile.command` (tự dùng `.venv`, mở `src.webview_app`, tự lùi về `src.main` nếu chưa cài `pywebview`).
+- **Windows bấm đúp:** mở `run_ronc_profile.bat` (mặc định mở Flet `src.main`; thêm `--webview` để thử `src.webview_app`).
+
+Ứng dụng mở cửa sổ quản lý và chạy API tại `http://127.0.0.1:8000` (cổng loopback trống tự động với `src.webview_app`); tài liệu API ở `/docs`. Đặt `FOXPROFILE_LANG=vi` để dùng giao diện tiếng Việt.
 
 ## Timezone, locale và Kiểm tra IP
 
