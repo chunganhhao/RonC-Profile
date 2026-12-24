@@ -94,8 +94,11 @@ def create_app(container: Container, self_url: str | None = None) -> FastAPI:
     @app.exception_handler(RequestValidationError)
     async def invalid_request(request, exc):
         errors = exc.errors()
-        if request.url.path.startswith("/api/v1/totp"):
-            # Never echo rejected vault secrets, passphrases, or request bodies in 422 responses.
+        if (
+            request.url.path.startswith("/api/v1/totp")
+            or request.url.path == "/api/v1/profiles/parse-account"
+        ):
+            # Never echo rejected secrets, passphrases, or request bodies in 422 responses.
             detail = [
                 {
                     "type": error["type"],
@@ -160,6 +163,24 @@ def create_app(container: Container, self_url: str | None = None) -> FastAPI:
     app.include_router(mcp_setup_router, prefix=API_PREFIX, dependencies=protected)
     app.include_router(cores_router, prefix=API_PREFIX, dependencies=protected)
     app.router.routes.append(mcp_route)
+
+    @app.get(f"{API_PREFIX}/fingerprint-options", dependencies=protected, tags=["profiles"])
+    def fingerprint_options() -> dict:
+        """Return OS-coherent screen, GPU, and CPU core options (outside /profiles/{name})."""
+        from ..services.browser import fingerprint
+
+        by_os: dict[str, dict] = {}
+        for os_name in ("windows", "macos", "linux"):
+            gpus = [
+                {"vendor": vendor, "renderer": renderer}
+                for vendor, renderer in fingerprint.available_gpus(os_name)
+            ]
+            by_os[os_name] = {
+                "screens": list(fingerprint.COMMON_SCREENS.get(os_name, ["auto", "1920x1080"])),
+                "gpus": gpus,
+                "cores": fingerprint.available_cores(os_name),
+            }
+        return {"os_options": by_os}
 
     @app.get(f"{API_PREFIX}/health", response_model=SuccessResponse, tags=["health"])
     def health_check() -> SuccessResponse:

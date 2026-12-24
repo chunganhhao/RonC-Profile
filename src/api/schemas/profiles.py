@@ -88,6 +88,8 @@ class ProfileResponse(BaseModel):
     has_password: bool = False
     has_2fa: bool = False
     has_backup_codes: bool = False
+    last_launched_at: float | None = None
+    last_stopped_at: float | None = None
     data_dir: str
     is_running: bool
 
@@ -96,6 +98,37 @@ class BackupCodesResponse(BaseModel):
     name: str
     has_backup_codes: bool = False
     backup_codes: str | None = None
+
+
+class ProfilePasswordResponse(BaseModel):
+    name: str
+    has_password: bool = False
+    account_password: str | None = None
+
+
+class ProfileTotpCodeResponse(BaseModel):
+    name: str
+    has_2fa: bool = False
+    code: str | None = None
+    remaining: int | None = None
+
+
+class ProfileTwoFaSecretResponse(BaseModel):
+    name: str
+    has_2fa: bool = False
+    two_fa_secret: str | None = None
+
+
+class ParseAccountRequest(BaseModel):
+    text: str = ""
+
+
+class ParseAccountResponse(BaseModel):
+    account_uid: str = ""
+    account_password: str = ""
+    two_fa_secret: str = ""
+    recovery_email: str = ""
+    notes: str = ""
 
 
 class ProfileListResponse(BaseModel):
@@ -151,6 +184,15 @@ class FingerprintResponse(BaseModel):
     screen: str | None = None
     hardware_concurrency: int | None = None
     seed: int | None = None
+    gpu_vendor: str | None = None
+    gpu_renderer: str | None = None
+    user_agent: str | None = None
+    window_inner: str | None = None
+    color_depth: int | None = None
+    dpr: float | None = None
+    audio_sample_rate: int | None = None
+    fonts_count: int | str | None = None
+    trait_hash: str | None = None
 
 
 class PanelProfileResponse(ProfileResponse):

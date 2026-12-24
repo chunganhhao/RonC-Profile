@@ -16,6 +16,13 @@ class ProxyCheckRequest(BaseModel):
 class ProxyCheckResponse(BaseModel):
     success: bool
     message: str
+    ip: str | None = None
+    country: str | None = None
+    city: str | None = None
+    timezone: str | None = None
+    locale: str | None = None
+    location: str | None = None
+    geo_tooltip: str | None = None
 
 
 class GeoCheckRequest(BaseModel):

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import ipaddress
 import re
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeout
@@ -385,15 +386,84 @@ def extract_ip_from_proxy_message(message: str | None) -> str | None:
     return None
 
 
-def lookup_proxy_geo_hint(message_or_ip: str | None) -> tuple[str, str, str, str, str] | None:
-    """Resolve (exit_ip, country, timezone, locale, city) from local MMDB cache, else None."""
+_REMOTE_GEO_CACHE: dict[str, tuple[str, str, str, str]] = {}
+_REMOTE_GEO_LOCK = threading.Lock()
+_REMOTE_GEO_CACHE_MAX = 512
+
+
+def _remote_geo_lookup_cached(ip: str) -> tuple[str, str, str, str] | None:
+    """Fast direct GeoIP fallback for an already-known exit IP when local MMDB is absent.
+
+    Caches only successful lookups so transient timeouts or rate-limits do not stick as None.
+    """
+    with _REMOTE_GEO_LOCK:
+        hit = _REMOTE_GEO_CACHE.get(ip)
+    if hit is not None:
+        return hit
+
+    import requests
+
+    def _finish(country: str, tz: str, city: str) -> tuple[str, str, str, str] | None:
+        c = country.strip().upper()
+        t = tz.strip()
+        ci = city.strip()
+        loc = _locale_for_country(c) if c else ""
+        return (c, t, loc, ci) if (c or loc) else None
+
+    found: tuple[str, str, str, str] | None = None
+    try:
+        resp = requests.get(
+            f"http://ip-api.com/json/{ip}?fields=status,countryCode,city,timezone",
+            timeout=(1.5, 2.5),
+        )
+        if resp.ok:
+            data = resp.json()
+            if isinstance(data, dict) and data.get("status") == "success":
+                found = _finish(
+                    str(data.get("countryCode") or ""),
+                    str(data.get("timezone") or ""),
+                    str(data.get("city") or ""),
+                )
+    except Exception:
+        pass
+    if found is None:
+        try:
+            resp = requests.get(f"https://ipinfo.io/{ip}/json", timeout=(1.5, 2.5))
+            if resp.ok:
+                data = resp.json()
+                if isinstance(data, dict):
+                    found = _finish(
+                        str(data.get("country") or ""),
+                        str(data.get("timezone") or ""),
+                        str(data.get("city") or ""),
+                    )
+        except Exception:
+            pass
+    if found is not None:
+        with _REMOTE_GEO_LOCK:
+            if len(_REMOTE_GEO_CACHE) >= _REMOTE_GEO_CACHE_MAX:
+                _REMOTE_GEO_CACHE.clear()
+            _REMOTE_GEO_CACHE[ip] = found
+    return found
+
+
+def lookup_proxy_geo_hint(
+    message_or_ip: str | None, *, allow_remote: bool = False
+) -> tuple[str, str, str, str, str] | None:
+    """Resolve (exit_ip, country, timezone, locale, city) from local MMDB (and optional remote)."""
     ip = extract_ip_from_proxy_message(message_or_ip)
     if ip is None or not ipaddress.ip_address(ip).is_global:
         return None
+    cached: tuple[str, str, str, str] | None = None
     try:
         cached = _camoufox_geo_cached(ip)
     except Exception:
-        return None
+        cached = None
+    if cached is None and allow_remote:
+        try:
+            cached = _remote_geo_lookup_cached(ip)
+        except Exception:
+            cached = None
     if cached is None:
         return None
     country, timezone, locale, city = cached

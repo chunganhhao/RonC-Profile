@@ -3,9 +3,14 @@ from typing import Literal
 from pydantic import BaseModel, Field
 
 
+class TargetPageRequest(BaseModel):
+    target_page_id: str | None = Field(default=None, min_length=1, max_length=128)
+
+
 class NavigateRequest(BaseModel):
     url: str
     wait_until: Literal["load", "domcontentloaded", "networkidle", "commit"] = "load"
+    target_page_id: str | None = Field(default=None, min_length=1, max_length=128)
 
 
 class ClickRequest(BaseModel):
@@ -26,17 +31,20 @@ class TypeRequest(BaseModel):
 class PressRequest(BaseModel):
     key: str = Field(description="Key name such as Enter, Tab, Escape, Control+A")
     selector: str | None = None
+    target_page_id: str | None = Field(default=None, min_length=1, max_length=128)
 
 
 class ClickAtRequest(BaseModel):
     x: float = Field(ge=0, description="Viewport X in CSS pixels, as on a screenshot")
     y: float = Field(ge=0, description="Viewport Y in CSS pixels, as on a screenshot")
     humanize: bool = Field(False, description="Move cursor along a human Bezier trajectory")
+    target_page_id: str | None = Field(default=None, min_length=1, max_length=128)
 
 
 class KeyboardTypeRequest(BaseModel):
     text: str = Field(max_length=20_000)
     humanize: bool = Field(False, description="Type with natural per-character cadence")
+    target_page_id: str | None = Field(default=None, min_length=1, max_length=128)
 
 
 class ScrollRequest(BaseModel):
@@ -44,6 +52,7 @@ class ScrollRequest(BaseModel):
     delta_x: float = Field(0.0, ge=-10_000, le=10_000)
     steps: int = Field(6, ge=1, le=50)
     humanize: bool = Field(True, description="Smooth multi-step scroll")
+    target_page_id: str | None = Field(default=None, min_length=1, max_length=128)
 
 
 class WaitRequest(BaseModel):
@@ -60,3 +69,7 @@ class EvaluateRequest(BaseModel):
 
 class TabNewRequest(BaseModel):
     url: str | None = None
+
+
+class TabSelectRequest(BaseModel):
+    page_id: str | None = Field(default=None, min_length=1, max_length=128)

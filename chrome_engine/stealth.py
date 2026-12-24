@@ -142,29 +142,89 @@ def build_anti_cdp_init_script(persona: Persona) -> str:
         }}
       }} catch (_) {{}}
     }};
+    const makeNativeProxy = (origFn, applyHandler) => {{
+      const proxy = new Proxy(origFn, {{
+        apply: applyHandler,
+        setPrototypeOf(target, proto) {{
+          let cur = proto;
+          let steps = 0;
+          try {{
+            while (cur !== null && cur !== undefined && steps++ < 64) {{
+              if (cur === target || cur === proxy) {{
+                return false;
+              }}
+              cur = Object.getPrototypeOf(cur);
+            }}
+          }} catch (_) {{
+            return false;
+          }}
+          if (steps >= 64) return false;
+          return Reflect.setPrototypeOf(target, proto);
+        }},
+      }});
+      return proxy;
+    }};
+
+    const isNativeFn = (fn) => {{
+      try {{
+        return typeof fn === 'function' && /\\{{\\s*\\[native code\\]\\s*\\}}/.test(Function.prototype.toString.call(fn));
+      }} catch (_) {{
+        return false;
+      }}
+    }};
+
+    const hasGetterOnProto = (obj, prop) => {{
+      let cur = obj;
+      const stopAt = (typeof Error !== 'undefined' && Error.prototype) ? Error.prototype : null;
+      let steps = 0;
+      try {{
+        while (cur && cur !== stopAt && steps++ < 64) {{
+          const d = Object.getOwnPropertyDescriptor(cur, prop);
+          if (d) return typeof d.get === 'function';
+          cur = Object.getPrototypeOf(cur);
+        }}
+      }} catch (_) {{
+        return false;
+      }}
+      return false;
+    }};
+
+    const initialPrepareStackTrace = (typeof Error !== 'undefined') ? Error.prepareStackTrace : undefined;
+
     purgeLeaks(globalThis);
     if (typeof document !== 'undefined') purgeLeaks(document);
+    if (typeof Promise === 'function') {{
+      Promise.resolve().then(() => {{
+        try {{ purgeLeaks(globalThis); }} catch (_) {{}}
+      }});
+    }}
 
-    // Neutralize CDP Runtime.enable / Console.enable Error.stack getter probe
+    // Neutralize CDP Runtime.enable / Console.enable probes (Error.stack getter, Chrome 137+ prepareStackTrace & name getter)
     if (typeof console !== 'undefined') {{
       const sanitizeArg = (arg) => {{
-        if (arg instanceof Error || (arg && typeof arg === 'object')) {{
-          try {{
-            const own = Object.getOwnPropertyDescriptor(arg, 'stack');
-            if (own && typeof own.get === 'function') {{
-              return arg.message ? String(arg.message) : '[Error]';
+        try {{
+          if (arg && typeof arg === 'object' && typeof Error !== 'undefined' && arg instanceof Error) {{
+            const ownStack = Object.getOwnPropertyDescriptor(arg, 'stack');
+            const hasCustomStackGetter = Boolean(
+              ownStack && typeof ownStack.get === 'function' && !isNativeFn(ownStack.get)
+            );
+            const hasCustomPrepareHook = Boolean(
+              typeof Error.prepareStackTrace === 'function' && Error.prepareStackTrace !== initialPrepareStackTrace
+            );
+            const hasNameGetter = hasGetterOnProto(arg, 'name');
+            if (hasCustomStackGetter || hasCustomPrepareHook || hasNameGetter) {{
+              const msgDesc = Object.getOwnPropertyDescriptor(arg, 'message');
+              return (msgDesc && typeof msgDesc.value === 'string' && msgDesc.value) ? msgDesc.value : '[Error]';
             }}
-          }} catch (_) {{}}
-        }}
+          }}
+        }} catch (_) {{}}
         return arg;
       }};
       for (const method of ['debug', 'log', 'info', 'warn', 'error', 'table', 'dir']) {{
         const orig = console[method];
         if (typeof orig === 'function') {{
-          const wrapped = new Proxy(orig, {{
-            apply(target, thisArg, args) {{
-              return Reflect.apply(target, thisArg, Array.from(args, sanitizeArg));
-            }}
+          const wrapped = makeNativeProxy(orig, (target, thisArg, args) => {{
+            return Reflect.apply(target, thisArg, Array.from(args, sanitizeArg));
           }});
           try {{
             Object.defineProperty(console, method, {{
@@ -186,11 +246,9 @@ def build_anti_cdp_init_script(persona: Persona) -> str:
         if (desc && typeof desc.get === 'function') {{
           const origGet = desc.get;
           Object.defineProperty(proto, 'deviceMemory', {{
-            get: new Proxy(origGet, {{
-              apply(target, thisArg, args) {{
-                const val = Reflect.apply(target, thisArg, args);
-                return (typeof val === 'number' && val > 8) ? 8 : val;
-              }}
+            get: makeNativeProxy(origGet, (target, thisArg, args) => {{
+              const val = Reflect.apply(target, thisArg, args);
+              return (typeof val === 'number' && val > 8) ? 8 : val;
             }}),
             enumerable: desc.enumerable,
             configurable: desc.configurable,
@@ -246,14 +304,12 @@ def build_anti_cdp_init_script(persona: Persona) -> str:
           if (!desc || typeof desc.get !== 'function') continue;
           const origGet = desc.get;
           Object.defineProperty(proto, key, {{
-            get: new Proxy(origGet, {{
-              apply(target, thisArg, args) {{
-                const nativeVal = Reflect.apply(target, thisArg, args);
-                if (shouldRewrite(thisArg)) {{
-                  return CFG.gpu[key] || '';
-                }}
-                return nativeVal;
+            get: makeNativeProxy(origGet, (target, thisArg, args) => {{
+              const nativeVal = Reflect.apply(target, thisArg, args);
+              if (shouldRewrite(thisArg)) {{
+                return CFG.gpu[key] || '';
               }}
+              return nativeVal;
             }}),
             enumerable: desc.enumerable,
             configurable: desc.configurable,
@@ -269,14 +325,12 @@ def build_anti_cdp_init_script(persona: Persona) -> str:
     if (typeof navigator !== 'undefined' && navigator.gpu && typeof navigator.gpu.requestAdapter === 'function') {{
       try {{
         const origRequestAdapter = navigator.gpu.requestAdapter;
-        navigator.gpu.requestAdapter = new Proxy(origRequestAdapter, {{
-          async apply(target, thisArg, args) {{
-            const adapter = await Reflect.apply(target, thisArg, args);
-            if (adapter && adapter.info) {{
-              patchGpuAdapterInfoProto(Object.getPrototypeOf(adapter.info));
-            }}
-            return adapter;
+        navigator.gpu.requestAdapter = makeNativeProxy(origRequestAdapter, async (target, thisArg, args) => {{
+          const adapter = await Reflect.apply(target, thisArg, args);
+          if (adapter && adapter.info) {{
+            patchGpuAdapterInfoProto(Object.getPrototypeOf(adapter.info));
           }}
+          return adapter;
         }});
       }} catch (_) {{}}
     }}

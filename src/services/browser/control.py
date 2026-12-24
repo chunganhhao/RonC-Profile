@@ -12,6 +12,8 @@ import base64
 import contextlib
 import contextvars
 import hashlib
+import inspect
+import json
 import math
 import random
 import re
@@ -175,7 +177,13 @@ class PageController:
             pages = self._open_pages()
             current = expected_current if expected_current is not None else await self._page()
             tabs = [
-                {"index": i, "url": p.url, "title": await p.title(), "active": p is current}
+                {
+                    "index": i,
+                    "url": p.url,
+                    "title": await p.title(),
+                    "active": p is current,
+                    "page_id": self._page_id(p),
+                }
                 for i, p in enumerate(pages)
             ]
         except Exception as exc:
@@ -387,7 +395,16 @@ class PageController:
                     f"Page is {height}px tall; full-page screenshots are limited to "
                     f"{MAX_FULL_PAGE_HEIGHT}px. Scroll and take viewport screenshots instead.",
                 )
-        png = await page.screenshot(full_page=full_page, type="png")
+        shot_kwargs: dict[str, Any] = {"full_page": full_page, "type": "png"}
+        try:
+            sig = inspect.signature(page.screenshot)
+            if "scale" in sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            ):
+                shot_kwargs["scale"] = "css"
+        except (TypeError, ValueError):
+            pass
+        png = await page.screenshot(**shot_kwargs)
         result = {**await self._describe(page), "png_base64": base64.b64encode(png).decode()}
         if include_tabs_revision:
             # Inspect other tabs without requesting a title from each renderer on every frame.
@@ -396,6 +413,7 @@ class PageController:
             result["tabs_revision"] = hashlib.blake2s(
                 repr(state).encode(), digest_size=8
             ).hexdigest()
+            result["page_id"] = self._page_id(page)
         return result
 
     async def evaluate(self, script: str) -> dict[str, Any]:
@@ -407,7 +425,13 @@ class PageController:
         pages = self._open_pages()
         return {
             "tabs": [
-                {"index": i, "url": p.url, "title": await p.title(), "active": p is current}
+                {
+                    "index": i,
+                    "url": p.url,
+                    "title": await p.title(),
+                    "active": p is current,
+                    "page_id": self._page_id(p),
+                }
                 for i, p in enumerate(pages)
             ],
         }
@@ -423,11 +447,18 @@ class PageController:
                 raise PartialActionError(f"{type(exc).__name__}: {exc}") from exc
         return await self._tabs_after_mutation(expected_current=target)
 
-    async def tab_select(self, index: int) -> dict[str, Any]:
+    async def tab_select(self, index: int, page_id: str | None = None) -> dict[str, Any]:
         pages = self._open_pages()
-        if not 0 <= index < len(pages):
-            raise ControlError(f"No tab at index {index}")
-        target = pages[index]
+        if page_id is not None:
+            if not isinstance(page_id, str) or not page_id.strip():
+                raise ControlError("page_id must be a non-empty string")
+            target = next((p for p in pages if self._page_id(p) == page_id), None)
+            if target is None:
+                raise ControlError(f"Tab '{page_id}' is no longer open")
+        else:
+            if not 0 <= index < len(pages):
+                raise ControlError(f"No tab at index {index}")
+            target = pages[index]
         try:
             await target.bring_to_front()
         except Exception as exc:
@@ -992,8 +1023,194 @@ def build_app(controller: PageController, token: str) -> web.Application:
             {"ok": True, "result": result, "page_id": controller.current_page_id()}
         )
 
+    async def handle_screencast(request: web.Request) -> web.StreamResponse:
+        presented = request.headers.get(TOKEN_HEADER, "").encode("utf-8", "surrogateescape")
+        if not secrets.compare_digest(presented, token.encode("utf-8")):
+            return web.json_response({"ok": False, "error": "unauthorized"}, status=401)
+        ctx = getattr(controller, "_context", None)
+        new_cdp = getattr(ctx, "new_cdp_session", None)
+        if not callable(new_cdp):
+            return web.json_response(
+                {"ok": False, "error_code": "screencast_unsupported"}, status=501
+            )
+
+        resp = web.StreamResponse(
+            status=200,
+            headers={
+                "Content-Type": "text/event-stream",
+                "Cache-Control": "no-store",
+                "X-Accel-Buffering": "no",
+            },
+        )
+        queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=2)
+        bg_tasks: set[asyncio.Task[Any]] = set()
+        cdp: Any = None
+        attached_page: Any = None
+        attached_page_id: str | None = None
+        attach_gen = 0
+
+        def _spawn_ack(session_obj: Any, session_id: Any) -> None:
+            async def _ack() -> None:
+                with contextlib.suppress(Exception):
+                    await session_obj.send("Page.screencastFrameAck", {"sessionId": session_id})
+
+            t = asyncio.create_task(_ack())
+            bg_tasks.add(t)
+            t.add_done_callback(bg_tasks.discard)
+
+        def _drain_queue() -> None:
+            while True:
+                try:
+                    queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    break
+
+        def _tabs_rev() -> str:
+            pages = controller._open_pages()
+            state: list[tuple[str, Any]] = [
+                (controller._page_id(tab), getattr(tab, "url", "")) for tab in pages
+            ]
+            # Include active tab so SSE revisions change even when tab IDs and URLs are unchanged.
+            state.append(("active", controller.current_page_id()))
+            return hashlib.blake2s(repr(state).encode(), digest_size=8).hexdigest()
+
+        async def _detach() -> None:
+            nonlocal cdp, attached_page, attached_page_id, attach_gen
+            attach_gen += 1
+            session_obj = cdp
+            cdp = None
+            attached_page = None
+            attached_page_id = None
+            _drain_queue()
+            if session_obj is None:
+                return
+            with contextlib.suppress(Exception):
+                await session_obj.send("Page.stopScreencast")
+            with contextlib.suppress(Exception):
+                await session_obj.detach()
+
+        async def _attach(target_page: Any) -> None:
+            nonlocal cdp, attached_page, attached_page_id, attach_gen
+            await _detach()
+            gen = attach_gen
+            pid = controller._page_id(target_page)
+            session_obj = await new_cdp(target_page)
+            cdp = session_obj
+            attached_page = target_page
+            attached_page_id = pid
+            try:
+
+                def _on_frame(event: dict[str, Any]) -> None:
+                    # Reject stale callbacks before spawning ACK tasks so detached sessions cannot leak work.
+                    if gen != attach_gen or cdp is not session_obj:
+                        return
+                    session_id = event.get("sessionId")
+                    if session_id is not None:
+                        _spawn_ack(session_obj, session_id)
+                    cur_page = getattr(controller, "_current", None)
+                    if cur_page is not None and cur_page is not target_page:
+                        return
+                    data = event.get("data")
+                    if not data:
+                        return
+                    meta = event.get("metadata") or {}
+                    payload = {
+                        "data": data,
+                        "width": meta.get("deviceWidth"),
+                        "height": meta.get("deviceHeight"),
+                        "tabs_revision": _tabs_rev(),
+                        "page_id": pid,
+                    }
+                    if queue.full():
+                        with contextlib.suppress(asyncio.QueueEmpty):
+                            queue.get_nowait()
+                    with contextlib.suppress(asyncio.QueueFull):
+                        queue.put_nowait(payload)
+
+                session_obj.on("Page.screencastFrame", _on_frame)
+                await session_obj.send(
+                    "Page.startScreencast",
+                    {"format": "jpeg", "quality": 80, "everyNthFrame": 1},
+                )
+            except BaseException:
+                attach_gen += 1
+                if cdp is session_obj:
+                    cdp = None
+                    attached_page = None
+                    attached_page_id = None
+                    _drain_queue()
+                with contextlib.suppress(Exception):
+                    await session_obj.detach()
+                raise
+
+        # Verify active page and CDP screencast support BEFORE committing HTTP 200.
+        open_pages = controller._open_pages()
+        if not open_pages:
+            return web.json_response(
+                {"ok": False, "error_code": "screencast_unsupported"}, status=501
+            )
+        cur = getattr(controller, "_current", None)
+        initial_page = cur if (cur is not None and cur in open_pages) else open_pages[0]
+        prepared = False
+        try:
+            try:
+                await _attach(initial_page)
+            except Exception:
+                return web.json_response(
+                    {"ok": False, "error_code": "screencast_unsupported"}, status=501
+                )
+            await resp.prepare(request)
+            prepared = True
+            while True:
+                # Follow active tab switches without blocking action_lock.
+                current = getattr(controller, "_current", None)
+                if (
+                    current is not None
+                    and current is not attached_page
+                    and current in controller._open_pages()
+                ):
+                    try:
+                        await _attach(current)
+                    except Exception:
+                        with contextlib.suppress(Exception):
+                            await resp.write(
+                                b'event: error\ndata: {"reason":"reattach_failed"}\n\n'
+                            )
+                        break
+                try:
+                    frame = await asyncio.wait_for(queue.get(), timeout=1.0)
+                    active_now = getattr(controller, "_current", None)
+                    if frame.get("page_id") != attached_page_id or (
+                        active_now is not None and active_now is not attached_page
+                    ):
+                        continue
+                    chunk = f"event: frame\ndata: {json.dumps(frame)}\n\n".encode()
+                except asyncio.TimeoutError:
+                    chunk = b": ping\n\n"
+                await resp.write(chunk)
+        except (asyncio.CancelledError, ConnectionResetError, BrokenPipeError, RuntimeError):
+            if not prepared:
+                raise
+        except Exception:
+            if not prepared:
+                raise
+            with contextlib.suppress(Exception):
+                await resp.write(b"event: error\ndata: {}\n\n")
+        finally:
+            await _detach()
+            while bg_tasks:
+                pending = list(bg_tasks)
+                for t in pending:
+                    t.cancel()
+                await asyncio.gather(*pending, return_exceptions=True)
+            if prepared:
+                with contextlib.suppress(Exception):
+                    await resp.write_eof()
+        return resp
+
     app = web.Application(client_max_size=4 * 1024 * 1024)
     app.router.add_post("/action", handle)
+    app.router.add_get("/screencast", handle_screencast)
     return app
 
 

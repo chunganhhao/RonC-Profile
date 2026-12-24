@@ -662,3 +662,347 @@ def test_backup_codes_parse_persist_api_and_zip_round_trip(pm, tmp_path, monkeyp
     assert res_clear.status_code == 200
     assert res_clear.json()["has_backup_codes"] is False
     assert pm.profiles["bkp"].backup_codes is None
+
+
+def test_profile_password_and_totp_code_endpoints(pm, tmp_path, monkeypatch):
+    from src.api.app import create_app
+    from src.core import config as app_config
+    from src.core.container import Container
+    from src.mcp_server import server as mcp_srv
+
+    monkeypatch.setattr(app_config, "PROFILES_FILE", str(tmp_path / "profiles.json"))
+    monkeypatch.setattr(app_config, "DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setattr(app_config, "LOG_DIR", str(tmp_path / "logs"))
+    monkeypatch.setattr("src.core.container.LOG_DIR", str(tmp_path / "logs"))
+
+    pw_canary = "SuperSecretPw!987"
+    totp_secret = "JBSWY3DPEHPK3PXP"
+    assert pm.add_profile(
+        "cred",
+        "",
+        "macos",
+        account_password=pw_canary,
+        two_fa_secret=totp_secret,
+    )
+    assert pm.add_profile("empty", "", "macos")
+    assert pm.add_profile("bad2fa", "", "macos")
+    pm.profiles["bad2fa"].two_fa_secret = "NOT-VALID!!!"
+
+    container = Container()
+    monkeypatch.setattr("src.api.app.API_TOKEN", "fixture-secret-token")
+    monkeypatch.setattr("src.api.auth.API_TOKEN", "fixture-secret-token")
+    app = create_app(container)
+    app.dependency_overrides[get_profile_manager] = lambda: pm
+    app.dependency_overrides[get_browser_launcher] = lambda: SimpleNamespace(
+        is_running=lambda _: False, running_profile_names=lambda: set()
+    )
+    app.dependency_overrides[get_event_bus] = lambda: SimpleNamespace(emit=lambda: None)
+    client = TestClient(app, base_url="http://127.0.0.1")
+    auth = {"Authorization": "Bearer fixture-secret-token"}
+
+    # Unauthenticated calls must be rejected
+    assert client.get("/api/v1/profiles/cred/password").status_code == 401
+    assert client.get("/api/v1/profiles/cred/totp-code").status_code == 401
+
+    # List/detail endpoints must never leak raw password or 2FA secret
+    res_list = client.get("/api/v1/profiles", headers=auth)
+    assert res_list.status_code == 200
+    assert pw_canary not in res_list.text
+    assert totp_secret not in res_list.text
+    cred_item = next(x for x in res_list.json()["profiles"] if x["name"] == "cred")
+    assert cred_item["has_password"] is True
+    assert cred_item["has_2fa"] is True
+    assert "account_password" not in cred_item
+    assert "two_fa_secret" not in cred_item
+
+    res_detail = client.get("/api/v1/profiles/cred", headers=auth)
+    assert res_detail.status_code == 200
+    assert pw_canary not in res_detail.text
+    assert totp_secret not in res_detail.text
+
+    # MCP tools must not expose password or 2FA secret retrieval helpers
+    tool_names = set(mcp_srv.mcp._tool_manager._tools.keys())
+    assert not any("password" in t_name for t_name in tool_names)
+    assert not any("totp_secret" in t_name or "2fa_secret" in t_name for t_name in tool_names)
+
+    # On-demand password endpoint returns no-store + exact value
+    res_pw = client.get("/api/v1/profiles/cred/password", headers=auth)
+    assert res_pw.status_code == 200
+    assert res_pw.headers.get("cache-control") == "no-store"
+    assert res_pw.json() == {
+        "name": "cred",
+        "has_password": True,
+        "account_password": pw_canary,
+    }
+
+    res_pw_empty = client.get("/api/v1/profiles/empty/password", headers=auth)
+    assert res_pw_empty.status_code == 200
+    assert res_pw_empty.json() == {
+        "name": "empty",
+        "has_password": False,
+        "account_password": None,
+    }
+
+    # On-demand totp-code endpoint returns ephemeral code without exposing raw secret
+    res_otp = client.get("/api/v1/profiles/cred/totp-code", headers=auth)
+    assert res_otp.status_code == 200
+    assert res_otp.headers.get("cache-control") == "no-store"
+    assert totp_secret not in res_otp.text
+    otp_body = res_otp.json()
+    assert otp_body["name"] == "cred"
+    assert otp_body["has_2fa"] is True
+    assert isinstance(otp_body["code"], str) and len(otp_body["code"]) == 6
+    assert otp_body["code"].isdigit()
+    assert 1 <= otp_body["remaining"] <= 30
+
+    res_otp_empty = client.get("/api/v1/profiles/empty/totp-code", headers=auth)
+    assert res_otp_empty.status_code == 200
+    assert res_otp_empty.json() == {
+        "name": "empty",
+        "has_2fa": False,
+        "code": None,
+        "remaining": None,
+    }
+
+    assert client.get("/api/v1/profiles/bad2fa/totp-code", headers=auth).status_code == 400
+    assert client.get("/api/v1/profiles/missing/password", headers=auth).status_code == 404
+    assert client.get("/api/v1/profiles/missing/totp-code", headers=auth).status_code == 404
+
+
+def test_parse_account_fingerprint_options_and_proxy_pool_routes(pm, tmp_path, monkeypatch):
+    from src.api.app import create_app
+    from src.api.dependencies import get_proxy_pool, get_proxy_service
+    from src.core import config as app_config
+    from src.core.container import Container
+    from src.services.proxy.pool import ProxyPoolService
+
+    monkeypatch.setattr(app_config, "PROFILES_FILE", str(tmp_path / "profiles.json"))
+    monkeypatch.setattr(app_config, "DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setattr(app_config, "LOG_DIR", str(tmp_path / "logs"))
+    monkeypatch.setattr("src.core.container.LOG_DIR", str(tmp_path / "logs"))
+
+    pool = ProxyPoolService(str(tmp_path / "proxies.json"))
+
+    class FakeProxySvc:
+        def check_proxy_sync(self, proxy, timeout=10):
+            if "dead" in proxy:
+                return False, "unreachable"
+            return True, "203.0.113.42"
+
+    container = Container()
+    monkeypatch.setattr("src.api.app.API_TOKEN", "fixture-secret-token")
+    monkeypatch.setattr("src.api.auth.API_TOKEN", "fixture-secret-token")
+    app = create_app(container)
+    app.dependency_overrides[get_profile_manager] = lambda: pm
+    app.dependency_overrides[get_proxy_pool] = lambda: pool
+    app.dependency_overrides[get_proxy_service] = lambda: FakeProxySvc()
+    app.dependency_overrides[get_browser_launcher] = lambda: SimpleNamespace(
+        is_running=lambda _: False, running_profile_names=lambda: set()
+    )
+    app.dependency_overrides[get_event_bus] = lambda: SimpleNamespace(emit=lambda: None)
+    client = TestClient(app, base_url="http://127.0.0.1")
+    auth = {"Authorization": "Bearer fixture-secret-token"}
+
+    # Quick Paste parse endpoint (no-store + lone surrogate 400 + 422 without echoing input)
+    res_parse = client.post(
+        "/api/v1/profiles/parse-account",
+        headers=auth,
+        json={"text": "alice@gmail.com|Sec!99|JBSWY3DPEHPK3PXP|rec@gmail.com VIP note"},
+    )
+    assert res_parse.status_code == 200
+    assert res_parse.headers.get("cache-control") == "no-store"
+    body_parse = res_parse.json()
+    assert body_parse["account_uid"] == "alice@gmail.com"
+    assert body_parse["account_password"] == "Sec!99"
+    assert body_parse["two_fa_secret"] == "JBSWY3DPEHPK3PXP"
+    assert body_parse["recovery_email"] == "rec@gmail.com"
+    assert "VIP note" in body_parse["notes"]
+
+    res_bad_uni = client.post(
+        "/api/v1/profiles/parse-account",
+        headers={**auth, "Content-Type": "application/json"},
+        content=json.dumps({"text": "MARKER_SEC_400\ud800"}, ensure_ascii=True),
+    )
+    assert res_bad_uni.status_code == 400
+    assert "MARKER_SEC_400" not in res_bad_uni.text
+
+    res_bad_type = client.post(
+        "/api/v1/profiles/parse-account",
+        headers=auth,
+        json={"text": ["MARKER_SEC_422"]},
+    )
+    assert res_bad_type.status_code == 422
+    assert "MARKER_SEC_422" not in res_bad_type.text
+
+    # Fingerprint options endpoint lives outside /profiles/{name} so profile names never collide
+    res_opts = client.get("/api/v1/fingerprint-options", headers=auth)
+    assert res_opts.status_code == 200
+    os_opts = res_opts.json()["os_options"]
+    assert "macos" in os_opts and "windows" in os_opts and "linux" in os_opts
+    assert "auto" in os_opts["macos"]["screens"]
+
+    res_coll = client.post(
+        "/api/v1/profiles",
+        headers=auth,
+        json={"name": "fingerprint-options", "os_type": "macos"},
+    )
+    assert res_coll.status_code == 201
+    res_coll_get = client.get("/api/v1/profiles/fingerprint-options", headers=auth)
+    assert res_coll_get.status_code == 200
+    assert res_coll_get.json()["name"] == "fingerprint-options"
+    assert "os_options" not in res_coll_get.json()
+
+    # Proxy Pool import, check-all, check single, clear dead (route order check!)
+    res_imp = client.post(
+        "/api/v1/proxy/pool/bulk",
+        headers=auth,
+        json={"text": "http://u:p@good.example:8080|US\nhttp://u:p@dead.example:8080|Dead"},
+    )
+    assert res_imp.status_code == 200
+    assert res_imp.json()["added"] == 2
+
+    res_check_all = client.post("/api/v1/proxy/pool/check-all", headers=auth)
+    assert res_check_all.status_code == 200
+    statuses = {x["label"]: x["status"] for x in res_check_all.json()["proxies"]}
+    assert statuses == {"US": "working", "Dead": "dead"}
+
+    good_id = next(x["id"] for x in res_check_all.json()["proxies"] if x["label"] == "US")
+    res_check_one = client.post(f"/api/v1/proxy/pool/{good_id}/check", headers=auth)
+    assert res_check_one.status_code == 200
+    assert res_check_one.json()["status"] == "working"
+    assert res_check_one.json()["exit_ip"] == "203.0.113.42"
+
+    assert client.post("/api/v1/proxy/pool/missing/check", headers=auth).status_code == 404
+
+    res_clear_dead = client.delete("/api/v1/proxy/pool/dead", headers=auth)
+    assert res_clear_dead.status_code == 200
+    assert res_clear_dead.json() == {"removed": 1, "total": 1}
+
+
+def test_profile_two_fa_secret_and_idle_timestamps(pm, tmp_path, monkeypatch):
+    from src.api.app import create_app
+    from src.core import config as app_config
+    from src.core.container import Container
+
+    monkeypatch.setattr(app_config, "PROFILES_FILE", str(tmp_path / "profiles.json"))
+    monkeypatch.setattr(app_config, "DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setattr(app_config, "LOG_DIR", str(tmp_path / "logs"))
+    monkeypatch.setattr("src.core.container.LOG_DIR", str(tmp_path / "logs"))
+
+    totp_secret = "JBSWY3DPEHPK3PXP"
+    pm.add_profile("sec", "", "macos", two_fa_secret=totp_secret)
+    pm.add_profile("plain", "", "macos")
+    pm.profiles["sec"].last_launched_at = 1700000100.0
+    pm.profiles["sec"].last_stopped_at = 1700000500.0
+
+    container = Container()
+    monkeypatch.setattr("src.api.app.API_TOKEN", "fixture-secret-token")
+    monkeypatch.setattr("src.api.auth.API_TOKEN", "fixture-secret-token")
+    app = create_app(container)
+    app.dependency_overrides[get_profile_manager] = lambda: pm
+    app.dependency_overrides[get_browser_launcher] = lambda: SimpleNamespace(
+        is_running=lambda _: False, running_profile_names=lambda: set()
+    )
+    app.dependency_overrides[get_event_bus] = lambda: SimpleNamespace(emit=lambda: None)
+    client = TestClient(app, base_url="http://127.0.0.1")
+    auth = {"Authorization": "Bearer fixture-secret-token"}
+
+    # Auth required
+    assert client.get("/api/v1/profiles/sec/two-fa-secret").status_code == 401
+
+    # List/detail expose timestamps + boolean flags, NEVER raw two_fa_secret
+    res_list = client.get("/api/v1/profiles?panel=true", headers=auth)
+    assert res_list.status_code == 200
+    by_name = {item["name"]: item for item in res_list.json()["profiles"]}
+    assert "two_fa_secret" not in by_name["sec"]
+    assert by_name["sec"]["has_2fa"] is True
+    assert by_name["sec"]["last_launched_at"] == 1700000100.0
+    assert by_name["sec"]["last_stopped_at"] == 1700000500.0
+    assert by_name["plain"]["last_launched_at"] is None
+    assert by_name["plain"]["last_stopped_at"] is None
+
+    res_detail = client.get("/api/v1/profiles/sec", headers=auth)
+    assert res_detail.status_code == 200
+    assert "two_fa_secret" not in res_detail.json()
+    assert res_detail.json()["last_stopped_at"] == 1700000500.0
+
+    # Dedicated on-demand endpoint returns raw secret with Cache-Control: no-store
+    res_secret = client.get("/api/v1/profiles/sec/two-fa-secret", headers=auth)
+    assert res_secret.status_code == 200
+    assert res_secret.headers.get("cache-control") == "no-store"
+    assert res_secret.json() == {
+        "name": "sec",
+        "has_2fa": True,
+        "two_fa_secret": totp_secret,
+    }
+
+    res_plain = client.get("/api/v1/profiles/plain/two-fa-secret", headers=auth)
+    assert res_plain.status_code == 200
+    assert res_plain.json() == {
+        "name": "plain",
+        "has_2fa": False,
+        "two_fa_secret": None,
+    }
+
+    assert client.get("/api/v1/profiles/missing/two-fa-secret", headers=auth).status_code == 404
+
+
+def test_proxy_check_returns_geo_location_and_handles_failure(pm, tmp_path, monkeypatch):
+    from src.api.app import create_app
+    from src.api.dependencies import get_proxy_service
+    from src.core import config as app_config
+    from src.core.container import Container
+
+    monkeypatch.setattr(app_config, "PROFILES_FILE", str(tmp_path / "profiles.json"))
+    monkeypatch.setattr(app_config, "DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setattr(app_config, "LOG_DIR", str(tmp_path / "logs"))
+    monkeypatch.setattr("src.core.container.LOG_DIR", str(tmp_path / "logs"))
+
+    geo_calls = []
+
+    def fake_lookup(message, *, allow_remote=False):
+        geo_calls.append((message, allow_remote))
+        return ("199.7.142.171", "US", "America/Los_Angeles", "en-US", "Los Angeles")
+
+    monkeypatch.setattr("src.api.routes.proxy.lookup_proxy_geo_hint", fake_lookup)
+
+    class FakeProxyService:
+        def check_proxy_sync(self, proxy, timeout=10):
+            if "good" in proxy:
+                return True, "Proxy working. IP: 199.7.142.171"
+            return False, "Connection refused"
+
+    container = Container()
+    monkeypatch.setattr("src.api.app.API_TOKEN", "fixture-secret-token")
+    monkeypatch.setattr("src.api.auth.API_TOKEN", "fixture-secret-token")
+    app = create_app(container)
+    app.dependency_overrides[get_profile_manager] = lambda: pm
+    app.dependency_overrides[get_proxy_service] = lambda: FakeProxyService()
+    app.dependency_overrides[get_browser_launcher] = lambda: SimpleNamespace(
+        is_running=lambda _: False, running_profile_names=lambda: set()
+    )
+    app.dependency_overrides[get_event_bus] = lambda: SimpleNamespace(emit=lambda: None)
+    client = TestClient(app, base_url="http://127.0.0.1")
+    auth = {"Authorization": "Bearer fixture-secret-token"}
+
+    ok_resp = client.post("/api/v1/proxy/check", headers=auth, json={"proxy": "http://good:8080"})
+    assert ok_resp.status_code == 200
+    body = ok_resp.json()
+    assert body["success"] is True
+    assert body["ip"] == "199.7.142.171"
+    assert body["country"] == "US"
+    assert body["city"] == "Los Angeles"
+    assert body["timezone"] == "America/Los_Angeles"
+    assert body["locale"] == "en-US"
+    assert body["location"] == "US · Los Angeles · en-US"
+    assert "199.7.142.171" in body["geo_tooltip"]
+    assert "America/Los_Angeles" in body["geo_tooltip"]
+    assert geo_calls == [("Proxy working. IP: 199.7.142.171", True)]
+
+    fail_resp = client.post("/api/v1/proxy/check", headers=auth, json={"proxy": "http://dead:8080"})
+    assert fail_resp.status_code == 200
+    fail_body = fail_resp.json()
+    assert fail_body["success"] is False
+    for field in ("ip", "country", "city", "timezone", "locale", "location", "geo_tooltip"):
+        assert fail_body[field] is None
+    assert len(geo_calls) == 1

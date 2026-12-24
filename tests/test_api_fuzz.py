@@ -379,6 +379,7 @@ def test_wrong_json_types_never_return_500(make_api):
         ),
         ("POST", "/api/v1/totp/import", {"text": LONE_SURROGATE}),
         ("POST", "/api/v1/totp/password", {"new_password": LONE_SURROGATE + "abcdef"}),
+        ("POST", "/api/v1/profiles/parse-account", {"text": LONE_SURROGATE}),
     ],
 )
 def test_lone_surrogate_is_rejected_before_it_is_stored(make_api, method, path, payload):

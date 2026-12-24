@@ -521,6 +521,24 @@ class BrowserLauncher:
         logger.info("Stopped browser for profile: %s", profile_name)
         return True
 
+    def control_endpoint(self, profile_name: str) -> tuple[int, str]:
+        """Return (port, token) for a running profile's loopback control server."""
+        with self._lock:
+            endpoint = self._controls.get(profile_name)
+            no_control = profile_name in self._no_control
+        if not self.is_running(profile_name):
+            raise BrowserControlError("Browser is not running", status=409)
+        if endpoint is None:
+            if no_control:
+                raise BrowserControlError(
+                    "Browser was launched in no-CDP manual mode (page control disabled). "
+                    "Stop and relaunch via automation/API to control pages.",
+                    status=409,
+                    error_code="no_cdp_mode",
+                )
+            raise BrowserControlError("Browser is still starting", status=503)
+        return endpoint
+
     def control(
         self,
         profile_name: str,

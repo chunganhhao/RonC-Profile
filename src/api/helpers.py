@@ -83,6 +83,8 @@ def profile_response(profile: Profile, bl: IBrowserLauncher) -> ProfileResponse:
         has_password=bool(profile.account_password),
         has_2fa=bool(profile.two_fa_secret),
         has_backup_codes=bool(profile.backup_codes),
+        last_launched_at=profile.last_launched_at,
+        last_stopped_at=profile.last_stopped_at,
         data_dir=data_dir,
         is_running=bl.is_running(profile.name),
     )

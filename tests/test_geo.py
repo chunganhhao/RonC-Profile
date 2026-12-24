@@ -486,3 +486,81 @@ def test_lookup_proxy_geo_hint_is_cache_only_and_skips_non_global_ips(tmp_path, 
         assert label_city == "US · Mountain View · en-US"
     finally:
         set_language(prev_lang)
+
+
+def test_lookup_proxy_geo_hint_remote_fallback_and_no_negative_cache(monkeypatch):
+    import requests
+
+    geo_check._REMOTE_GEO_CACHE.clear()
+    monkeypatch.setattr(geo_check, "_camoufox_geo_cached", lambda _ip: None)
+
+    attempts = {"count": 0}
+    fail_mode = {"on": True}
+
+    class _FakeResp:
+        ok = True
+
+        def json(self):
+            return {
+                "status": "success",
+                "countryCode": "US",
+                "city": "San Jose",
+                "timezone": "America/Los_Angeles",
+            }
+
+    def fake_get(url, timeout=None):
+        attempts["count"] += 1
+        assert timeout == (1.5, 2.5)
+        if fail_mode["on"]:
+            raise OSError("blip")
+        assert "8.8.4.4" in url
+        return _FakeResp()
+
+    monkeypatch.setattr(requests, "get", fake_get)
+    try:
+        # Default allow_remote=False never performs HTTP requests.
+        assert geo_check.lookup_proxy_geo_hint("Proxy working. IP: 8.8.4.4") is None
+        assert attempts["count"] == 0
+
+        # Transient failure returns None and must NOT cache None.
+        assert (
+            geo_check.lookup_proxy_geo_hint("Proxy working. IP: 8.8.4.4", allow_remote=True) is None
+        )
+        assert attempts["count"] == 2
+        assert "8.8.4.4" not in geo_check._REMOTE_GEO_CACHE
+
+        # Subsequent call recovers and caches the positive result.
+        fail_mode["on"] = False
+        res = geo_check.lookup_proxy_geo_hint("Proxy working. IP: 8.8.4.4", allow_remote=True)
+        assert res == ("8.8.4.4", "US", "America/Los_Angeles", "en-US", "San Jose")
+        assert attempts["count"] == 3
+
+        # Third call hits positive cache with zero extra HTTP requests.
+        res_cached = geo_check.lookup_proxy_geo_hint(
+            "Proxy working. IP: 8.8.4.4", allow_remote=True
+        )
+        assert res_cached == res
+        assert attempts["count"] == 3
+    finally:
+        geo_check._REMOTE_GEO_CACHE.clear()
+
+
+def test_proxy_check_returns_ipv6_when_geoip_misses(monkeypatch):
+    from src.api.dependencies import get_proxy_service
+    from src.api.routes.proxy import router as proxy_router
+    from src.services.proxy import geo_check as gc
+
+    app = FastAPI()
+    app.include_router(proxy_router, prefix="/api/v1")
+    app.dependency_overrides[get_proxy_service] = lambda: types.SimpleNamespace(
+        check_proxy_sync=lambda _proxy, _timeout: (True, "Proxy working. IP: 2001:db8::1")
+    )
+    monkeypatch.setattr(
+        "src.api.routes.proxy.lookup_proxy_geo_hint", lambda _msg, allow_remote=False: None
+    )
+    r = TestClient(app).post("/api/v1/proxy/check", json={"proxy": "http://127.0.0.1:8080"})
+    assert r.status_code == 200
+    body = r.json()
+    assert body["success"] is True
+    assert body["ip"] == "2001:db8::1"
+    assert gc.extract_ip_from_proxy_message(body["message"]) == "2001:db8::1"

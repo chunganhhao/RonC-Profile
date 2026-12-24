@@ -26,6 +26,7 @@ from ...models.profile import (
     WEBRTC_MODES,
     normalize_backup_codes,
     normalize_tags,
+    split_recovery_and_notes,
 )
 from ...services.browser import chrome_prefetch, cookies, fingerprint
 from ...services.browser.launcher import ProfileBusyError
@@ -33,7 +34,7 @@ from ...services.profile.manager import ProfileImportBusy
 from ...services.proxy.geo_check import check_geo
 from ...services.warming.scheduler import WarmingTargetSaveError
 from ...utils.proxy_parser import mask_proxy
-from ...utils.totp import clean_totp_secret
+from ...utils.totp import clean_totp_secret, generate_totp, parse_account_line
 from ...utils.validation import (
     start_url_error,
     validate_locale,
@@ -61,9 +62,14 @@ from ..schemas.profiles import (
     ImportResponse,
     PanelProfileListResponse,
     PanelProfileResponse,
+    ParseAccountRequest,
+    ParseAccountResponse,
     ProfileCreate,
     ProfileListResponse,
+    ProfilePasswordResponse,
     ProfileResponse,
+    ProfileTotpCodeResponse,
+    ProfileTwoFaSecretResponse,
     ProfileUpdate,
 )
 from ..schemas.proxy import GeoCheckResponse
@@ -268,6 +274,22 @@ def create_profile(
     return build_profile_response(body.name, pm, bl)
 
 
+@router.post("/parse-account", response_model=ParseAccountResponse)
+def parse_account(body: ParseAccountRequest, response: Response) -> ParseAccountResponse:
+    """Parse MMO Quick Paste line (`uid|password|2fa_secret|note` or space-separated)."""
+    require_encodable(body.model_dump())
+    response.headers["Cache-Control"] = "no-store"
+    parsed = parse_account_line(body.text)
+    recovery_email, clean_note = split_recovery_and_notes("", parsed["notes"])
+    return ParseAccountResponse(
+        account_uid=parsed["account_uid"],
+        account_password=parsed["account_password"],
+        two_fa_secret=parsed["two_fa_secret"],
+        recovery_email=recovery_email,
+        notes=clean_note,
+    )
+
+
 @router.get(
     "/{name}",
     response_model=ProfileResponse,
@@ -299,6 +321,76 @@ def get_backup_codes(
         name=profile.name,
         has_backup_codes=bool(profile.backup_codes),
         backup_codes=profile.backup_codes,
+    )
+
+
+@router.get(
+    "/{name}/password",
+    response_model=ProfilePasswordResponse,
+    responses={404: {"model": ErrorResponse}},
+)
+def get_profile_password(
+    name: str,
+    response: Response,
+    pm: IProfileManager = Depends(get_profile_manager),
+) -> ProfilePasswordResponse:
+    """Explicit on-demand read of a profile's saved account password."""
+    profile = require_profile(name, pm)
+    response.headers["Cache-Control"] = "no-store"
+    pw = profile.account_password or None
+    return ProfilePasswordResponse(
+        name=profile.name,
+        has_password=bool(pw),
+        account_password=pw,
+    )
+
+
+@router.get(
+    "/{name}/totp-code",
+    response_model=ProfileTotpCodeResponse,
+    responses={400: {"model": ErrorResponse}, 404: {"model": ErrorResponse}},
+)
+def get_profile_totp_code(
+    name: str,
+    response: Response,
+    pm: IProfileManager = Depends(get_profile_manager),
+) -> ProfileTotpCodeResponse:
+    """Compute the current ephemeral TOTP code for a profile without exposing the raw secret."""
+    profile = require_profile(name, pm)
+    response.headers["Cache-Control"] = "no-store"
+    secret = (profile.two_fa_secret or "").strip()
+    if not secret:
+        return ProfileTotpCodeResponse(name=profile.name, has_2fa=False)
+    res = generate_totp(secret)
+    if not res:
+        raise HTTPException(status_code=400, detail="Invalid 2FA TOTP secret")
+    code, remaining = res
+    return ProfileTotpCodeResponse(
+        name=profile.name,
+        has_2fa=True,
+        code=code,
+        remaining=remaining,
+    )
+
+
+@router.get(
+    "/{name}/two-fa-secret",
+    response_model=ProfileTwoFaSecretResponse,
+    responses={404: {"model": ErrorResponse}},
+)
+def get_profile_two_fa_secret(
+    name: str,
+    response: Response,
+    pm: IProfileManager = Depends(get_profile_manager),
+) -> ProfileTwoFaSecretResponse:
+    """Explicit on-demand read of a profile's saved 2FA TOTP secret."""
+    profile = require_profile(name, pm)
+    response.headers["Cache-Control"] = "no-store"
+    secret = (profile.two_fa_secret or "").strip() or None
+    return ProfileTwoFaSecretResponse(
+        name=profile.name,
+        has_2fa=bool(secret),
+        two_fa_secret=secret,
     )
 
 
@@ -572,7 +664,7 @@ def get_fingerprint(
     pm: IProfileManager = Depends(get_profile_manager),
 ) -> FingerprintResponse:
     """Show the fingerprint the profile presents on every launch."""
-    require_profile(name, pm)
+    profile = require_profile(name, pm)
     require_data_dir_mounted(DATA_DIR)
     profile_dir = os.path.join(DATA_DIR, name)
     require_no_pending_delete(
@@ -583,7 +675,52 @@ def get_fingerprint(
     info = fingerprint.summary(profile_dir)
     if info is None:
         return FingerprintResponse(name=name, exists=False)
-    return FingerprintResponse(name=name, exists=True, **info)
+    enriched = dict(info)
+    saved_fp = fingerprint.load_saved_fingerprint(profile_dir)
+    if saved_fp is not None:
+        fp_os, fp_dict = saved_fp
+        details = fingerprint.extract_details(fp_dict, fp_os)
+        for key in (
+            "gpu_vendor",
+            "gpu_renderer",
+            "user_agent",
+            "window_inner",
+            "color_depth",
+            "dpr",
+            "audio_sample_rate",
+            "fonts_count",
+            "trait_hash",
+        ):
+            if details.get(key) is not None:
+                enriched[key] = details[key]
+    else:
+        persona_path = pathlib.Path(profile_dir) / fingerprint.CHROME_PERSONA_FILE
+        if persona_path.exists():
+            import json
+
+            with contextlib.suppress(OSError, ValueError, KeyError, TypeError):
+                persona_data = json.loads(persona_path.read_text(encoding="utf-8"))
+                if isinstance(persona_data, dict):
+                    details = fingerprint.extract_chrome_details(
+                        persona_data,
+                        profile.os_type,
+                        core_version=profile.core_version,
+                        profile_dir=profile_dir,
+                    )
+                    for key in (
+                        "gpu_vendor",
+                        "gpu_renderer",
+                        "user_agent",
+                        "window_inner",
+                        "color_depth",
+                        "dpr",
+                        "audio_sample_rate",
+                        "fonts_count",
+                        "trait_hash",
+                    ):
+                        if details.get(key) is not None:
+                            enriched[key] = details[key]
+    return FingerprintResponse(name=name, exists=True, **enriched)
 
 
 @router.delete(

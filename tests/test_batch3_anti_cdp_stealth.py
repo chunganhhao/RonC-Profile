@@ -1011,3 +1011,115 @@ def test_stealth_inertial_scroll_box_point_and_control_click_navigate():
                 },
             )
         )
+
+
+def test_rebrowser_anti_cdp_runtime_probes_and_cyclic_proto():
+    """Verify Chrome 137+ Runtime.enable, native Reflect/Object setPrototypeOf, and identity preservation in Node V8."""
+    import shutil
+    import subprocess
+
+    node_bin = shutil.which("node")
+    if not node_bin:
+        pytest.skip("node not installed")
+
+    p = Persona(seed=300, platform="macos", platform_version="15.6.1")
+    script = stealth.build_anti_cdp_init_script(p)
+    assert "makeNativeProxy" in script
+    assert "hasGetterOnProto" in script
+    assert "isNativeFn" in script
+
+    probe_js = f"""
+const assert = require('node:assert/strict');
+globalThis.__pwInitScripts = {{ leaked: true }};
+const seenArgs = [];
+const origDebug = console.debug.bind(console);
+console.debug = function(...args) {{ seenArgs.push(...args); return origDebug(...args); }};
+globalThis.navigator = {{ deviceMemory: 16 }};
+function Navigator() {{}}
+Object.defineProperty(Navigator.prototype, 'deviceMemory', {{
+  get() {{ return 16; }},
+  configurable: true,
+  enumerable: true,
+}});
+globalThis.Navigator = Navigator;
+
+{script}
+
+(async () => {{
+  await Promise.resolve();
+  assert.equal(globalThis.__pwInitScripts, undefined, '__pwInitScripts must be purged');
+
+  // 1. Native setPrototypeOf contract: Reflect returns false, Object throws TypeError
+  const cycleProto = Object.create(console.debug);
+  assert.equal(Reflect.setPrototypeOf(console.debug, cycleProto), false, 'Reflect.setPrototypeOf cycle must return false');
+  let threwCyclic = false;
+  try {{
+    Object.setPrototypeOf(console.debug, cycleProto);
+  }} catch (err) {{
+    threwCyclic = err instanceof TypeError;
+  }}
+  assert.equal(threwCyclic, true, 'Object.setPrototypeOf cycle must throw TypeError');
+
+  // 2. Normal Error and plain business object with stack getter keep exact identity
+  const normalErr = new Error('normal-err');
+  const bizObj = {{ get stack() {{ return 'MERN'; }} }};
+  console.debug(normalErr);
+  console.debug(bizObj);
+  assert.equal(seenArgs[0], normalErr, 'normal Error must keep identity');
+  assert.equal(seenArgs[1], bizObj, 'business object with stack getter must keep identity');
+
+  // 3. Custom non-native Error.stack getter, prepareStackTrace hook, and name getter are neutralized
+  let stackGetterCalls = 0;
+  const customStackErr = new Error('probe-stack');
+  Object.defineProperty(customStackErr, 'stack', {{
+    get() {{ stackGetterCalls += 1; return 'leaked'; }},
+    configurable: true,
+  }});
+  console.debug(customStackErr);
+  assert.equal(stackGetterCalls, 0, 'custom stack getter must not be invoked');
+  assert.equal(seenArgs[2], 'probe-stack');
+
+  let nameGetterCalls = 0;
+  class RuntimeEnableLeakError extends Error {{
+    get name() {{ nameGetterCalls += 1; return 'RuntimeEnableLeakError'; }}
+  }}
+  const origPrepare = Error.prepareStackTrace;
+  Error.prepareStackTrace = (err, frames) => String(err);
+  try {{
+    console.debug(new Error('probe-prep'));
+  }} finally {{
+    if (origPrepare === undefined) delete Error.prepareStackTrace;
+    else Error.prepareStackTrace = origPrepare;
+  }}
+  console.debug(new RuntimeEnableLeakError('probe-name'));
+  assert.equal(nameGetterCalls, 0, 'name getter must not be invoked by console.debug');
+  assert.equal(seenArgs[3], 'probe-prep');
+  assert.equal(seenArgs[4], 'probe-name');
+
+  // 4. Revoked proxies and throwing getPrototypeOf traps must not throw in console.*
+  const revPlain = Proxy.revocable({{}}, {{}});
+  revPlain.revoke();
+  let afterRevPlain = false;
+  console.debug(revPlain.proxy);
+  afterRevPlain = true;
+  assert.equal(afterRevPlain, true, 'code after logging revoked plain proxy must run');
+  assert.equal(seenArgs[5], revPlain.proxy, 'revoked plain proxy must pass through untouched');
+
+  const revErr = Proxy.revocable(new Error('revoked-err'), {{}});
+  revErr.revoke();
+  let afterRevErr = false;
+  console.debug(revErr.proxy);
+  afterRevErr = true;
+  assert.equal(afterRevErr, true, 'code after logging revoked Error proxy must run');
+
+  const throwingProtoProxy = new Proxy({{}}, {{ getPrototypeOf() {{ throw new Error('boom'); }} }});
+  let afterThrowProxy = false;
+  console.debug(throwingProtoProxy);
+  afterThrowProxy = true;
+  assert.equal(afterThrowProxy, true, 'code after logging throwing-proto proxy must run');
+  console.log('NODE_ANTI_CDP_OK');
+}})().catch((e) => {{ console.error(e); process.exit(1); }});
+"""
+    proc = subprocess.run([node_bin, "-e", probe_js], capture_output=True, text=True, timeout=15)
+    assert proc.returncode == 0, f"stderr={proc.stderr}\nstdout={proc.stdout}"
+    assert "NODE_ANTI_CDP_OK" in proc.stdout
