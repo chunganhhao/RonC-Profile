@@ -1552,3 +1552,146 @@ def test_viewer_newtab_422_blocks_stale_sse_until_verified():
         True,
         "pid-A",
     ]
+
+
+def test_core_preferences_does_not_import_flet():
+    import sys
+
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import sys; from src.core import preferences; assert 'flet' not in sys.modules",
+        ],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_panel_preferences_round_trip_and_isolation(tmp_path):
+    from fastapi.testclient import TestClient
+
+    from src.api.app import create_app
+    from src.core.container import Container
+
+    prefs_path = tmp_path / "preferences.json"
+    prefs_path.write_text(
+        json.dumps(
+            {
+                "language": "vi",
+                "theme": "dark",
+                "accent": "slate",
+                "page_size": 50,
+                "window": {"left": 10.0, "top": 20.0, "width": 1200.0, "height": 800.0},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    desktop_client = TestClient(
+        create_app(Container(), preferences_file=prefs_path),
+        base_url="http://127.0.0.1",
+    )
+    html_res = desktop_client.get("/")
+    assert html_res.status_code == 200
+    match = re.search(r"const panelPrefs = (.*?);", html_res.text)
+    assert match is not None
+    assert json.loads(match[1]) == {
+        "persist": True,
+        "language": "vi",
+        "theme": "dark",
+        "accent": "slate",
+        "page_size": 50,
+    }
+
+    patch_res = desktop_client.patch(
+        "/api/v1/preferences",
+        json={"theme": "light", "accent": "orange", "page_size": 100},
+    )
+    assert patch_res.status_code == 200
+    assert patch_res.json() == {
+        "language": "vi",
+        "theme": "light",
+        "accent": "orange",
+        "page_size": 100,
+    }
+    saved_before_bad = json.loads(prefs_path.read_text(encoding="utf-8"))
+    assert saved_before_bad["window"] == {
+        "left": 10.0,
+        "top": 20.0,
+        "width": 1200.0,
+        "height": 800.0,
+    }
+    assert saved_before_bad["language"] == "vi"
+
+    for raw_body in (
+        b'{"theme": "neon"}',
+        b'{"accent": "pink"}',
+        b'{"language": "fr"}',
+        b'{"page_size": 7}',
+        b'{"page_size": true}',
+        b'{"unknown": 1}',
+        b'{"theme": "ok\\ud800"}',
+    ):
+        bad = desktop_client.patch(
+            "/api/v1/preferences",
+            content=raw_body,
+            headers={"Content-Type": "application/json"},
+        )
+        assert bad.status_code == 422, (raw_body, bad.status_code, bad.text)
+    assert json.loads(prefs_path.read_text(encoding="utf-8")) == saved_before_bad
+
+    server_client = TestClient(create_app(Container()), base_url="http://127.0.0.1")
+    server_html = server_client.get("/")
+    assert server_html.status_code == 200
+    server_match = re.search(r"const panelPrefs = (.*?);", server_html.text)
+    assert server_match is not None and json.loads(server_match[1]) == {}
+    assert server_client.patch("/api/v1/preferences", json={"theme": "dark"}).status_code == 404
+
+
+def test_persist_preferences_coalesces_rapid_updates():
+    snippet = PANEL[PANEL.index("let prefSaveInFlight = false;") : PANEL.index("const enc =")]
+    result = run_js(
+        f"""
+        const panelPrefs = {{ persist: true }};
+        let lang = "en", theme = "light", accent = "blue", pageSize = 20;
+        const calls = [];
+        let releaseFirst, maxInFlight = 0, inFlight = 0;
+        async function api(method, path, body, opts) {{
+          calls.push([method, path, body, opts]);
+          inFlight += 1;
+          maxInFlight = Math.max(maxInFlight, inFlight);
+          if (calls.length === 1) {{
+            await new Promise((resolve) => {{ releaseFirst = resolve; }});
+          }}
+          inFlight -= 1;
+        }}
+        {snippet}
+        theme = "dark";
+        persistPreferences();
+        theme = "light";
+        persistPreferences();
+        theme = "dark";
+        accent = "orange";
+        persistPreferences();
+        releaseFirst();
+        await new Promise((r) => setTimeout(r, 20));
+        console.log(JSON.stringify({{ calls, maxInFlight }}));
+        """
+    )
+    assert result["maxInFlight"] == 1
+    assert len(result["calls"]) == 2
+    assert result["calls"][0] == [
+        "PATCH",
+        "/preferences",
+        {"language": "en", "theme": "dark", "accent": "blue", "page_size": 20},
+        {"keepalive": True},
+    ]
+    assert result["calls"][1] == [
+        "PATCH",
+        "/preferences",
+        {"language": "en", "theme": "dark", "accent": "orange", "page_size": 20},
+        {"keepalive": True},
+    ]

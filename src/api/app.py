@@ -4,12 +4,13 @@ import contextlib
 import json
 import pathlib
 from collections.abc import AsyncIterator
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, Literal
 
 from fastapi import Depends, FastAPI, HTTPException
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from pydantic import BaseModel, ConfigDict
 
 from chrome_engine.persona import (
     MACOS_CPU_COUNTS_BY_SLOT,
@@ -18,6 +19,7 @@ from chrome_engine.persona import (
 )
 from chrome_engine.release import default_version, host_os
 
+from ..core import preferences
 from ..core.config import (
     API_PORT,
     API_TOKEN,
@@ -56,7 +58,20 @@ _FONTS = pathlib.Path(__file__).resolve().parents[1] / "assets" / "fonts"
 _FONT_FILES = {f.name: f for f in _FONTS.glob("*.ttf")}
 
 
-def create_app(container: Container, self_url: str | None = None) -> FastAPI:
+class _PreferencesPatch(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    language: Literal["en", "vi"] | None = None
+    theme: Literal["light", "dark"] | None = None
+    accent: Literal["slate", "blue", "green", "orange"] | None = None
+    page_size: Literal[5, 10, 20, 50, 100, 200] | None = None
+
+
+def create_app(
+    container: Container,
+    self_url: str | None = None,
+    preferences_file: str | pathlib.Path | None = None,
+) -> FastAPI:
     """Build the FastAPI application.
 
     `self_url` is where this process's own API is reachable over loopback; the
@@ -199,6 +214,31 @@ def create_app(container: Container, self_url: str | None = None) -> FastAPI:
             "mcp_path": mcp_http.MCP_PATH,
         }
 
+    if preferences_file is not None:
+        prefs_path = pathlib.Path(preferences_file)
+
+        @app.patch(
+            f"{API_PREFIX}/preferences",
+            dependencies=protected,
+            include_in_schema=False,
+        )
+        def update_preferences(body: _PreferencesPatch) -> dict[str, Any]:
+            saved = preferences.update(
+                prefs_path,
+                language=body.language,
+                theme=body.theme,
+                accent=body.accent,
+                page_size=body.page_size,
+            )
+            if saved is None:
+                raise HTTPException(status_code=500, detail="Could not save preferences")
+            return {
+                "language": saved.language,
+                "theme": saved.theme,
+                "accent": saved.accent,
+                "page_size": saved.page_size,
+            }
+
     @app.get("/", include_in_schema=False)
     def panel() -> HTMLResponse:
         hardware = json.dumps(
@@ -208,7 +248,23 @@ def create_app(container: Container, self_url: str | None = None) -> FastAPI:
                 "seedMax": SEED_MAX,
             }
         )
-        html = _PANEL.read_text(encoding="utf-8").replace("/* panel hardware */ {}", hardware, 1)
+        panel_prefs: dict[str, Any] = {}
+        if preferences_file is not None:
+            saved = preferences.load(preferences_file)
+            panel_prefs = {"persist": True}
+            if saved.language is not None:
+                panel_prefs["language"] = saved.language
+            if saved.theme is not None:
+                panel_prefs["theme"] = saved.theme
+            if saved.accent is not None:
+                panel_prefs["accent"] = saved.accent
+            if saved.page_size is not None:
+                panel_prefs["page_size"] = saved.page_size
+        html = (
+            _PANEL.read_text(encoding="utf-8")
+            .replace("/* panel hardware */ {}", hardware, 1)
+            .replace("/* panel prefs */ {}", json.dumps(panel_prefs), 1)
+        )
         return HTMLResponse(html, headers={"Cache-Control": "no-store"})
 
     @app.get("/assets/fonts/{name}", include_in_schema=False)

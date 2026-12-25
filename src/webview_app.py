@@ -10,7 +10,6 @@ Python process. Flet desktop (`src/main.py`) remains untouched.
 from __future__ import annotations
 
 import argparse
-import json
 import os
 import socket
 import sys
@@ -34,13 +33,9 @@ def _pick_free_port() -> int:
 
 def _initial_theme(prefs_path: str | Path) -> str:
     """Return saved UI theme ('dark' or 'light')."""
-    try:
-        data = json.loads(Path(prefs_path).read_text(encoding="utf-8"))
-        if isinstance(data, dict) and data.get("theme") == "dark":
-            return "dark"
-    except (OSError, ValueError, TypeError):
-        pass
-    return "light"
+    from src.core import preferences
+
+    return preferences.load(prefs_path).theme or "light"
 
 
 def _initial_bg_color(prefs_path: str | Path) -> str:
@@ -215,7 +210,7 @@ def main() -> None:
     panel_url = f"{base_url}/?shell=macos" if sys.platform == "darwin" else f"{base_url}/"
 
     container = Container()
-    app = create_app(container, self_url=base_url)
+    app = create_app(container, self_url=base_url, preferences_file=PREFERENCES_FILE)
     server = uvicorn.Server(
         uvicorn.Config(
             app=app,

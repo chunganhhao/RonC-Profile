@@ -1065,9 +1065,10 @@ const store = {
   get(k) { try { return localStorage.getItem(k); } catch { return null; } },
   set(k, v) { try { v === null ? localStorage.removeItem(k) : localStorage.setItem(k, v); } catch {} },
 };
-let lang = store.get("foxprofile.lang") || "en";
-let theme = store.get("foxprofile.theme") || "light";
-let accent = store.get("foxprofile.accent") || "blue";
+const panelPrefs = /* panel prefs */ {};
+let lang = (panelPrefs.persist && panelPrefs.language) || store.get("foxprofile.lang") || "en";
+let theme = (panelPrefs.persist && panelPrefs.theme) || store.get("foxprofile.theme") || "light";
+let accent = (panelPrefs.persist && panelPrefs.accent) || store.get("foxprofile.accent") || "blue";
 let token = store.get("foxprofile.token") || "";
 function applyTheme() {
   document.documentElement.dataset.theme = theme;
@@ -1610,7 +1611,7 @@ Object.assign(I18N.vi, {
   warm_invalid: "Hãy nhập tên chiến dịch và chọn ít nhất 1 hồ sơ mục tiêu"
 });
 const PAGE_SIZES = [5, 10, 20, 50, 100, 200];
-let pageSize = Number(store.get("foxprofile.pageSize")) || 20;
+let pageSize = Number((panelPrefs.persist && panelPrefs.page_size) || store.get("foxprofile.pageSize")) || 20;
 if (!PAGE_SIZES.includes(pageSize)) pageSize = 20;
 let currentPage = 1;
 let profiles = [], running = new Set(), extensions = [];
@@ -1721,12 +1722,12 @@ let authEpoch = 0;
 class ApiError extends Error {
   constructor(status, msg, code = null) { super(msg); this.status = status; this.code = code; }
 }
-async function api(method, path, body, { raw = false, authToken = token, signal = undefined } = {}) {
+async function api(method, path, body, { raw = false, authToken = token, signal = undefined, keepalive = false } = {}) {
   const reqEpoch = authEpoch;
   const headers = {};
   if (authToken) headers.Authorization = "Bearer " + authToken;
   if (body !== undefined) headers["Content-Type"] = "application/json";
-  const res = await fetch("/api/v1" + path, { method, headers, signal, body: body === undefined ? undefined : JSON.stringify(body) });
+  const res = await fetch("/api/v1" + path, { method, headers, signal, keepalive, body: body === undefined ? undefined : JSON.stringify(body) });
   if (res.status === 401) {
     if (reqEpoch === authEpoch && authToken === token) {
       token = "";
@@ -1747,6 +1748,30 @@ async function api(method, path, body, { raw = false, authToken = token, signal 
   if (raw) return res;
   const ct = res.headers.get("content-type") || "";
   return ct.includes("json") ? res.json() : res.text();
+}
+let prefSaveInFlight = false;
+let prefSaveQueued = false;
+function persistPreferences() {
+  if (!panelPrefs.persist) return;
+  prefSaveQueued = true;
+  if (prefSaveInFlight) return;
+  prefSaveInFlight = true;
+  (async () => {
+    try {
+      while (prefSaveQueued) {
+        prefSaveQueued = false;
+        await api(
+          "PATCH",
+          "/preferences",
+          { language: lang, theme, accent, page_size: pageSize },
+          { keepalive: true },
+        );
+      }
+    } catch {} finally {
+      prefSaveInFlight = false;
+      if (prefSaveQueued) persistPreferences();
+    }
+  })();
 }
 const enc = encodeURIComponent;
 
@@ -1961,6 +1986,7 @@ function sheetFooter(totalCount, totalPages) {
       pageSize = next;
       currentPage = 1;
       store.set("foxprofile.pageSize", String(next));
+      persistPreferences();
       lastRender = "";
       render();
     }
@@ -6653,11 +6679,12 @@ $("lang-select-btn").onclick = (e) => {
   e.stopPropagation();
   setLanguageMenuOpen($("lang-menu").classList.contains("hidden"));
 };
-document.querySelectorAll("[data-theme-btn]").forEach((b) => { b.onclick = () => { theme = b.dataset.themeBtn; store.set("foxprofile.theme", theme); applyTheme(); }; });
-document.querySelectorAll("[data-accent-btn]").forEach((b) => { b.onclick = () => { accent = b.dataset.accentBtn; store.set("foxprofile.accent", accent); applyTheme(); }; });
+document.querySelectorAll("[data-theme-btn]").forEach((b) => { b.onclick = () => { theme = b.dataset.themeBtn; store.set("foxprofile.theme", theme); applyTheme(); persistPreferences(); }; });
+document.querySelectorAll("[data-accent-btn]").forEach((b) => { b.onclick = () => { accent = b.dataset.accentBtn; store.set("foxprofile.accent", accent); applyTheme(); persistPreferences(); }; });
 document.querySelectorAll("[data-lang]").forEach((b) => { b.onclick = () => {
   lang = b.dataset.lang;
   store.set("foxprofile.lang", lang);
+  persistPreferences();
   setLanguageMenuOpen(false);
   applyI18n();
   applyTheme();
