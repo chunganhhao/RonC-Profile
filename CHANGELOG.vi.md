@@ -6,6 +6,11 @@
 
 ## Unreleased
 
+### Thêm
+
+- Bổ sung hỗ trợ triển khai bằng Docker: `Dockerfile` dựa trên Debian 13 slim, `deploy/docker-entrypoint.sh`, `docker-compose.example.yml`, và mục Docker Compose trong `docs/DEPLOY.md` / `docs/DEPLOY.vi.md`. Image tải bản Camoucat cố định vào volume `/data` ở lần khởi động đầu tiên để build nhanh và image gọn nhẹ.
+- Bổ sung workflow GitHub Actions `Docker image`, build image ở pull request và phát hành lên GHCR (`ghcr.io/chunganhhao/ronc-profile`) khi push lên `main` và các tag `vX.Y.Z`.
+
 ## 2.5.0 - 2026-12-22
 
 ### Thêm

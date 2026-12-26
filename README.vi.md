@@ -131,7 +131,7 @@ python -c "import secrets; print(secrets.token_urlsafe(32))"
 
 Khi đưa lên VPS, nên đặt server sau reverse proxy có HTTPS (Caddy, Nginx) để token không bị gửi đi dưới dạng chữ thường. Trên Linux không có màn hình, đặt `FOXPROFILE_HEADLESS=virtual` (cần cài `xvfb`) để trình duyệt chạy trên màn hình ảo, khó bị phát hiện hơn chế độ headless thường.
 
-Hướng dẫn triển khai đầy đủ (Ubuntu, systemd, nginx, HTTPS): [docs/DEPLOY.vi.md](docs/DEPLOY.vi.md).
+Hướng dẫn triển khai đầy đủ (Docker Compose, Ubuntu, systemd, nginx, HTTPS): [docs/DEPLOY.vi.md](docs/DEPLOY.vi.md).
 
 ## MCP: cho AI điều khiển trình duyệt
 
