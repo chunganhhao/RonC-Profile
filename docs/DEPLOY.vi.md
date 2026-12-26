@@ -6,7 +6,7 @@ Chạy RonC Profile ở chế độ server (REST API, web panel, MCP) phía sau 
 
 ## Cách A — Docker Compose (khuyến nghị)
 
-Cần VPS Linux x86_64 có Docker Engine và Compose plugin. Image dựng trên Ubuntu 24.04, kèm Python, Xvfb và thư viện trình duyệt; tiến trình chạy bằng user không phải root (UID 1000). Bản Camoucat cố định, dữ liệu GeoIP và model fpgen sẽ được tải vào volume `ronc-data` ở lần khởi động đầu tiên, giúp image gọn và build lại nhanh; engine Chrome tải trình duyệt ở lần dùng đầu tiên. Nên chừa vài GB ổ đĩa cho volume dữ liệu.
+Cần VPS Linux x86_64 có Docker Engine và Compose plugin. Image dựng trên nền Debian 13 slim, kèm Python, Xvfb và thư viện trình duyệt; tiến trình chạy bằng user không phải root (UID 1000). Bản Camoucat cố định, dữ liệu GeoIP và model fpgen sẽ được tải vào volume `ronc-data` ở lần khởi động đầu tiên, giúp image gọn và build lại nhanh; engine Chrome tải trình duyệt ở lần dùng đầu tiên. Nên chừa vài GB ổ đĩa cho volume dữ liệu.
 
 ```bash
 apt-get update

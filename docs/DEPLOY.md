@@ -6,7 +6,7 @@ Run RonC Profile in server mode (REST API, web panel, MCP) behind nginx with HTT
 
 ## Option A — Docker Compose (recommended)
 
-Requires an x86_64 Linux host with Docker Engine and the Compose plugin. The image is Ubuntu 24.04 with Python, Xvfb and browser libraries, and runs as non-root UID 1000. The pinned Camoucat browser, GeoIP data and fpgen model are downloaded into the `ronc-data` volume on first start, so the image stays small and rebuilds are fast; the Chrome engine downloads its browser on first use. Reserve a few GB of disk for the data volume.
+Requires an x86_64 Linux host with Docker Engine and the Compose plugin. The image uses the Debian 13 slim base with Python, Xvfb and browser libraries, and runs as non-root UID 1000. The pinned Camoucat browser, GeoIP data and fpgen model are downloaded into the `ronc-data` volume on first start, so the image stays small and rebuilds are fast; the Chrome engine downloads its browser on first use. Reserve a few GB of disk for the data volume.
 
 ```bash
 apt-get update

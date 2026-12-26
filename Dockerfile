@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
 
-FROM ubuntu:24.04
+FROM debian:13-slim
 
 ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONUNBUFFERED=1 \
@@ -33,7 +33,7 @@ RUN apt-get update \
         libatk-bridge2.0-0t64 \
         libatk1.0-0t64 \
         libatspi2.0-0t64 \
-        libavcodec60 \
+        libavcodec61 \
         libcairo-gobject2 \
         libcairo2 \
         libcups2t64 \
@@ -87,12 +87,11 @@ COPY requirements.txt ./
 RUN python3 -m venv /app/.venv \
     && /app/.venv/bin/pip install --no-cache-dir -r requirements.txt
 
-# Use the base image's UID/GID 1000 account so a bind-mounted /data owned by
-# the usual first VPS user works. Rename it for clarity.
-RUN usermod --login ronc --comment "RonC Profile" --home /data \
-        --shell /usr/sbin/nologin ubuntu \
-    && groupmod --new-name ronc ubuntu \
-    && usermod --groups ronc ronc \
+# Stable UID/GID 1000 so a bind-mounted /data owned by the usual first VPS
+# user works.
+RUN groupadd --gid 1000 ronc \
+    && useradd --uid 1000 --gid 1000 --comment "RonC Profile" --no-create-home \
+        --home-dir /data --shell /usr/sbin/nologin ronc \
     && mkdir -p /data/.cache \
     && chown -R ronc:ronc /data
 
