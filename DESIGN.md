@@ -333,7 +333,7 @@ The entry stamp is the profile's state, marked like a rubber stamp on a passport
 - **Starting / Stopping:** ink-2 on a single thin dashed rule (1.5px, tilted -2°) with no outer ring, reading `ĐANG MỞ` / `ĐANG DỪNG`.
 - **Failed:** red ink on a single 1.5px rule, rotated -4°, with the text struck through (`LỖI` / `FAILED`). Hovering it on web shows the error.
 - **Idle:** no stamp. It shows plain `Đã dừng` in ink-3 at 13px.
-- **Motion:** on web, a stamp that has just gone live lands once (0.34s, `cubic-bezier(.16,1,.3,1)`). It scales from 1.55× at -11° down to 1× at -4°, fading in from 25%. It never loops. The animation is removed under `prefers-reduced-motion`. The desktop stamp is static.
+- **Motion:** on web, a stamp that has just gone live lands once (0.34s, `cubic-bezier(.16,1,.3,1)`). It scales from 1.55× at -11° down to 1× at -4°, fading in from 25%. It never loops. The animation is removed under `prefers-reduced-motion`.
 
 **The Form-Before-Hue Rule.** You can tell every state apart without colour: a double rule means live, a single plain rule means in transition, a struck rule means failed, and no frame means idle.
 

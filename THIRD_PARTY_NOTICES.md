@@ -86,6 +86,7 @@ Declared in [`requirements.txt`](requirements.txt), [`requirements-dev.txt`](req
 | `uvicorn` | https://github.com/Kludex/uvicorn | Encode / Tom Christie | BSD-3-Clause | ASGI HTTP server |
 | `aiohttp` | https://github.com/aio-libs/aiohttp | aio-libs | Apache-2.0 AND MIT | Async HTTP client & loopback control server |
 | `mcp` | https://github.com/modelcontextprotocol/python-sdk | Model Context Protocol (LF Projects, LLC) | MIT | Model Context Protocol (MCP) SDK |
+| `cryptography` | https://github.com/pyca/cryptography | PyCA | Apache-2.0 OR BSD-3-Clause | Authenticated encryption and key derivation (AES-256-GCM / PBKDF2) for 2FA & Unified Secrets Vault |
 | `python-dotenv` | https://github.com/theskumar/python-dotenv | Saurabh Kumar | BSD-3-Clause | `.env` configuration loader |
 | `tzdata` | https://github.com/python/tzdata | Python Software Foundation / IANA | Apache-2.0 (data: Public Domain) | Timezone database (Windows/Linux) |
 | `maxminddb` | https://github.com/maxmind/MaxMind-DB-Reader-python | MaxMind, Inc. | Apache-2.0 | GeoIP `.mmdb` reader (`camoucat[geoip]`) |

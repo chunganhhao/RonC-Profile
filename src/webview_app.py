@@ -488,6 +488,8 @@ def _run_browser_server_loop(
             except (OSError, ValueError):
                 pass
     try:
+        if server_thread is not None and not server_thread.is_alive():
+            return
         mode = _open_browser_fallback(url)
         logger.info("RonC Profile browser fallback (%s) on %s — press Ctrl+C to stop", mode, url)
         while (server_thread is None or server_thread.is_alive()) and not stop_event.wait(0.5):
