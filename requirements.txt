@@ -9,3 +9,5 @@ mcp>=2.3.0,<3
 cryptography>=42.0.0
 pywebview>=6.0
 zxcvbn==4.5.0
+zxing-cpp>=2.2.0; sys_platform != "darwin"
+Pillow>=10.4.0; sys_platform != "darwin"
