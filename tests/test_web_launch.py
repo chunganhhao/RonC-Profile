@@ -9244,3 +9244,709 @@ def test_r18_settings_save_seq_header_reopen_render_stale_poll_and_superseded_re
         "policyText": True,
         "rotErr": True,
     }
+
+
+def _extract_qr_and_totp_js() -> tuple[str, str, str]:
+    max_start = PANEL.index("const MAX_QR_IMAGE_BYTES =")
+    max_end = PANEL.index("\n", max_start)
+    max_line = PANEL[max_start:max_end]
+
+    dec_start = PANEL.index("async function decodeQrImageFile(")
+    dec_end = PANEL.index('const TOTP_LOCK_MARKER_KEY = "foxprofile.totpLockUnresolved";')
+    decode_fn = PANEL[dec_start:dec_end]
+
+    totp_end = PANEL.index(
+        "// --- Unified Secrets Vault V1 (Phase 3 — 3-Pane Obra Nova UI) ----------------"
+    )
+    totp_block = PANEL[dec_end:totp_end]
+
+    api_start = PANEL.index("function totpApi(method, path, body, opts = {})")
+    api_end = PANEL.index("\nasync function _writeVaultClipboard", api_start)
+    totp_api_fn = PANEL[api_start:api_end]
+
+    return f"{max_line}\n{decode_fn}", totp_block, totp_api_fn
+
+
+def test_totp_qr_drop_and_paste_auth_and_guards():
+    decode_js, totp_block, totp_api_fn = _extract_qr_and_totp_js()
+    result = run_js(
+        f"""
+        const makeClassList = () => {{
+          const s = new Set();
+          return {{
+            add: (...xs) => xs.forEach((x) => s.add(x)),
+            remove: (...xs) => xs.forEach((x) => s.delete(x)),
+            contains: (x) => s.has(x),
+          }};
+        }};
+        const makeEl = (tag, props = {{}}, ...children) => {{
+          const el = {{
+            tag,
+            id: props.id || '',
+            type: props.type || '',
+            value: props.value || '',
+            placeholder: props.placeholder || '',
+            className: props.class || '',
+            style: {{ display: '', width: '' }},
+            textContent: '',
+            children: [],
+            classList: makeClassList(),
+            dataset: {{}},
+            isConnected: true,
+            disabled: Boolean(props.disabled),
+            setAttribute() {{}},
+            removeAttribute() {{}},
+            addEventListener(k, fn) {{ el['on' + k] = fn; }},
+            removeEventListener() {{}},
+            contains(other) {{
+              if (other === el) return true;
+              return el.children.some((c) => c && typeof c === 'object' && c.contains?.(other));
+            }},
+            click() {{ if (typeof el.onclick === 'function') el.onclick({{ preventDefault() {{}}, stopPropagation() {{}} }}); }},
+            replaceChildren(...xs) {{
+              el.children = xs.flat().filter((x) => x !== null && x !== undefined);
+              el.textContent = el.children.map((x) => (typeof x === 'string' ? x : (x.textContent || ''))).join('');
+            }},
+            querySelectorAll() {{ return []; }},
+            focus() {{}},
+          }};
+          for (const [k, v] of Object.entries(props)) {{
+            if (k.startsWith('on')) el[k] = v;
+          }}
+          el.replaceChildren(...children);
+          if (el.id) byId[el.id] = el;
+          return el;
+        }};
+        const findNodes = (root, pred, out = []) => {{
+          if (!root || typeof root !== 'object') return out;
+          if (pred(root)) out.push(root);
+          for (const c of root.children || []) findNodes(c, pred, out);
+          return out;
+        }};
+        const makeEvent = (extra = {{}}) => {{
+          const ev = {{
+            defaultPrevented: false,
+            stopped: false,
+            preventDefault() {{ ev.defaultPrevented = true; }},
+            stopPropagation() {{ ev.stopped = true; }},
+            ...extra,
+          }};
+          return ev;
+        }};
+        const makeBus = () => {{
+          const map = new Map();
+          return {{
+            addEventListener(type, fn) {{
+              if (!map.has(type)) map.set(type, []);
+              map.get(type).push(fn);
+            }},
+            removeEventListener(type, fn) {{
+              const arr = map.get(type);
+              if (!arr) return;
+              const idx = arr.indexOf(fn);
+              if (idx >= 0) arr.splice(idx, 1);
+            }},
+            dispatch(type, ev) {{
+              for (const fn of [...(map.get(type) || [])]) fn(ev);
+              return ev;
+            }},
+            count(type) {{ return (map.get(type) || []).length; }},
+          }};
+        }};
+
+        let fileReadCount = 0;
+        let holdFileRead = null;
+        class FileReader {{
+          readAsDataURL(f) {{
+            fileReadCount += 1;
+            const b64 = `data:image/png;base64,${{f && f.name ? f.name : 'img'}}`;
+            Promise.resolve().then(async () => {{
+              if (holdFileRead) await holdFileRead(f);
+              this.result = b64;
+              if (typeof this.onload === 'function') this.onload();
+            }});
+          }}
+        }}
+
+        let byId = {{}};
+        let modalRoot = null;
+        let modalOpts = {{}};
+        const winBus = makeBus();
+        const docBus = makeBus();
+        const window = {{
+          addEventListener: (...a) => winBus.addEventListener(...a),
+          removeEventListener: (...a) => winBus.removeEventListener(...a),
+        }};
+        const document = {{
+          addEventListener: (...a) => docBus.addEventListener(...a),
+          removeEventListener: (...a) => docBus.removeEventListener(...a),
+        }};
+        const $ = (id) => byId[id] || null;
+        const h = makeEl;
+        const icon = () => makeEl('span');
+        const field = (lbl, inp) => makeEl('div', {{}}, makeEl('label', {{}}, lbl), inp);
+        const t = (k, vars) => (vars ? `${{k}}:${{JSON.stringify(vars)}}` : k);
+        const enc = encodeURIComponent;
+        const toast = () => {{}};
+        const clearToast = () => {{}};
+        const profiles = [{{ name: 'one' }}, {{ name: 'two' }}];
+        const pendingModals = new Set();
+        let tickCb = null;
+        const setInterval = (fn) => {{ tickCb = fn; return 1; }};
+        const clearInterval = () => {{ tickCb = null; }};
+        const setTimeout = () => 1;
+        const clearTimeout = () => {{}};
+        let refreshCalls = 0;
+        const refresh = () => {{ refreshCalls += 1; }};
+        const modal = (builder, opts = {{}}) => {{
+          modalOpts = opts;
+          modalRoot = builder(() => {{
+            modalRoot = null;
+            modalOpts = {{}};
+          }});
+        }};
+
+        let vaultSessionToken = null;
+        let totpSessionToken = null;
+        let calls = [];
+        let serverLocked = false;
+        let serverPaired = true;
+        let serverEncrypted = true;
+        let serverEntries = [];
+        let holdDecode = null;
+        let decodeHandler = null;
+        let holdStatus = null;
+        let importHook = null;
+
+        const api = async (method, path, body, opts = {{}}) => {{
+          const headers = {{ ...(opts.extraHeaders || {{}}) }};
+          calls.push({{ method, path, headers, body }});
+          if (path === '/totp/status') {{
+            if (holdStatus) await holdStatus();
+            return {{
+              encrypted: serverEncrypted,
+              paired: serverPaired,
+              locked: serverLocked,
+              entry_count: serverEntries.length || 1,
+              groups: [],
+              unsynced_profiles: 0,
+            }};
+          }}
+          if (path.startsWith('/totp/entries')) {{
+            return {{ entries: serverEntries, encrypted: serverEncrypted, groups: [], unsynced_profiles: 0, running_profiles: [] }};
+          }}
+          if (method === 'POST' && path === '/totp/unlock') {{
+            serverLocked = false;
+            return {{ locked: false, encrypted: true, paired: serverPaired, totp_session_token: 'ttok' }};
+          }}
+          if (method === 'POST' && path === '/totp/decode-qr') {{
+            if (decodeHandler) return decodeHandler(body, headers);
+            if (holdDecode) await holdDecode();
+            if (serverPaired && !headers['X-Vault-Session']) {{
+              throw Object.assign(new Error('session_required'), {{ status: 423 }});
+            }}
+            if (!serverPaired && serverEncrypted && !headers['X-Totp-Session']) {{
+              throw Object.assign(new Error('session_required'), {{ status: 423 }});
+            }}
+            return {{ payloads: ['otpauth://totp/Google:a@b.com?secret=JBSWY3DPEHPK3PXP&issuer=Google'] }};
+          }}
+          if (method === 'POST' && path === '/totp/import') {{
+            if (importHook) importHook(body);
+            return {{ imported: 1, skipped: 0, errors: [] }};
+          }}
+          return {{}};
+        }};
+
+        {totp_api_fn}
+        {decode_js}
+        {totp_block}
+
+        const flush = async (n = 30) => {{ for (let i = 0; i < n; i++) await Promise.resolve(); }};
+        const getTabs = () => findNodes(modalRoot, (n) => n.className.split(' ').includes('totp-tab'));
+        const getDropZone = () => findNodes(modalRoot, (n) => n.className.split(' ').includes('totp-drop'))[0];
+        const getImportPanel = () => findNodes(modalRoot, (n) => n.className === 'totp-panel')[1];
+        const isTabActive = (idx) => getTabs()[idx]?.className.includes('active');
+        const closeCurrent = () => {{ if (modalOpts.onDismiss) modalOpts.onDismiss(); }};
+
+        // 1. Paired mode: drop onto .totp-drop sends X-Vault-Session, imports, stays unlocked
+        byId = {{}}; calls = []; serverPaired = true; serverEncrypted = true; serverLocked = false;
+        vaultSessionToken = 'vtok'; totpSessionToken = null;
+        openTotpVaultModal();
+        await flush();
+        getTabs()[1].click();
+        const dropZone1 = getDropZone();
+        const importPanel1 = getImportPanel();
+        const pngFile = {{ name: 'qr.png', type: 'image/png', size: 128 }};
+        const ev1Over = makeEvent({{ dataTransfer: {{ types: ['Files'], files: [pngFile], items: [] }} }});
+        dropZone1.ondragover(ev1Over);
+        const dragAdded = dropZone1.classList.contains('drag');
+        const ev1 = makeEvent({{ dataTransfer: {{ types: ['Files'], files: [pngFile], items: [] }} }});
+        dropZone1.ondrop(ev1);
+        // Simulate bubbling to importPanel and window — must NOT double-import
+        importPanel1.ondrop(ev1);
+        winBus.dispatch('drop', ev1);
+        await flush();
+        const s1Decode = calls.filter((c) => c.path === '/totp/decode-qr');
+        const s1Import = calls.filter((c) => c.path === '/totp/import');
+        const s1 = {{
+          dragAdded,
+          prevented: ev1Over.defaultPrevented && ev1.defaultPrevented,
+          decodeCount: s1Decode.length,
+          authHeader: s1Decode[0]?.headers['X-Vault-Session'] || null,
+          importCount: s1Import.length,
+          backOnCodes: isTabActive(0),
+          lockedUi: Boolean(byId['tv-unlock-pw']),
+        }};
+        closeCurrent();
+        const listenersAfterClose = {{
+          dragover: winBus.count('dragover'),
+          dragleave: winBus.count('dragleave'),
+          drop: winBus.count('drop'),
+          paste: docBus.count('paste'),
+        }};
+
+        // 2. Standalone encrypted mode: sends X-Totp-Session on /totp/decode-qr
+        byId = {{}}; calls = []; serverPaired = false; serverEncrypted = true; serverLocked = false;
+        vaultSessionToken = null; totpSessionToken = null; totpStandaloneDocAuthed = false;
+        openTotpVaultModal();
+        await flush();
+        byId['tv-unlock-pw'].value = 'legacy-pw';
+        await findNodes(modalRoot, (n) => n.tag === 'form')[0].onsubmit(makeEvent());
+        await flush();
+        getTabs()[1].click();
+        const ev2 = makeEvent({{ dataTransfer: {{ types: ['Files'], files: [pngFile], items: [] }} }});
+        getDropZone().ondrop(ev2);
+        await flush();
+        const s2Decode = calls.filter((c) => c.path === '/totp/decode-qr');
+        const s2 = {{
+          decodeCount: s2Decode.length,
+          totpHeader: s2Decode[0]?.headers['X-Totp-Session'] || null,
+          importCount: calls.filter((c) => c.path === '/totp/import').length,
+          backOnCodes: isTabActive(0),
+        }};
+        closeCurrent();
+
+        // 3. Empty MIME file (macOS drag) + dataTransfer.items fallback
+        byId = {{}}; calls = []; serverPaired = true; serverEncrypted = true; serverLocked = false;
+        vaultSessionToken = 'vtok'; totpSessionToken = null;
+        openTotpVaultModal();
+        await flush();
+        getTabs()[1].click();
+        const macFile = {{ name: 'Screenshot 2026-12-28.png', type: '', size: 256 }};
+        const ev3 = makeEvent({{
+          dataTransfer: {{
+            types: ['Files'],
+            files: [],
+            items: [{{ kind: 'file', getAsFile: () => macFile }}],
+          }},
+        }});
+        getDropZone().ondrop(ev3);
+        await flush();
+        const s3 = {{
+          decodeCount: calls.filter((c) => c.path === '/totp/decode-qr').length,
+          importCount: calls.filter((c) => c.path === '/totp/import').length,
+          backOnCodes: isTabActive(0),
+        }};
+        closeCurrent();
+
+        // 4. Drop on importPanel / window on Add tab imports once; window drop on Codes tab prevents nav without importing
+        byId = {{}}; calls = []; serverPaired = true; serverEncrypted = true; serverLocked = false;
+        vaultSessionToken = 'vtok';
+        openTotpVaultModal();
+        await flush();
+        const codesDropEv = makeEvent({{ dataTransfer: {{ types: ['Files'], files: [pngFile], items: [] }} }});
+        winBus.dispatch('drop', codesDropEv);
+        await flush();
+        const codesDropImports = calls.filter((c) => c.path === '/totp/import').length;
+
+        getTabs()[1].click();
+        const panelEv = makeEvent({{ dataTransfer: {{ types: ['Files'], files: [pngFile], items: [] }} }});
+        getImportPanel().ondrop(panelEv);
+        winBus.dispatch('drop', panelEv);
+        await flush();
+        const s4 = {{
+          codesPrevented: codesDropEv.defaultPrevented,
+          codesDropImports,
+          panelPrevented: panelEv.defaultPrevented,
+          panelImportCount: calls.filter((c) => c.path === '/totp/import').length,
+          backOnCodes: isTabActive(0),
+        }};
+        closeCurrent();
+
+        // 5. Document paste image on Add tab imports once; plain text paste is NOT prevented
+        byId = {{}}; calls = []; serverPaired = true; serverEncrypted = true; serverLocked = false;
+        vaultSessionToken = 'vtok';
+        openTotpVaultModal();
+        await flush();
+        getTabs()[1].click();
+        const txtPaste = makeEvent({{ clipboardData: {{ items: [{{ kind: 'string', type: 'text/plain', getAsFile: () => null }}] }} }});
+        docBus.dispatch('paste', txtPaste);
+        const imgPaste = makeEvent({{ clipboardData: {{ items: [{{ kind: 'file', type: 'image/png', getAsFile: () => pngFile }}] }} }});
+        getImportPanel().onpaste(imgPaste);
+        docBus.dispatch('paste', imgPaste);
+        await flush();
+        const s5 = {{
+          txtPrevented: txtPaste.defaultPrevented,
+          imgPrevented: imgPaste.defaultPrevented,
+          importCount: calls.filter((c) => c.path === '/totp/import').length,
+        }};
+        // Also test direct document paste (when importBox isn't focused)
+        getTabs()[1].click();
+        const docOnlyPaste = makeEvent({{ clipboardData: {{ items: [{{ kind: 'file', type: 'image/png', getAsFile: () => pngFile }}] }} }});
+        docBus.dispatch('paste', docOnlyPaste);
+        await flush();
+        s5.docOnlyPrevented = docOnlyPaste.defaultPrevented;
+        s5.totalImports = calls.filter((c) => c.path === '/totp/import').length;
+        closeCurrent();
+
+        // 6. Stale lock race: locking while decodeQrImageFile is pending ignores late response
+        byId = {{}}; calls = []; serverPaired = false; serverEncrypted = true; serverLocked = false;
+        vaultSessionToken = null; totpSessionToken = null; totpStandaloneDocAuthed = false;
+        let releaseDecode = null;
+        holdDecode = () => new Promise((res) => {{ releaseDecode = res; }});
+        openTotpVaultModal();
+        await flush();
+        byId['tv-unlock-pw'].value = 'legacy-pw';
+        await findNodes(modalRoot, (n) => n.tag === 'form')[0].onsubmit(makeEvent());
+        await flush();
+        getTabs()[1].click();
+        const raceEv = makeEvent({{ dataTransfer: {{ types: ['Files'], files: [pngFile], items: [] }} }});
+        getDropZone().ondrop(raceEv);
+        await flush(6);
+        const lockBtn = findNodes(modalRoot, (n) => n.tag === 'button' && n.children.includes('totp_lock'))[0];
+        lockBtn.click();
+        await flush();
+        if (releaseDecode) releaseDecode();
+        holdDecode = null;
+        await flush();
+        const s6 = {{
+          importsAfterLock: calls.filter((c) => c.path === '/totp/import').length,
+          staysLocked: Boolean(byId['tv-unlock-pw']),
+        }};
+        closeCurrent();
+
+        // 7. P1: Destination (group/profile) captured synchronously before any await
+        const deferred = () => {{
+          let res;
+          const p = new Promise((r) => {{ res = r; }});
+          return {{ p, res }};
+        }};
+        const runDestOrder = async (releaseFirst) => {{
+          byId = {{}}; calls = []; serverPaired = true; serverEncrypted = true; serverLocked = false; serverEntries = [];
+          vaultSessionToken = 'vtok'; totpSessionToken = null;
+          const gates = {{}};
+          decodeHandler = async (body) => {{
+            const tag = String(body.image_base64 || '').split(',').pop();
+            gates[tag] = deferred();
+            await gates[tag].p;
+            return {{ payloads: [`otpauth://totp/${{tag}}:${{tag}}@example.com?secret=JBSWY3DPEHPK3PXP&issuer=${{tag}}`] }};
+          }};
+          openTotpVaultModal();
+          await flush();
+          getTabs()[1].click();
+          byId['tv-group'].value = 'A';
+          byId['tv-profile'].value = 'one';
+          winBus.dispatch('drop', makeEvent({{ dataTransfer: {{ types: ['Files'], files: [{{ name: 'qrA.png', type: 'image/png', size: 10 }}], items: [] }} }}));
+          await flush(6);
+          byId['tv-group'].value = 'B';
+          byId['tv-profile'].value = 'two';
+          winBus.dispatch('drop', makeEvent({{ dataTransfer: {{ types: ['Files'], files: [{{ name: 'qrB.png', type: 'image/png', size: 10 }}], items: [] }} }}));
+          await flush(6);
+          if (releaseFirst === 'A') {{
+            gates['qrA.png'].res();
+            await flush(10);
+            gates['qrB.png'].res();
+          }} else {{
+            gates['qrB.png'].res();
+            await flush(10);
+            gates['qrA.png'].res();
+          }}
+          await flush(20);
+          const out = calls.filter((c) => c.path === '/totp/import').map((c) => [c.body.text.includes('qrA.png') ? 'A' : 'B', c.body.group, c.body.profile_name]);
+          decodeHandler = null;
+          closeCurrent();
+          return out;
+        }};
+        const s7OrderAB = await runDestOrder('A');
+        const s7OrderBA = await runDestOrder('B');
+        // Single drop followed by selection change
+        byId = {{}}; calls = []; serverPaired = true; serverEncrypted = true; serverLocked = false; serverEntries = [];
+        vaultSessionToken = 'vtok'; totpSessionToken = null;
+        let singleGate = null;
+        decodeHandler = async () => {{
+          singleGate = deferred();
+          await singleGate.p;
+          return {{ payloads: ['otpauth://totp/E:e@example.com?secret=JBSWY3DPEHPK3PXP&issuer=E'] }};
+        }};
+        openTotpVaultModal();
+        await flush();
+        getTabs()[1].click();
+        byId['tv-group'].value = 'A';
+        byId['tv-profile'].value = 'one';
+        docBus.dispatch('paste', makeEvent({{ clipboardData: {{ items: [{{ kind: 'file', type: 'image/png', getAsFile: () => ({{ name: 'qrE.png', type: 'image/png', size: 10 }}) }}] }} }}));
+        await flush(6);
+        byId['tv-group'].value = 'B';
+        byId['tv-profile'].value = 'two';
+        singleGate.res();
+        await flush(20);
+        const s7Single = calls.filter((c) => c.path === '/totp/import').map((c) => [c.body.group, c.body.profile_name]);
+        decodeHandler = null;
+        closeCurrent();
+        const s7 = {{ orderAB: s7OrderAB, orderBA: s7OrderBA, single: s7Single }};
+
+        // 8. P2: Close/lock during local FileReader or delayed BarcodeDetector miss sends 0 fallback POSTs
+        // 8a: FileReader + close
+        byId = {{}}; calls = []; serverPaired = true; serverEncrypted = true; serverLocked = false; serverEntries = [];
+        vaultSessionToken = 'vtok'; totpSessionToken = null;
+        let frGate = deferred();
+        holdFileRead = () => frGate.p;
+        openTotpVaultModal();
+        await flush();
+        getTabs()[1].click();
+        getDropZone().ondrop(makeEvent({{ dataTransfer: {{ types: ['Files'], files: [pngFile], items: [] }} }}));
+        await flush(4);
+        closeCurrent();
+        let r0 = refreshCalls;
+        frGate.res();
+        await flush(20);
+        holdFileRead = null;
+        const s8FrClose = {{
+          decodeCount: calls.filter((c) => c.path === '/totp/decode-qr').length,
+          importCount: calls.filter((c) => c.path === '/totp/import').length,
+          refreshDelta: refreshCalls - r0,
+        }};
+
+        // 8b: FileReader + lock
+        byId = {{}}; calls = []; serverPaired = false; serverEncrypted = true; serverLocked = false; serverEntries = [];
+        vaultSessionToken = null; totpSessionToken = null; totpStandaloneDocAuthed = false;
+        frGate = deferred();
+        holdFileRead = () => frGate.p;
+        openTotpVaultModal();
+        await flush();
+        byId['tv-unlock-pw'].value = 'legacy-pw';
+        await findNodes(modalRoot, (n) => n.tag === 'form')[0].onsubmit(makeEvent());
+        await flush();
+        getTabs()[1].click();
+        getDropZone().ondrop(makeEvent({{ dataTransfer: {{ types: ['Files'], files: [pngFile], items: [] }} }}));
+        await flush(4);
+        findNodes(modalRoot, (n) => n.tag === 'button' && n.children.includes('totp_lock'))[0].click();
+        await flush();
+        r0 = refreshCalls;
+        frGate.res();
+        await flush(20);
+        holdFileRead = null;
+        const s8FrLock = {{
+          decodeCount: calls.filter((c) => c.path === '/totp/decode-qr').length,
+          importCount: calls.filter((c) => c.path === '/totp/import').length,
+          refreshDelta: refreshCalls - r0,
+          staysLocked: Boolean(byId['tv-unlock-pw']),
+        }};
+        closeCurrent();
+
+        // 8c & 8d: Delayed BarcodeDetector miss + close / lock (closes bitmap, 0 FileReader reads, 0 POSTs)
+        const runBdCancel = async (action) => {{
+          byId = {{}}; calls = []; fileReadCount = 0; serverEntries = [];
+          serverPaired = action === 'close';
+          serverEncrypted = true;
+          serverLocked = false;
+          vaultSessionToken = action === 'close' ? 'vtok' : null;
+          totpSessionToken = null;
+          totpStandaloneDocAuthed = false;
+          let bmpClosed = false;
+          const bdGate = deferred();
+          const prevCreateBitmap = globalThis.createImageBitmap;
+          window.BarcodeDetector = class {{
+            async detect() {{
+              await bdGate.p;
+              return [];
+            }}
+          }};
+          globalThis.createImageBitmap = async () => ({{ close() {{ bmpClosed = true; }} }});
+          try {{
+            openTotpVaultModal();
+            await flush();
+            if (action === 'lock') {{
+              byId['tv-unlock-pw'].value = 'legacy-pw';
+              await findNodes(modalRoot, (n) => n.tag === 'form')[0].onsubmit(makeEvent());
+              await flush();
+            }}
+            getTabs()[1].click();
+            getDropZone().ondrop(makeEvent({{ dataTransfer: {{ types: ['Files'], files: [pngFile], items: [] }} }}));
+            await flush(6);
+            if (action === 'close') {{
+              closeCurrent();
+            }} else {{
+              findNodes(modalRoot, (n) => n.tag === 'button' && n.children.includes('totp_lock'))[0].click();
+              await flush();
+            }}
+            bdGate.res();
+            await flush(20);
+            const res = {{
+              bmpClosed,
+              fileReads: fileReadCount,
+              decodeCount: calls.filter((c) => c.path === '/totp/decode-qr').length,
+              importCount: calls.filter((c) => c.path === '/totp/import').length,
+            }};
+            if (action === 'lock') res.staysLocked = Boolean(byId['tv-unlock-pw']);
+            return res;
+          }} finally {{
+            delete window.BarcodeDetector;
+            if (prevCreateBitmap === undefined) delete globalThis.createImageBitmap;
+            else globalThis.createImageBitmap = prevCreateBitmap;
+            closeCurrent();
+          }}
+        }};
+        const s8 = {{
+          frClose: s8FrClose,
+          frLock: s8FrLock,
+          bdClose: await runBdCancel('close'),
+          bdLock: await runBdCancel('lock'),
+        }};
+
+        // 9. P2: 1s poll interleaving during post-import loadState() keeps Codes visible and ignores late paste
+        byId = {{}}; calls = []; serverPaired = true; serverEncrypted = true; serverLocked = false; serverEntries = [];
+        vaultSessionToken = 'vtok'; totpSessionToken = null;
+        openTotpVaultModal();
+        await flush();
+        getTabs()[1].click();
+        let statusGate = null;
+        let holdNextStatus = false;
+        importHook = () => {{
+          holdNextStatus = true;
+          serverEntries = [{{
+            id: 'e-imp',
+            issuer: 'GitHub',
+            account: 'poll@example.com',
+            group: '',
+            profile_name: null,
+            favorite: false,
+            otp_type: 'totp',
+            algorithm: 'SHA1',
+            digits: 6,
+            period: 30,
+            counter: 0,
+            code: '123456',
+            formatted_code: '123 456',
+            remaining: 20,
+            badge: {{ glyph: 'G', bg: '#334155', fg: '#FFFFFF' }},
+          }}];
+        }};
+        holdStatus = () => {{
+          if (!holdNextStatus) return null;
+          holdNextStatus = false;
+          statusGate = deferred();
+          return statusGate.p;
+        }};
+        getDropZone().ondrop(makeEvent({{ dataTransfer: {{ types: ['Files'], files: [pngFile], items: [] }} }}));
+        await flush(15);
+        const s9HeldSync = {{
+          codesActive: isTabActive(0),
+          addActive: isTabActive(1),
+          hasDropZone: Boolean(getDropZone()),
+        }};
+        // 1s poll fires while the post-import status reply is still held
+        if (tickCb) tickCb();
+        await flush(10);
+        if (statusGate) statusGate.res();
+        await flush(20);
+        if (tickCb) tickCb();
+        await flush(20);
+        holdStatus = null;
+        importHook = null;
+        const latePaste = makeEvent({{ clipboardData: {{ items: [{{ kind: 'file', type: 'image/png', getAsFile: () => pngFile }}] }} }});
+        docBus.dispatch('paste', latePaste);
+        await flush(10);
+        const s9 = {{
+          heldSync: s9HeldSync,
+          codesActive: isTabActive(0),
+          addActive: isTabActive(1),
+          hasDropZone: Boolean(getDropZone()),
+          hasAccountText: findNodes(modalRoot, (n) => (n.textContent || '').includes('poll@example.com')).length > 0,
+          importCount: calls.filter((c) => c.path === '/totp/import').length,
+          pastePrevented: latePaste.defaultPrevented,
+        }};
+        closeCurrent();
+
+        console.log(JSON.stringify({{ s1, listenersAfterClose, s2, s3, s4, s5, s6, s7, s8, s9 }}));
+        """
+    )
+    assert result["s1"] == {
+        "dragAdded": True,
+        "prevented": True,
+        "decodeCount": 1,
+        "authHeader": "vtok",
+        "importCount": 1,
+        "backOnCodes": True,
+        "lockedUi": False,
+    }
+    assert result["listenersAfterClose"] == {
+        "dragover": 0,
+        "dragleave": 0,
+        "drop": 0,
+        "paste": 0,
+    }
+    assert result["s2"] == {
+        "decodeCount": 1,
+        "totpHeader": "ttok",
+        "importCount": 1,
+        "backOnCodes": True,
+    }
+    assert result["s3"] == {
+        "decodeCount": 1,
+        "importCount": 1,
+        "backOnCodes": True,
+    }
+    assert result["s4"] == {
+        "codesPrevented": True,
+        "codesDropImports": 0,
+        "panelPrevented": True,
+        "panelImportCount": 1,
+        "backOnCodes": True,
+    }
+    assert result["s5"] == {
+        "txtPrevented": False,
+        "imgPrevented": True,
+        "importCount": 1,
+        "docOnlyPrevented": True,
+        "totalImports": 2,
+    }
+    assert result["s6"] == {
+        "importsAfterLock": 0,
+        "staysLocked": True,
+    }
+    assert result["s7"] == {
+        "orderAB": [["A", "A", "one"], ["B", "B", "two"]],
+        "orderBA": [["B", "B", "two"], ["A", "A", "one"]],
+        "single": [["A", "one"]],
+    }
+    assert result["s8"] == {
+        "frClose": {"decodeCount": 0, "importCount": 0, "refreshDelta": 0},
+        "frLock": {
+            "decodeCount": 0,
+            "importCount": 0,
+            "refreshDelta": 0,
+            "staysLocked": True,
+        },
+        "bdClose": {
+            "bmpClosed": True,
+            "fileReads": 0,
+            "decodeCount": 0,
+            "importCount": 0,
+        },
+        "bdLock": {
+            "bmpClosed": True,
+            "fileReads": 0,
+            "decodeCount": 0,
+            "importCount": 0,
+            "staysLocked": True,
+        },
+    }
+    assert result["s9"] == {
+        "heldSync": {"codesActive": True, "addActive": False, "hasDropZone": False},
+        "codesActive": True,
+        "addActive": False,
+        "hasDropZone": False,
+        "hasAccountText": True,
+        "importCount": 1,
+        "pastePrevented": False,
+    }

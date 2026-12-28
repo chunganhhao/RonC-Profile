@@ -294,10 +294,17 @@ def test_qr_decode_limits_and_macos_roundtrip():
     with pytest.raises(ValueError):
         decode_qr_image_bytes(b"x" * (MAX_QR_IMAGE_BYTES + 1))
 
-    if sys.platform != "darwin":
-        pytest.skip("macOS Vision QR generator roundtrip runs on darwin")
-
     payload = "otpauth://totp/Google:alice@example.com?secret=JBSWY3DPEHPK3PXP&issuer=Google"
+    # 180x180 grayscale QR PNG with quiet zone; decodes via both Apple Vision and zxing-cpp.
+    qr_png_b64 = "iVBORw0KGgoAAAANSUhEUgAAALQAAAC0CAAAAAAYplnuAAACzElEQVR42u2c0U7lMAxE4xX//8vmbXVVJZ5x2hSQzn1BC932CA3uZOwkcvy9z78BNNBAAw000EADDTTQv+Lzdf1GFBfn5Lr8+Hcufna978zDu89FHkB3Nd3V3Ey/ObkmP65d6dt9LvIAuqvpSnez+qzq9ux+0Xwu8gD6rqZHwwt86nRVt0NcgzyA/klNK788q7dXXecNbSMPoHc0naJOqzViTvz0ylO7z0UeQO9qOpo1OxfrwdnXsajVneciD6A7mnZ9QBbrvWo9mDfqM/IAejefXuUSafrgag05q9mjeB7yAPrJNWLllWOReagsL0SPproH8gDascMpMo3KF6v+YYhsZBj3po8I9FN9xCi0V/kDpxfYuRd9RKDv1mnlq1d1NRY5X4i+YfU+YN4D6Ce9h+qLR9NvV/5Y5YPIA+inZ5hi0f8eooeSxZpw1U8M/DTQh/LpEDl0ipqeRoai/i9ZHtAn56djI/PrvAOG4XGQB9B3s7xozJo6GV0Y7wPyaaBPeI8o1m1pzDmHsb6czTUNU9fIA+id3niVy6lML83+ShiZNHUa6BNZXhjzTGH4FfedoGZKkAfQO96js7/QWfulyJ3TnKNCHkDv9BGj4ZHV3nA181HVZPJpoE/1xrPR51N7c4fpt8k9gD4xaxrCD6w8dLVvq1p/un9TyAPoO2vEYebRVe4c5poyzNkQ5AF0V9O7uuxmI6rHjp8G+sSZNVnU0WFkeM7saVWj8dNAP12nVc3sZnvKRzt7EpEH0Du5x2jMMnX2tjh5YCIPoF8819TV7xD7FnMzE0ceQD99rmmM/TP1Or1K5AH0W+eadufwZvU9jHPGAnkA/eIZkM4stcr63HNCkAfQb2pazfk7+xSHmFOljwj06XNNr/lFZxYkC1138g/kAfST55qG8Ny5mPEII+MLcbYk8gD6RD7NbxpooIEGGmiggQYaaKD/f74B4fo6guEYyeMAAAAASUVORK5CYII="
+    blank_png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAGQAAABkCAAAAABVicqIAAAAP0lEQVR42u3NQQ0AAAgEoNP+nTWFDzcoQE3udSQSiUQikUgkEolEIpFIJBKJRCKRSCQSiUQikUgkEolEInmfLN97AccJo2YzAAAAAElFTkSuQmCC"
+    assert decode_qr_image_bytes(base64.b64decode(qr_png_b64)) == [payload]
+    with pytest.raises(QRNotFoundError):
+        decode_qr_image_bytes(base64.b64decode(blank_png_b64))
+
+    if sys.platform != "darwin":
+        return
+
     gen_script = r"""
 ObjC.import("CoreImage");
 ObjC.import("AppKit");

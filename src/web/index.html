@@ -681,6 +681,7 @@ input.ext-switch:checked::after { transform: translateX(16px); background: var(-
 .totp-grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
 .totp-drop { border: 1.5px dashed var(--rule-strong); border-radius: 10px; padding: 12px; text-align: center; font-size: 12.5px; color: var(--ink-2); background: var(--paper-sunk); margin-top: 10px; cursor: pointer; transition: border-color .14s, background-color .14s; }
 .totp-drop.drag { border-color: var(--accent); background: var(--row-selected); color: var(--ink); }
+.totp-drop > * { pointer-events: none; }
 .totp-lock-card { max-width: 400px; margin: 28px auto; padding: 24px; border-radius: 14px; border: 1px solid var(--rule); background: var(--paper-raised); color: var(--ink); box-shadow: var(--shadow-xs); text-align: center; }
 .totp-lock-ico { width: 44px; height: 44px; border-radius: 10px; background: var(--paper-sunk); border: 1px solid var(--rule); color: var(--ink); display: inline-grid; place-items: center; margin-bottom: 10px; }
 .totp-pick-bar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 8px 12px; border-radius: 8px; border: 1px solid var(--accent); background: var(--row-selected); margin-bottom: 10px; font-size: 12.5px; }
@@ -6257,27 +6258,37 @@ function parseOtpAuthUriClient(raw) {
   }
 }
 
-async function decodeQrImageFile(file) {
+async function decodeQrImageFile(file, isValid = null) {
   if (!file || file.size > MAX_QR_IMAGE_BYTES) {
     throw new Error("Image exceeds 10 MB limit");
   }
+  const ok = () => !isValid || isValid();
+  if (!ok()) return [];
   if ("BarcodeDetector" in window && typeof createImageBitmap === "function") {
     try {
       const det = new window.BarcodeDetector({ formats: ["qr_code"] });
       const bmp = await createImageBitmap(file);
-      const found = await det.detect(bmp);
-      if (bmp.close) bmp.close();
+      let found = [];
+      try {
+        if (!ok()) return [];
+        found = await det.detect(bmp);
+      } finally {
+        bmp?.close?.();
+      }
+      if (!ok()) return [];
       const vals = found.map((c) => (c.rawValue || "").trim()).filter(Boolean);
       if (vals.length) return vals;
     } catch {}
   }
+  if (!ok()) return [];
   const b64 = await new Promise((resolve, reject) => {
     const r = new FileReader();
     r.onload = () => resolve(String(r.result || ""));
     r.onerror = () => reject(new Error("Could not read image"));
     r.readAsDataURL(file);
   });
-  const res = await api("POST", "/totp/decode-qr", { image_base64: b64, auto_import: false });
+  if (!ok()) return [];
+  const res = await totpApi("POST", "/totp/decode-qr", { image_base64: b64, auto_import: false });
   return res.payloads || [];
 }
 
@@ -6705,6 +6716,7 @@ function openTotpVaultModal() {
   let recoveringPlaintext = false;
   let pwRefreshing = false;
   let shellDrawn = false;
+  let lastDrawnTab = null;
   let lastDrawnUnknown = false;
   let clearDraftsRef = null;
   let modalLockHook = null;
@@ -6736,6 +6748,41 @@ function openTotpVaultModal() {
   let advOpen = false;
   let advDetailsEl = null;
   let advSummaryEl = null;
+  let activeDropZone = null;
+  let detachModalListeners = null;
+
+  const isQrImageFile = (f) => Boolean(
+    f && (
+      (typeof f.type === "string" && f.type.startsWith("image/"))
+      || (!f.type && /\.(png|jpe?g|webp|gif|bmp|tiff?|heic|heif)$/i.test(f.name || ""))
+    )
+  );
+  const hasDraggedFiles = (dt) => {
+    if (!dt) return false;
+    if (dt.files?.length) return true;
+    try {
+      if ([...(dt.types || [])].includes("Files")) return true;
+    } catch {}
+    try {
+      if ([...(dt.items || [])].some((it) => it && it.kind === "file")) return true;
+    } catch {}
+    return false;
+  };
+  const extractDroppedFiles = (dt) => {
+    if (!dt) return [];
+    const direct = [...(dt.files || [])].filter(Boolean);
+    if (direct.length) return direct;
+    return [...(dt.items || [])]
+      .filter((it) => it && it.kind === "file" && typeof it.getAsFile === "function")
+      .map((it) => it.getAsFile())
+      .filter(Boolean);
+  };
+  const extractClipboardImageFiles = (cd) => (
+    [...(cd?.items || [])]
+      .filter((it) => it && it.kind === "file" && typeof it.getAsFile === "function")
+      .map((it) => it.getAsFile())
+      .filter(isQrImageFile)
+  );
 
   const stopTick = () => {
     if (tickTimer) { clearInterval(tickTimer); tickTimer = null; }
@@ -6748,6 +6795,12 @@ function openTotpVaultModal() {
   const closeDialog = () => {
     if (closed) return;
     closed = true;
+    if (detachModalListeners) {
+      const fn = detachModalListeners;
+      detachModalListeners = null;
+      fn();
+    }
+    activeDropZone = null;
     if (totpLockActiveModal === modalLockHook) totpLockActiveModal = null;
     if (totpUnlockInFlight && !vaultSessionToken && !vaultStatus.paired) {
       requestStandaloneTotpLock();
@@ -7076,7 +7129,7 @@ function openTotpVaultModal() {
       const nextUnknown = isModalStatusUnknown();
       const nextCanCancel = !vaultStatus.paired && canCancelSecOp;
       const encOrPairChanged = prevEncrypted !== !!vaultStatus.encrypted || prevPaired !== !!vaultStatus.paired;
-      const shellChanged = !shellDrawn || encOrPairChanged || prevLocked || prevCorrupted || lastDrawnUnknown !== nextUnknown || lastDrawnCanCancel !== nextCanCancel;
+      const shellChanged = !shellDrawn || encOrPairChanged || prevLocked || prevCorrupted || lastDrawnUnknown !== nextUnknown || lastDrawnCanCancel !== nextCanCancel || lastDrawnTab !== tab;
       if (lastDrawnUnknown && !nextUnknown) clearMsg();
       subEl.textContent = t("totp_sub", { n: vaultStatus.entry_count || 0 });
       if (tab !== "codes") {
@@ -7088,7 +7141,7 @@ function openTotpVaultModal() {
         }
       } else {
         const wasUndrawn = !shellDrawn;
-        if (wasUndrawn || prevLocked || prevCorrupted || lastDrawnUnknown !== nextUnknown) {
+        if (wasUndrawn || prevLocked || prevCorrupted || lastDrawnUnknown !== nextUnknown || lastDrawnTab !== tab) {
           drawShell();
         } else if (encOrPairChanged) {
           syncHeaderActs();
@@ -7284,7 +7337,7 @@ function openTotpVaultModal() {
         const nextUnknown = isModalStatusUnknown();
         const nextCanCancel = !vaultStatus.paired && canCancelSecOp;
         const encOrPairChanged = prevEncrypted !== !!vaultStatus.encrypted || prevPaired !== !!vaultStatus.paired;
-        const shellChanged = !shellDrawn || encOrPairChanged || prevLocked !== !!vaultStatus.locked || prevCorrupted !== !!vaultStatus.corrupted || lastDrawnUnknown !== nextUnknown || lastDrawnCanCancel !== nextCanCancel;
+        const shellChanged = !shellDrawn || encOrPairChanged || prevLocked !== !!vaultStatus.locked || prevCorrupted !== !!vaultStatus.corrupted || lastDrawnUnknown !== nextUnknown || lastDrawnCanCancel !== nextCanCancel || lastDrawnTab !== tab;
         if (silent && tab !== "codes") {
           pwRefreshing = false;
           subEl.textContent = t("totp_sub", { n: vaultStatus.entry_count || 0 });
@@ -7331,7 +7384,7 @@ function openTotpVaultModal() {
         vaultStatus.locked = false;
         pwRefreshing = false;
         subEl.textContent = t("totp_sub", { n: vaultStatus.entry_count || 0 });
-        if (!silent || !shellDrawn || lastDrawnUnknown !== isModalStatusUnknown()) drawShell();
+        if (!silent || !shellDrawn || lastDrawnUnknown !== isModalStatusUnknown() || lastDrawnTab !== tab) drawShell();
         else if (tab === "codes") {
           if (encOrPairChanged || prevEncrypted !== !!res.encrypted) syncHeaderActs();
           drawCodesOnly();
@@ -7388,31 +7441,48 @@ function openTotpVaultModal() {
     };
 
     const handleQrFiles = async (fileList) => {
-      const files = [...(fileList || [])].filter((f) => f && f.type.startsWith("image/"));
+      if (closed || vaultStatus.locked || vaultStatus.corrupted) return;
+      const files = [...(fileList || [])].filter(isQrImageFile);
       if (!files.length) return;
+      const myLockSeq = totpLockSeq;
+      const isJobValid = () => !closed && !vaultStatus.locked && !vaultStatus.corrupted && myLockSeq === totpLockSeq;
+      const targetGroup = groupIn.value.trim();
+      const targetProfile = profSel.value || null;
       try {
         const all = [];
         for (const f of files) {
-          const decoded = await decodeQrImageFile(f);
+          if (!isJobValid()) return;
+          const decoded = await decodeQrImageFile(f, isJobValid);
+          if (!isJobValid()) return;
           all.push(...decoded);
         }
         if (!all.length) throw new Error("No QR code found");
         const raw = all.join("\n");
         const imp = await totpApi("POST", "/totp/import", {
           text: raw,
-          group: groupIn.value.trim(),
-          profile_name: profSel.value || null,
+          group: targetGroup,
+          profile_name: targetProfile,
         });
+        if (!isJobValid()) return;
         if (imp.imported > 0 || imp.skipped > 0) {
           showMsg("ok", t("totp_import_done", { imp: imp.imported, skip: imp.skipped }));
           tab = "codes";
+          if (lastDrawnTab !== "codes") {
+            delConfirmId = null;
+            entries = [];
+            rowWidgets.clear();
+            renderedSig = "";
+            verifyingCodes = true;
+            drawShell();
+          }
           await loadState();
-          refresh();
+          if (isJobValid() && typeof refresh === "function") refresh();
         } else {
           importBox.value = (importBox.value.trim() ? importBox.value.trim() + "\n" : "") + raw;
           showMsg("ok", t("totp_qr_ok", { n: all.length }));
         }
       } catch (e) {
+        if (!isJobValid()) return;
         if (e?.status === 423) return enterLockedView();
         showMsg("err", t("totp_qr_fail", { err: e.message }));
       }
@@ -7645,11 +7715,13 @@ function openTotpVaultModal() {
 
     const drawShell = () => {
       if (closed) return;
+      activeDropZone = null;
       shellDrawn = true;
       lastDrawnUnknown = isModalStatusUnknown();
       lastDrawnCanCancel = !vaultStatus.paired && canCancelSecOp;
       if (vaultStatus.corrupted) {
         stopTick();
+        lastDrawnTab = null;
         listContainer = chipsContainer = pickContainer = null;
         subEl.textContent = t("totp_corrupted_title");
         headerActs.replaceChildren();
@@ -7664,6 +7736,7 @@ function openTotpVaultModal() {
       }
       if (vaultStatus.locked) {
         stopTick();
+        lastDrawnTab = null;
         listContainer = chipsContainer = pickContainer = null;
         subEl.textContent = t("totp_sub_locked", { n: vaultStatus.entry_count || 0 });
         headerActs.replaceChildren();
@@ -7715,6 +7788,7 @@ function openTotpVaultModal() {
         return;
       }
 
+      lastDrawnTab = tab;
       subEl.textContent = t("totp_sub", { n: vaultStatus.entry_count || 0 });
       syncHeaderActs();
       tabsBar.style.display = "flex";
@@ -7780,10 +7854,23 @@ function openTotpVaultModal() {
         const dropZone = h("div", {
           class: "totp-drop",
           onclick: () => qrFileIn.click(),
-          ondragover: (e) => { e.preventDefault(); dropZone.classList.add("drag"); },
+          ondragover: (e) => {
+            if (!hasDraggedFiles(e.dataTransfer)) return;
+            e.preventDefault();
+            e.stopPropagation?.();
+            if (e.dataTransfer) e.dataTransfer.dropEffect = "copy";
+            dropZone.classList.add("drag");
+          },
           ondragleave: () => dropZone.classList.remove("drag"),
-          ondrop: (e) => { e.preventDefault(); dropZone.classList.remove("drag"); handleQrFiles(e.dataTransfer?.files); },
+          ondrop: (e) => {
+            if (e.defaultPrevented || !hasDraggedFiles(e.dataTransfer)) return;
+            e.preventDefault();
+            e.stopPropagation?.();
+            dropZone.classList.remove("drag");
+            handleQrFiles(extractDroppedFiles(e.dataTransfer));
+          },
         }, icon("qr", true), " ", t("totp_drop_qr"));
+        activeDropZone = dropZone;
         advSummaryEl = h("span", { class: "totp-adv-sum" }, formatAdvSummary());
         advDetailsEl = h("details", {
           class: "totp-adv",
@@ -7869,10 +7956,32 @@ function openTotpVaultModal() {
         );
         const importPanel = h("div", {
           class: "totp-panel",
+          ondragover: (e) => {
+            if (!hasDraggedFiles(e.dataTransfer)) return;
+            e.preventDefault();
+            e.stopPropagation?.();
+            if (e.dataTransfer) e.dataTransfer.dropEffect = "copy";
+            dropZone.classList.add("drag");
+          },
+          ondragleave: (e) => {
+            if (importPanel.contains?.(e.relatedTarget)) return;
+            dropZone.classList.remove("drag");
+          },
+          ondrop: (e) => {
+            if (e.defaultPrevented || !hasDraggedFiles(e.dataTransfer)) return;
+            e.preventDefault();
+            e.stopPropagation?.();
+            dropZone.classList.remove("drag");
+            handleQrFiles(extractDroppedFiles(e.dataTransfer));
+          },
           onpaste: (e) => {
-            const items = [...(e.clipboardData?.items || [])];
-            const imgFiles = items.filter((it) => it.kind === "file" && it.type.startsWith("image/")).map((it) => it.getAsFile()).filter(Boolean);
-            if (imgFiles.length) { e.preventDefault(); handleQrFiles(imgFiles); }
+            if (e.defaultPrevented) return;
+            const imgFiles = extractClipboardImageFiles(e.clipboardData);
+            if (imgFiles.length) {
+              e.preventDefault();
+              e.stopPropagation?.();
+              handleQrFiles(imgFiles);
+            }
           }
         },
           h("h3", {}, t("totp_import_title")),
@@ -8100,6 +8209,56 @@ function openTotpVaultModal() {
         );
         bodyEl.replaceChildren(msgEl, secPanel, bkPanel);
         syncPwBusy();
+      }
+    };
+
+    const onWindowDragOver = (e) => {
+      if (closed || !hasDraggedFiles(e.dataTransfer)) return;
+      e.preventDefault();
+      if (!vaultStatus.locked && !vaultStatus.corrupted && tab === "add") {
+        if (e.dataTransfer) e.dataTransfer.dropEffect = "copy";
+        activeDropZone?.classList.add("drag");
+      } else if (e.dataTransfer) {
+        e.dataTransfer.dropEffect = "none";
+      }
+    };
+    const onWindowDragLeave = (e) => {
+      if (!e.relatedTarget) activeDropZone?.classList.remove("drag");
+    };
+    const onWindowDrop = (e) => {
+      if (closed || e.defaultPrevented || !hasDraggedFiles(e.dataTransfer)) return;
+      e.preventDefault();
+      activeDropZone?.classList.remove("drag");
+      if (!vaultStatus.locked && !vaultStatus.corrupted && tab === "add") {
+        handleQrFiles(extractDroppedFiles(e.dataTransfer));
+      }
+    };
+    const onDocPaste = (e) => {
+      if (closed || vaultStatus.locked || vaultStatus.corrupted || tab !== "add" || e.defaultPrevented) return;
+      const imgFiles = extractClipboardImageFiles(e.clipboardData);
+      if (imgFiles.length) {
+        e.preventDefault();
+        handleQrFiles(imgFiles);
+      }
+    };
+    const hasWinEvt = typeof window !== "undefined" && typeof window.addEventListener === "function";
+    const hasDocEvt = typeof document !== "undefined" && typeof document.addEventListener === "function";
+    if (hasWinEvt) {
+      window.addEventListener("dragover", onWindowDragOver);
+      window.addEventListener("dragleave", onWindowDragLeave);
+      window.addEventListener("drop", onWindowDrop);
+    }
+    if (hasDocEvt) {
+      document.addEventListener("paste", onDocPaste);
+    }
+    detachModalListeners = () => {
+      if (hasWinEvt && typeof window.removeEventListener === "function") {
+        window.removeEventListener("dragover", onWindowDragOver);
+        window.removeEventListener("dragleave", onWindowDragLeave);
+        window.removeEventListener("drop", onWindowDrop);
+      }
+      if (hasDocEvt && typeof document.removeEventListener === "function") {
+        document.removeEventListener("paste", onDocPaste);
       }
     };
 

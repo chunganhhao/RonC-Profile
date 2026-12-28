@@ -89,6 +89,8 @@ Declared in [`requirements.txt`](requirements.txt), [`requirements-dev.txt`](req
 | `cryptography` | https://github.com/pyca/cryptography | PyCA | Apache-2.0 OR BSD-3-Clause | Authenticated encryption and key derivation (AES-256-GCM / PBKDF2) for 2FA & Unified Secrets Vault |
 | `python-dotenv` | https://github.com/theskumar/python-dotenv | Saurabh Kumar | BSD-3-Clause | `.env` configuration loader |
 | `tzdata` | https://github.com/python/tzdata | Python Software Foundation / IANA | Apache-2.0 (data: Public Domain) | Timezone database (Windows/Linux) |
+| `zxing-cpp` | https://github.com/zxing-cpp/zxing-cpp | Axel Waggershauser / ZXing-C++ Authors | Apache-2.0 | Offline QR image decoding fallback (Windows/Linux) |
+| `Pillow` | https://github.com/python-pillow/Pillow | Jeffrey A. Clark & Contributors | MIT-CMU | Image loading for offline QR decoding (Windows/Linux) |
 | `maxminddb` | https://github.com/maxmind/MaxMind-DB-Reader-python | MaxMind, Inc. | Apache-2.0 | GeoIP `.mmdb` reader (`camoucat[geoip]`) |
 | `zxcvbn` | https://github.com/dwolfhub/zxcvbn-python | Daniel Wolf | MIT | Offline password strength estimation |
 | `pytest` *(dev)* | https://github.com/pytest-dev/pytest | pytest-dev | MIT | Test runner |

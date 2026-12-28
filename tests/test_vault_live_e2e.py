@@ -2570,3 +2570,181 @@ def test_live_r18_settings_precommit_disconnect_reopen_render_and_stale_reads(
                     recheck_gate.close()
 
     loop.run_until_complete(_run())
+
+
+def test_live_totp_qr_drop_with_paired_vault_and_no_barcode_detector(
+    tmp_path, monkeypatch, live_browser
+):
+    import subprocess
+
+    from src.api.routes import totp as totp_routes
+
+    _forbid_real_pm(monkeypatch)
+    qr_payload = "otpauth://totp/Google:qrdrop@example.com?secret=JBSWY3DPEHPK3PXP&issuer=Google"
+    qr_payload_2 = "otpauth://totp/GitHub:qrpanel@example.com?secret=KRSXG5CTMVRXEZLU&issuer=GitHub"
+    if sys.platform == "darwin":
+        gen_script = r"""
+ObjC.import("CoreImage");
+ObjC.import("AppKit");
+ObjC.import("Foundation");
+function run(argv) {
+  var data = $.NSString.stringWithString(argv[0]).dataUsingEncoding($.NSUTF8StringEncoding);
+  var f = $.CIFilter.filterWithName("CIQRCodeGenerator");
+  f.setValueForKey(data, "inputMessage");
+  var ci = f.outputImage.imageByApplyingTransform($.CGAffineTransformMakeScale(10, 10));
+  var rep = $.NSBitmapImageRep.alloc.initWithCIImage(ci);
+  var png = rep.representationUsingTypeProperties($.NSBitmapImageFileTypePNG, $.NSDictionary.dictionary);
+  return ObjC.unwrap(png.base64EncodedStringWithOptions(0));
+}
+"""
+
+        def _gen_qr_b64(payload: str) -> str:
+            return subprocess.run(
+                ["osascript", "-l", "JavaScript", "-e", gen_script, payload],
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=True,
+            ).stdout.strip()
+
+        qr_b64 = _gen_qr_b64(qr_payload)
+        qr_b64_2 = _gen_qr_b64(qr_payload_2)
+    else:
+        import base64 as _b64
+
+        # Two distinct 1x1 valid PNGs so non-macOS CI exercises distinct payload mapping.
+        qr_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4//8/AAX+Av4N70a4AAAAAElFTkSuQmCC"
+        qr_b64_2 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgYGAAAAAEAAH2FzhVAAAAAElFTkSuQmCC"
+        payload_by_bytes = {
+            _b64.b64decode(qr_b64): [qr_payload],
+            _b64.b64decode(qr_b64_2): [qr_payload_2],
+        }
+        monkeypatch.setattr(
+            totp_routes, "decode_qr_image_bytes", lambda data: payload_by_bytes[data]
+        )
+
+    loop, browser = live_browser
+
+    async def _run():
+        with LiveVaultServer(tmp_path, encrypted_pw="old-2fa-pw", paired_pw="MasterPass!99") as env:
+            # Configure auto_lock_minutes = 0 to match user report
+            tok = env.vc.unlock("MasterPass!99")["session_token"]
+            env.vc.set_auto_lock_minutes(tok, 0)
+            env.vc.lock_all()
+
+            decode_events: list[dict] = []
+            import_events: list[dict] = []
+
+            async with _open_app_page(
+                browser, env, init_script="delete window.BarcodeDetector;"
+            ) as page:
+
+                def _on_response(resp):
+                    ev = {
+                        "status": resp.status,
+                        "has_vault_session": bool(resp.request.headers.get("x-vault-session")),
+                    }
+                    if resp.url.endswith("/api/v1/totp/decode-qr"):
+                        decode_events.append(ev)
+                    elif resp.url.endswith("/api/v1/totp/import"):
+                        import_events.append(ev)
+
+                page.on("response", _on_response)
+                await page.click("#vault-btn")
+                await page.fill("#vlt-unlock-pw", "MasterPass!99")
+                await page.click("#vlt-unlock-submit")
+                await page.wait_for_selector("[data-vlt-sec='totp']")
+                await page.click("[data-vlt-sec='totp']")
+                await page.wait_for_selector("#vlt-manage-2fa-btn")
+                await page.click("#vlt-manage-2fa-btn")
+                await page.wait_for_selector(".totp-tab")
+
+                # Switch to Add tab and verify BarcodeDetector is removed
+                await page.locator(".totp-tab").nth(1).click()
+                await page.wait_for_selector(".totp-drop")
+                has_bd = await page.evaluate("() => 'BarcodeDetector' in window")
+                assert has_bd is False
+
+                start_url = page.url
+
+                # Drop QR PNG directly onto .totp-drop
+                await page.evaluate(
+                    """(b64) => {
+                      const bin = atob(b64);
+                      const bytes = new Uint8Array(bin.length);
+                      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+                      const file = new File([bytes], 'Screenshot 2026-12-28.png', { type: 'image/png' });
+                      const dt = new DataTransfer();
+                      dt.items.add(file);
+                      const dz = document.querySelector('.totp-drop');
+                      dz.dispatchEvent(new DragEvent('dragover', { bubbles: true, cancelable: true, dataTransfer: dt }));
+                      dz.dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: dt }));
+                    }""",
+                    qr_b64,
+                )
+
+                await page.wait_for_function(
+                    "() => document.querySelector('#modal-root')?.innerText.includes('qrdrop@example.com')",
+                    timeout=15000,
+                )
+                assert len(decode_events) == 1
+                assert len(import_events) == 1
+                assert decode_events[0] == {"status": 200, "has_vault_session": True}
+                assert import_events[0] == {"status": 200, "has_vault_session": True}
+                assert await page.locator("#tv-unlock-pw").count() == 0
+                assert page.url == start_url
+
+                # Drop a file outside .totp-drop (on modal backdrop/heading area) — must prevent nav & stay unlocked
+                drop_res = await page.evaluate(
+                    """(b64) => {
+                      const bin = atob(b64);
+                      const bytes = new Uint8Array(bin.length);
+                      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+                      const file = new File([bytes], 'Screenshot 2026-12-28.png', { type: 'image/png' });
+                      const dt = new DataTransfer();
+                      dt.items.add(file);
+                      const target = document.querySelector('#modal-root .modal-head');
+                      const ov = new DragEvent('dragover', { bubbles: true, cancelable: true, dataTransfer: dt });
+                      target.dispatchEvent(ov);
+                      const dp = new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: dt });
+                      target.dispatchEvent(dp);
+                      return { ovPrevented: ov.defaultPrevented, dpPrevented: dp.defaultPrevented };
+                    }""",
+                    qr_b64,
+                )
+                assert drop_res == {"ovPrevented": True, "dpPrevented": True}
+                assert len(decode_events) == 1
+                assert len(import_events) == 1
+                assert page.url == start_url
+                assert await page.locator("#tv-unlock-pw").count() == 0
+
+                # Drop a distinct QR PNG onto importPanel (outside .totp-drop) on Add tab — must decode, import & stay unlocked
+                await page.locator(".totp-tab").nth(1).click()
+                await page.wait_for_selector(".totp-drop")
+                await page.evaluate(
+                    """(b64) => {
+                      const bin = atob(b64);
+                      const bytes = new Uint8Array(bin.length);
+                      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+                      const file = new File([bytes], 'Screenshot-panel.png', { type: '' });
+                      const dt = new DataTransfer();
+                      dt.items.add(file);
+                      const panels = document.querySelectorAll('#modal-root .totp-panel');
+                      const panel = panels[1];
+                      panel.dispatchEvent(new DragEvent('dragover', { bubbles: true, cancelable: true, dataTransfer: dt }));
+                      panel.dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: dt }));
+                    }""",
+                    qr_b64_2,
+                )
+                await page.wait_for_function(
+                    "() => document.querySelector('#modal-root')?.innerText.includes('qrpanel@example.com')",
+                    timeout=15000,
+                )
+                assert len(decode_events) == 2
+                assert len(import_events) == 2
+                assert decode_events[1] == {"status": 200, "has_vault_session": True}
+                assert import_events[1] == {"status": 200, "has_vault_session": True}
+                assert await page.locator("#tv-unlock-pw").count() == 0
+                assert page.url == start_url
+
+    loop.run_until_complete(_run())
