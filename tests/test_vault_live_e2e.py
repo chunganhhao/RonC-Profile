@@ -343,7 +343,7 @@ def test_live_r15_reload_and_lock_during_change_show_outcome_and_clear_on_unlock
             sub = tmp_path / f"reload_{idx}_{outcome}"
             sub.mkdir()
             with LiveVaultServer(sub, encrypted_pw="old-2fa-pw") as env:
-                async with _open_app_page(browser, env) as page:
+                async with _open_app_page(browser, env, pause_clock=True) as page:
                     await _open_standalone_2fa_security(page)
                     await page.fill("#tv-pw-cur", cur_pw)
                     await page.fill("#tv-pw-new", "new-2fa-pw")

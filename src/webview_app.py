@@ -25,6 +25,7 @@ import threading
 import time
 import urllib.request
 import webbrowser
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -502,6 +503,154 @@ def _run_browser_server_loop(
                 signal.signal(sig, handler)
 
 
+@contextlib.contextmanager
+def _native_signal_shutdown(win: Any) -> Iterator[None]:
+    """Route termination signals to `win.destroy()` so pywebview exits cleanly and runs cleanup."""
+    if win is None or threading.current_thread() is not threading.main_thread():
+        yield
+        return
+
+    stop_requested = threading.Event()
+    done_event = threading.Event()
+    events = getattr(win, "events", None)
+    shown_event = getattr(events, "shown", None) if events is not None else None
+
+    def _destroy_window() -> None:
+        destroy = getattr(win, "destroy", None)
+        if callable(destroy):
+            with contextlib.suppress(Exception):
+                destroy()
+
+    def _request_destroy() -> None:
+        # Window.destroy() waits up to 20s for events.shown; never block the GUI loop before show.
+        is_shown = getattr(shown_event, "is_set", None)
+        if not callable(is_shown) or is_shown():
+            _destroy_window()
+
+    def _restore_signal_handlers(handlers: dict[int, Any]) -> None:
+        for sig, handler in handlers.items():
+            if handler is not None:
+                with contextlib.suppress(OSError, ValueError, TypeError):
+                    signal.signal(sig, handler)
+
+    def _on_shown(*_args: Any) -> None:
+        if stop_requested.is_set() and not done_event.is_set():
+            _destroy_window()
+
+    shown_subscribed = False
+    if shown_event is not None:
+        with contextlib.suppress(Exception):
+            shown_event += _on_shown
+            shown_subscribed = True
+
+    def _unsubscribe_shown() -> None:
+        nonlocal shown_event
+        if shown_subscribed and shown_event is not None:
+            with contextlib.suppress(Exception):
+                shown_event -= _on_shown
+
+    if sys.platform.startswith("linux"):
+        glib = None
+        with contextlib.suppress(ImportError):
+            from gi.repository import GLib as glib
+        if glib is not None and hasattr(glib, "unix_signal_add"):
+            prev_handlers: dict[int, Any] = {}
+            source_ids: dict[int, int] = {}
+            fired: set[int] = set()
+            source_remove = getattr(glib, "SOURCE_REMOVE", False)
+            priority = getattr(glib, "PRIORITY_DEFAULT", 0)
+
+            def _make_cb(sig: int):
+                def _cb() -> Any:
+                    fired.add(sig)
+                    stop_requested.set()
+                    if not done_event.is_set():
+                        _request_destroy()
+                    return source_remove
+
+                return _cb
+
+            for sig in (signal.SIGTERM, signal.SIGINT):
+                with contextlib.suppress(OSError, ValueError):
+                    prev_handlers[sig] = signal.getsignal(sig)
+                with contextlib.suppress(Exception):
+                    source_ids[sig] = glib.unix_signal_add(priority, sig, _make_cb(sig))
+            try:
+                yield
+            finally:
+                done_event.set()
+                _unsubscribe_shown()
+                for sig, source_id in source_ids.items():
+                    if sig not in fired:
+                        with contextlib.suppress(Exception):
+                            glib.source_remove(source_id)
+                _restore_signal_handlers(prev_handlers)
+            return
+
+    if sys.platform == "darwin":
+        mach_signals = None
+        with contextlib.suppress(ImportError):
+            from PyObjCTools import MachSignals as mach_signals
+        if mach_signals is not None:
+            prev_term = None
+            with contextlib.suppress(OSError, ValueError):
+                prev_term = signal.getsignal(signal.SIGTERM)
+            prev_mach = mach_signals.getsignal(signal.SIGTERM)
+
+            def _on_mach_signal(_signum: int) -> None:
+                stop_requested.set()
+                if not done_event.is_set():
+                    _request_destroy()
+
+            mach_signals.signal(signal.SIGTERM, _on_mach_signal)
+            try:
+                yield
+            finally:
+                done_event.set()
+                _unsubscribe_shown()
+                if prev_mach is not None:
+                    with contextlib.suppress(Exception):
+                        mach_signals.signal(signal.SIGTERM, prev_mach)
+                else:
+                    with contextlib.suppress(Exception):
+                        from objc import _machsignals
+
+                        _machsignals._signalmapping.pop(signal.SIGTERM, None)
+                    _restore_signal_handlers({signal.SIGTERM: prev_term})
+            return
+
+    sigs = (signal.SIGTERM,) if sys.platform == "win32" else (signal.SIGTERM, signal.SIGINT)
+    prev_handlers = {}
+    wake_event = threading.Event()
+
+    def _on_py_signal(_signum: int, _frame: Any) -> None:
+        stop_requested.set()
+        wake_event.set()
+
+    for sig in sigs:
+        try:
+            prev_handlers[sig] = signal.getsignal(sig)
+            signal.signal(sig, _on_py_signal)
+        except (OSError, ValueError):
+            pass
+
+    def _watch_signal() -> None:
+        wake_event.wait()
+        if stop_requested.is_set() and not done_event.is_set():
+            _request_destroy()
+
+    watcher = threading.Thread(target=_watch_signal, daemon=True, name="ronc-webview-signal")
+    watcher.start()
+    try:
+        yield
+    finally:
+        done_event.set()
+        _unsubscribe_shown()
+        _restore_signal_handlers(prev_handlers)
+        wake_event.set()
+        watcher.join(timeout=1.0)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="RonC Profile desktop window (pywebview)")
     parser.add_argument(
@@ -604,7 +753,8 @@ def main() -> None:
                 if sys.platform == "win32":
                     start_kwargs["gui"] = "edgechromium"
                 # macOS requires webview.start() on the main thread.
-                webview.start(**start_kwargs)
+                with _native_signal_shutdown(win):
+                    webview.start(**start_kwargs)
             except Exception as exc:
                 logger.warning(
                     "pywebview failed to start (%s); falling back to browser window.", exc
