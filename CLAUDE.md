@@ -2,7 +2,7 @@
 
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
-RonC Profile is a Python 3.10+ manager for [Camoufox](https://github.com/daijro/camoufox) anti-detect browser profiles: a Flet desktop UI, a FastAPI REST API + single-file web panel, and an MCP server for AI agents.
+RonC Profile is a Python 3.10+ manager for [Camoufox](https://github.com/daijro/camoufox) anti-detect browser profiles: a `pywebview` desktop shell (with Chromium `--app` / browser fallback), a FastAPI REST API + single-file web panel, and an MCP server for AI agents.
 
 ## Open source first
 
@@ -21,7 +21,7 @@ This is a public MIT-licensed repository (`github.com/chunganhhao/RonC-Profile`)
 pip install -r requirements-dev.txt     # dev deps (runtime deps live in requirements.txt)
 python -m camoucat fetch                # download the browser; needed only to actually launch profiles
 
-python -m src.main                      # desktop app + API on 127.0.0.1:8000
+python -m src.main                      # desktop app (pywebview + browser fallback) on a free loopback port
 python -m src.server [--port N] [--headed]   # API + web panel at /, no desktop window, browsers hidden
 python ronc_profile_mcp.py                # MCP over stdio (client of a running API; FOXPROFILE_URL / FOXPROFILE_API_TOKEN)
 
@@ -37,7 +37,7 @@ Run everything from the repo root: `profiles.json`, `camoufox_data/`, `logs/` an
 
 ## Architecture
 
-**One `Container`, two front ends.** `src/core/container.py` lazily builds the services (`ProfileManager`, `BrowserLauncher`, `ProxyService`, `EventBus`). In desktop mode (`src/main.py`) the FastAPI app runs in a background thread of the same process as the Flet UI and shares that container. The UI calls services directly; API routes that mutate state call `event_bus.emit()` so the desktop UI refreshes. Server mode (`src/server.py`) builds the same container with no UI.
+**One `Container`, one web panel.** `src/core/container.py` lazily builds the services (`ProfileManager`, `BrowserLauncher`, `ProxyService`, `EventBus`). In desktop mode (`src/webview_app.py`, delegated from `src/main.py`) the FastAPI app runs in a background thread on a random free loopback port (override with `--port`) and renders `src/web/index.html` inside `pywebview` (falling back to a Chromium `--app` window or default browser when `pywebview` or Windows WebView2 is unavailable). Server mode (`src/server.py`) builds the same container with no desktop window.
 
 **Each browser is a subprocess.** `BrowserLauncher` (`services/browser/launcher.py`) spawns `services/browser/runner.py` per profile and reads a line protocol from its stdout: `CONTROL:<port>:<token>`, then `BROWSER_STARTED`, `BROWSER_CLOSED`, `LAUNCH_FAILED: ...`. `CONTROL` must be printed before `BROWSER_STARTED`. The runner hosts an aiohttp control server (`control.py`) on loopback with a per-launch token; the API's page-control routes (`api/routes/page.py`) forward through `BrowserLauncher.control()` to it. `control.py` also enforces the URL scheme allow-list (`http`, `https`, `about` only).
 
@@ -53,7 +53,7 @@ Run everything from the repo root: `profiles.json`, `camoufox_data/`, `logs/` an
 
 **Config** is read from `FOXPROFILE_*` env vars (and `.env`) at import time in `src/core/config.py`. Anything that must change it, like server mode defaulting `FOXPROFILE_HEADLESS=true`, has to set the env var before `src.core.config` is imported; runner subprocesses inherit it through the environment.
 
-**UI.** The web panel is one static file, `src/web/index.html` (no build step, no external requests), served at `/`; its design tokens are the CSS custom properties in `:root` and its strings live in its own `I18N` object (vi + en), not in `strings.py`. Fonts (Be Vietnam Pro, JetBrains Mono, OFL) ship in `src/assets/fonts/` and are served publicly at `/assets/fonts/{name}` for the panel and registered by `theme/page.py` for Flet (one family per weight, since Flet maps one file per family). The Flet app is `src/ui/`: `theme/colors.py` (`COLORS` + font family constants) and `theme/styles.py` hold the tokens; `App._build_ui()` builds every control and is called again by `_set_language()`, because `strings.set_language()` only changes what `get_string` returns for controls built afterwards. Profile rows share one column grid (`profile_card.COLUMNS`) with the header row.
+**UI.** The panel is one static file, `src/web/index.html` (no build step, no external requests), served at `/` and rendered in both the browser and the `pywebview` desktop window; its design tokens are the CSS custom properties in `:root` and its strings live in its own `I18N` object (vi + en), not in `strings.py`. Fonts (Be Vietnam Pro, JetBrains Mono, OFL) ship in `src/assets/fonts/` and are served publicly at `/assets/fonts/{name}`.
 
 ## Conventions
 

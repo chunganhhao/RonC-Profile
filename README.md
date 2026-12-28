@@ -95,10 +95,10 @@ python -m src.webview_app   # New native WebView desktop window (Obra UI + live 
 python -m src.main          # Desktop window (pywebview, or Chromium --app / browser fallback)
 ```
 
-- **macOS 1-click:** double-click `run_ronc_profile.command` (prefers `.venv`, opens `src.webview_app`, falls back to `src.main` if `pywebview` is not installed).
+- **macOS 1-click:** double-click `run_ronc_profile.command` (prefers `.venv` and launches `src.webview_app` directly, falling back automatically to a Chromium `--app` window or default browser when `pywebview` is not installed).
 - **Windows 1-click:** double-click `run_ronc_profile.bat` (launches `pywebview` WebView2, falling back automatically to a Chromium `--app` window or default browser when WebView2 is absent; legacy `--webview` is still accepted).
 
-The app opens the manager window and serves the API on `http://127.0.0.1:8000` (random free loopback port in `src.webview_app`); API docs are at `/docs`. Set `FOXPROFILE_LANG=vi` for the Vietnamese UI.
+The desktop app (`src.webview_app` / `src.main`) serves the API on a random free loopback port (override with `--port`), while server mode (`src.server`) defaults to `http://127.0.0.1:8000`; API docs are at `/docs`. Set `FOXPROFILE_LANG=vi` for the Vietnamese UI.
 
 ## Unified Vault
 

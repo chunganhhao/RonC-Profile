@@ -95,10 +95,10 @@ python -m src.webview_app   # Cửa sổ desktop WebView mới (giao diện Obra
 python -m src.main          # Cửa sổ desktop (pywebview, tự fallback sang Chromium --app / trình duyệt)
 ```
 
-- **macOS bấm đúp:** mở `run_ronc_profile.command` (tự dùng `.venv`, mở `src.webview_app`, tự lùi về `src.main` nếu chưa cài `pywebview`).
+- **macOS bấm đúp:** mở `run_ronc_profile.command` (tự dùng `.venv` và mở thẳng `src.webview_app`, tự fallback sang cửa sổ Chromium `--app` hoặc trình duyệt mặc định nếu chưa cài `pywebview`).
 - **Windows bấm đúp:** mở `run_ronc_profile.bat` (mặc định mở `pywebview` WebView2; nếu máy thiếu WebView2 sẽ tự fallback sang cửa sổ Chromium `--app` hoặc trình duyệt mặc định; cờ `--webview` cũ vẫn tương thích).
 
-Ứng dụng mở cửa sổ quản lý và chạy API tại `http://127.0.0.1:8000` (cổng loopback trống tự động với `src.webview_app`); tài liệu API ở `/docs`. Đặt `FOXPROFILE_LANG=vi` để dùng giao diện tiếng Việt.
+Ứng dụng desktop (`src.webview_app` / `src.main`) chạy API trên cổng loopback trống tự động (đổi bằng `--port`), còn chế độ server (`src.server`) mặc định tại `http://127.0.0.1:8000`; tài liệu API ở `/docs`. Đặt `FOXPROFILE_LANG=vi` để dùng giao diện tiếng Việt.
 
 ## Kho hợp nhất
 
