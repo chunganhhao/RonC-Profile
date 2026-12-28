@@ -1872,7 +1872,6 @@ def test_pending_migration_runner_retry_and_desktop_reset_guard(tmp_path, monkey
 
     from src.models.profile import Profile
     from src.services.browser import runner
-    from src.ui.actions import cookies as cookie_actions
 
     pm, bl, data, _, _, _, _, exe_159 = _camoufox_test_env(tmp_path, monkeypatch)
     pm.profiles["pend_r"] = Profile("pend_r", os_type="macos", engine="camoufox", core_version=None)
@@ -1955,31 +1954,6 @@ def test_pending_migration_runner_retry_and_desktop_reset_guard(tmp_path, monkey
     )
     assert (pdir / "fingerprint.json").is_file()
     assert (pdir / "geo_locale.json").is_file()
-
-    # 3. Desktop on_reset_fingerprint refuses while pending without deleting fingerprint.json.
-    logs = []
-    reset_cb = []
-    confirm_cb = []
-    monkeypatch.setattr(cookie_actions, "DATA_DIR", str(data))
-    monkeypatch.setattr(
-        cookie_actions,
-        "open_cookie_dialog",
-        lambda _page, _name, _fp_line, _on_exp, _on_imp, on_reset: reset_cb.append(on_reset),
-    )
-    monkeypatch.setattr(
-        cookie_actions,
-        "open_confirm_dialog",
-        lambda _page, _name, fn, **_kw: confirm_cb.append(fn),
-    )
-    cookie_actions.manage_cookies(
-        SimpleNamespace(), "pend_r", SimpleNamespace(), pm, bl, logs.append
-    )
-    assert len(reset_cb) == 1
-    reset_cb[0]()
-    assert len(confirm_cb) == 1
-    confirm_cb[0]()
-    assert (pdir / "fingerprint.json").is_file()
-    assert any("pending" in m.lower() for m in logs)
 
 
 def test_resolve_launch_target_rejects_unrecognized_version_on_new_profile(tmp_path, monkeypatch):

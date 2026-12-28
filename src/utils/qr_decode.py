@@ -11,11 +11,13 @@ import tempfile
 
 MAX_QR_IMAGE_BYTES = 10 * 1024 * 1024
 
+_JXA_JSON_MARKER = "__RONC_QR_JSON__:"
+
 _MACOS_VISION_FILE_JXA = r"""
 ObjC.import("Vision");
 ObjC.import("Foundation");
 function run(argv) {
-  if (!argv || argv.length < 1) return JSON.stringify([]);
+  if (!argv || argv.length < 1) return "__RONC_QR_JSON__:" + JSON.stringify([]);
   var path = argv[0];
   var url = $.NSURL.fileURLWithPath(path);
   var req = $.VNDetectBarcodesRequest.alloc.init;
@@ -23,7 +25,7 @@ function run(argv) {
   var handler = $.VNImageRequestHandler.alloc.initWithURLOptions(url, $.NSDictionary.dictionary);
   var err = Ref();
   var ok = handler.performRequestsError($.NSArray.arrayWithObject(req), err);
-  if (!ok) return JSON.stringify([]);
+  if (!ok) return "__RONC_QR_JSON__:" + JSON.stringify([]);
   var results = req.results;
   var out = [];
   if (results) {
@@ -35,7 +37,7 @@ function run(argv) {
       }
     }
   }
-  return JSON.stringify(out);
+  return "__RONC_QR_JSON__:" + JSON.stringify(out);
 }
 """
 
@@ -52,7 +54,7 @@ function run(argv) {
   }
   if (imgData && !imgData.isNil() && imgData.length > 0) {
     if (imgData.length > maxBytes) {
-      return JSON.stringify({ kind: "too_large", size: Number(imgData.length), payloads: [] });
+      return "__RONC_QR_JSON__:" + JSON.stringify({ kind: "too_large", size: Number(imgData.length), payloads: [] });
     }
     var req = $.VNDetectBarcodesRequest.alloc.init;
     req.symbologies = $.NSArray.arrayWithObject($.VNBarcodeSymbologyQR);
@@ -69,7 +71,7 @@ function run(argv) {
         }
       }
       if (out.length > 0) {
-        return JSON.stringify({ kind: "image", payloads: out });
+        return "__RONC_QR_JSON__:" + JSON.stringify({ kind: "image", payloads: out });
       }
     }
   }
@@ -77,12 +79,22 @@ function run(argv) {
   if (txt && !txt.isNil()) {
     var str = ObjC.unwrap(txt);
     if (str && (str.toLowerCase().indexOf("otpauth://") !== -1 || str.toLowerCase().indexOf("otpauth-migration://") !== -1)) {
-      return JSON.stringify({ kind: "text", payloads: [str] });
+      return "__RONC_QR_JSON__:" + JSON.stringify({ kind: "text", payloads: [str] });
     }
   }
-  return JSON.stringify({ kind: "none", payloads: [] });
+  return "__RONC_QR_JSON__:" + JSON.stringify({ kind: "none", payloads: [] });
 }
 """
+
+
+def _parse_jxa_json(stdout: str, default: str):
+    """Parse JSON payload from osascript stdout, ignoring noisy Vision/CoreML VM diagnostics."""
+    raw = stdout or ""
+    if _JXA_JSON_MARKER in raw:
+        payload = raw.rsplit(_JXA_JSON_MARKER, 1)[1].strip()
+    else:
+        payload = raw.strip() or default
+    return json.loads(payload)
 
 
 class QRDecodeError(RuntimeError):
@@ -175,7 +187,7 @@ def _try_macos_vision(data: bytes) -> list[str] | None:
             raise QRDecodeError(
                 f"macOS Vision QR decoder failed: {(proc.stderr or proc.stdout).strip()[:200]}"
             )
-        parsed = json.loads((proc.stdout or "").strip() or "[]")
+        parsed = _parse_jxa_json(proc.stdout, "[]")
         if not isinstance(parsed, list):
             return []
         return [str(item) for item in parsed if item]
@@ -239,7 +251,7 @@ def decode_qr_from_clipboard_macos() -> tuple[list[str], str]:
             f"Clipboard QR scan failed: {(proc.stderr or proc.stdout).strip()[:200]}"
         )
     try:
-        info = json.loads((proc.stdout or "").strip() or "{}")
+        info = _parse_jxa_json(proc.stdout, "{}")
     except json.JSONDecodeError as exc:
         raise QRDecodeError(f"Malformed clipboard QR output: {exc}") from exc
     kind = str(info.get("kind") or "none")

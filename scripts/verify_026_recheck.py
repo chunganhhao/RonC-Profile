@@ -3,7 +3,7 @@
 Spawns an isolated child process with all 10 `FOXPROFILE_*` env vars rooted in one
 `TemporaryDirectory`, verifies real `profiles.json` is never modified before/after,
 executes live Run #19 headless Chromium launches, Playwright HTTP-500 & two-editor
-stale-seed Web DOM E2E, Flet CPU-only save-contract checks, platform-less API PATCH
+stale-seed Web DOM E2E, platform-less API PATCH
 checks, and atomic refusal of incompatible 026 migrations.
 """
 
@@ -29,8 +29,6 @@ TRACKED_FILES: tuple[str, ...] = (
     "src/services/browser/fingerprint.py",
     "src/services/profile/manager.py",
     "src/api/routes/profiles.py",
-    "src/ui/actions/profile.py",
-    "src/ui/dialogs/profile.py",
     "src/web/index.html",
     "chrome_engine/tests/test_engine_unit.py",
     "tests/test_engine.py",
@@ -163,7 +161,6 @@ async def _run_child_async(tmp: pathlib.Path) -> dict:
     import hashlib as _hl
     import socket
 
-    import flet as ft
     import uvicorn
     from fastapi.testclient import TestClient
     from playwright.async_api import async_playwright
@@ -177,7 +174,6 @@ async def _run_child_async(tmp: pathlib.Path) -> dict:
     from src.core import config as cfg
     from src.core.container import Container
     from src.services.browser import chrome_prefetch, cores, fingerprint
-    from src.ui.dialogs.profile import open_profile_dialog
 
     for name in (
         "PROFILES_FILE",
@@ -554,90 +550,8 @@ async def _run_child_async(tmp: pathlib.Path) -> dict:
             if orig_env_exe is not None:
                 os.environ["FOXPROFILE_CHROME_EXECUTABLE"] = orig_env_exe
 
-        # 7. Save-contract checks (Flet stale CPU edit, platformless API PATCH, bound Run #19 atomic refusal).
-        class DummyPage:
-            dialog = None
-
-            def update(self):
-                pass
-
-            def show_dialog(self, dlg):
-                self.dialog = dlg
-
-            def pop_dialog(self):
-                pass
-
-        def walk(ctrl):
-            yield ctrl
-            for attr in ("content", "controls", "actions", "title"):
-                children = getattr(ctrl, attr, None)
-                for child in children if isinstance(children, list) else [children]:
-                    if isinstance(child, ft.Control):
-                        yield from walk(child)
-
-        assert (
-            client.post(
-                "/api/v1/profiles",
-                json={"name": "sc-flet-race", "os_type": "macos", "engine": "chrome"},
-            ).status_code
-            == 201
-        )
-        sc_race_dir = tmp / "camoufox_data/sc-flet-race"
-        chrome_persona.save(
-            sc_race_dir,
-            chrome_persona.Persona(
-                seed=39,
-                platform="macos",
-                platform_version="14.6.1",
-                brand="Edge",
-                hardware_concurrency=16,
-            ),
-        )
+        # 7. Save-contract checks (platformless API PATCH, bound Run #19 atomic refusal).
         pm_sc = app.state.container.profile_manager
-        sc_page = DummyPage()
-        sc_captured: dict = {}
-
-        def _sc_on_save(name, proxy, os_type, timezone, locale, engine, **kwargs):
-            sc_captured.update(kwargs)
-            pm_sc.update_profile(
-                "sc-flet-race",
-                name,
-                proxy,
-                os_type,
-                timezone,
-                locale,
-                initial_fingerprint=kwargs["initial_fingerprint"],
-            )
-            return None
-
-        open_profile_dialog(
-            sc_page, None, _sc_on_save, pm_sc.profiles["sc-flet-race"], profile_manager=pm_sc
-        )
-        assert (
-            client.patch(
-                "/api/v1/profiles/sc-flet-race",
-                json={"initial_fingerprint": {"seed": 45, "platform": "macos"}},
-            ).status_code
-            == 200
-        )
-        sc_ctrls = list(walk(sc_page.dialog))
-        sc_cores_dd = next(
-            c
-            for c in sc_ctrls
-            if isinstance(c, ft.Dropdown)
-            and any(o.key == "12" for o in (c.options or []))
-            and any(o.key == "16" for o in (c.options or []))
-        )
-        sc_cores_dd.value = "12"
-        sc_cores_dd.on_select(None)
-        sc_page.dialog.actions[-1].on_click(None)
-        sc_after_flet = chrome_persona.load(sc_race_dir)
-        assert sc_after_flet is not None
-        assert sc_after_flet.seed == 45 and sc_after_flet.hardware_concurrency == 12
-        assert sc_captured["initial_fingerprint"] == {
-            "platform": "macos",
-            "hardware_concurrency": 12,
-        }
 
         # Platformless CPU-only API PATCH on uninitialized macOS profile -> saves platform=macos.
         assert (
@@ -905,81 +819,6 @@ async def _run_child_async(tmp: pathlib.Path) -> dict:
             _fetch.installed_executable = orig_installed
             if fb_orig_env_exe is not None:
                 os.environ["FOXPROFILE_CHROME_EXECUTABLE"] = fb_orig_env_exe
-
-        # Uninitialized Flet CPU-only edit after Editor B creates seed 45 / Edge / 16.
-        assert (
-            err_client.post(
-                "/api/v1/profiles",
-                json={"name": "fb-flet-uninit", "os_type": "macos", "engine": "chrome"},
-            ).status_code
-            == 201
-        )
-        fb_uninit_dir = tmp / "camoufox_data/fb-flet-uninit"
-        fb_uninit_captured: dict = {}
-        fb_uninit_page = DummyPage()
-        orig_randbelow = chrome_persona.secrets.randbelow
-        chrome_persona.secrets.randbelow = lambda _: 38
-        try:
-            open_profile_dialog(
-                fb_uninit_page,
-                None,
-                lambda name, proxy, os_type, tz, loc, eng, **kw: (
-                    fb_uninit_captured.update(kw),
-                    pm_sc.update_profile(
-                        "fb-flet-uninit",
-                        name,
-                        proxy,
-                        os_type,
-                        tz,
-                        loc,
-                        initial_fingerprint=kw["initial_fingerprint"],
-                    ),
-                    None,
-                )[2],
-                pm_sc.profiles["fb-flet-uninit"],
-                profile_manager=pm_sc,
-            )
-        finally:
-            chrome_persona.secrets.randbelow = orig_randbelow
-        assert (
-            err_client.patch(
-                "/api/v1/profiles/fb-flet-uninit",
-                json={
-                    "initial_fingerprint": {
-                        "seed": 45,
-                        "platform": "macos",
-                        "brand": "Edge",
-                        "hardware_concurrency": 16,
-                    }
-                },
-            ).status_code
-            == 200
-        )
-        fb_cores_dd = next(
-            c
-            for c in walk(fb_uninit_page.dialog)
-            if isinstance(c, ft.Dropdown)
-            and any(o.key == "12" for o in (c.options or []))
-            and any(o.key == "16" for o in (c.options or []))
-        )
-        fb_cores_dd.value = "12"
-        fb_cores_dd.on_select(None)
-        fb_uninit_page.dialog.actions[-1].on_click(None)
-        assert fb_uninit_captured["initial_fingerprint"] == {
-            "platform": "macos",
-            "hardware_concurrency": 12,
-        }
-        fb_uninit_after = chrome_persona.load(fb_uninit_dir)
-        assert fb_uninit_after is not None
-        assert (
-            fb_uninit_after.seed,
-            fb_uninit_after.brand,
-            fb_uninit_after.hardware_concurrency,
-        ) == (
-            45,
-            "Edge",
-            12,
-        )
     finally:
         server.should_exit = True
         await server_task
@@ -1052,9 +891,6 @@ async def _run_child_async(tmp: pathlib.Path) -> dict:
             "run19_rollback_live_eval": leg39_live_eval,
         },
         "save_contract_verification": {
-            "flet_stale_cpu_payload": sc_captured["initial_fingerprint"],
-            "flet_after_newer_roll_seed": sc_after_flet.seed,
-            "flet_after_newer_roll_cpu": sc_after_flet.hardware_concurrency,
             "api_fresh_mac_no_platform_os": sc_fresh.platform,
             "api_fresh_mac_no_platform_cpu": sc_fresh.hardware_concurrency,
             "blocked_026_migration_status": sc_ref.status_code,
@@ -1080,12 +916,6 @@ async def _run_child_async(tmp: pathlib.Path) -> dict:
             "incompatible_partial_026_statuses": [
                 r_fb_bad_bounds.status_code,
                 r_fb_bad_lone.status_code,
-            ],
-            "flet_uninit_cpu_payload": fb_uninit_captured["initial_fingerprint"],
-            "flet_uninit_after_identity": [
-                fb_uninit_after.seed,
-                fb_uninit_after.brand,
-                fb_uninit_after.hardware_concurrency,
             ],
         },
     }

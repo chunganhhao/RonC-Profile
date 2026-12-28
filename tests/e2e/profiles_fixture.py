@@ -1,4 +1,4 @@
-"""Owned temporary server for Web UI and Flet rendered checks; never production data."""
+"""Owned temporary server for Web UI rendered checks; never production data."""
 
 import argparse
 import json
@@ -10,8 +10,6 @@ from pathlib import Path
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--port", type=int, required=True)
-    parser.add_argument("--flet", action="store_true")
-    parser.add_argument("--running-display", action="store_true")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="ronc-ui-fixture-") as temp:
         root = Path(temp)
@@ -24,6 +22,9 @@ def main():
             "CORE_HOME": "cores",
             "CORE_BACKUP_HOME": "backups",
             "CHROME_HOME": "chrome",
+            "EXTENSIONS_FILE": "extensions.json",
+            "EXTENSIONS_DIR": "extensions",
+            "PREFERENCES_FILE": "preferences.json",
             "TOTP_VAULT_FILE": "totp_vault.json",
             "SECRETS_VAULT_FILE": "secrets_vault.json",
         }.items():
@@ -43,38 +44,15 @@ def main():
                 "tags": [group, "Gemini Pixel"],
                 "notes": "Review before signing in",
             }
-        if args.flet:
-            data["Studio Gmail"]["tags"].append("W" * 64)
         (root / "profiles.json").write_text(json.dumps(data))
-        if args.flet:
-            import flet as ft
+        import uvicorn
 
-            from src.core.container import Container
-            from src.ui.app import App
-            from src.ui.theme.page import ASSETS_DIR
+        from src.api.app import create_app
+        from src.core.container import Container
+        from src.services.browser import chrome_prefetch
 
-            container = Container()
-
-            def fixture_main(page):
-                gui = App(container)
-                if args.running_display:
-                    gui.bl.is_running = lambda name: name == "Research"
-                    gui.bl.running_profile_names = lambda: {"Research"}
-                gui._main(page)
-                page.title = "RonC Profile UI fixture"
-                page.update()
-
-            os.environ["FLET_FORCE_WEB_SERVER"] = "1"
-            ft.run(fixture_main, view=None, host="127.0.0.1", port=args.port, assets_dir=ASSETS_DIR)
-        else:
-            import uvicorn
-
-            from src.api.app import create_app
-            from src.core.container import Container
-
-            uvicorn.run(
-                create_app(Container()), host="127.0.0.1", port=args.port, log_level="warning"
-            )
+        chrome_prefetch.start = lambda log=None: False
+        uvicorn.run(create_app(Container()), host="127.0.0.1", port=args.port, log_level="warning")
 
 
 if __name__ == "__main__":

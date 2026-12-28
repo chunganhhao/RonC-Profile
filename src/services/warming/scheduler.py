@@ -1549,7 +1549,7 @@ class WarmingSchedulerService:
             self._manual_peer_tasks.add(task_id)
         previous_state = task.status, task.last_triggered_slot
         task.status = "running"
-        if scheduled_slot is not None:
+        if scheduled_slot is not None and scheduled_slot > task.last_triggered_slot:
             task.last_triggered_slot = scheduled_slot
         cancel_ev = threading.Event()
         self._cancel_flags[task_id] = cancel_ev
@@ -2695,8 +2695,8 @@ class WarmingSchedulerService:
                     or not saved.enabled
                     or task.schedule_time != hhmm
                     or saved.schedule_time != hhmm
-                    or task.last_triggered_slot == slot
-                    or saved.last_triggered_slot == slot
+                    or task.last_triggered_slot >= slot
+                    or saved.last_triggered_slot >= slot
                 ):
                     continue
                 if self.run_task_async(

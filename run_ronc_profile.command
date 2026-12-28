@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Start RonC Profile (native WebView window) from this folder, preferring .venv.
+# Start RonC Profile (native WebView window, falling back to Chromium --app/browser).
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -13,9 +13,4 @@ else
   exit 1
 fi
 
-if "$PY" -c "import webview" >/dev/null 2>&1; then
-  exec "$PY" -B -m src.webview_app "$@"
-fi
-
-echo "pywebview not installed — falling back to classic desktop window (src.main)..."
-exec "$PY" -B -m src.main "$@"
+exec "$PY" -B -m src.webview_app "$@"

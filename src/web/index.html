@@ -593,7 +593,7 @@ input.ext-switch:checked::after { transform: translateX(16px); background: var(-
   .sheet-foot { flex: none; }
 }
 /* Every field remains available when the ledger becomes a compact list. */
-@container sheet (max-width: 1000px) {
+@container sheet (max-width: 900px) {
   .sheet-inner { min-width: 0; }
   .row.head-row { display: none; }
   .row.body { grid-template-columns: 24px 68px minmax(0, 1fr) auto; grid-template-areas: "sel id name stamp" "sel tags tags tags" "sel proxy proxy proxy" "sel rec rec rec" "sel notes notes notes" "acts acts acts acts"; row-gap: 8px; padding: 12px; }
@@ -994,7 +994,7 @@ input.ext-switch:checked::after { transform: translateX(16px); background: var(-
   </form>
 </div>
 
-<div id="vault-overlay" class="vault-overlay hidden" role="dialog" aria-modal="true" aria-label="Vault"></div>
+<div id="vault-overlay" class="vault-overlay hidden" aria-label="Vault"></div>
 
 <div id="modal-root"></div>
 <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
@@ -4474,23 +4474,25 @@ function syncViewerZoomUi() {
   fitViewerScreen();
 }
 function page(path) { return `/browser/${enc(viewing)}/page/${path}`; }
-function startViewerPolling(generation) {
+function startViewerPolling(generation, { immediate = true } = {}) {
   if (generation !== viewGeneration || viewTimer) return;
   setViewerBadge("poll");
-  updateScreen(false, generation);
+  if (immediate) updateScreen(false, generation);
   viewTimer = setInterval(() => updateScreen(false, generation), 1100);
 }
 async function startLiveStream(generation) {
   if (generation !== viewGeneration || !viewing) return;
   const ctrl = new AbortController();
   streamAbort = ctrl;
+  let streamConnected = false;
   try {
     const res = await api("GET", page("stream"), undefined, { raw: true, signal: ctrl.signal });
     if (generation !== viewGeneration || ctrl.signal.aborted) return;
     if (!res.ok || !res.body) {
-      startViewerPolling(generation);
+      startViewerPolling(generation, { immediate: false });
       return;
     }
+    streamConnected = true;
     setViewerBadge("cdp");
     await updateTabs(generation).catch(() => {});
     const reader = res.body.getReader();
@@ -4557,7 +4559,7 @@ async function startLiveStream(generation) {
         }
       }
     }
-    if (generation === viewGeneration && !ctrl.signal.aborted) startViewerPolling(generation);
+    if (generation === viewGeneration && !ctrl.signal.aborted) startViewerPolling(generation, { immediate: true });
   } catch (e) {
     if (generation === viewGeneration && !ctrl.signal.aborted) {
       if (e?.status === 409) {
@@ -4565,7 +4567,7 @@ async function startLiveStream(generation) {
         closeViewer();
         return;
       }
-      startViewerPolling(generation);
+      startViewerPolling(generation, { immediate: streamConnected });
     }
   } finally {
     if (streamAbort === ctrl) streamAbort = null;
@@ -8424,7 +8426,11 @@ function closeVaultOverlay() {
   wipeVaultDomAndDrafts();
   vaultOverlayOpen = false;
   const ov = $("vault-overlay");
-  if (ov) ov.classList.add("hidden");
+  if (ov) {
+    ov.classList.add("hidden");
+    ov.removeAttribute?.("role");
+    ov.removeAttribute?.("aria-modal");
+  }
   refreshTotpCount();
 }
 
@@ -10233,7 +10239,11 @@ async function loadVaultData({ silent = false, fromPoll = false } = {}) {
 async function openVaultOverlay() {
   vaultOverlayOpen = true;
   const ov = $("vault-overlay");
-  if (ov) ov.classList.remove("hidden");
+  if (ov) {
+    ov.setAttribute?.("role", "dialog");
+    ov.setAttribute?.("aria-modal", "true");
+    ov.classList.remove("hidden");
+  }
   bumpVaultGeneration();
   await loadVaultData();
 }

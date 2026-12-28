@@ -301,6 +301,11 @@ def make_api(tmp_path, monkeypatch):
         yield build
 
 
+def _is_unexpected_5xx(path: str, status_code: int) -> bool:
+    # 501 is the intentional capability response when no local QR decoder is installed on CI.
+    return status_code >= 500 and not (status_code == 501 and path == "/api/v1/totp/decode-qr")
+
+
 def _report(failures: list[str]) -> str:
     return f"{len(failures)} request(s) answered HTTP 5xx:\n" + "\n".join(failures[:40])
 
@@ -333,7 +338,7 @@ def test_hostile_path_parameters_never_return_500(make_api):
         for param, value in itertools.product(params, PATH_VALUES):
             api.seed()
             response = api.send(method, api.url(path, **{param: value}), api.body(operation))
-            if response.status_code >= 500:
+            if _is_unexpected_5xx(path, response.status_code):
                 failures.append(f"{response.status_code} {method} {path} {param}={_short(value)}")
     assert not failures, _report(failures)
 
@@ -350,7 +355,7 @@ def test_hostile_strings_in_every_body_field_never_return_500(make_api):
             current = base[field]
             mutated = [value] if isinstance(current, list) else value
             response = api.send(method, api.url(path), {**api.body(operation), field: mutated})
-            if response.status_code >= 500:
+            if _is_unexpected_5xx(path, response.status_code):
                 failures.append(f"{response.status_code} {method} {path} {field}={_short(value)}")
     assert not failures, _report(failures)
 
@@ -372,7 +377,7 @@ def test_wrong_json_types_never_return_500(make_api):
         for label, payload in cases:
             api.seed()
             response = api.send(method, api.url(path), payload)
-            if response.status_code >= 500:
+            if _is_unexpected_5xx(path, response.status_code):
                 failures.append(f"{response.status_code} {method} {path} {label}")
     assert not failures, _report(failures)
 
@@ -430,7 +435,7 @@ def test_non_ascii_headers_never_return_500(make_api, token):
         api.seed()
         headers = {"Content-Type": "application/json", **extra}
         response = api.send(method, api.url(path), api.body(operation), headers=headers)
-        if response.status_code >= 500:
+        if _is_unexpected_5xx(path, response.status_code):
             failures.append(f"{response.status_code} {method} {path} {_short(extra)}")
     assert not failures, _report(failures)
 

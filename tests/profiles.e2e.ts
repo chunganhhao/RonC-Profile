@@ -387,7 +387,7 @@ test('Select all keeps keyboard focus through both Space presses', async ({ app,
 
 test('table keeps its horizontal scroll after a changed background refresh', async ({ app, browser }) => {
   const token = 'fixture-token-' + 't'.repeat(32);
-  await browser.setViewport({ width: 1450, height: 850 });
+  await browser.setViewport({ width: 1240, height: 850 });
   await app.open('/');
   await browser.locator('#token').fill(token);
   await browser.locator('#login-form button').click();

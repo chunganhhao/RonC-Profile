@@ -1,6 +1,6 @@
 # Copilot Instructions — RonC Profile
 
-RonC Profile is a public MIT-licensed Python 3.10+ manager for anti-detect browser profiles (Camoucat Firefox default + `chrome_engine` fingerprint-chromium/Fury), with a Flet desktop UI, a FastAPI REST API + single-file web panel (`src/web/index.html`), and a FastMCP server (`src/mcp_server/server.py`).
+RonC Profile is a public MIT-licensed Python 3.10+ manager for anti-detect browser profiles (Camoucat Firefox default + `chrome_engine` fingerprint-chromium/Fury), with a `pywebview` desktop shell (plus Chromium `--app` / default-browser fallback when WebView2 or `pywebview` is unavailable), a FastAPI REST API + single-file web panel (`src/web/index.html`), and a FastMCP server (`src/mcp_server/server.py`).
 
 ## Security & Open-Source Rules
 
@@ -24,9 +24,9 @@ RonC Profile is a public MIT-licensed Python 3.10+ manager for anti-detect brows
 
 ## UI, i18n & Docs Conventions
 
-- Never hard-code UI strings in Flet: add keys to **both** `en` and `vi` in `src/core/strings.py` (`tests/test_strings.py` enforces parity).
-- Reuse design tokens in `src/ui/theme/colors.py` (`COLORS`) and CSS custom properties in `src/web/index.html` `:root` rather than introducing ad-hoc hex colors.
-- Keep the Flet desktop UI and `src/web/index.html` in sync for user-facing changes (keep `src/web/index.html` zero-build and zero external requests).
+- Never hard-code UI strings: add keys to **both** `en` and `vi` in `src/core/strings.py` (`tests/test_strings.py` enforces parity) and in `src/web/index.html` `I18N`.
+- Reuse CSS custom properties in `src/web/index.html` `:root` rather than introducing ad-hoc hex colors (keep `src/web/index.html` zero-build and zero external requests).
+- Desktop shell lives in `src/webview_app.py` (`src/main.py` delegates to it). On Windows, never allow `pywebview` to fall back to IE11 `mshtml`.
 - Keep `README.md` (English) and `README.vi.md` (Vietnamese) in sync. Log user-visible changes in `CHANGELOG.md` under `[Unreleased]`.
 - In Vietnamese UI copy, keep industry terms in English: profile, proxy, cookie, fingerprint, engine, timezone, locale, headless, API, MCP.
 - Follow Conventional Commits for PR titles and commit messages.

@@ -92,17 +92,17 @@ Run the app:
 
 ```bash
 python -m src.webview_app   # New native WebView desktop window (Obra UI + live remote viewer)
-python -m src.main          # Classic Flet desktop window
+python -m src.main          # Desktop window (pywebview, or Chromium --app / browser fallback)
 ```
 
 - **macOS 1-click:** double-click `run_ronc_profile.command` (prefers `.venv`, opens `src.webview_app`, falls back to `src.main` if `pywebview` is not installed).
-- **Windows 1-click:** double-click `run_ronc_profile.bat` (defaults to classic Flet `src.main`; pass `--webview` to try `src.webview_app`).
+- **Windows 1-click:** double-click `run_ronc_profile.bat` (launches `pywebview` WebView2, falling back automatically to a Chromium `--app` window or default browser when WebView2 is absent; legacy `--webview` is still accepted).
 
 The app opens the manager window and serves the API on `http://127.0.0.1:8000` (random free loopback port in `src.webview_app`); API docs are at `/docs`. Set `FOXPROFILE_LANG=vi` for the Vietnamese UI.
 
 ## Unified Vault
 
-Run `python -m src.webview_app` and select **Vault** for logins, API keys, secure notes and linked 2FA. The classic Flet app offers the 2FA dialog, not the full Vault panel.
+Run `python -m src.webview_app` (or `python -m src.main`) and select **Vault** for logins, API keys, secure notes and linked 2FA. Pass `--browser` to open directly in a Chromium `--app` window or your default browser.
 
 1. **Set up or upgrade.** Before upgrading, close all clients and make a protected offline copy of your old `totp_vault.json` (it may contain plaintext secrets). If prompted, enter the existing 2FA password. A legacy 6–7 character password works for verification only. Choose and confirm a strong Master Password (at least 8 characters), then select **Initialize Vault**. Check your accounts before linking a login to a 2FA entry. After pairing, keep `secrets_vault.json`, `totp_vault.json` and the hidden `.ronc_vault_paired.json` together. Never mix files from different snapshots.
 2. **Lock when leaving.** Use **Lock**, not just the back button. **Settings** controls idle auto-lock (default: 15 minutes). The panel tries to clear the last copied value after 30 seconds if it still matches. Clipboard permissions or closing the app can prevent cleanup.
@@ -347,4 +347,4 @@ Third-party code, patches, fonts, and upstream browser engines retain their resp
 - **[fingerprint-chromium](https://github.com/adryfish/fingerprint-chromium)** by **adryfish** (BSD-3-Clause) for the Chrome engine, including **[PR #109](https://github.com/adryfish/fingerprint-chromium/pull/109)** by **woolong900** (canvas pixel-addressing fix on the **[Bromite](https://github.com/bromite/bromite)** canvas-noise patch by **csagan5** / **Slaviro**).
 - **[ungoogled-chromium](https://github.com/ungoogled-software/ungoogled-chromium)** and **[ungoogled-chromium-macos](https://github.com/ungoogled-software/ungoogled-chromium-macos)** by The ungoogled-chromium Authors (BSD-3-Clause), together with **[Chromium](https://chromium.googlesource.com/chromium/src)** and **[Google Dawn](https://dawn.googlesource.com/dawn)** (BSD-3-Clause).
 - **[Be Vietnam Pro](https://github.com/bettergui/BeVietnamPro)** and **[JetBrains Mono](https://github.com/JetBrains/JetBrainsMono)** fonts, SIL Open Font License 1.1 (`src/assets/fonts/`).
-- Core Python and automation stack (**Flet**, **Playwright**, **FastAPI**, **Uvicorn**, **aiohttp**, **MCP Python SDK**, and others) — full list and license notices in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+- Core Python and automation stack (**pywebview**, **Playwright**, **FastAPI**, **Uvicorn**, **aiohttp**, **MCP Python SDK**, and others) — full list and license notices in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import re
 import time
 from typing import TYPE_CHECKING, Literal
 
@@ -410,7 +411,7 @@ def decode_totp_qr(
     if "," in raw_b64 and raw_b64.startswith("data:"):
         raw_b64 = raw_b64.split(",", 1)[1]
     try:
-        image_bytes = base64.b64decode(raw_b64, validate=False)
+        image_bytes = base64.b64decode(re.sub(r"\s+", "", raw_b64), validate=True)
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"Invalid base64 image: {exc}") from exc
     if len(image_bytes) > MAX_QR_IMAGE_BYTES:

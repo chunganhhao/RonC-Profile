@@ -243,7 +243,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--serve", type=int)
     parser.add_argument("--hold", action="store_true")
-    parser.add_argument("--desktop", action="store_true")
     args = parser.parse_args()
     if args.serve:
         fixture_service()
@@ -255,52 +254,5 @@ if __name__ == "__main__":
         container = Container()
         container.profile_manager.add_profile("core-qa", "None", "macos", engine="chrome")
         uvicorn.run(create_app(container), host="127.0.0.1", port=args.serve, log_level="warning")
-    elif args.desktop:
-        # Native harness owns every path; never defaults to the user's store.
-        with tempfile.TemporaryDirectory(prefix="ronc-core-native-qa-") as directory:
-            temp = Path(directory)
-            for name in [
-                "PROFILES_FILE",
-                "PROXY_POOL_FILE",
-                "WARMING_FILE",
-                "DATA_DIR",
-                "LOG_DIR",
-                "CORE_HOME",
-                "CHROME_HOME",
-                "CORE_BACKUP_HOME",
-            ]:
-                os.environ["FOXPROFILE_" + name] = str(temp / name.lower())
-            archive = temp / "fixture.zip"
-            with zipfile.ZipFile(archive, "w") as z:
-                z.writestr("chrome", b"synthetic installer only")
-            os.environ["CORE_QA_ARCHIVE"] = str(archive)
-            fixture_service()
-            import flet as ft
-
-            from src.core.container import Container
-            from src.ui.dialogs.cores import open_core_manager
-
-            container = Container()
-            container.profile_manager.add_profile("native-qa", "None", "macos", engine="chrome")
-            source = temp / "data_dir/native-qa"
-            source.mkdir(exist_ok=True)
-            (source / "session.fixture").write_bytes(b"synthetic native session")
-
-            def desktop(page):
-                page.title = "RonC Core Manager QA (temporary)"
-                page.window.width = 1000
-                page.window.height = 1000
-                page.add(
-                    ft.Button(
-                        "Browser cores",
-                        on_click=lambda _: open_core_manager(
-                            page, container.profile_manager, container.browser_launcher
-                        ),
-                    )
-                )
-                open_core_manager(page, container.profile_manager, container.browser_launcher)
-
-            print("NATIVE_QA_ONLY", directory, flush=True)
-            ft.run(desktop)
     else:
         main(args.hold)

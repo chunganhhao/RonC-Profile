@@ -1,19 +1,14 @@
-import asyncio
 import json
 import zipfile
 from contextlib import nullcontext
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
 
 import pytest
 from fastapi.testclient import TestClient
 
 from src.api.app import create_app
-from src.core import strings
 from src.services.browser import cookies
 from src.services.profile import manager
-from src.ui.actions import cookies as cookie_actions
-from src.ui.actions import transfer
 
 
 @pytest.fixture
@@ -41,46 +36,6 @@ def test_cookie_service_retains_message_with_error_code():
         cookies.parse_cookies("{bad")
     assert str(exc.value).startswith("Invalid cookie JSON: Expecting property name")
     assert getattr(exc.value, "code", None) == "invalid_cookie_json"
-
-
-@pytest.mark.parametrize("language", ["vi", "en"])
-def test_desktop_import_errors_localized(imports, tmp_path, monkeypatch, language):
-    pm, path = imports
-    previous = strings.current_language()
-    strings.set_language(language)
-    try:
-        logs, refreshed = [], []
-        picker = SimpleNamespace(
-            pick_files=AsyncMock(return_value=[SimpleNamespace(path=str(path))])
-        )
-        asyncio.run(
-            transfer.import_profile(picker, pm, logs.append, lambda: refreshed.append(True))
-        )
-        expected = (
-            "Profile 'existing' đã tồn tại"
-            if language == "vi"
-            else "Profile 'existing' already exists"
-        )
-        assert expected in logs[-1]
-        assert refreshed == []
-
-        cookie_path = tmp_path / "cookies.json"
-        cookie_path.write_text("{bad")
-        picker.pick_files.return_value = [SimpleNamespace(path=str(cookie_path))]
-        callbacks = []
-        monkeypatch.setattr(
-            cookie_actions, "open_cookie_dialog", lambda *args: callbacks.append(args[4])
-        )
-        monkeypatch.setattr(cookie_actions.fingerprint, "summary", lambda _: None)
-        bl = SimpleNamespace(is_running=lambda _: False, exclusive=lambda _: nullcontext())
-        cookie_actions.manage_cookies(None, "Existing", picker, pm, bl, logs.append)
-        asyncio.run(callbacks[0]())
-        expected = "JSON cookie không hợp lệ" if language == "vi" else "Invalid cookie JSON"
-        assert expected in logs[-1]
-        assert "Expecting property" not in logs[-1]
-        assert "line 1" not in logs[-1]
-    finally:
-        strings.set_language(previous)
 
 
 def test_import_api_contract(imports, monkeypatch):

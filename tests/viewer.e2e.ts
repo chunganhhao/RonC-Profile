@@ -6,13 +6,18 @@ test('viewer uses the active tab reload endpoint instead of pressing F5', async 
   await browser.locator('#token').fill('fixture-token-' + 't'.repeat(32));
   await browser.locator('#login-form button').click();
   await browser.evaluate(() => {
+    const png = Uint8Array.from(
+      atob('iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAIAAABLbSncAAAADElEQVR4nGNgGB4AAADIAAGtQHYiAAAAAElFTkSuQmCC'),
+      c => c.charCodeAt(0),
+    );
     const realFetch = window.fetch;
     const calls: string[] = [];
     Object.assign(window, { reloadCalls: calls });
     window.fetch = (url, options) => {
       if (url === '/api/v1/browser') return Promise.resolve(Response.json({ running: ['Studio Gmail'] }));
       if (String(url).endsWith('/page/tabs')) return Promise.resolve(Response.json({ tabs: [] }));
-      if (String(url).endsWith('/page/screenshot')) return Promise.resolve(new Response('screenshot'));
+      if (String(url).endsWith('/page/stream')) return Promise.resolve(new Response(null, { status: 501 }));
+      if (String(url).endsWith('/page/screenshot')) return Promise.resolve(new Response(png, { headers: { 'Content-Type': 'image/png' } }));
       if (/\/page\/(reload|press)$/.test(String(url))) {
         calls.push(`${options?.method} ${String(url).split('/').at(-1)}`);
         return Promise.resolve(Response.json({}));
@@ -35,6 +40,7 @@ test('viewer explains why a running desktop browser cannot be viewed', async ({ 
     const fetchReal = window.fetch;
     window.fetch = (url, options) => {
       if (url === '/api/v1/browser') return Promise.resolve(Response.json({ running: ['Studio Gmail'] }));
+      if (String(url).endsWith('/page/stream')) return Promise.resolve(new Response(null, { status: 501 }));
       if (String(url).endsWith('/page/screenshot')) return Promise.resolve(Response.json(
         { detail: 'Browser was launched in no-CDP manual mode (page control disabled).' },
         { status: 409, headers: { 'X-Browser-Error-Code': 'no_cdp_mode' } },
@@ -59,11 +65,16 @@ test('viewer traps keyboard focus and returns it to View screen on Escape', asyn
   await browser.locator('#login-form button').click();
   await expect(browser.locator('[data-select-profile]')).toHaveCount(2);
   await browser.evaluate(() => {
+    const png = Uint8Array.from(
+      atob('iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAIAAABLbSncAAAADElEQVR4nGNgGB4AAADIAAGtQHYiAAAAAElFTkSuQmCC'),
+      c => c.charCodeAt(0),
+    );
     const fetchReal = window.fetch;
     window.fetch = (url, options) => {
       if (url === '/api/v1/browser') return Promise.resolve(Response.json({ running: ['Studio Gmail'] }));
       if (String(url).endsWith('/page/tabs')) return Promise.resolve(Response.json({ tabs: [] }));
-      if (String(url).endsWith('/page/screenshot')) return Promise.resolve(new Response('screenshot'));
+      if (String(url).endsWith('/page/stream')) return Promise.resolve(new Response(null, { status: 501 }));
+      if (String(url).endsWith('/page/screenshot')) return Promise.resolve(new Response(png, { headers: { 'Content-Type': 'image/png' } }));
       return fetchReal(url, options);
     };
   });
@@ -90,6 +101,10 @@ test('viewer Enter navigation shows the landed address without replacing a new d
   await browser.locator('#login-form button').click();
   await expect(browser.locator('[data-select-profile]')).toHaveCount(2);
   await browser.evaluate(() => {
+    const png = Uint8Array.from(
+      atob('iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAIAAABLbSncAAAADElEQVR4nGNgGB4AAADIAAGtQHYiAAAAAElFTkSuQmCC'),
+      c => c.charCodeAt(0),
+    );
     const fetchReal = window.fetch;
     let landed = 0;
     let finish: () => void;
@@ -98,7 +113,8 @@ test('viewer Enter navigation shows the landed address without replacing a new d
       if (String(url).endsWith('/page/tabs')) return Promise.resolve(Response.json({
         tabs: [{ index: 0, active: true, title: 'tab ' + landed, url: 'https://example.test/landed/' + landed }],
       }));
-      if (String(url).endsWith('/page/screenshot')) return Promise.resolve(new Response('screenshot'));
+      if (String(url).endsWith('/page/stream')) return Promise.resolve(new Response(null, { status: 501 }));
+      if (String(url).endsWith('/page/screenshot')) return Promise.resolve(new Response(png, { headers: { 'Content-Type': 'image/png' } }));
       if (String(url).endsWith('/page/navigate')) return new Promise(resolve => {
         finish = () => {
           landed += 1;
@@ -135,20 +151,27 @@ for (const draft of [false, true]) {
     await browser.locator('#login-form button').click();
     await expect(browser.locator('[data-select-profile]')).toHaveCount(2);
     await browser.evaluate(() => {
+      const png = Uint8Array.from(
+        atob('iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAIAAABLbSncAAAADElEQVR4nGNgGB4AAADIAAGtQHYiAAAAAElFTkSuQmCC'),
+        c => c.charCodeAt(0),
+      );
       const fetchReal = window.fetch;
       const set = window.setInterval;
       let tick: () => void;
+      let pollingStarted: () => void;
+      const pollingReady = new Promise<void>(resolve => { pollingStarted = resolve; });
       let release: (() => void) | undefined;
       let hold = false;
       let active = 0;
-      const screenshot = () => new Response('screenshot', { headers: { 'Content-Type': 'image/png' } });
+      const screenshot = () => new Response(png, { headers: { 'Content-Type': 'image/png' } });
       Object.assign(window, {
         setInterval(cb, ms) {
-          if (ms === 2000) { tick = cb; return 90001; }
+          if (ms === 1100) { tick = cb; pollingStarted(); return 90001; }
           return set(cb, ms);
         },
         fetch(url, options) {
           if (url === '/api/v1/browser') return Promise.resolve(Response.json({ running: ['Studio Gmail'] }));
+          if (String(url).endsWith('/page/stream')) return Promise.resolve(new Response(null, { status: 501 }));
           if (String(url).endsWith('/page/tabs')) return Promise.resolve(Response.json({
             tabs: ['first', 'second'].map((title, index) => ({
               index, title, active: index === active, url: 'https://example.test/' + title,
@@ -166,7 +189,7 @@ for (const draft of [false, true]) {
           return fetchReal(url, options);
         },
         viewerPoll: {
-          start() { hold = true; tick(); },
+          async start() { await pollingReady; hold = true; tick(); },
           async finish() {
             if (!release || active !== 1) throw new Error('tab selection did not overlap a poll');
             release();
@@ -178,7 +201,7 @@ for (const draft of [false, true]) {
     await browser.locator('button[aria-label="View screen: Studio Gmail"]').click();
     await expect(browser.locator('#v-tabs .active')).toHaveText('first');
     if (draft) await browser.locator('#v-url').fill('https://example.test/unsent');
-    await browser.evaluate(() => (window as Window & { viewerPoll: { start(): void } }).viewerPoll.start());
+    await browser.evaluate(() => (window as Window & { viewerPoll: { start(): Promise<void> } }).viewerPoll.start());
     await browser.locator('#v-tabs button').nth(1).click();
     await browser.evaluate(() => (window as Window & { viewerPoll: { finish(): Promise<void> } }).viewerPoll.finish());
     await expect(browser.locator('#v-tabs .active')).toHaveText('second');
@@ -187,9 +210,15 @@ for (const draft of [false, true]) {
 }
 
 function viewerTabChanges() {
+  const png = Uint8Array.from(
+    atob('iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAIAAABLbSncAAAADElEQVR4nGNgGB4AAADIAAGtQHYiAAAAAElFTkSuQmCC'),
+    c => c.charCodeAt(0),
+  );
   const fetchReal = window.fetch;
   const set = window.setInterval;
   let tick: () => void;
+  let pollingStarted: () => void;
+  const pollingReady = new Promise<void>(resolve => { pollingStarted = resolve; });
   let active = 0;
   let revision = 0;
   let tabsRequests = 0;
@@ -199,13 +228,14 @@ function viewerTabChanges() {
   ];
   Object.assign(window, {
     setInterval(cb: () => void, ms: number) {
-      if (ms === 2000) { tick = cb; return 90002; }
+      if (ms === 1100) { tick = cb; pollingStarted(); return 90002; }
       return set(cb, ms);
     },
     fetch(url: string, options?: RequestInit) {
       if (url === '/api/v1/browser') return Promise.resolve(Response.json({ running: ['Studio Gmail'] }));
-      if (url.endsWith('/page/screenshot')) return Promise.resolve(new Response('screenshot', {
-        headers: { 'X-Viewer-Tabs-Revision': String(revision) },
+      if (url.endsWith('/page/stream')) return Promise.resolve(new Response(null, { status: 501 }));
+      if (url.endsWith('/page/screenshot')) return Promise.resolve(new Response(png, {
+        headers: { 'Content-Type': 'image/png', 'X-Viewer-Tabs-Revision': String(revision) },
       }));
       if (url.endsWith('/page/tabs')) {
         tabsRequests += 1;
@@ -224,8 +254,8 @@ function viewerTabChanges() {
       return fetchReal(url, options);
     },
     viewerTabs: {
-      poll() { tick(); },
-      selectPeer() { active = 1; revision += 1; tick(); },
+      async poll() { await pollingReady; tick(); },
+      async selectPeer() { await pollingReady; active = 1; revision += 1; tick(); },
       countRequests() { return tabsRequests; },
     },
   });
@@ -281,17 +311,24 @@ test('viewer peer poll syncs tabs only when screenshot metadata changes', async 
   await app.open('/');
   await openViewerWithTabs(browser);
   await browser.evaluate(async () => {
-    const state = (window as Window & { viewerTabs: { poll(): void; selectPeer(): void; countRequests(): number } }).viewerTabs;
+    const state = (window as Window & { viewerTabs: { poll(): Promise<void>; selectPeer(): Promise<void>; countRequests(): number } }).viewerTabs;
     const img = document.querySelector<HTMLImageElement>('#v-screen')!;
     const count = state.countRequests();
     const changed = new Promise<void>(resolve => {
-      const observer = new MutationObserver(() => { observer.disconnect(); resolve(); });
+      const observer = new MutationObserver(() => {
+        observer.disconnect();
+        img.addEventListener(
+          'load',
+          () => { img.decode().catch(() => {}).then(() => setTimeout(resolve, 10)); },
+          { once: true },
+        );
+      });
       observer.observe(img, { attributes: true, attributeFilter: ['src'] });
     });
-    state.poll();
+    await state.poll();
     await changed;
     if (state.countRequests() !== count) throw new Error('unchanged screen refetched tabs');
-    state.selectPeer();
+    await state.selectPeer();
   });
   await expect(browser.locator('#v-tabs .active')).toHaveText('Second');
   await expect(browser.locator('#v-url')).toHaveValue('https://example.test/second');
@@ -317,6 +354,10 @@ for (const reopen of [false, true]) {
     await browser.locator('#login-form button').click();
     await expect(browser.locator('[data-select-profile]')).toHaveCount(2);
     await browser.evaluate(() => {
+      const png = Uint8Array.from(
+        atob('iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAIAAABLbSncAAAADElEQVR4nGNgGB4AAADIAAGtQHYiAAAAAElFTkSuQmCC'),
+        c => c.charCodeAt(0),
+      );
       const fetchReal = window.fetch;
       const set = window.setInterval;
       const clear = window.clearInterval;
@@ -328,7 +369,7 @@ for (const reopen of [false, true]) {
       Object.assign(window, {
         setInterval(cb, ms) {
           const id = set(cb, ms);
-          if (ms === 2000) { pollers.add(id); pollerStarted(); }
+          if (ms === 1100) { pollers.add(id); pollerStarted(); }
           return id;
         },
         clearInterval(id) {
@@ -337,13 +378,14 @@ for (const reopen of [false, true]) {
         },
         fetch(url, options) {
           if (url === '/api/v1/browser') return Promise.resolve(Response.json({ running: ['Studio Gmail'] }));
+          if (String(url).endsWith('/page/stream')) return Promise.resolve(new Response(null, { status: 501 }));
           if (String(url).endsWith('/page/tabs')) return Promise.resolve(Response.json({ tabs: [] }));
           if (String(url).endsWith('/page/screenshot')) {
             requests++;
             if (requests === 1) return new Promise(resolve => {
               release = () => resolve(new Response('old screenshot', { status: 409 }));
             });
-            return Promise.resolve(new Response('current screenshot', { headers: { 'Content-Type': 'image/png' } }));
+            return Promise.resolve(new Response(png, { headers: { 'Content-Type': 'image/png' } }));
           }
           return fetchReal(url, options);
         },
