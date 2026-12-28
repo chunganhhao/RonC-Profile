@@ -85,6 +85,12 @@ apt-get install -y libgirepository1.0-dev libcairo2-dev python3-gi-cairo
 .venv/bin/pip install PyGObject pycairo
 ```
 
+To register the **RonC Profile** icon and name in the Linux app menu and X11/Wayland dock:
+
+```bash
+.venv/bin/python -m src.desktop_shortcut
+```
+
 ## Updating
 
 ```bash

@@ -556,6 +556,18 @@ def test_desktop_icon_path_and_macos_bundle_name(monkeypatch):
     assert webview_app._apply_macos_bundle_name() is False
 
 
+def test_linux_desktop_app_id(monkeypatch):
+    seen_linux: list[tuple[str, str]] = []
+    fake_glib = SimpleNamespace(
+        set_prgname=lambda v: seen_linux.append(("prgname", v)),
+        set_application_name=lambda v: seen_linux.append(("app_name", v)),
+    )
+    assert webview_app._apply_linux_app_id("ronc-profile", _glib=fake_glib) is True
+    assert seen_linux == [("prgname", "ronc-profile"), ("app_name", "RonC Profile")]
+    monkeypatch.setattr(webview_app, "sys", SimpleNamespace(platform="darwin"))
+    assert webview_app._apply_linux_app_id() is False
+
+
 def test_webview_windows_without_webview2_opens_chrome_app(monkeypatch):
     from types import SimpleNamespace
 

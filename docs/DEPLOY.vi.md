@@ -85,6 +85,12 @@ apt-get install -y libgirepository1.0-dev libcairo2-dev python3-gi-cairo
 .venv/bin/pip install PyGObject pycairo
 ```
 
+Để hiện đúng tên **RonC Profile** và logo RC trong app menu và Dock X11/Wayland:
+
+```bash
+.venv/bin/python -m src.desktop_shortcut
+```
+
 ## Cập nhật
 
 ```bash
