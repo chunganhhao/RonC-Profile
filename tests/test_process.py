@@ -165,21 +165,7 @@ def test_runners_share_the_launcher_session(monkeypatch):
     assert not captured.get("start_new_session")
 
 
-@pytest.mark.parametrize(
-    "engine",
-    [
-        "chrome",
-        pytest.param(
-            "camoufox",
-            marks=pytest.mark.xfail(
-                sys.platform == "win32",
-                strict=True,
-                reason="On windows-latest the runner never reaches run_browser (60 s "
-                "tried); cause not established",
-            ),
-        ),
-    ],
-)
+@pytest.mark.parametrize("engine", ["chrome", "camoufox"])
 def test_runner_releases_profile_after_launcher_is_killed(tmp_path, engine):
     profile_dir = tmp_path / "Thử nghiệm 1"
     (tmp_path / "profiles.json").write_text(
@@ -710,3 +696,87 @@ def test_raise_open_file_limit_raises_real_subprocess_limit():
         assert after > 256
     else:
         assert after >= min(4096, hard)
+
+
+# --- watch_launcher: win32 handle duplication ------------------------------------------
+
+
+def test_watch_launcher_win32_uses_duplicated_handle_and_closes(monkeypatch):
+    import ctypes
+
+    events: list[str] = []
+    peek_calls = 0
+
+    class FakeKernel32:
+        def PeekNamedPipe(self, handle, _buf, _size, _read, avail_ref, _left):
+            nonlocal peek_calls
+            assert handle == 987
+            peek_calls += 1
+            if peek_calls == 1:
+                events.append("peek_idle")
+                ctypes.cast(avail_ref, ctypes.POINTER(ctypes.c_uint32))[0] = 0
+                return 1
+            if peek_calls == 2:
+                events.append("peek_avail")
+                ctypes.cast(avail_ref, ctypes.POINTER(ctypes.c_uint32))[0] = 4
+                return 1
+            events.append("peek_eof")
+            ctypes.cast(avail_ref, ctypes.POINTER(ctypes.c_uint32))[0] = 0
+            return 0
+
+        def ReadFile(self, handle, _buf, size, nread_ref, _overlapped):
+            assert handle == 987
+            assert size == 4
+            events.append("read_chunk")
+            ctypes.cast(nread_ref, ctypes.POINTER(ctypes.c_uint32))[0] = 4
+            return 1
+
+        def CloseHandle(self, handle):
+            assert handle == 987
+            events.append("close")
+            return 1
+
+    def fake_open(fd):
+        assert fd == 0
+        events.append("dup_sync")
+        return FakeKernel32(), 987
+
+    def forbid_os_read(*_args, **_kwargs):
+        raise AssertionError("os.read must not be called on win32")
+
+    monkeypatch.setenv(process._LAUNCHER_PIPE, "1")
+    monkeypatch.setattr(process.sys, "platform", "win32")
+    monkeypatch.setattr(process.sys, "stdin", types.SimpleNamespace(fileno=lambda: 0))
+    monkeypatch.setattr(process, "_open_win32_pipe_handle", fake_open)
+    monkeypatch.setattr(process.os, "read", forbid_os_read)
+
+    async def _run():
+        shutdown = asyncio.Event()
+        assert process.watch_launcher(shutdown) is True
+        # Handle duplication must happen synchronously before returning.
+        assert events[0] == "dup_sync"
+        await asyncio.wait_for(shutdown.wait(), timeout=2.0)
+
+    asyncio.run(_run())
+    assert events == ["dup_sync", "peek_idle", "peek_avail", "read_chunk", "peek_eof", "close"]
+
+
+def test_watch_launcher_win32_open_error_sets_shutdown_without_os_read(monkeypatch):
+    def fake_open(_fd):
+        raise OSError("already closed")
+
+    def forbid_os_read(*_args, **_kwargs):
+        raise AssertionError("os.read must not be called on win32")
+
+    monkeypatch.setenv(process._LAUNCHER_PIPE, "1")
+    monkeypatch.setattr(process.sys, "platform", "win32")
+    monkeypatch.setattr(process.sys, "stdin", types.SimpleNamespace(fileno=lambda: 0))
+    monkeypatch.setattr(process, "_open_win32_pipe_handle", fake_open)
+    monkeypatch.setattr(process.os, "read", forbid_os_read)
+
+    async def _run():
+        shutdown = asyncio.Event()
+        assert process.watch_launcher(shutdown) is True
+        await asyncio.wait_for(shutdown.wait(), timeout=2.0)
+
+    asyncio.run(_run())

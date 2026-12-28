@@ -8,7 +8,6 @@ no-store on every Vault/2FA response, and never touches NSPasteboard.generalPast
 from __future__ import annotations
 
 import asyncio
-import glob
 import os
 import socket
 import sys
@@ -39,11 +38,40 @@ pytestmark = [
 
 
 def _find_chromium_binary() -> str | None:
-    pattern = os.path.expanduser(
-        "~/Library/Caches/ms-playwright/chromium_headless_shell-*/chrome-headless-shell-*/chrome-headless-shell"
-    )
-    matches = sorted(glob.glob(pattern))
-    return matches[-1] if matches else None
+    roots: list[Path] = []
+    env_root = os.environ.get("PLAYWRIGHT_BROWSERS_PATH", "").strip()
+    if env_root and env_root != "0":
+        roots.append(Path(env_root))
+    if sys.platform == "darwin":
+        roots.append(Path.home() / "Library/Caches/ms-playwright")
+        patterns = (
+            "chromium_headless_shell-*/chrome-headless-shell-*/chrome-headless-shell",
+            "chromium-*/chrome-mac*/Chromium.app/Contents/MacOS/Chromium",
+        )
+    elif sys.platform == "win32":
+        local_app = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData/Local")
+        roots.append(Path(local_app) / "ms-playwright")
+        patterns = (
+            "chromium_headless_shell-*/chrome-headless-shell-*/chrome-headless-shell.exe",
+            "chromium_headless_shell-*/chrome-win*/headless_shell.exe",
+            "chromium-*/chrome-win*/chrome.exe",
+        )
+    else:
+        cache_home = os.environ.get("XDG_CACHE_HOME") or str(Path.home() / ".cache")
+        roots.append(Path(cache_home) / "ms-playwright")
+        patterns = (
+            "chromium_headless_shell-*/chrome-headless-shell-*/chrome-headless-shell",
+            "chromium_headless_shell-*/chrome-linux*/headless_shell",
+            "chromium-*/chrome-linux*/chrome",
+        )
+    for root in roots:
+        if not root.is_dir():
+            continue
+        for pattern in patterns:
+            matches = sorted(p for p in root.glob(pattern) if p.is_file())
+            if matches:
+                return str(matches[-1])
+    return None
 
 
 def _free_port() -> int:
