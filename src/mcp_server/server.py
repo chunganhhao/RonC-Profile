@@ -52,6 +52,17 @@ _PAGE_ACT = ToolAnnotations(read_only_hint=False, destructive_hint=False, open_w
 class RonCProfileError(ToolError):
     """An API failure the agent should read; the SDK hides the text of any other exception."""
 
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int | None = None,
+        vault_reason: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.vault_reason = vault_reason
+
 
 FoxProfileError = RonCProfileError
 
@@ -85,7 +96,12 @@ def _request(
         with urlopen(request, timeout=TIMEOUT) as response:
             payload = response.read()
     except urllib.error.HTTPError as e:
-        raise RonCProfileError(f"RonC Profile API {e.code}: {_error_detail(e.read())}") from e
+        vault_reason = e.headers.get("X-Vault-Reason") if e.headers is not None else None
+        raise RonCProfileError(
+            f"RonC Profile API {e.code}: {_error_detail(e.read())}",
+            status_code=e.code,
+            vault_reason=vault_reason,
+        ) from e
     except urllib.error.URLError as e:
         raise RonCProfileError(
             f"Cannot reach RonC Profile at {BASE_URL}: {e.reason}. "
@@ -411,11 +427,21 @@ async def list_totp_entries(profile_name: str | None = None, query: str | None =
 
     Use `autofill_totp` to fill a live code into a running browser tab.
     """
-    data = await _arequest(
-        "GET",
-        "/totp/entries",
-        query={"profile_name": profile_name, "q": query},
-    )
+    try:
+        data = await _arequest(
+            "GET",
+            "/totp/entries",
+            query={"profile_name": profile_name, "q": query},
+        )
+    except RonCProfileError as exc:
+        if exc.status_code == 423 and exc.vault_reason == "session_required":
+            return {
+                "error": "vault_paired_mcp_disabled",
+                "locked": True,
+                "entries": [],
+                "total": 0,
+            }
+        raise
     raw_entries = data.get("entries") if isinstance(data, dict) else []
     entries = [
         {k: item[k] for k in _MCP_TOTP_FIELDS if k in item}
@@ -443,7 +469,12 @@ async def autofill_totp(
     body: dict[str, Any] = {"submit": submit}
     if profile_name:
         body["profile_name"] = profile_name
-    return await _arequest("POST", f"/totp/entries/{_quote(entry_id)}/autofill", body)
+    try:
+        return await _arequest("POST", f"/totp/entries/{_quote(entry_id)}/autofill", body)
+    except RonCProfileError as exc:
+        if exc.status_code == 423 and exc.vault_reason == "session_required":
+            return {"error": "vault_paired_mcp_disabled", "filled": False}
+        raise
 
 
 def main() -> None:

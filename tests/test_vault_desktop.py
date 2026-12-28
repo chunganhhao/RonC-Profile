@@ -1,0 +1,420 @@
+"""Desktop download policy and migration to a separate, restartable Vault."""
+
+import json
+import os
+import stat
+import sys
+import threading
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+
+from src import webview_app
+from src.services.totp.vault import TotpVaultService
+from tests.test_vault_api import ALT_PW, MASTER_PW, _make_env
+
+
+@pytest.mark.parametrize("platform", ["darwin", "win32", "linux"])
+def test_desktop_download_policy(monkeypatch, platform):
+    # Exercise launcher wiring without opening a window or initializing user services.
+    view = Mock(settings={"ALLOW_DOWNLOADS": False})
+    view.create_window.return_value = None
+    observed = []
+    view.start.side_effect = lambda **kw: observed.append(view.settings["ALLOW_DOWNLOADS"])
+    monkeypatch.setitem(sys.modules, "webview", view)
+    monkeypatch.setattr(webview_app, "sys", SimpleNamespace(platform=platform))
+    monkeypatch.setattr(sys, "argv", ["webview_app", "--port", "18080"])
+    monkeypatch.setenv("FOXPROFILE_IGNORE_DOTENV", "1")
+    monkeypatch.setenv("FOXPROFILE_HEADLESS", "true")
+    monkeypatch.setattr("src.core.logging.get_logger", Mock())
+    monkeypatch.setattr("src.services.browser.process.raise_open_file_limit", Mock())
+    monkeypatch.setattr("src.core.container.Container", Mock())
+    monkeypatch.setattr("src.api.app.create_app", Mock())
+    monkeypatch.setattr("uvicorn.Server", Mock())
+    monkeypatch.setattr(webview_app, "_wait_for_server", Mock())
+    monkeypatch.setattr(webview_app, "_initial_theme", lambda _: "light")
+    cleanup_calls = []
+    orig_cleanup = webview_app._DesktopBridge._cleanup_clipboard
+    monkeypatch.setattr(
+        webview_app._DesktopBridge,
+        "_cleanup_clipboard",
+        lambda self: (cleanup_calls.append(True), orig_cleanup(self)),
+    )
+    webview_app.main()
+    assert observed == [True]
+    assert cleanup_calls == [True]
+
+
+def test_desktop_bridge_save_file_overwrite_cancel_error_and_busy(tmp_path):
+    dest_new = tmp_path / "fresh.roncvault.json"
+    dest_existing = tmp_path / "existing.roncvault.json"
+    dest_existing.write_text('{"sentinel": "OLD_BACKUP_V1"}', encoding="utf-8")
+    dest_dir = tmp_path / "a_directory"
+    dest_dir.mkdir()
+
+    responses = iter(
+        [
+            str(dest_new),  # Cocoa returns str
+            (str(dest_existing),),  # WinForms/GTK/Qt return tuple
+            None,  # User cancelled
+            str(dest_dir),  # Write/replace failure (destination is a directory)
+        ]
+    )
+    seen_names = []
+    dialog_calls = []
+
+    class FakeWin:
+        def create_file_dialog(self, _dtype, directory="", save_filename=""):
+            dialog_calls.append((directory, save_filename))
+            seen_names.append(save_filename)
+            return next(responses)
+
+    bridge = webview_app._DesktopBridge()
+    bridge.bind(FakeWin())
+
+    # 1. Fresh file (str return) -> created with 0o600 on POSIX
+    r_new = bridge.save_file("fresh.roncvault.json", '{"encrypted": true, "v": 1}')
+    assert r_new == {"saved": True, "cancelled": False, "filename": "fresh.roncvault.json"}
+    assert json.loads(dest_new.read_text(encoding="utf-8")) == {"encrypted": True, "v": 1}
+    if os.name == "posix":
+        assert stat.S_IMODE(dest_new.stat().st_mode) == 0o600
+
+    # 2. Overwrite existing file (tuple return) -> atomically replaced
+    r_over = bridge.save_file("existing.roncvault.json", '{"encrypted": true, "v": 2}')
+    assert r_over == {"saved": True, "cancelled": False, "filename": "existing.roncvault.json"}
+    assert json.loads(dest_existing.read_text(encoding="utf-8")) == {"encrypted": True, "v": 2}
+
+    # 3. Cancel -> leaves existing file intact
+    r_cancel = bridge.save_file("existing.roncvault.json", '{"should": "not-write"}')
+    assert r_cancel == {"saved": False, "cancelled": True}
+    assert json.loads(dest_existing.read_text(encoding="utf-8")) == {"encrypted": True, "v": 2}
+
+    # 4. Write failure + traversal/control-char sanitization + no leftover .tmp files
+    r_err = bridge.save_file("../../evil\x00.json", '{"x": 1}')
+    assert r_err["saved"] is False and r_err["cancelled"] is False and r_err["error"]
+    assert seen_names[-1] == "evil.json"
+    assert not list(tmp_path.glob("*.tmp"))
+
+    # 5. Concurrent call while _save_lock held -> busy without opening second dialog
+    assert bridge._save_lock.acquire(blocking=False)
+    try:
+        r_busy = bridge.save_file("busy.json", "{}")
+    finally:
+        bridge._save_lock.release()
+    assert r_busy == {"saved": False, "cancelled": True, "busy": True}
+    assert len(dialog_calls) == 4
+
+
+def test_desktop_bridge_macos_clipboard_and_shutdown(monkeypatch):
+    from webview import util as webview_util
+
+    state = {"value": None, "markers": []}
+
+    class FakePasteboard:
+        def clearContents(self):
+            state["value"] = None
+            state["markers"].clear()
+
+        def setString_forType_(self, val, _t):
+            state["value"] = val
+            return True
+
+        def setData_forType_(self, _data, ptype):
+            state["markers"].append(ptype)
+            return True
+
+        def stringForType_(self, _t):
+            return state["value"]
+
+    fake_appkit = SimpleNamespace(NSPasteboardTypeString="public.utf8-plain-text")
+    pb = FakePasteboard()
+    bridge = webview_app._DesktopBridge(_appkit=fake_appkit, _pasteboard_factory=lambda: pb)
+
+    # Private helpers must NOT be exposed to JS via pywebview.api
+    done = threading.Event()
+    injected_js = []
+    monkeypatch.setattr(webview_util, "load_js_files", lambda _w, _p: ("", "%(functions)s"))
+    fake_win = SimpleNamespace(
+        _js_api=bridge,
+        _functions={},
+        _expose_lock=threading.Lock(),
+        events=SimpleNamespace(
+            before_load=SimpleNamespace(set=lambda: None),
+            _pywebviewready=SimpleNamespace(set=lambda: None),
+            loaded=done,
+        ),
+        run_js=injected_js.append,
+    )
+    webview_util.inject_pywebview("cocoa", fake_win)
+    assert done.wait(timeout=3.0)
+    exposed = {item["func"] for item in json.loads(injected_js[-1])}
+    assert (
+        "_cleanup_clipboard" not in exposed
+        and "_get_macos_pasteboard" not in exposed
+        and "_mark_macos_pasteboard_secret" not in exposed
+    )
+    assert {"save_file", "clipboard_write", "clipboard_clear_if_matches"} <= exposed
+
+    # Write A -> exact-match clear clears A (and sets ConcealedType + TransientType markers)
+    assert bridge.clipboard_write("secret-A") == {"supported": True, "ok": True}
+    assert state["value"] == "secret-A"
+    assert state["markers"] == [
+        "org.nspasteboard.ConcealedType",
+        "org.nspasteboard.TransientType",
+    ]
+    assert bridge.clipboard_clear_if_matches("secret-A") == {
+        "supported": True,
+        "ok": True,
+        "cleared": True,
+    }
+    assert state["value"] is None and state["markers"] == []
+
+    # External text is preserved
+    assert bridge.clipboard_write("secret-A") == {"supported": True, "ok": True}
+    state["value"] = "OUTSIDE"
+    assert bridge.clipboard_clear_if_matches("secret-A") == {
+        "supported": True,
+        "ok": True,
+        "cleared": False,
+    }
+    assert state["value"] == "OUTSIDE"
+
+    # Stale clear for A must NOT drop tracking for newer B; shutdown cleanup clears B
+    assert bridge.clipboard_write("secret-A") == {"supported": True, "ok": True}
+    assert bridge.clipboard_write("secret-B") == {"supported": True, "ok": True}
+    assert bridge.clipboard_clear_if_matches("secret-A") == {
+        "supported": True,
+        "ok": True,
+        "cleared": False,
+    }
+    assert bridge._last_secret == "secret-B" and state["value"] == "secret-B"
+    bridge._cleanup_clipboard()
+    assert state["value"] is None and bridge._last_secret is None
+
+    # Shutdown cleanup preserves unrelated clipboard content (fresh bridge since previous is closed)
+    bridge2 = webview_app._DesktopBridge(_appkit=fake_appkit, _pasteboard_factory=lambda: pb)
+    assert bridge2.clipboard_write("secret-C") == {"supported": True, "ok": True}
+    state["value"] = "USER-NOTE"
+    bridge2._cleanup_clipboard()
+    assert state["value"] == "USER-NOTE" and bridge2._last_secret is None
+
+    # Finding #1 barrier tests: late clipboard_write worker after _cleanup_clipboard must never touch pasteboard
+    for label, initial_pb, track_first in [
+        ("no_prior_secret", None, False),
+        ("unrelated_user_note", "USER-NOTE", False),
+        ("after_tracked_secret", None, True),
+    ]:
+        pb_state = {"value": initial_pb, "factory_calls": 0}
+
+        class BarrierPB:
+            def __init__(self, target):
+                self._target = target
+
+            def clearContents(self):
+                self._target["value"] = None
+
+            def setString_forType_(self, val, _t):
+                self._target["value"] = val
+                return True
+
+            def stringForType_(self, _t):
+                return self._target["value"]
+
+        def _factory(s=pb_state):
+            s["factory_calls"] += 1
+            return BarrierPB(s)
+
+        b = webview_app._DesktopBridge(_appkit=fake_appkit, _pasteboard_factory=_factory)
+        if track_first:
+            assert b.clipboard_write("SECRET-1") == {"supported": True, "ok": True}
+        calls_before_shutdown = pb_state["factory_calls"]
+        entered = threading.Event()
+        release = threading.Event()
+        worker_out = {}
+
+        def _worker(br=b, ent=entered, rel=release, out=worker_out):
+            ent.set()
+            assert rel.wait(timeout=3.0)
+            out["res"] = br.clipboard_write("LATE-HOTP")
+
+        t = threading.Thread(target=_worker)
+        t.start()
+        assert entered.wait(timeout=3.0)
+        b._cleanup_clipboard()
+        if track_first:
+            assert pb_state["value"] is None, label
+        calls_after_shutdown = pb_state["factory_calls"]
+        release.set()
+        t.join(timeout=3.0)
+        assert worker_out["res"] == {"supported": True, "ok": False}, label
+        assert pb_state["value"] == (None if track_first else initial_pb), label
+        assert pb_state["factory_calls"] == calls_after_shutdown >= calls_before_shutdown, label
+        assert b.clipboard_clear_if_matches("LATE-HOTP") == {
+            "supported": True,
+            "ok": False,
+            "cleared": False,
+        }, label
+
+    # Non-darwin without injected pasteboard reports unsupported
+    monkeypatch.setattr(webview_app, "sys", SimpleNamespace(platform="linux"))
+    linux_bridge = webview_app._DesktopBridge()
+    assert linux_bridge.clipboard_write("x") == {"supported": False, "ok": False}
+    assert linux_bridge.clipboard_clear_if_matches("x") == {
+        "supported": False,
+        "ok": False,
+        "cleared": False,
+    }
+    assert threading.active_count() >= 1
+
+
+def test_desktop_bridge_save_file_gtk_overwrite_and_empty_error(tmp_path, monkeypatch):
+    existing = tmp_path / "existing.roncvault.json"
+    existing.write_text('{"old": true}', encoding="utf-8")
+    fresh = tmp_path / "fresh.roncvault.json"
+
+    def _make_win(renderer, path, confirm_result=False):
+        prompts = []
+
+        class Win:
+            gui = SimpleNamespace(renderer=renderer)
+
+            def create_file_dialog(self, _dtype, directory="", save_filename=""):
+                return (str(path),)
+
+            def create_confirmation_dialog(self, title, message):
+                prompts.append((title, message))
+                return confirm_result
+
+        return Win(), prompts
+
+    # GTK + existing file + decline -> unchanged bytes, cancelled
+    win, prompts = _make_win("gtkwebkit2", existing, confirm_result=False)
+    bridge = webview_app._DesktopBridge()
+    bridge.bind(win)
+    assert bridge.save_file(existing.name, '{"new": true}') == {
+        "saved": False,
+        "cancelled": True,
+    }
+    assert len(prompts) == 1
+    assert json.loads(existing.read_text(encoding="utf-8")) == {"old": True}
+
+    # GTK + existing file + accept -> replaced with 0o600
+    win, prompts = _make_win("gtkwebkit2", existing, confirm_result=True)
+    bridge.bind(win)
+    assert bridge.save_file(existing.name, '{"new": true}') == {
+        "saved": True,
+        "cancelled": False,
+        "filename": existing.name,
+    }
+    assert len(prompts) == 1
+    assert json.loads(existing.read_text(encoding="utf-8")) == {"new": True}
+    if os.name == "posix":
+        assert stat.S_IMODE(existing.stat().st_mode) == 0o600
+
+    # GTK + missing-window / unknown confirmation return (-1, None, 1) -> never overwrite
+    for bad_confirm in (-1, None, 1):
+        win, prompts = _make_win("gtkwebkit2", existing, confirm_result=bad_confirm)
+        bridge.bind(win)
+        res = bridge.save_file(existing.name, '{"should_not": "overwrite"}')
+        assert res["saved"] is False and res["cancelled"] is False and res["error"]
+        assert len(prompts) == 1
+        assert json.loads(existing.read_text(encoding="utf-8")) == {"new": True}
+        assert not list(tmp_path.glob("*.tmp"))
+
+    # GTK + fresh path -> no confirmation prompt
+    win, prompts = _make_win("gtkwebkit2", fresh, confirm_result=False)
+    bridge.bind(win)
+    assert bridge.save_file(fresh.name, '{"fresh": true}')["saved"] is True
+    assert prompts == []
+
+    # GTK with upstream #1912 overwrite confirmation enabled -> no double prompt
+    class PatchedGtkBrowserView:
+        def create_file_dialog(self, dialog):
+            dialog.set_do_overwrite_confirmation(True)
+
+    win, prompts = _make_win("gtkwebkit2", existing, confirm_result=False)
+    win.gui.BrowserView = PatchedGtkBrowserView
+    bridge.bind(win)
+    assert bridge.save_file(existing.name, '{"from_1912": true}')["saved"] is True
+    assert prompts == []
+
+    # Non-GTK backends already prompt natively -> no double prompt on existing file
+    for renderer in ("wkwebview", "edgechromium", "qtwebengine"):
+        win, prompts = _make_win(renderer, existing, confirm_result=False)
+        bridge.bind(win)
+        assert bridge.save_file(existing.name, f'{{"r": "{renderer}"}}')["saved"] is True
+        assert prompts == []
+
+    # DEL (0x7F) stripped from download filename
+    assert webview_app._sanitize_download_filename("a\x7fb.json") == "ab.json"
+
+    # Empty OSError() at os.replace returns non-empty error and removes temp file
+    win, _ = _make_win("wkwebview", existing, confirm_result=True)
+    bridge.bind(win)
+    monkeypatch.setattr(webview_app.os, "replace", Mock(side_effect=OSError()))
+    err_res = bridge.save_file(existing.name, '{"fail": true}')
+    assert err_res == {"saved": False, "cancelled": False, "error": "OSError"}
+    assert not list(tmp_path.glob("*.tmp"))
+
+
+def test_legacy_upgrade_and_restore_to_fresh_store(tmp_path, monkeypatch):
+    source = tmp_path / "source"
+    source.mkdir()
+    legacy = TotpVaultService(str(source / "totp_vault.json"))
+    entry = legacy.add_entry(
+        issuer="Demo", secret="JBSWY3DPEHPK3PXP", otp_type="hotp", digits=8, counter=5
+    )
+    legacy.set_master_password("legacy")
+    legacy.lock()
+    _, vc, client, sf, tf = _make_env(source, monkeypatch)
+    api = "/api/v1/vault"
+    original = tf.read_bytes()
+    setup = {"master_password": MASTER_PW, "current_totp_password": "wrong-old"}
+    assert client.post(f"{api}/setup", json=setup).status_code == 403
+    assert not sf.exists() and tf.read_bytes() == original
+    setup["current_totp_password"] = "legacy"
+    token = client.post(f"{api}/setup", json=setup).json()["session_token"]
+    headers = {"X-Vault-Session": token}
+    login = {
+        "type": "login",
+        "title": "Example",
+        "password": "demo-only",
+        "totp_entry_id": entry.id,
+    }
+    assert client.post(f"{api}/items", headers=headers, json=login).status_code == 201
+    exported = client.post(
+        f"{api}/backup/export", headers=headers, json={"passphrase": ALT_PW, "include_totp": True}
+    ).json()
+    assert exported["filename"].endswith(".roncvault.json")
+    blob = json.dumps(exported["backup"])
+    assert exported["backup"]["encrypted"] and login["password"] not in blob
+    vc.lock_all()
+
+    target = tmp_path / "target"
+    target.mkdir()
+    _, dest, client, sf, tf = _make_env(target, monkeypatch)
+    new_master = "LocalTargetOnly!4"
+    token = dest.setup(new_master)["session_token"]
+    headers = {"X-Vault-Session": token}
+    before = sf.read_bytes(), tf.read_bytes()
+    restore = {"backup": blob, "passphrase": "incorrect", "dry_run": True}
+    url = f"{api}/backup/import"
+    assert client.post(url, headers=headers, json=restore).status_code == 403
+    restore["passphrase"] = ALT_PW
+    preview = client.post(url, headers=headers, json=restore).json()
+    assert preview["items_to_import"] == preview["totp_to_import"] == 1
+    assert (sf.read_bytes(), tf.read_bytes()) == before
+    restore.update(dry_run=False, preview_token=preview["preview_token"])
+    assert client.post(url, headers=headers, json=restore).json()["wrote_disk"]
+    dest.lock_all()
+
+    _, restarted, client, _, _ = _make_env(target, monkeypatch)
+    headers = {"X-Vault-Session": restarted.unlock(new_master)["session_token"]}
+    (item,) = client.get(f"{api}/items", headers=headers).json()["items"]
+    detail = client.get(f"{api}/items/{item['id']}", headers=headers).json()
+    assert detail["password"] == login["password"]
+    otp = detail["linked_totp"]
+    assert otp["id"] == detail["totp_entry_id"]
+    assert (otp["issuer"], otp["digits"], otp["counter"]) == ("Demo", 8, 5)
+    restarted.lock_all()

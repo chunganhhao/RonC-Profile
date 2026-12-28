@@ -29,9 +29,16 @@ from ..core.config import (
 )
 from ..core.logging import get_logger
 from ..services.profile.manager import ProfileStoreChangedError
+from ..services.vault.crypto import VaultValidationError
 from . import mcp_http
 from .auth import require_token
-from .guard import LocalOnlyGuard
+from .guard import (
+    SENSITIVE_422_ALLOWED_FIELDS,
+    LocalOnlyGuard,
+    VaultSecurityMiddleware,
+    is_sensitive_vault_path,
+    redact_validation_errors,
+)
 from .routes import (
     browser_router,
     extensions_router,
@@ -40,6 +47,7 @@ from .routes import (
     profiles_router,
     proxy_router,
     totp_router,
+    vault_router,
     warming_router,
 )
 from .routes.cores import router as cores_router
@@ -109,10 +117,13 @@ def create_app(
     @app.exception_handler(RequestValidationError)
     async def invalid_request(request, exc):
         errors = exc.errors()
-        if (
-            request.url.path.startswith("/api/v1/totp")
-            or request.url.path == "/api/v1/profiles/parse-account"
-        ):
+        if is_sensitive_vault_path(request.url.path):
+            # Fixed codes + allowlisted field names only (zero raw secret/key/msg echoes).
+            return JSONResponse(
+                status_code=422,
+                content={"detail": redact_validation_errors(errors)},
+            )
+        if request.url.path == "/api/v1/profiles/parse-account":
             # Never echo rejected secrets, passphrases, or request bodies in 422 responses.
             detail = [
                 {
@@ -159,6 +170,14 @@ def create_app(
     async def unmounted_storage(_request, exc):
         return JSONResponse(status_code=503, content={"detail": str(exc)})
 
+    @app.exception_handler(VaultValidationError)
+    async def vault_validation_error(_request, exc: VaultValidationError):
+        field = exc.field if exc.field in SENSITIVE_422_ALLOWED_FIELDS else "body"
+        return JSONResponse(
+            status_code=422,
+            content={"detail": [{"code": exc.code, "field": field}]},
+        )
+
     @app.exception_handler(PendingProfileDeleteError)
     async def pending_delete(_request, exc):
         return JSONResponse(status_code=409, content={"detail": str(exc)})
@@ -166,6 +185,8 @@ def create_app(
     if not API_TOKEN:
         # Token-less means local-only: block CSRF and DNS rebinding from websites.
         app.add_middleware(LocalOnlyGuard)
+    # Added AFTER LocalOnlyGuard so it is OUTERMOST: wraps 401/403/409/413/422/423/429/500.
+    app.add_middleware(VaultSecurityMiddleware)
 
     protected = [Depends(require_token)]
     app.include_router(profiles_router, prefix=API_PREFIX, dependencies=protected)
@@ -174,6 +195,7 @@ def create_app(
     app.include_router(proxy_router, prefix=API_PREFIX, dependencies=protected)
     app.include_router(extensions_router, prefix=API_PREFIX, dependencies=protected)
     app.include_router(totp_router, prefix=API_PREFIX, dependencies=protected)
+    app.include_router(vault_router, prefix=API_PREFIX, dependencies=protected)
     app.include_router(warming_router, prefix=API_PREFIX, dependencies=protected)
     app.include_router(mcp_setup_router, prefix=API_PREFIX, dependencies=protected)
     app.include_router(cores_router, prefix=API_PREFIX, dependencies=protected)

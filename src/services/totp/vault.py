@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import base64
+import bisect
 import contextlib
+import hashlib
+import hmac
 import json
 import math
 import os
@@ -12,11 +15,8 @@ import tempfile
 import threading
 import time
 from dataclasses import asdict, dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
-
-from cryptography.exceptions import InvalidTag
-from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-from cryptography.hazmat.primitives.kdf.scrypt import Scrypt
 
 from ...core import config as app_config
 from ...core.logging import get_logger
@@ -37,7 +37,65 @@ from ...utils.totp import (
     parse_otpauth_uri,
 )
 from ...utils.totp_icons import resolve_service_badge
-from ..browser.lease import replace_file, store_lease
+from ..browser.lease import multi_store_lease, replace_file
+from ..vault.crypto import (
+    DEFAULT_SCRYPT_N as _DEFAULT_SCRYPT_N,
+)
+from ..vault.crypto import (
+    DEFAULT_SCRYPT_P as _DEFAULT_SCRYPT_P,
+)
+from ..vault.crypto import (
+    DEFAULT_SCRYPT_R as _DEFAULT_SCRYPT_R,
+)
+from ..vault.crypto import (
+    MAX_SCRYPT_MEM as _MAX_SCRYPT_MEM,
+)
+from ..vault.crypto import (
+    MAX_SCRYPT_N as _MAX_SCRYPT_N,
+)
+from ..vault.crypto import (
+    MAX_SCRYPT_P as _MAX_SCRYPT_P,
+)
+from ..vault.crypto import (
+    MAX_SCRYPT_R as _MAX_SCRYPT_R,
+)
+from ..vault.crypto import (
+    MIN_BACKUP_PASSPHRASE_LEN as _MIN_BACKUP_PASSPHRASE_LEN,
+)
+from ..vault.crypto import (
+    MIN_LEGACY_MASTER_PASSWORD_LEN as _MIN_MASTER_PASSWORD_LEN,
+)
+from ..vault.crypto import (
+    TOTP_BACKUP_AAD as _BACKUP_AAD,
+)
+from ..vault.crypto import (
+    TOTP_BACKUP_MAX_DECODED_BYTES,
+    TOTP_BACKUP_MAX_ENTRIES,
+    TOTP_BACKUP_MAX_WIRE_BYTES,
+    VaultConflictError,
+    VaultCorruptionError,
+    VaultLockedError,
+    VaultPairingError,
+    VaultPassphraseError,
+    VaultValidationError,
+    check_backup_export_limits,
+    is_valid_route_segment_id,
+)
+from ..vault.crypto import (
+    TOTP_VAULT_AAD as _VAULT_AAD,
+)
+from ..vault.crypto import (
+    decrypt_blob as _decrypt_blob,
+)
+from ..vault.crypto import (
+    derive_key as _derive_key,
+)
+from ..vault.crypto import (
+    encrypt_blob as _encrypt_blob,
+)
+from ..vault.crypto import (
+    parse_kdf_block as _parse_kdf_block,
+)
 
 if TYPE_CHECKING:
     from ...interfaces.protocols import IProfileManager
@@ -47,104 +105,30 @@ logger = get_logger("totp.vault")
 _VAULT_FORMAT = "ronc-totp-vault"
 _BACKUP_FORMAT = "ronc-totp-backup"
 _FORMAT_VERSION = 1
-_VAULT_AAD = b"ronc-totp-vault-v1"
-_BACKUP_AAD = b"ronc-totp-backup-v1"
-_DEFAULT_SCRYPT_N = 32768
-_DEFAULT_SCRYPT_R = 8
-_DEFAULT_SCRYPT_P = 1
-_MIN_MASTER_PASSWORD_LEN = 6
-_MIN_BACKUP_PASSPHRASE_LEN = 8
-_MAX_SCRYPT_N = 1 << 20
-_MAX_SCRYPT_R = 64
-_MAX_SCRYPT_P = 16
-_MAX_SCRYPT_MEM = 256 * 1024 * 1024  # 256 MiB cap against crafted backup/vault KDF DoS
+_ROW_VERSION_KEY = secrets.token_bytes(32)
+_PAIRED_MARKER_NAME = ".ronc_vault_paired.json"
+_TX_JOURNAL_NAME = ".ronc_vault_tx.json"
+_SECRETS_SIBLING_NAME = "secrets_vault.json"
 
-
-class VaultLockedError(RuntimeError):
-    """Raised when accessing entries inside an encrypted, locked 2FA vault."""
-
-
-class VaultPassphraseError(ValueError):
-    """Raised when a master password or backup passphrase is incorrect."""
-
-
-class VaultCorruptionError(OSError):
-    """Raised when vault or backup data is malformed or corrupted."""
-
-
-def _derive_key(
-    passphrase: str,
-    salt: bytes,
-    *,
-    n: int = _DEFAULT_SCRYPT_N,
-    r: int = _DEFAULT_SCRYPT_R,
-    p: int = _DEFAULT_SCRYPT_P,
-) -> bytes:
-    if not isinstance(passphrase, str) or not passphrase:
-        raise VaultPassphraseError("Passphrase cannot be empty")
-    if (
-        isinstance(n, bool)
-        or not isinstance(n, int)
-        or n < 1024
-        or n > _MAX_SCRYPT_N
-        or (n & (n - 1)) != 0
-        or isinstance(r, bool)
-        or not isinstance(r, int)
-        or not (1 <= r <= _MAX_SCRYPT_R)
-        or isinstance(p, bool)
-        or not isinstance(p, int)
-        or not (1 <= p <= _MAX_SCRYPT_P)
-        or (128 * n * r) > _MAX_SCRYPT_MEM
-    ):
-        raise VaultCorruptionError("Unsupported Scrypt KDF parameters")
-    kdf = Scrypt(salt=salt, length=32, n=n, r=r, p=p)
-    return kdf.derive(passphrase.encode("utf-8"))
-
-
-def _encrypt_blob(plaintext: bytes, key: bytes, aad: bytes) -> tuple[str, str]:
-    nonce = os.urandom(12)
-    ct = AESGCM(key).encrypt(nonce, plaintext, aad)
-    return base64.b64encode(nonce).decode("ascii"), base64.b64encode(ct).decode("ascii")
-
-
-def _decrypt_blob(nonce_b64: str, ct_b64: str, key: bytes, aad: bytes) -> bytes:
-    try:
-        nonce = base64.b64decode(nonce_b64, validate=True)
-        ct = base64.b64decode(ct_b64, validate=True)
-    except Exception as exc:
-        raise VaultCorruptionError(f"Malformed encrypted payload: {exc}") from exc
-    if len(nonce) != 12:
-        raise VaultCorruptionError("Invalid AES-GCM nonce length")
-    try:
-        return AESGCM(key).decrypt(nonce, ct, aad)
-    except InvalidTag as exc:
-        raise VaultPassphraseError("Incorrect password or corrupted encrypted data") from exc
-
-
-def _parse_kdf_block(envelope: dict[str, Any]) -> tuple[bytes, int, int, int, str]:
-    kdf = envelope.get("kdf")
-    if not isinstance(kdf, dict) or str(kdf.get("name", "")).lower() != "scrypt":
-        raise VaultCorruptionError("Unsupported vault KDF")
-    salt_b64 = kdf.get("salt")
-    if not isinstance(salt_b64, str) or not salt_b64:
-        raise VaultCorruptionError("Missing KDF salt")
-    try:
-        salt = base64.b64decode(salt_b64, validate=True)
-    except Exception as exc:
-        raise VaultCorruptionError(f"Invalid KDF salt: {exc}") from exc
-    if len(salt) < 16:
-        raise VaultCorruptionError("KDF salt too short")
-    raw_n = kdf.get("n", _DEFAULT_SCRYPT_N)
-    raw_r = kdf.get("r", _DEFAULT_SCRYPT_R)
-    raw_p = kdf.get("p", _DEFAULT_SCRYPT_P)
-    if any(type(v) is not int for v in (raw_n, raw_r, raw_p)):
-        raise VaultCorruptionError("KDF parameters must be integers")
-    n, r, p = raw_n, raw_r, raw_p
-    if n < 2 or (n & (n - 1)) != 0 or r < 1 or p < 1:
-        raise VaultCorruptionError("Invalid Scrypt KDF parameters")
-    if (128 * n * r) > _MAX_SCRYPT_MEM:
-        raise VaultCorruptionError("Unsupported Scrypt KDF memory requirement")
-    return salt, n, r, p, salt_b64
+__all__ = [
+    "TotpEntry",
+    "TotpVaultService",
+    "VaultCorruptionError",
+    "VaultLockedError",
+    "VaultPairingError",
+    "VaultPassphraseError",
+    "_DEFAULT_SCRYPT_N",
+    "_DEFAULT_SCRYPT_P",
+    "_DEFAULT_SCRYPT_R",
+    "_MAX_SCRYPT_MEM",
+    "_MAX_SCRYPT_N",
+    "_MAX_SCRYPT_P",
+    "_MAX_SCRYPT_R",
+    "_decrypt_blob",
+    "_derive_key",
+    "_encrypt_blob",
+    "_parse_kdf_block",
+]
 
 
 def _normalize_otp_params(
@@ -231,7 +215,22 @@ class TotpEntry:
             self.profile_name,
         )
 
-    def to_public_dict(self, *, now: float | None = None) -> dict[str, Any]:
+    def full_signature(self) -> tuple[Any, ...]:
+        """Full content signature matching unified backup comparison."""
+        return (*self.dedup_tuple(), self.counter, self.group, self.notes, bool(self.favorite))
+
+    def hotp_progress_key(self) -> tuple[Any, ...]:
+        """Full content signature excluding HOTP counter, for progressed-counter matching."""
+        return (*self.dedup_tuple(), self.group, self.notes, bool(self.favorite))
+
+    def row_version(self) -> str:
+        """Opaque process-keyed digest identifying this exact stored row revision."""
+        raw = json.dumps(self.to_dict(), sort_keys=True, separators=(",", ":")).encode("utf-8")
+        return hmac.new(_ROW_VERSION_KEY, raw, hashlib.sha256).hexdigest()
+
+    def to_public_dict(
+        self, *, now: float | None = None, include_version: bool = False
+    ) -> dict[str, Any]:
         """Serialize entry with live OTP code and badge metadata — NEVER includes secret."""
         res = generate_otp(
             self.secret,
@@ -244,7 +243,7 @@ class TotpEntry:
         )
         code = res[0] if res else ""
         remaining = res[1] if res else None
-        return {
+        out = {
             "id": self.id,
             "issuer": self.issuer,
             "account": self.account,
@@ -264,6 +263,9 @@ class TotpEntry:
             "remaining": remaining,
             "badge": resolve_service_badge(self.issuer, self.account),
         }
+        if include_version:
+            out["row_version"] = self.row_version()
+        return out
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> TotpEntry:
@@ -367,12 +369,43 @@ def _parse_entry_list(raw_entries: object) -> dict[str, TotpEntry]:
     return out
 
 
+def _check_totp_capacity_for_write(entry_dicts: list[dict[str, Any]]) -> bytes:
+    """Enforce 2FA backup count, decoded JSON, and projected wire limits before write (#13)."""
+    if len(entry_dicts) > TOTP_BACKUP_MAX_ENTRIES:
+        raise VaultValidationError("totp_limit_exceeded", "totp_entries")
+    plaintext = json.dumps(
+        {"entries": entry_dicts}, ensure_ascii=False, separators=(",", ":")
+    ).encode("utf-8")
+    if len(plaintext) > TOTP_BACKUP_MAX_DECODED_BYTES:
+        raise VaultValidationError("totp_capacity_exceeded", "totp_entries")
+    # Worst-case base64(nonce+ct+tag) + JSON wrapper + 512B passphrase + margins
+    projected_wire = 4 * ((len(plaintext) + 16 + 2) // 3) + 1536
+    if projected_wire > TOTP_BACKUP_MAX_WIRE_BYTES:
+        raise VaultValidationError("totp_capacity_exceeded", "totp_entries")
+    return plaintext
+
+
+def _same_configured_path(a: str, b: str) -> bool:
+    try:
+        return os.path.samefile(a, b)
+    except OSError:
+        return os.path.normcase(os.path.realpath(a)) == os.path.normcase(os.path.realpath(b))
+
+
 class TotpVaultService:
     """Thread-safe, process-leased 2FA vault supporting optional AES-256-GCM encryption."""
 
-    def __init__(self, file_path: str | None = None) -> None:
+    def __init__(
+        self,
+        file_path: str | None = None,
+        *,
+        secrets_path: str | None = None,
+        auto_load: bool = True,
+    ) -> None:
         self._explicit_path = file_path
+        self._explicit_secrets_path = secrets_path
         self._lock = threading.RLock()
+        self._coordinator: Any = None
         self._entries: dict[str, TotpEntry] = {}
         self._encrypted = False
         self._locked = False
@@ -381,11 +414,173 @@ class TotpVaultService:
         self._master_key: bytes | None = None
         self._master_kdf: tuple[str, int, int, int] | None = None
         self._last_store_key: tuple[str, bytes | None] | None = None
-        self.reload()
+        if auto_load:
+            self.reload()
+
+    def attach_coordinator(self, coordinator: Any) -> None:
+        """Attach the unified VaultCoordinator so paired operations obey one lock/journal order."""
+        self._coordinator = coordinator
 
     @property
     def file_path(self) -> str:
         return self._explicit_path or app_config.TOTP_VAULT_FILE
+
+    def _sibling_paired_paths(self) -> tuple[str, str, str]:
+        if self._coordinator is not None:
+            return (
+                self._coordinator.secrets_path,
+                self._coordinator.marker_path,
+                self._coordinator.journal_path,
+            )
+        if self._explicit_secrets_path:
+            secrets_path = os.path.abspath(self._explicit_secrets_path)
+            parent = Path(secrets_path).parent
+            return (
+                secrets_path,
+                str(parent / _PAIRED_MARKER_NAME),
+                str(parent / _TX_JOURNAL_NAME),
+            )
+        if self._explicit_path is None or _same_configured_path(
+            self.file_path, app_config.TOTP_VAULT_FILE
+        ):
+            secrets_path = os.path.abspath(app_config.SECRETS_VAULT_FILE)
+            parent = Path(secrets_path).parent
+            return (
+                secrets_path,
+                str(parent / _PAIRED_MARKER_NAME),
+                str(parent / _TX_JOURNAL_NAME),
+            )
+        parent = Path(os.path.abspath(self.file_path)).parent
+        return (
+            str(parent / _SECRETS_SIBLING_NAME),
+            str(parent / _PAIRED_MARKER_NAME),
+            str(parent / _TX_JOURNAL_NAME),
+        )
+
+    def _paired_artifacts_exist(self) -> bool:
+        secrets_path, marker_path, journal_path = self._sibling_paired_paths()
+        return any(os.path.exists(p) for p in (secrets_path, marker_path, journal_path))
+
+    def _check_paired_write_allowed_locked(
+        self, raw: bytes | None = None, *, disallow_when_paired: bool = False
+    ) -> None:
+        secrets_path, marker_path, journal_path = self._sibling_paired_paths()
+        secrets_exists = os.path.exists(secrets_path)
+        marker_exists = os.path.exists(marker_path)
+        totp_exists = raw is not None or os.path.exists(self.file_path)
+        journal_exists = os.path.exists(journal_path)
+        paired_any = secrets_exists or marker_exists or journal_exists
+        if journal_exists:
+            raise VaultCorruptionError("Pending paired vault transaction must be recovered first")
+        if disallow_when_paired and (secrets_exists or marker_exists):
+            if marker_exists and not secrets_exists:
+                raise VaultPairingError(
+                    "Secrets vault file is missing while paired; restore backup before modifying password"
+                )
+            raise VaultPairingError(
+                "Cannot modify or remove master password while paired with the Unified Secrets Vault"
+            )
+        if (secrets_exists or marker_exists) and not totp_exists:
+            raise VaultPairingError("totp_missing")
+        if marker_exists and not secrets_exists:
+            raise VaultPairingError("secrets_missing")
+        if paired_any and raw is not None:
+            # Reject unexpected plaintext or corrupt partner BEFORE _apply_raw_locked clears _corrupt_error (#1)!
+            try:
+                envelope = json.loads(raw.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError) as exc:
+                self._corrupt_error = f"Invalid 2FA vault JSON: {exc}"
+                self._locked = True
+                self._clear_key_locked()
+                raise VaultCorruptionError(self._corrupt_error) from exc
+            if not isinstance(envelope, dict) or envelope.get("encrypted") is not True:
+                self._corrupt_error = "2FA vault unexpectedly replaced with plaintext"
+                self._locked = True
+                self._clear_key_locked()
+                raise VaultCorruptionError(self._corrupt_error)
+        if self._corrupt_error:
+            raise VaultCorruptionError(self._corrupt_error)
+
+    @staticmethod
+    def _build_encrypted_bytes(
+        entries: dict[str, TotpEntry],
+        key: bytes,
+        kdf_tuple: tuple[str, int, int, int],
+        *,
+        now: float | None = None,
+    ) -> bytes:
+        salt_b64, n, r, p = kdf_tuple
+        entry_dicts = [e.to_dict() for e in entries.values()]
+        plaintext = json.dumps(
+            {"entries": entry_dicts}, ensure_ascii=False, separators=(",", ":")
+        ).encode("utf-8")
+        nonce_b64, ct_b64 = _encrypt_blob(plaintext, key, _VAULT_AAD)
+        envelope: dict[str, Any] = {
+            "format": _VAULT_FORMAT,
+            "version": _FORMAT_VERSION,
+            "encrypted": True,
+            "kdf": {"name": "scrypt", "n": n, "r": r, "p": p, "salt": salt_b64},
+            "nonce": nonce_b64,
+            "ciphertext": ct_b64,
+            "entry_count": len(entry_dicts),
+            "updated_at": time.time() if now is None else now,
+        }
+        return json.dumps(envelope, indent=2, ensure_ascii=False).encode("utf-8")
+
+    def _decrypt_bytes_with_password(
+        self, raw: bytes, password: str
+    ) -> tuple[dict[str, TotpEntry], bytes, tuple[str, int, int, int]]:
+        try:
+            envelope = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError) as exc:
+            raise VaultCorruptionError(f"Invalid 2FA vault JSON: {exc}") from exc
+        if not isinstance(envelope, dict) or envelope.get("format") != _VAULT_FORMAT:
+            raise VaultCorruptionError("Invalid 2FA vault format header")
+        ver = envelope.get("version")
+        if type(ver) is not int or ver != _FORMAT_VERSION:
+            raise VaultCorruptionError("Unsupported 2FA vault format version")
+        if envelope.get("encrypted") is not True:
+            raise VaultCorruptionError("2FA vault is not encrypted")
+        salt, n, r, p, salt_b64 = _parse_kdf_block(envelope)
+        key = _derive_key(password, salt, n=n, r=r, p=p)
+        nonce_b64 = str(envelope.get("nonce") or "")
+        ct_b64 = str(envelope.get("ciphertext") or "")
+        plaintext = _decrypt_blob(nonce_b64, ct_b64, key, _VAULT_AAD)
+        try:
+            payload = json.loads(plaintext.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError) as exc:
+            raise VaultCorruptionError(f"Corrupted decrypted vault payload: {exc}") from exc
+        if not isinstance(payload, dict) or "entries" not in payload:
+            raise VaultCorruptionError("Corrupted decrypted vault payload")
+        parsed_entries = _parse_entry_list(payload["entries"])
+        if "entry_count" in envelope:
+            raw_count = envelope["entry_count"]
+            if type(raw_count) is not int or raw_count != len(parsed_entries):
+                raise VaultCorruptionError("2FA vault entry_count does not match entries")
+        return parsed_entries, key, (salt_b64, n, r, p)
+
+    def _apply_committed_encrypted_locked(
+        self,
+        path: str,
+        raw_bytes: bytes,
+        entries: dict[str, TotpEntry],
+        key: bytes,
+        kdf_tuple: tuple[str, int, int, int],
+    ) -> None:
+        self._entries = dict(entries)
+        self._encrypted = True
+        self._locked = False
+        self._corrupt_error = None
+        self._master_key = key
+        self._master_kdf = kdf_tuple
+        self._disk_entry_count = len(entries)
+        self._last_store_key = (path, raw_bytes)
+
+    def _load_raw_locked(self, path: str, *, strict: bool = False) -> None:
+        raw = self._read_raw(path)
+        if not strict and (path, raw) == self._last_store_key:
+            return
+        self._apply_raw_locked(path, raw, strict=strict)
 
     @staticmethod
     def _read_raw(path: str) -> bytes | None:
@@ -514,7 +709,58 @@ class TotpVaultService:
         self._last_store_key = (path, raw)
 
     def reload(self) -> None:
+        if self._coordinator is not None:
+            try:
+                with self._coordinator.paired_gate():
+                    return
+            except VaultCorruptionError as exc:
+                with self._lock:
+                    self._corrupt_error = str(exc)
+                    self._locked = True
+                    self._clear_key_locked()
+                return
         with self._lock:
+            secrets_path, marker_path, journal_path = self._sibling_paired_paths()
+            if (
+                os.path.exists(secrets_path)
+                or os.path.exists(marker_path)
+                or os.path.exists(journal_path)
+            ):
+                try:
+                    with multi_store_lease([secrets_path, self.file_path]):
+                        from ..vault.coordinator import recover_pending_tx_on_disk
+
+                        recover_pending_tx_on_disk(
+                            journal_path=journal_path,
+                            secrets_path=secrets_path,
+                            totp_path=self.file_path,
+                            marker_path=marker_path,
+                        )
+                        path = self.file_path
+                        raw = self._read_raw(path)
+                        store_key = (path, raw)
+                        if store_key == self._last_store_key:
+                            return
+                        # Reject plaintext replacement of paired 2FA partner (#1)
+                        if raw is not None:
+                            try:
+                                env = json.loads(raw.decode("utf-8"))
+                            except (UnicodeDecodeError, ValueError) as exc:
+                                raise VaultCorruptionError(
+                                    f"Invalid 2FA vault JSON: {exc}"
+                                ) from exc
+                            if not isinstance(env, dict) or env.get("encrypted") is not True:
+                                raise VaultCorruptionError(
+                                    "2FA vault unexpectedly replaced with plaintext"
+                                )
+                        self._apply_raw_locked(path, raw, strict=False)
+                except VaultCorruptionError as exc:
+                    self._corrupt_error = str(exc)
+                    self._locked = True
+                    self._clear_key_locked()
+                except OSError as exc:
+                    logger.error("Failed to read 2FA vault from %s: %s", self.file_path, exc)
+                return
             path = self.file_path
             try:
                 raw = self._read_raw(path)
@@ -527,49 +773,95 @@ class TotpVaultService:
             self._apply_raw_locked(path, raw, strict=False)
 
     @contextlib.contextmanager
-    def _write_transaction(self):
-        with self._lock, store_lease(self.file_path):
-            prev_entries = dict(self._entries)
-            prev_enc = self._encrypted
-            prev_locked = self._locked
-            prev_count = self._disk_entry_count
-            prev_key = self._master_key
-            prev_kdf = self._master_kdf
-            path = self.file_path
-            raw = self._read_raw(path)
-            self._apply_raw_locked(path, raw, strict=True)
-            kdf_changed = (
-                self._encrypted and prev_kdf is not None and self._master_kdf != prev_kdf
-            ) or (self._locked and not prev_locked)
-            try:
+    def _write_transaction(self, *, disallow_when_paired: bool = False):
+        if self._coordinator is not None:
+            with self._coordinator.paired_gate() as state:
+                # Reject degraded/corrupt paired state BEFORE _run_write_tx_locked applies raw data (#1)!
+                if state == "corrupted_or_unreadable":
+                    raise VaultCorruptionError(
+                        self._coordinator._corrupt_error
+                        or self._corrupt_error
+                        or "Corrupted 2FA vault"
+                    )
+                if state == "missing_totp_partner":
+                    raise VaultPairingError("totp_missing")
+                if state == "missing_secrets_partner":
+                    raise VaultPairingError("secrets_missing")
+                with self._run_write_tx_locked(disallow_when_paired=disallow_when_paired):
+                    yield
+            return
+        secrets_path, marker_path, journal_path = self._sibling_paired_paths()
+        with self._lock, multi_store_lease([secrets_path, self.file_path]):
+            if (
+                os.path.exists(secrets_path)
+                or os.path.exists(marker_path)
+                or os.path.exists(journal_path)
+            ):
+                from ..vault.coordinator import recover_pending_tx_on_disk
+
+                recover_pending_tx_on_disk(
+                    journal_path=journal_path,
+                    secrets_path=secrets_path,
+                    totp_path=self.file_path,
+                    marker_path=marker_path,
+                )
+            with self._run_write_tx_locked(disallow_when_paired=disallow_when_paired):
                 yield
-            except BaseException:
-                if kdf_changed:
-                    # Do not restore stale unlocked key material when disk was externally re-keyed/locked.
-                    self._last_store_key = None
-                    raise
-                self._entries = prev_entries
-                self._encrypted = prev_enc
-                self._locked = prev_locked
-                self._disk_entry_count = prev_count
-                self._master_key = prev_key
-                self._master_kdf = prev_kdf
+
+    @contextlib.contextmanager
+    def _run_write_tx_locked(self, *, disallow_when_paired: bool = False):
+        prev_entries = dict(self._entries)
+        prev_enc = self._encrypted
+        prev_locked = self._locked
+        prev_count = self._disk_entry_count
+        prev_key = self._master_key
+        prev_kdf = self._master_kdf
+        prev_corrupt = self._corrupt_error
+        prev_store_key = self._last_store_key
+        path = self.file_path
+        raw = self._read_raw(path)
+        self._check_paired_write_allowed_locked(raw, disallow_when_paired=disallow_when_paired)
+        self._apply_raw_locked(path, raw, strict=True)
+        kdf_changed = (
+            self._encrypted and prev_kdf is not None and self._master_kdf != prev_kdf
+        ) or (self._locked and not prev_locked)
+        try:
+            yield
+        except BaseException:
+            if kdf_changed:
+                # Do not restore stale unlocked key material when disk was externally re-keyed/locked.
                 self._last_store_key = None
                 raise
+            self._entries = prev_entries
+            self._encrypted = prev_enc
+            self._locked = prev_locked
+            self._disk_entry_count = prev_count
+            self._master_key = prev_key
+            self._master_kdf = prev_kdf
+            self._corrupt_error = prev_corrupt
+            self._last_store_key = prev_store_key
+            raise
 
-    def _save_locked(self) -> None:
+    def _save_locked(self, *, enforce_capacity: bool = True) -> None:
         path = self.file_path
         parent = os.path.dirname(os.path.abspath(path))
         os.makedirs(parent, exist_ok=True)
         now = time.time()
         entry_dicts = [e.to_dict() for e in self._entries.values()]
+        checked_plaintext = (
+            _check_totp_capacity_for_write(entry_dicts) if enforce_capacity else None
+        )
         if self._encrypted:
             if self._master_key is None or self._master_kdf is None:
                 raise VaultLockedError("Cannot write encrypted vault while locked")
             salt_b64, n, r, p = self._master_kdf
-            plaintext = json.dumps(
-                {"entries": entry_dicts}, ensure_ascii=False, separators=(",", ":")
-            ).encode("utf-8")
+            plaintext = (
+                checked_plaintext
+                if checked_plaintext is not None
+                else json.dumps(
+                    {"entries": entry_dicts}, ensure_ascii=False, separators=(",", ":")
+                ).encode("utf-8")
+            )
             nonce_b64, ct_b64 = _encrypt_blob(plaintext, self._master_key, _VAULT_AAD)
             envelope: dict[str, Any] = {
                 "format": _VAULT_FORMAT,
@@ -616,8 +908,8 @@ class TotpVaultService:
     # --- Public query API -------------------------------------------------
 
     def status(self) -> dict[str, Any]:
+        self.reload()
         with self._lock:
-            self.reload()
             if self._corrupt_error:
                 return {
                     "encrypted": self._encrypted,
@@ -647,9 +939,10 @@ class TotpVaultService:
         linked_only: bool = False,
         standalone_only: bool = False,
         now: float | None = None,
+        include_version: bool = False,
     ) -> list[dict[str, Any]]:
+        self.reload()
         with self._lock:
-            self.reload()
             self._require_unlocked_locked()
             items = list(self._entries.values())
             if profile_name is not None:
@@ -676,18 +969,18 @@ class TotpVaultService:
                     or q in e.notes.casefold()
                 ]
             items.sort(key=lambda e: (not e.favorite, e.issuer.casefold(), e.account.casefold()))
-            return [e.to_public_dict(now=now) for e in items]
+            return [e.to_public_dict(now=now, include_version=include_version) for e in items]
 
     def get_entry(self, entry_id: str) -> TotpEntry | None:
+        self.reload()
         with self._lock:
-            self.reload()
             self._require_unlocked_locked()
             entry = self._entries.get(entry_id)
             return TotpEntry(**asdict(entry)) if entry is not None else None
 
     def get_entry_code(self, entry_id: str, now: float | None = None) -> tuple[str, int | None]:
+        self.reload()
         with self._lock:
-            self.reload()
             self._require_unlocked_locked()
             entry = self._entries.get(entry_id)
             if entry is None:
@@ -706,8 +999,8 @@ class TotpVaultService:
             return res
 
     def get_entry_secret(self, entry_id: str) -> dict[str, str]:
+        self.reload()
         with self._lock:
-            self.reload()
             self._require_unlocked_locked()
             entry = self._entries.get(entry_id)
             if entry is None:
@@ -896,14 +1189,62 @@ class TotpVaultService:
             self._save_locked()
             return TotpEntry(**asdict(entry))
 
-    def delete_entry(self, entry_id: str) -> bool:
+    def paired_state_token(self) -> str | None:
+        """Return the paired store state token when coordinated, or None for standalone stores."""
+        if self._coordinator is None:
+            return None
+        with self._coordinator.paired_gate():
+            return self._coordinator._store_state_token_locked()
+
+    def _delete_entry_single_store_locked(
+        self, entry_id: str, *, expected_version: str | None = None
+    ) -> bool:
+        self._require_unlocked_locked()
+        entry = self._entries.get(entry_id)
+        if entry is None:
+            return False
+        if expected_version is not None and not hmac.compare_digest(
+            entry.row_version(), expected_version
+        ):
+            raise VaultConflictError("2FA entry changed before delete", code="entry_changed")
+        del self._entries[entry_id]
+        # Allow trimming an already-oversized store (#13).
+        self._save_locked(enforce_capacity=False)
+        return True
+
+    def delete_entry(
+        self,
+        entry_id: str,
+        *,
+        expected_version: str | None = None,
+        expected_state_token: str | None = None,
+    ) -> bool:
+        if self._coordinator is not None:
+            with self._coordinator.paired_gate() as state:
+                if state == "corrupted_or_unreadable":
+                    raise VaultCorruptionError(
+                        self._coordinator._corrupt_error
+                        or self._corrupt_error
+                        or "Corrupted 2FA vault"
+                    )
+                if state == "missing_totp_partner":
+                    raise VaultPairingError("totp_missing")
+                if state == "missing_secrets_partner":
+                    raise VaultPairingError("secrets_missing")
+                paired = self._coordinator.is_paired_on_disk()
+                return self._coordinator._delete_totp_entry_locked(
+                    entry_id,
+                    paired=paired,
+                    expected_version=expected_version,
+                    expected_state_token=expected_state_token,
+                )
         with self._write_transaction():
             self._require_unlocked_locked()
-            if entry_id not in self._entries:
-                return False
-            del self._entries[entry_id]
-            self._save_locked()
-            return True
+            if self._paired_artifacts_exist():
+                raise VaultLockedError("vault_locked")
+            return self._delete_entry_single_store_locked(
+                entry_id, expected_version=expected_version
+            )
 
     def increment_hotp(self, entry_id: str) -> dict[str, Any]:
         with self._write_transaction():
@@ -941,8 +1282,15 @@ class TotpVaultService:
         now = time.time()
         with self._write_transaction():
             self._require_unlocked_locked()
-            existing_keys = {e.dedup_tuple() for e in self._entries.values()}
-            existing_content_keys = {e.dedup_tuple()[:7] for e in self._entries.values()}
+            existing_keys_usable: dict[tuple[Any, ...], bool] = {}
+            existing_content_usable: dict[tuple[Any, ...], bool] = {}
+            for e in self._entries.values():
+                dk_local = e.dedup_tuple()
+                usable = is_valid_route_segment_id(e.id)
+                existing_keys_usable[dk_local] = existing_keys_usable.get(dk_local, False) or usable
+                existing_content_usable[dk_local[:7]] = (
+                    existing_content_usable.get(dk_local[:7], False) or usable
+                )
             for item in parsed_list:
                 if not isinstance(item, ParsedOTP):
                     continue
@@ -959,11 +1307,21 @@ class TotpVaultService:
                     clean_prof,
                 )
                 if clean_prof is not None:
-                    if key in existing_keys:
+                    if key in existing_keys_usable:
+                        if not existing_keys_usable[key]:
+                            raise VaultConflictError(
+                                "Local 2FA entry ID requires repair before import",
+                                code="local_id_requires_repair",
+                            )
                         skipped += 1
                         continue
                 else:
-                    if key[:7] in existing_content_keys:
+                    if key[:7] in existing_content_usable:
+                        if not existing_content_usable[key[:7]]:
+                            raise VaultConflictError(
+                                "Local 2FA entry ID requires repair before import",
+                                code="local_id_requires_repair",
+                            )
                         skipped += 1
                         continue
                 eid = secrets.token_hex(6)
@@ -985,8 +1343,8 @@ class TotpVaultService:
                     updated_at=now,
                 )
                 self._entries[eid] = entry
-                existing_keys.add(key)
-                existing_content_keys.add(key[:7])
+                existing_keys_usable[key] = True
+                existing_content_usable[key[:7]] = True
                 imported_entries.append(entry)
             if imported_entries:
                 self._save_locked()
@@ -997,21 +1355,24 @@ class TotpVaultService:
             "entries": [e.to_public_dict() for e in imported_entries],
         }
 
+    def _count_unsynced_profiles_locked(self, pm: IProfileManager) -> int:
+        if self._corrupt_error or self._locked:
+            return 0
+        existing_secrets = {e.secret for e in self._entries.values()}
+        count = 0
+        for p in pm.list_profiles():
+            raw = getattr(p, "two_fa_secret", None)
+            if not raw:
+                continue
+            norm = normalize_base32_secret(clean_totp_secret(raw) or raw)
+            if norm and norm not in existing_secrets:
+                count += 1
+        return count
+
     def count_unsynced_profiles(self, pm: IProfileManager) -> int:
+        self.reload()
         with self._lock:
-            self.reload()
-            if self._corrupt_error or self._locked:
-                return 0
-            existing_secrets = {e.secret for e in self._entries.values()}
-            count = 0
-            for p in pm.list_profiles():
-                raw = getattr(p, "two_fa_secret", None)
-                if not raw:
-                    continue
-                norm = normalize_base32_secret(clean_totp_secret(raw) or raw)
-                if norm and norm not in existing_secrets:
-                    count += 1
-            return count
+            return self._count_unsynced_profiles_locked(pm)
 
     def import_from_profiles(self, pm: IProfileManager) -> dict[str, int]:
         profiles = pm.list_profiles()
@@ -1062,32 +1423,66 @@ class TotpVaultService:
     # --- Encryption / Lock / Unlock ---------------------------------------
 
     def set_master_password(self, new_password: str, current_password: str | None = None) -> None:
+        if self._coordinator is not None:
+            from ..vault.coordinator import _EXPENSIVE_OP_SEM
+            from ..vault.crypto import VaultThrottleError
+
+            if not _EXPENSIVE_OP_SEM.acquire(timeout=0.05):
+                raise VaultThrottleError(1)
+            try:
+                with self._coordinator.paired_gate() as state:
+                    if state in (
+                        "paired_encrypted",
+                        "missing_secrets_partner",
+                        "missing_totp_partner",
+                        "corrupted_or_unreadable",
+                    ):
+                        self._coordinator._rotate_locked(
+                            current_password or "", new_password, state=state
+                        )
+                        return
+                    with self._run_write_tx_locked(disallow_when_paired=True):
+                        self._set_standalone_master_password_locked(new_password, current_password)
+                        return
+            finally:
+                _EXPENSIVE_OP_SEM.release()
         if not isinstance(new_password, str) or len(new_password) < _MIN_MASTER_PASSWORD_LEN:
             raise ValueError(
                 f"Master password must be at least {_MIN_MASTER_PASSWORD_LEN} characters"
             )
-        with self._write_transaction():
-            if self._encrypted:
-                if not current_password:
-                    raise VaultPassphraseError("Current master password is required")
-                self._verify_and_decrypt_locked(current_password)
-            salt = os.urandom(16)
-            salt_b64 = base64.b64encode(salt).decode("ascii")
-            key = _derive_key(
-                new_password,
-                salt,
-                n=_DEFAULT_SCRYPT_N,
-                r=_DEFAULT_SCRYPT_R,
-                p=_DEFAULT_SCRYPT_P,
+        with self._write_transaction(disallow_when_paired=True):
+            self._set_standalone_master_password_locked(new_password, current_password)
+
+    def _set_standalone_master_password_locked(
+        self, new_password: str, current_password: str | None = None
+    ) -> None:
+        if self._corrupt_error:
+            raise VaultCorruptionError(self._corrupt_error)
+        if not isinstance(new_password, str) or len(new_password) < _MIN_MASTER_PASSWORD_LEN:
+            raise ValueError(
+                f"Master password must be at least {_MIN_MASTER_PASSWORD_LEN} characters"
             )
-            self._encrypted = True
-            self._locked = False
-            self._master_key = key
-            self._master_kdf = (salt_b64, _DEFAULT_SCRYPT_N, _DEFAULT_SCRYPT_R, _DEFAULT_SCRYPT_P)
-            self._save_locked()
+        if self._encrypted:
+            if not current_password:
+                raise VaultPassphraseError("Current master password is required")
+            self._verify_and_decrypt_locked(current_password)
+        salt = os.urandom(16)
+        salt_b64 = base64.b64encode(salt).decode("ascii")
+        key = _derive_key(
+            new_password,
+            salt,
+            n=_DEFAULT_SCRYPT_N,
+            r=_DEFAULT_SCRYPT_R,
+            p=_DEFAULT_SCRYPT_P,
+        )
+        self._encrypted = True
+        self._locked = False
+        self._master_key = key
+        self._master_kdf = (salt_b64, _DEFAULT_SCRYPT_N, _DEFAULT_SCRYPT_R, _DEFAULT_SCRYPT_P)
+        self._save_locked()
 
     def remove_master_password(self, current_password: str) -> None:
-        with self._write_transaction():
+        with self._write_transaction(disallow_when_paired=True):
             if not self._encrypted:
                 return
             if not current_password:
@@ -1145,17 +1540,41 @@ class TotpVaultService:
         return len(self._entries)
 
     def unlock(self, password: str) -> int:
+        if self._coordinator is not None:
+            return self._coordinator.unlock_totp_direct(password)
+        self.reload()
         with self._lock:
-            self.reload()
             if not self._encrypted:
                 if self._corrupt_error:
                     raise VaultCorruptionError(self._corrupt_error)
                 return len(self._entries)
             return self._verify_and_decrypt_locked(password)
 
-    def lock(self) -> None:
+    def lock(self, *, standalone_only: bool = False) -> None:
+        if self._coordinator is not None:
+            with self._coordinator.paired_gate() as state:
+                if state in (
+                    "paired_encrypted",
+                    "missing_secrets_partner",
+                    "missing_totp_partner",
+                    "corrupted_or_unreadable",
+                ):
+                    if standalone_only and state != "corrupted_or_unreadable":
+                        # Stale standalone lock arrived after pairing: never revoke paired sessions.
+                        return
+                    self._coordinator._revoke_all_locked()
+                    self._coordinator._bump_standalone_lock_epoch_locked()
+                    return
+                if self._corrupt_error:
+                    raise VaultCorruptionError(self._corrupt_error)
+                if not self._encrypted:
+                    raise ValueError("Set a master password before locking the vault")
+                self._coordinator._bump_standalone_lock_epoch_locked()
+                self._locked = True
+                self._clear_key_locked()
+            return
+        self.reload()
         with self._lock:
-            self.reload()
             if self._corrupt_error:
                 raise VaultCorruptionError(self._corrupt_error)
             if not self._encrypted:
@@ -1170,8 +1589,19 @@ class TotpVaultService:
             raise ValueError(
                 f"Backup passphrase must be at least {_MIN_BACKUP_PASSPHRASE_LEN} characters"
             )
+        from ..vault.coordinator import _EXPENSIVE_OP_SEM
+        from ..vault.crypto import VaultThrottleError
+
+        if not _EXPENSIVE_OP_SEM.acquire(timeout=0.05):
+            raise VaultThrottleError(1)
+        try:
+            return self._export_encrypted_backup_impl(passphrase)
+        finally:
+            _EXPENSIVE_OP_SEM.release()
+
+    def _export_encrypted_backup_impl(self, passphrase: str) -> dict[str, Any]:
+        self.reload()
         with self._lock:
-            self.reload()
             self._require_unlocked_locked()
             entry_dicts = [e.to_dict() for e in self._entries.values()]
         salt = os.urandom(16)
@@ -1187,7 +1617,7 @@ class TotpVaultService:
             {"entries": entry_dicts}, ensure_ascii=False, separators=(",", ":")
         ).encode("utf-8")
         nonce_b64, ct_b64 = _encrypt_blob(plaintext, key, _BACKUP_AAD)
-        return {
+        envelope = {
             "format": _BACKUP_FORMAT,
             "version": _FORMAT_VERSION,
             "encrypted": True,
@@ -1203,8 +1633,30 @@ class TotpVaultService:
             "entry_count": len(entry_dicts),
             "exported_at": time.time(),
         }
+        check_backup_export_limits(
+            plaintext,
+            len(entry_dicts),
+            envelope,
+            max_decoded=TOTP_BACKUP_MAX_DECODED_BYTES,
+            max_count=TOTP_BACKUP_MAX_ENTRIES,
+            max_wire=TOTP_BACKUP_MAX_WIRE_BYTES,
+        )
+        return envelope
 
     def import_encrypted_backup(
+        self, raw_payload: bytes | str | dict[str, Any], passphrase: str
+    ) -> dict[str, int]:
+        from ..vault.coordinator import _EXPENSIVE_OP_SEM
+        from ..vault.crypto import VaultThrottleError
+
+        if not _EXPENSIVE_OP_SEM.acquire(timeout=0.05):
+            raise VaultThrottleError(1)
+        try:
+            return self._import_encrypted_backup_impl(raw_payload, passphrase)
+        finally:
+            _EXPENSIVE_OP_SEM.release()
+
+    def _import_encrypted_backup_impl(
         self, raw_payload: bytes | str | dict[str, Any], passphrase: str
     ) -> dict[str, int]:
         if isinstance(raw_payload, dict):
@@ -1229,46 +1681,210 @@ class TotpVaultService:
         nonce_b64 = str(envelope.get("nonce") or "")
         ct_b64 = str(envelope.get("ciphertext") or "")
         plaintext = _decrypt_blob(nonce_b64, ct_b64, key, _BACKUP_AAD)
+        if len(plaintext) > TOTP_BACKUP_MAX_DECODED_BYTES:
+            raise VaultValidationError("backup_too_large", "backup")
         try:
             payload = json.loads(plaintext.decode("utf-8"))
-        except (UnicodeDecodeError, ValueError) as exc:
+        except (UnicodeDecodeError, ValueError, RecursionError) as exc:
             raise VaultCorruptionError(f"Corrupted backup payload: {exc}") from exc
         if not isinstance(payload, dict) or "entries" not in payload:
             raise VaultCorruptionError("Corrupted backup payload")
         incoming = _parse_entry_list(payload["entries"])
+        if len(incoming) > TOTP_BACKUP_MAX_ENTRIES:
+            raise VaultValidationError("totp_limit_exceeded", "totp_entries")
         if "entry_count" in envelope:
             raw_count = envelope["entry_count"]
             if type(raw_count) is not int or raw_count != len(incoming):
                 raise VaultCorruptionError("Backup entry_count does not match entries")
 
-        imported = 0
+        return self._merge_imported_entries(incoming)
+
+    def _merge_imported_entries_locked(
+        self,
+        incoming: dict[str, TotpEntry],
+        *,
+        reserved_ids: set[str] | frozenset[str] = frozenset(),
+        preserve_incoming_ids: bool = True,
+    ) -> dict[str, int]:
+        self._require_unlocked_locked()
+        # Snapshot destination before loop so distinct same-batch rows (e.g. HOTP counters) survive.
+        preexisting = dict(self._entries)
+        occupied = set(preexisting.keys()) | set(reserved_ids)
+        usable_local_ids = {eid for eid in preexisting if is_valid_route_segment_id(eid)}
+
+        # Pass 1a: reserve only usable stable ID + identity matches across the batch first.
+        claimed_local_ids: set[str] = set()
+        unusable_same_id: list[TotpEntry] = []
+        remaining_after_id: list[TotpEntry] = []
         skipped = 0
-        with self._write_transaction():
-            self._require_unlocked_locked()
-            preexisting_ids = set(self._entries.keys())
-            preexisting_keys = {e.dedup_tuple() for e in self._entries.values()}
-            for item in incoming.values():
-                dk = item.dedup_tuple()
-                if item.id in preexisting_ids:
-                    if self._entries[item.id].dedup_tuple() == dk:
-                        skipped += 1
-                        continue
-                    if dk in preexisting_keys:
-                        skipped += 1
-                        continue
-                    eid = secrets.token_hex(6)
-                    while eid in self._entries:
-                        eid = secrets.token_hex(6)
+        for item in incoming.values():
+            existing_same_id = preexisting.get(item.id)
+            if (
+                existing_same_id is not None
+                and existing_same_id.dedup_tuple() == item.dedup_tuple()
+            ):
+                if existing_same_id.id in usable_local_ids:
+                    claimed_local_ids.add(existing_same_id.id)
+                    skipped += 1
                 else:
-                    if dk in preexisting_keys:
-                        skipped += 1
-                        continue
-                    eid = item.id if item.id not in self._entries else secrets.token_hex(6)
-                    while eid in self._entries:
-                        eid = secrets.token_hex(6)
-                item.id = eid
-                self._entries[eid] = item
-                imported += 1
-            if imported:
-                self._save_locked()
-            return {"imported": imported, "skipped": skipped, "total": len(self._entries)}
+                    unusable_same_id.append(item)
+                continue
+            remaining_after_id.append(item)
+
+        # Build O(N) per-signature pools of unclaimed usable IDs (and track unreadable leftovers).
+        usable_by_sig: dict[tuple[Any, ...], list[str]] = {}
+        has_unreadable_by_sig: set[tuple[Any, ...]] = set()
+        for e in preexisting.values():
+            if e.id in claimed_local_ids:
+                continue
+            sig = e.full_signature()
+            if e.id in usable_local_ids:
+                usable_by_sig.setdefault(sig, []).append(e.id)
+            else:
+                has_unreadable_by_sig.add(sig)
+
+        pass1b_max_hotp_counter: dict[tuple[Any, ...], int] = {}
+
+        def _claim_usable_sig(item: TotpEntry) -> bool:
+            usable = usable_by_sig.get(item.full_signature())
+            if not usable:
+                return False
+            claimed_local_ids.add(usable.pop())
+            if item.otp_type == "hotp":
+                pk = item.hotp_progress_key()
+                prev_max = pass1b_max_hotp_counter.get(pk)
+                if prev_max is None or item.counter > prev_max:
+                    pass1b_max_hotp_counter[pk] = item.counter
+            return True
+
+        # Pass 1b: consume at most ONE usable unclaimed ID per exact full_signature() match in O(1).
+        unmatched: list[TotpEntry] = []
+        for item in remaining_after_id:
+            if _claim_usable_sig(item):
+                skipped += 1
+                continue
+            if item.full_signature() in has_unreadable_by_sig:
+                raise VaultConflictError(
+                    "Local 2FA entry ID requires repair before import",
+                    code="local_id_requires_repair",
+                )
+            unmatched.append(item)
+
+        # Resolve unusable same-ID rows from the remaining exact-match pool; never fall through to insert.
+        for item in unusable_same_id:
+            if not _claim_usable_sig(item):
+                raise VaultConflictError(
+                    "Local 2FA entry ID requires repair before import",
+                    code="local_id_requires_repair",
+                )
+            skipped += 1
+
+        # Pass 2: match remapped HOTP rows against unambiguous higher-counter local rows in O(N log N) / O(N).
+        unclaimed_hotp_by_key: dict[tuple[Any, ...], list[TotpEntry]] = {}
+        for e in preexisting.values():
+            if e.id not in claimed_local_ids and e.otp_type == "hotp":
+                unclaimed_hotp_by_key.setdefault(e.hotp_progress_key(), []).append(e)
+
+        inc_hotp_by_key: dict[tuple[Any, ...], list[TotpEntry]] = {}
+        for item in unmatched:
+            if item.otp_type == "hotp":
+                inc_hotp_by_key.setdefault(item.hotp_progress_key(), []).append(item)
+
+        matched_progress_ids: set[int] = set()
+        for pk, inc_group in inc_hotp_by_key.items():
+            loc_group = unclaimed_hotp_by_key.get(pk)
+            if not loc_group:
+                continue
+            locs = sorted(loc_group, key=lambda e: e.counter)
+            loc_counters = [e.counter for e in locs]
+            n_locs = len(locs)
+            group_claimed: set[str] = set()
+            group_matched: list[tuple[int, str]] = []
+            for it in inc_group:
+                idx = bisect.bisect_right(loc_counters, it.counter)
+                higher = n_locs - idx
+                if higher == 0:
+                    continue
+                if higher > 1:
+                    raise VaultConflictError(
+                        "Ambiguous HOTP counter match during backup import",
+                        code="totp_hotp_match_ambiguous",
+                    )
+                loc = locs[idx]
+                if loc.id in group_claimed:
+                    raise VaultConflictError(
+                        "Ambiguous HOTP counter match during backup import",
+                        code="totp_hotp_match_ambiguous",
+                    )
+                group_claimed.add(loc.id)
+                group_matched.append((id(it), loc.id))
+            for obj_id, loc_id in group_matched:
+                if loc_id not in usable_local_ids:
+                    raise VaultConflictError(
+                        "Local 2FA entry ID requires repair before import",
+                        code="local_id_requires_repair",
+                    )
+                matched_progress_ids.add(obj_id)
+                skipped += 1
+
+        # Fail closed if an unmatched lower-counter HOTP row could have progressed into a Pass 1b sibling.
+        for item in unmatched:
+            if (
+                item.otp_type == "hotp"
+                and id(item) not in matched_progress_ids
+                and pass1b_max_hotp_counter.get(item.hotp_progress_key(), -1) > item.counter
+            ):
+                raise VaultConflictError(
+                    "Ambiguous HOTP counter match during backup import",
+                    code="totp_hotp_match_ambiguous",
+                )
+
+        imported = 0
+        for item in unmatched:
+            if id(item) in matched_progress_ids:
+                continue
+            eid = (
+                item.id
+                if preserve_incoming_ids
+                and is_valid_route_segment_id(item.id)
+                and item.id not in occupied
+                else secrets.token_hex(6)
+            )
+            while eid in occupied:
+                eid = secrets.token_hex(6)
+            item.id = eid
+            self._entries[eid] = item
+            occupied.add(eid)
+            imported += 1
+        if imported:
+            self._save_locked(enforce_capacity=True)
+        return {"imported": imported, "skipped": skipped, "total": len(self._entries)}
+
+    def _merge_imported_entries(
+        self,
+        incoming: dict[str, TotpEntry],
+        *,
+        reserved_ids: set[str] | frozenset[str] = frozenset(),
+        preserve_incoming_ids: bool = True,
+    ) -> dict[str, int]:
+        if self._coordinator is not None:
+            with self._coordinator.paired_gate() as state:
+                if state == "corrupted_or_unreadable":
+                    raise VaultCorruptionError(
+                        self._coordinator._corrupt_error
+                        or self._corrupt_error
+                        or "Corrupted 2FA vault"
+                    )
+                if state == "missing_totp_partner":
+                    raise VaultPairingError("totp_missing")
+                if state == "missing_secrets_partner":
+                    raise VaultPairingError("secrets_missing")
+                paired = self._coordinator.is_paired_on_disk()
+                return self._coordinator._merge_totp_backup_locked(incoming, paired=paired)
+        with self._write_transaction():
+            paired_on_disk = self._paired_artifacts_exist()
+            return self._merge_imported_entries_locked(
+                incoming,
+                reserved_ids=reserved_ids,
+                preserve_incoming_ids=(preserve_incoming_ids and not paired_on_disk),
+            )

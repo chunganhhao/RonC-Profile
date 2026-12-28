@@ -1658,40 +1658,7588 @@ def test_persist_preferences_coalesces_rapid_updates():
         const panelPrefs = {{ persist: true }};
         let lang = "en", theme = "light", accent = "blue", pageSize = 20;
         const calls = [];
-        let releaseFirst, maxInFlight = 0, inFlight = 0;
+        const toasts = [];
+        const t = (k, vars = {{}}) => `${{k}}:${{vars.keys || ""}}`;
+        const toast = (msg, isErr) => toasts.push([msg, isErr]);
+        let releaseFirst, rejectThird, maxInFlight = 0, inFlight = 0;
         async function api(method, path, body, opts) {{
           calls.push([method, path, body, opts]);
           inFlight += 1;
           maxInFlight = Math.max(maxInFlight, inFlight);
-          if (calls.length === 1) {{
-            await new Promise((resolve) => {{ releaseFirst = resolve; }});
+          try {{
+            if (calls.length === 1) {{
+              await new Promise((resolve) => {{ releaseFirst = resolve; }});
+            }} else if (calls.length === 3) {{
+              await new Promise((_, reject) => {{ rejectThird = reject; }});
+            }}
+          }} finally {{
+            inFlight -= 1;
           }}
-          inFlight -= 1;
         }}
         {snippet}
         theme = "dark";
-        persistPreferences();
+        persistPreferences({{ theme: "dark" }});
         theme = "light";
-        persistPreferences();
+        persistPreferences({{ theme: "light" }});
         theme = "dark";
+        persistPreferences({{ theme: "dark" }});
         accent = "orange";
-        persistPreferences();
+        persistPreferences({{ accent: "orange" }});
         releaseFirst();
         await new Promise((r) => setTimeout(r, 20));
-        console.log(JSON.stringify({{ calls, maxInFlight }}));
+        // Verify a rejected in-flight call drains new edits, marks only failed keys unsaved, and supports explicit retry.
+        lang = "vi";
+        persistPreferences({{ language: "vi" }});
+        pageSize = 50;
+        persistPreferences({{ page_size: 50 }});
+        rejectThird(new Error("transient"));
+        await new Promise((r) => setTimeout(r, 20));
+        const unsavedAfterFailure = [...prefUnsavedKeys];
+        retryUnsavedPreferences();
+        await new Promise((r) => setTimeout(r, 20));
+        console.log(JSON.stringify({{ calls, maxInFlight, toasts, unsavedAfterFailure, unsavedAfterRetry: [...prefUnsavedKeys] }}));
         """
     )
     assert result["maxInFlight"] == 1
-    assert len(result["calls"]) == 2
-    assert result["calls"][0] == [
-        "PATCH",
-        "/preferences",
-        {"language": "en", "theme": "dark", "accent": "blue", "page_size": 20},
-        {"keepalive": True},
+    assert result["calls"] == [
+        ["PATCH", "/preferences", {"theme": "dark"}, {"keepalive": True}],
+        ["PATCH", "/preferences", {"theme": "dark", "accent": "orange"}, {"keepalive": True}],
+        ["PATCH", "/preferences", {"language": "vi"}, {"keepalive": True}],
+        ["PATCH", "/preferences", {"page_size": 50}, {"keepalive": True}],
+        ["PATCH", "/preferences", {"language": "vi"}, {"keepalive": True}],
     ]
-    assert result["calls"][1] == [
-        "PATCH",
-        "/preferences",
-        {"language": "en", "theme": "dark", "accent": "orange", "page_size": 20},
-        {"keepalive": True},
+    assert result["unsavedAfterFailure"] == ["language"]
+    assert result["unsavedAfterRetry"] == []
+    assert result["toasts"] == [["prefs_save_failed:prefs_lang_title:", True]]
+
+
+def test_panel_preferences_two_tab_partial_patch_preserves_other_tab(tmp_path):
+    from fastapi.testclient import TestClient
+
+    from src.api.app import create_app
+    from src.core.container import Container
+
+    prefs_path = tmp_path / "preferences.json"
+    window = {"left": 100.0, "top": 80.0, "width": 1200.0, "height": 800.0}
+    prefs_path.write_text(
+        json.dumps(
+            {
+                "language": "en",
+                "theme": "light",
+                "accent": "blue",
+                "page_size": 20,
+                "window": window,
+            }
+        ),
+        encoding="utf-8",
+    )
+    client = TestClient(
+        create_app(Container(), preferences_file=prefs_path),
+        base_url="http://127.0.0.1",
+    )
+    res_a = client.patch("/api/v1/preferences", json={"theme": "dark"})
+    assert res_a.status_code == 200
+    res_b = client.patch("/api/v1/preferences", json={"accent": "orange"})
+    assert res_b.status_code == 200
+    saved = json.loads(prefs_path.read_text(encoding="utf-8"))
+    assert saved == {
+        "language": "en",
+        "theme": "dark",
+        "accent": "orange",
+        "page_size": 20,
+        "window": window,
+    }
+
+
+def test_persist_preferences_retry_ignores_double_click_and_closes_popover():
+    snippet = PANEL[PANEL.index("let prefSaveInFlight = false;") : PANEL.index("const enc =")]
+    result = run_js(
+        f"""
+        const panelPrefs = {{ persist: true }};
+        let lang = "en", theme = "light", accent = "blue", pageSize = 20;
+        let closeCalls = 0;
+        const calls = [];
+        const waiters = [];
+        const bannerState = {{ hidden: true, btnDisabled: null }};
+        const bannerEl = {{
+          classList: {{
+            add: (c) => {{ if (c === "hidden") bannerState.hidden = true; }},
+            remove: (c) => {{ if (c === "hidden") bannerState.hidden = false; }},
+          }},
+          replaceChildren: (...kids) => {{
+            const btn = kids.find((k) => k && k.id === "pref-retry-btn");
+            bannerState.btnDisabled = btn ? Boolean(btn.disabled) : null;
+          }},
+        }};
+        const $ = (id) => (id === "pref-save-error" ? bannerEl : null);
+        const h = (tag, props = {{}}, ...children) => ({{ tag, ...props, children }});
+        const icon = (name) => ({{ icon: name }});
+        const t = (k, vars = {{}}) => `${{k}}:${{vars.keys || ""}}`;
+        const toast = () => {{}};
+        const closeAppearance = () => {{ closeCalls += 1; }};
+        async function api(method, path, body, opts) {{
+          const idx = calls.length;
+          calls.push([method, path, body, opts]);
+          if (idx === 0 || idx === 2 || idx === 3) {{
+            throw new Error("forced-500");
+          }}
+          if (idx === 1 || idx === 4) {{
+            await new Promise((resolve) => waiters.push({{ idx, resolve }}));
+          }}
+        }}
+        {snippet}
+        // 1. Initial accent=green save fails -> closes popover, keeps Retry enabled.
+        accent = "green";
+        persistPreferences({{ accent: "green" }});
+        await new Promise((r) => setTimeout(r, 20));
+        const afterFail1 = {{
+          closeCalls,
+          unsaved: [...prefUnsavedKeys],
+          hidden: bannerState.hidden,
+          btnDisabled: bannerState.btnDisabled,
+        }};
+
+        // 2. Double-click Retry while first retry is held -> button disabled, second click ignored.
+        retryUnsavedPreferences();
+        const whileRetryHeld = {{
+          inFlight: prefSaveInFlight,
+          btnDisabled: bannerState.btnDisabled,
+          callsSoFar: calls.length,
+        }};
+        retryUnsavedPreferences();
+        const callsAfterSecondClick = calls.length;
+        waiters.shift().resolve();
+        await new Promise((r) => setTimeout(r, 20));
+        const afterRetryOk = {{
+          unsaved: [...prefUnsavedKeys],
+          hidden: bannerState.hidden,
+          btnDisabled: bannerState.btnDisabled,
+          totalCalls: calls.length,
+        }};
+
+        // 3. Repeated failure on retry re-enables Retry and closes popover again.
+        accent = "orange";
+        persistPreferences({{ accent: "orange" }});
+        await new Promise((r) => setTimeout(r, 20));
+        const beforeRetryFail = {{ closeCalls, btnDisabled: bannerState.btnDisabled }};
+        retryUnsavedPreferences();
+        await new Promise((r) => setTimeout(r, 20));
+        const afterRetryFail = {{
+          closeCalls,
+          unsaved: [...prefUnsavedKeys],
+          btnDisabled: bannerState.btnDisabled,
+        }};
+
+        // 4. Ordinary rapid edits still coalesce while a call is in flight.
+        theme = "dark";
+        persistPreferences({{ theme: "dark" }});
+        pageSize = 50;
+        persistPreferences({{ page_size: 50 }});
+        theme = "light";
+        persistPreferences({{ theme: "light" }});
+        waiters.shift().resolve();
+        await new Promise((r) => setTimeout(r, 20));
+
+        console.log(JSON.stringify({{
+          calls,
+          afterFail1,
+          whileRetryHeld,
+          callsAfterSecondClick,
+          afterRetryOk,
+          beforeRetryFail,
+          afterRetryFail,
+        }}));
+        """
+    )
+    assert result["afterFail1"] == {
+        "closeCalls": 1,
+        "unsaved": ["accent"],
+        "hidden": False,
+        "btnDisabled": False,
+    }
+    assert result["whileRetryHeld"] == {
+        "inFlight": True,
+        "btnDisabled": True,
+        "callsSoFar": 2,
+    }
+    assert result["callsAfterSecondClick"] == 2
+    assert result["afterRetryOk"] == {
+        "unsaved": [],
+        "hidden": True,
+        "btnDisabled": None,
+        "totalCalls": 2,
+    }
+    assert result["beforeRetryFail"] == {"closeCalls": 2, "btnDisabled": False}
+    assert result["afterRetryFail"] == {
+        "closeCalls": 3,
+        "unsaved": ["accent"],
+        "btnDisabled": False,
+    }
+    assert result["calls"] == [
+        ["PATCH", "/preferences", {"accent": "green"}, {"keepalive": True}],
+        ["PATCH", "/preferences", {"accent": "green"}, {"keepalive": True}],
+        ["PATCH", "/preferences", {"accent": "orange"}, {"keepalive": True}],
+        ["PATCH", "/preferences", {"accent": "orange"}, {"keepalive": True}],
+        ["PATCH", "/preferences", {"theme": "dark"}, {"keepalive": True}],
+        ["PATCH", "/preferences", {"page_size": 50, "theme": "light"}, {"keepalive": True}],
     ]
+
+
+def _extract_vault_block() -> str:
+    start = PANEL.index("// --- Unified Secrets Vault V1 (Phase 3")
+    end = PANEL.index('$("vault-btn").onclick = openVaultOverlay;')
+    return PANEL[start:end]
+
+
+def test_vault_late_detail_reply_discarded_after_lock():
+    block = _extract_vault_block()
+    result = run_js(
+        f"""
+        const rendered = [];
+        let modalsClosed = 0;
+        const closeAllModals = () => {{ modalsClosed += 1; }};
+        const nodes = {{
+          'vault-overlay': {{
+            classList: {{ add() {{}}, remove() {{}} }},
+            querySelectorAll: () => [],
+            querySelector: () => null,
+            replaceChildren: (...args) => rendered.push(['gate', args.length]),
+          }},
+          'vault-count': {{ textContent: '' }},
+          'vlt-rail': null,
+          'vlt-list-pane': {{ replaceChildren() {{}} }},
+          'vlt-detail-pane': {{ replaceChildren: (...args) => rendered.push(['detail', args]) }},
+        }};
+        const $ = id => nodes[id] ?? null;
+        const h = (tag, props = {{}}, ...children) => ({{ tag, props, children }});
+        const icon = (name) => ({{ icon: name }});
+        const toast = () => {{}};
+        const t = (k) => k;
+        const enc = encodeURIComponent;
+        const field = (lbl, el) => ({{ lbl, el }});
+        const modal = () => {{}};
+        const copyText = async () => true;
+        const openTotpVaultModal = () => {{}};
+        const refreshTotpCount = async () => {{}};
+        const window = {{ addEventListener() {{}} }};
+        const setInterval = () => 1;
+        const clearInterval = () => {{}};
+        const setTimeout = () => 1;
+        const clearTimeout = () => {{}};
+        let resolveLate;
+        const api = (method, path) => {{
+          if (path === '/vault/items/secret-1') {{
+            return new Promise((resolve) => {{ resolveLate = resolve; }});
+          }}
+          return Promise.resolve({{}});
+        }};
+        {block}
+        vaultOverlayOpen = true;
+        vaultSessionToken = 'sess-1';
+        const p = openVaultItemDetail('secret-1');
+        enterVaultLockedState(null);
+        const renderedAfterLock = rendered.length;
+        resolveLate({{ id: 'secret-1', type: 'login', title: 'Bank', password: 'LEAKED-SECRET' }});
+        await p;
+        console.log(JSON.stringify({{
+          sessionToken: vaultSessionToken,
+          detailAfterLate: vaultSelectedDetail,
+          detailRenders: rendered.slice(renderedAfterLock).filter(([kind]) => kind === 'detail').length,
+          modalsClosed,
+        }}));
+        """
+    )
+    assert result == {
+        "sessionToken": None,
+        "detailAfterLate": None,
+        "detailRenders": 0,
+        "modalsClosed": 1,
+    }
+
+
+def test_vault_clipboard_auto_clear_guard():
+    block = _extract_vault_block()
+    result = run_js(
+        f"""
+        let clipVal = '';
+        let readMode = 'ok';
+        let writeCalls = [];
+        let toasts = [];
+        const timers = [];
+        const navigator = {{
+          clipboard: {{
+            readText: async () => {{
+              if (readMode === 'deny') throw new Error('NotAllowedError');
+              return clipVal;
+            }},
+            writeText: async (v) => {{ writeCalls.push(v); clipVal = v; }},
+          }},
+        }};
+        const copyText = async (v) => {{ clipVal = v; return true; }};
+        const toast = (m) => toasts.push(m);
+        const t = (k, vars = {{}}) => k + (vars.lbl ? ':' + vars.lbl : '');
+        const $ = () => null;
+        const window = {{ addEventListener() {{}} }};
+        const setTimeout = (fn) => {{ timers.push(fn); return timers.length; }};
+        const clearTimeout = () => {{}};
+        const setInterval = () => 1;
+        const clearInterval = () => {{}};
+        const api = async () => ({{}});
+        {block}
+
+        // Case A: matching secret is cleared to ""
+        await copyVaultSecret('secret-A', 'Password');
+        await timers.pop()();
+        const afterA = {{ clipVal, writeCalls: [...writeCalls], mem: vaultLastCopiedSecret }};
+
+        // Case B: user copied B after A -> B is NOT wiped when clearing A
+        writeCalls = [];
+        await copyVaultSecret('secret-A', 'Password');
+        const clearA = timers.pop();
+        clipVal = 'user-copied-B';
+        await clearA();
+        const afterB = {{ clipVal, writeCalls: [...writeCalls], mem: vaultLastCopiedSecret }};
+
+        // Case C: readText() denied -> clipboard NOT overwritten & non-destructive toast shown
+        writeCalls = [];
+        toasts = [];
+        readMode = 'deny';
+        await copyVaultSecret('secret-C', 'API Key');
+        await timers.pop()();
+        const afterDeny = {{ clipVal, writeCalls: [...writeCalls], mem: vaultLastCopiedSecret, toasts: [...toasts] }};
+
+        console.log(JSON.stringify({{ afterA, afterB, afterDeny }}));
+        """
+    )
+    assert result["afterA"] == {"clipVal": "", "writeCalls": [""], "mem": None}
+    assert result["afterB"] == {"clipVal": "user-copied-B", "writeCalls": [], "mem": None}
+    assert result["afterDeny"] == {
+        "clipVal": "secret-C",
+        "writeCalls": [],
+        "mem": None,
+        "toasts": ["vlt_copied_clear:API Key", "vlt_clip_skip"],
+    }
+
+
+def test_vault_url_safety_helpers():
+    block = _extract_vault_block()
+    result = run_js(
+        f"""
+        const $ = () => null;
+        const window = {{ addEventListener() {{}} }};
+        const api = async () => ({{}});
+        {block}
+        const cases = [
+          'https://github.com/settings/security',
+          'http://example.com',
+          'javascript:alert(1)',
+          'data:text/html,<script>alert(1)</script>',
+          'https://user:pass@example.com/reset',
+          '',
+        ];
+        console.log(JSON.stringify(cases.map((u) => [u, isSafeHttpsUrl(u), isSafeHttpUrl(u)])));
+        """
+    )
+    assert result == [
+        ["https://github.com/settings/security", True, True],
+        ["http://example.com", False, True],
+        ["javascript:alert(1)", False, False],
+        ["data:text/html,<script>alert(1)</script>", False, False],
+        ["https://user:pass@example.com/reset", False, False],
+        ["", False, False],
+    ]
+
+
+def test_search_shortcut_ignores_main_search_when_vault_open():
+    start = PANEL.index('document.addEventListener("keydown", (e) => {')
+    handler = PANEL[start:].split("\n});", 1)[0] + "\n});"
+    result = run_js(
+        f"""
+        let keydown, focused = false, prevented = false;
+        const document = {{
+          activeElement: {{ tagName: 'BUTTON' }},
+          addEventListener: (_, fn) => keydown = fn,
+        }};
+        const nodes = {{
+          app: {{ classList: {{ contains: () => false }} }},
+          'modal-root': {{ lastElementChild: null }},
+          viewer: {{ classList: {{ contains: () => true }} }},
+          'vault-overlay': {{ classList: {{ contains: () => false }} }},
+          search: {{ focus: () => focused = true }},
+        }};
+        const $ = id => nodes[id];
+        {handler}
+        keydown({{ key: '/', preventDefault: () => prevented = true }});
+        console.log(JSON.stringify([focused, prevented]));
+        """
+    )
+    assert result == [False, True]
+
+
+def test_vault_clipboard_delayed_read_races():
+    block = _extract_vault_block()
+    result = run_js(
+        f"""
+        let clipVal = '';
+        let writeCalls = [];
+        const pendingReads = [];
+        const timers = [];
+        const navigator = {{
+          clipboard: {{
+            readText: () => new Promise((resolve) => pendingReads.push(resolve)),
+            writeText: async (v) => {{ writeCalls.push(v); clipVal = v; }},
+          }},
+        }};
+        const copyText = async (v) => {{ clipVal = v; return true; }};
+        const toast = () => {{}};
+        const t = (k) => k;
+        const $ = () => null;
+        const window = {{ addEventListener() {{}} }};
+        const setTimeout = (fn) => {{ timers.push(fn); return timers.length; }};
+        const clearTimeout = () => {{}};
+        const setInterval = () => 1;
+        const clearInterval = () => {{}};
+        const api = async () => ({{}});
+        {block}
+
+        // Case A -> B: old delayed readText() resolves "A" after B is copied -> B survives
+        await copyVaultSecret('A', 'pw');
+        const pClearA = timers.pop()();
+        await copyVaultSecret('B', 'pw');
+        pendingReads.shift()('A');
+        await pClearA;
+        const afterAB = {{ clipVal, writeCalls: [...writeCalls], mem: vaultLastCopiedSecret }};
+
+        // Case A -> A: old delayed readText() resolves "A" after fresh A is copied -> fresh A survives
+        writeCalls = [];
+        await copyVaultSecret('A', 'pw');
+        const pClearOldA = timers.pop()();
+        await copyVaultSecret('A', 'pw');
+        pendingReads.shift()('A');
+        await pClearOldA;
+        const afterAA = {{ clipVal, writeCalls: [...writeCalls], mem: vaultLastCopiedSecret }};
+
+        console.log(JSON.stringify({{ afterAB, afterAA }}));
+        """
+    )
+    assert result["afterAB"] == {"clipVal": "B", "writeCalls": [], "mem": "B"}
+    assert result["afterAA"] == {"clipVal": "A", "writeCalls": [], "mem": "A"}
+
+
+def test_vault_pagehide_synchronous_teardown_and_relock_resets_search():
+    block = _extract_vault_block()
+    result = run_js(
+        f"""
+        const listeners = {{}};
+        const hiddenAdded = [];
+        let modalsClosed = 0;
+        let wipedInputs = 0;
+        const closeAllModals = () => {{ modalsClosed += 1; }};
+        const nodes = {{
+          'vault-overlay': {{
+            classList: {{ add: (c) => hiddenAdded.push(c), remove() {{}} }},
+            querySelectorAll: () => [{{ value: 'secret-pw', set value(v) {{ if (v === '') wipedInputs += 1; }} }}],
+            querySelector: () => null,
+            replaceChildren() {{}},
+          }},
+          'vault-count': {{ textContent: '3' }},
+        }};
+        const $ = id => nodes[id] ?? null;
+        const h = (tag, props = {{}}, ...children) => ({{ tag, props, children }});
+        const icon = (name) => ({{ icon: name }});
+        const toast = () => {{}};
+        const t = (k) => k;
+        const window = {{ addEventListener: (ev, fn) => {{ listeners[ev] = fn; }} }};
+        const setInterval = () => 1;
+        const clearInterval = () => {{}};
+        const setTimeout = () => 1;
+        const clearTimeout = () => {{}};
+        const api = async () => ({{}});
+        {block}
+
+        vaultOverlayOpen = true;
+        vaultSessionToken = 'tok-1';
+        totpSessionToken = 'totp-1';
+        vaultStatusState = {{ locked: false, unlocked_for_client: true }};
+        vaultSelectedDetail = {{ id: 'item-1', password: 'LEAK' }};
+        vaultQuery = 'bank-secret';
+        vaultSection = 'login';
+        const genBefore = vaultUiGeneration;
+
+        listeners.pagehide({{ persisted: true }});
+        const afterPagehide = {{
+          vaultSessionToken,
+          totpSessionToken,
+          genAdvanced: vaultUiGeneration > genBefore,
+          vaultOverlayOpen,
+          locked: vaultStatusState.locked,
+          detail: vaultSelectedDetail,
+          query: vaultQuery,
+          section: vaultSection,
+          modalsClosed,
+          wipedInputs,
+          hiddenAdded,
+        }};
+
+        // Also check normal relock resets search/section
+        vaultOverlayOpen = true;
+        vaultSessionToken = 'tok-2';
+        vaultQuery = 'api-key-search';
+        vaultSection = 'api_key';
+        enterVaultLockedState(null);
+        const afterRelock = {{ query: vaultQuery, section: vaultSection, locked: vaultStatusState.locked }};
+
+        console.log(JSON.stringify({{ afterPagehide, afterRelock }}));
+        """
+    )
+    assert result["afterPagehide"] == {
+        "vaultSessionToken": None,
+        "totpSessionToken": None,
+        "genAdvanced": True,
+        "vaultOverlayOpen": False,
+        "locked": True,
+        "detail": None,
+        "query": "",
+        "section": "all",
+        "modalsClosed": 1,
+        "wipedInputs": 1,
+        "hiddenAdded": ["hidden"],
+    }
+    assert result["afterRelock"] == {"query": "", "section": "all", "locked": True}
+
+
+def test_vault_late_watchtower_refresh_does_not_clobber_lock_screen():
+    block = _extract_vault_block()
+    result = run_js(
+        f"""
+        let workspaceRenders = 0;
+        let totpCalls = 0;
+        const nodes = {{
+          'vault-overlay': {{
+            classList: {{ add() {{}}, remove() {{}} }},
+            querySelectorAll: () => [],
+            querySelector: () => null,
+            replaceChildren: (...args) => {{
+              if (args.some((a) => a && a.props && a.props.class === 'vault-panes')) workspaceRenders += 1;
+            }},
+          }},
+          'vault-count': {{ textContent: '' }},
+          'vlt-rail': null,
+        }};
+        const $ = id => nodes[id] ?? null;
+        const h = (tag, props = {{}}, ...children) => ({{ tag, props, children }});
+        const icon = (name) => ({{ icon: name }});
+        const toast = () => {{}};
+        const t = (k) => k;
+        const enc = encodeURIComponent;
+        const field = (lbl, el) => ({{ lbl, el }});
+        const modal = () => {{}};
+        const copyText = async () => true;
+        const openTotpVaultModal = () => {{}};
+        const refreshTotpCount = async () => {{}};
+        const window = {{ addEventListener() {{}} }};
+        const setInterval = () => 1;
+        const clearInterval = () => {{}};
+        const setTimeout = () => 1;
+        const clearTimeout = () => {{}};
+        let wtResolve, wtReject;
+        let wtMode = 'resolve';
+        const api = (method, path) => {{
+          if (path === '/vault/status') return Promise.resolve({{ locked: false, needs_setup: false, corrupted: false, item_count: 1 }});
+          if (path.startsWith('/vault/vaults')) return Promise.resolve({{ vaults: [] }});
+          if (path.startsWith('/vault/items')) return Promise.resolve({{ items: [] }});
+          if (path.startsWith('/vault/watchtower')) {{
+            return new Promise((res, rej) => {{ wtResolve = res; wtReject = rej; }});
+          }}
+          if (path.startsWith('/totp/entries')) {{
+            totpCalls += 1;
+            return Promise.resolve({{ entries: [] }});
+          }}
+          return Promise.resolve({{}});
+        }};
+        {block}
+
+        async function runCase(mode) {{
+          workspaceRenders = 0;
+          totpCalls = 0;
+          vaultOverlayOpen = true;
+          vaultSessionToken = 's';
+          vaultStatusState = {{ locked: false, needs_setup: false, corrupted: false }};
+          const p = loadVaultData();
+          await new Promise((r) => Promise.resolve().then(() => Promise.resolve().then(r)));
+          enterVaultLockedState(null);
+          if (mode === 'resolve') wtResolve({{ total_flagged: 0 }});
+          else wtReject(Object.assign(new Error('Aborted'), {{ name: 'AbortError' }}));
+          await p;
+          return {{ locked: vaultStatusState.locked, workspaceRenders, totpCalls }};
+        }}
+        const resOk = await runCase('resolve');
+        const resAbort = await runCase('abort');
+        console.log(JSON.stringify({{ resOk, resAbort }}));
+        """
+    )
+    assert result == {
+        "resOk": {"locked": True, "workspaceRenders": 0, "totpCalls": 0},
+        "resAbort": {"locked": True, "workspaceRenders": 0, "totpCalls": 0},
+    }
+
+
+def test_vault_pending_selection_clears_old_detail_and_ignores_out_of_order():
+    block = _extract_vault_block()
+    result = run_js(
+        f"""
+        const nodes = {{
+          'vlt-list-pane': {{ replaceChildren() {{}}, querySelector: () => null }},
+          'vlt-detail-pane': {{ replaceChildren() {{}}, scrollTop: 0 }},
+        }};
+        const $ = id => nodes[id] ?? null;
+        const h = (tag, props = {{}}, ...children) => ({{ tag, props, children }});
+        const icon = (name) => ({{ icon: name }});
+        const toast = () => {{}};
+        const t = (k) => k;
+        const enc = encodeURIComponent;
+        const field = (lbl, el) => ({{ lbl, el }});
+        const modal = () => {{}};
+        const copyText = async () => true;
+        const openTotpVaultModal = () => {{}};
+        const refreshTotpCount = async () => {{}};
+        const window = {{ addEventListener() {{}} }};
+        const setInterval = () => 1;
+        const clearInterval = () => {{}};
+        const setTimeout = () => 1;
+        const clearTimeout = () => {{}};
+        const resolvers = {{}};
+        const api = (method, path) => new Promise((res) => {{ resolvers[path] = res; }});
+        {block}
+
+        vaultOverlayOpen = true;
+        vaultSessionToken = 's';
+        vaultSelectedDetail = {{ id: 'second', type: 'login', title: 'Second' }};
+
+        // Select First -> Second cleared immediately; enter Edit draft -> late First ignored
+        const p1 = openVaultItemDetail('first');
+        const clearedImmediately = vaultSelectedDetail === null;
+        vaultEditing = {{ mode: 'create', type: 'login', item: null }};
+        resolvers['/vault/items/first']({{ id: 'first', type: 'login', title: 'First' }});
+        await p1;
+        const draftKept = vaultEditing?.mode === 'create' && vaultSelectedDetail === null;
+
+        // Out-of-order: First slow, Second fast -> Second stays displayed
+        const pSlow = openVaultItemDetail('first');
+        const slowRes = resolvers['/vault/items/first'];
+        const pFast = openVaultItemDetail('second');
+        resolvers['/vault/items/second']({{ id: 'second', type: 'login', title: 'Second' }});
+        await pFast;
+        slowRes({{ id: 'first', type: 'login', title: 'First' }});
+        await pSlow;
+        const finalId = vaultSelectedDetail?.id || null;
+
+        console.log(JSON.stringify({{ clearedImmediately, draftKept, finalId }}));
+        """
+    )
+    assert result == {"clearedImmediately": True, "draftKept": True, "finalId": "second"}
+
+
+def test_vault_no_literal_null_in_rail_or_generator():
+    block = _extract_vault_block()
+    result = run_js(
+        f"""
+        const railKids = [];
+        let genKids = [];
+        const nodes = {{
+          'vlt-rail': {{ replaceChildren: (...args) => railKids.push(...args) }},
+          'vlt-detail-pane': {{ replaceChildren: () => {{}}, scrollTop: 0 }},
+        }};
+        const $ = id => nodes[id] ?? null;
+        const h = (tag, props = {{}}, ...children) => ({{
+          tag, props, children,
+          replaceChildren: (...args) => {{ if (props.id === 've-gen-box') genKids = args; }},
+          classList: {{ toggle() {{}} }},
+        }});
+        const icon = (name) => ({{ icon: name }});
+        const toast = () => {{}};
+        const t = (k) => k;
+        const enc = encodeURIComponent;
+        const field = (lbl, el) => ({{ lbl, el }});
+        const modal = () => {{}};
+        const copyText = async () => true;
+        const openTotpVaultModal = () => {{}};
+        const refreshTotpCount = async () => {{}};
+        const window = {{ addEventListener() {{}} }};
+        const setInterval = () => 1;
+        const clearInterval = () => {{}};
+        const setTimeout = () => 1;
+        const clearTimeout = () => {{}};
+        const api = async () => ({{}});
+        {block}
+
+        vaultItems = [];
+        vaultFolders = [];
+        vaultTotpEntries = [];
+        renderVaultRail();
+        vaultEditing = {{ mode: 'create', type: 'login', item: null }};
+        renderVaultEditor(nodes['vlt-detail-pane']);
+        console.log(JSON.stringify({{
+          railNulls: railKids.filter((k) => k === null || k === undefined).length,
+          genNulls: genKids.filter((k) => k === null || k === undefined).length,
+        }}));
+        """
+    )
+    assert result == {"railNulls": 0, "genNulls": 0}
+
+
+def _run_vault_detail_js(scenario):
+    block = _extract_vault_block()
+    return run_js(
+        f"""
+        const byId = {{}};
+        const mkEl = (tag, props = {{}}, ...children) => {{
+            const el = {{
+              tag, props, children, value: props.value ?? '', checked: false,
+              disabled: !!props.disabled, isConnected: true, style: {{}},
+              onsubmit: props.onsubmit, onclick: props.onclick,
+              dataset: {{}}, classList: {{ add() {{}}, remove() {{}}, toggle() {{}} }},
+              replaceChildren(...kids) {{ this.children = kids; }},
+              addEventListener() {{}},
+              querySelector() {{ return null; }},
+            }};
+          if (props.id) byId[props.id] = el;
+          return el;
+        }};
+        const nodes = {{
+          'vlt-rail': mkEl('aside', {{ id: 'vlt-rail' }}),
+          'vlt-list-pane': mkEl('section', {{ id: 'vlt-list-pane' }}),
+          'vlt-detail-pane': mkEl('section', {{ id: 'vlt-detail-pane' }}),
+          'vault-count': mkEl('span', {{ id: 'vault-count' }}),
+        }};
+        const $ = (id) => nodes[id] ?? byId[id] ?? null;
+        const h = mkEl;
+        const icon = (n) => ({{ icon: n }});
+        const toast = () => {{}};
+        const t = (k) => k;
+        const enc = encodeURIComponent;
+        const field = (lbl, el) => mkEl('div', {{}}, lbl, el);
+        let dialog;
+        const modal = build => {{ dialog = build(() => {{}}); }};
+        const copyText = async () => true;
+        const openTotpVaultModal = () => {{}};
+        const refreshTotpCount = async () => {{}};
+        const window = {{ addEventListener() {{}} }};
+        const setInterval = () => 1;
+        const clearInterval = () => {{}};
+        const setTimeout = () => 1;
+        const clearTimeout = () => {{}};
+        const pending = [];
+        let api = (method, path, body) => {{
+          if (method === 'PATCH') return new Promise((res) => pending.push({{ path, body, res }}));
+          if (path === '/vault/status') return Promise.resolve({{ locked: false, needs_setup: false, corrupted: false, item_count: 2 }});
+          if (path.startsWith('/vault/vaults')) return Promise.resolve({{ vaults: [] }});
+          if (path.startsWith('/vault/items?')) return Promise.resolve({{ items: [] }});
+          if (path.startsWith('/vault/watchtower')) return Promise.resolve({{ total_flagged: 0 }});
+          if (path.startsWith('/totp/entries')) return Promise.resolve({{ entries: [] }});
+          return Promise.resolve({{}});
+        }};
+        {block}
+
+        vaultOverlayOpen = true;
+        vaultSessionToken = 's';
+        vaultStatusState = {{ locked: false, needs_setup: false, corrupted: false }};
+        vaultSelectedId = 'first';
+        vaultSelectedDetail = {{ id: 'first', type: 'login', title: 'First', favorite: false, tags: [] }};
+        renderVaultDetail();
+        {scenario}
+        """
+    )
+
+
+def test_vault_late_favorite_and_save_do_not_clobber_switched_item():
+    result = _run_vault_detail_js(
+        """
+        const pFav = byId['vlt-fav-btn'].onclick();
+
+        // User switches to Second while First Favorite PATCH is still in flight
+        vaultDetailReqId += 1;
+        vaultSelectedId = 'second';
+        vaultSelectedDetail = { id: 'second', type: 'login', title: 'Second', favorite: false, tags: [] };
+        renderVaultDetail();
+        pending.shift().res({ id: 'first', type: 'login', title: 'First', favorite: true, tags: [] });
+        await pFav;
+        const afterLateFav = vaultSelectedDetail?.id;
+
+        // Now test late Save PATCH after switching away to a different item
+        vaultEditing = { mode: 'edit', type: 'login', item: { id: 'first', type: 'login', title: 'First', tags: [] } };
+        renderVaultEditor(nodes['vlt-detail-pane']);
+        const pSave = byId['vlt-editor-form'].onsubmit({ preventDefault() {} });
+        vaultDetailReqId += 1;
+        vaultEditing = null;
+        vaultSelectedId = 'second';
+        vaultSelectedDetail = { id: 'second', type: 'login', title: 'Second', favorite: false, tags: [] };
+        pending.shift().res({ id: 'first', type: 'login', title: 'FirstEdited', tags: [] });
+        await pSave;
+        const afterLateSave = vaultSelectedDetail?.id;
+
+        console.log(JSON.stringify({ afterLateFav, afterLateSave }));
+        """
+    )
+    assert result == {"afterLateFav": "second", "afterLateSave": "second"}
+
+
+def test_vault_pending_save_cannot_restore_stale_password():
+    result = _run_vault_detail_js(
+        """
+        const submit = () => byId['vlt-editor-form'].onsubmit({ preventDefault() {} });
+        byId['vlt-edit-btn'].onclick();
+        byId['ve-pass'].value = 'changed';
+        const saving = submit();
+        byId['ve-cancel-btn'].onclick();
+        const stayed = !!vaultEditing && byId['ve-cancel-btn'].disabled;
+        const first = pending.shift();
+        first.res({ id: 'first', type: 'login', ...first.body });
+        await saving;
+        byId['vlt-edit-btn'].onclick();
+        byId['ve-title'].value = 'Rename only';
+        const rename = submit();
+        const second = pending.shift();
+        second.res({ id: 'first', type: 'login', ...second.body });
+        await rename;
+        console.log(JSON.stringify([stayed, second.body.password, vaultSelectedDetail.title]));
+        """
+    )
+    assert result == [True, "changed", "Rename only"]
+
+
+def test_vault_watchtower_cannot_reopen_pending_edit():
+    result = _run_vault_detail_js(
+        """
+        byId['vlt-edit-btn'].onclick();
+        byId['ve-pass'].value = 'changed';
+        const saving = byId['vlt-editor-form'].onsubmit({ preventDefault() {} });
+        const patch = pending.shift();
+        vaultDetailReqId++;
+        vaultEditing = vaultSelectedId = null;
+        vaultSection = 'watchtower';
+        const wt = { total_flagged: 1, weak_passwords: [{ id: 'first', title: 'First' }],
+          reused_passwords: [], expired_api_keys: [], expiring_api_keys: [] };
+        vaultWatchtower = wt;
+        renderVaultDetail();
+        let reads = 0;
+        const original = api;
+        api = (m, p) => {
+          if (p === '/vault/watchtower') return Promise.resolve(wt);
+          if (p !== '/vault/items/first') return original(m, p);
+          reads++;
+          return Promise.resolve({ id: 'first', type: 'login', ...patch.body });
+        };
+        const edit = el => el?.tag === 'button' ? el : el?.children?.map(edit).find(Boolean);
+        await edit(byId['vlt-watchtower-view']).onclick();
+        const before = [reads, vaultSelectedId];
+        patch.res({ id: 'first', type: 'login', ...patch.body });
+        await saving;
+        await edit(byId['vlt-watchtower-view']).onclick();
+        console.log(JSON.stringify([...before, reads, vaultSelectedDetail.password]));
+        """
+    )
+    assert result == [0, None, 1, "changed"]
+
+
+def test_vault_same_item_actions_wait_for_each_other():
+    result = _run_vault_detail_js(
+        """
+        const fav = byId['vlt-fav-btn'].onclick();
+        renderVaultDetail();
+        byId['vlt-arch-btn'].onclick();
+        const count = pending.length;
+        pending.shift().res({ ...vaultSelectedDetail, favorite: true });
+        await fav;
+        const archive = byId['vlt-arch-btn'].onclick();
+        pending.shift().res({ ...vaultSelectedDetail, archived: true });
+        await archive;
+        console.log(JSON.stringify([count, vaultSelectedDetail.favorite, vaultSelectedDetail.archived,
+          byId['vlt-item-detail'].inert]));
+        """
+    )
+    assert result == [1, True, True, False]
+
+
+def test_vault_linked_advance_blocks_edit_and_other_writes_until_refreshed():
+    result = _run_vault_detail_js(
+        """
+        const item = { ...vaultSelectedDetail, totp_entry_id: 'h',
+          linked_totp: { id: 'h', otp_type: 'hotp', counter: 2, code: '111111' } };
+        vaultSelectedDetail = item;
+        renderVaultDetail();
+        const original = api;
+        let finish, reads = 0;
+        api = (method, path) => {
+          if (path.endsWith('/hotp-next')) return new Promise(resolve => { finish = resolve; });
+          if (method === 'GET' && path === '/vault/items/first') {
+            reads++;
+            return Promise.resolve({ ...item, linked_totp: { ...item.linked_totp, counter: 3, code: '222222' } });
+          }
+          return original(method, path);
+        };
+        const next = byId['vlt-linked-hotp-next'].onclick();
+        byId['vlt-edit-btn'].onclick();
+        byId['vlt-fav-btn'].onclick();
+        const blocked = !vaultEditing && pending.length === 0 && byId['vlt-item-detail'].inert;
+        finish({});
+        await next;
+        const fresh = vaultSelectedDetail?.linked_totp?.counter;
+        byId['vlt-edit-btn'].onclick();
+        const canEdit = !!vaultEditing;
+        await byId['ve-cancel-btn'].onclick();
+        console.log(JSON.stringify([blocked, fresh, canEdit, reads, vaultSelectedDetail.linked_totp.counter]));
+        """
+    )
+    assert result == [True, 3, True, 2, 3]
+
+
+def test_vault_cancel_edit_refetches_otp_before_copy():
+    result = _run_vault_detail_js(
+        """
+        const login = { ...vaultSelectedDetail, totp_entry_id: 'otp',
+          linked_totp: { id: 'otp', otp_type: 'hotp', counter: 2, code: '111111' } };
+        vaultSelectedDetail = login;
+        renderVaultDetail();
+        byId['vlt-edit-btn'].onclick();
+        let finish;
+        api = () => new Promise(resolve => { finish = resolve; });
+        const refresh = byId['ve-cancel-btn'].onclick();
+        const cleared = !vaultSelectedDetail && !!byId['vlt-detail-loading'];
+        finish({ ...login, linked_totp: { ...login.linked_totp, counter: 3, code: '222222' } });
+        await refresh;
+        console.log(JSON.stringify([cleared, vaultSelectedDetail.linked_totp.counter]));
+        """
+    )
+    assert result == [True, 3]
+
+
+@pytest.mark.parametrize("chosen,expected", [("work", "shared"), ("other", "other")])
+def test_vault_move_folder_preserves_editor(chosen, expected):
+    result = _run_vault_detail_js(
+        """
+        vaultFolders = ['work', 'other', 'shared'].map(id => ({ id, name: id }));
+        vaultSelectedDetail.vault_id = 'work';
+        byId['vlt-edit-btn'].onclick();
+        const title = byId['ve-title'];
+        title.value = 'Unsaved';
+        byId['ve-vault'].value = CHOICE;
+        openVaultFolderDeleteModal(vaultFolders[0]);
+        byId['vf-move-to'].value = 'shared';
+        const original = api;
+        api = (m, p) => p === '/vault/vaults' ? Promise.resolve({ vaults: vaultFolders }) : original(m, p);
+        await dialog.onsubmit({ preventDefault() {} });
+        console.log(JSON.stringify([!!vaultEditing, byId['ve-title'] === title,
+          title.value, byId['ve-vault'].value, vaultFolders.length]));
+        """.replace("CHOICE", json.dumps(chosen))
+    )
+    assert result == [True, True, "Unsaved", expected, 2]
+
+
+def test_vault_lock_wipes_immediately_even_if_server_fails():
+    result = _run_vault_detail_js(
+        """
+        let reject, options;
+        vaultAbortCtrl = new AbortController();
+        const signal = vaultAbortCtrl.signal;
+        api = (method, path, body, opts) => new Promise((_, fail) => { reject = fail; options = opts; });
+        const request = lockVault();
+        const now = [!vaultSessionToken, !vaultSelectedDetail, vaultStatusState.locked,
+          signal.aborted, options.signal, options.extraHeaders['X-Vault-Session']];
+        reject(Error('offline'));
+        await request;
+        console.log(JSON.stringify([...now, vaultStatusState.locked]));
+        """
+    )
+    assert result == [True, True, True, True, None, "s", True]
+
+
+def test_vault_hotp_old_poll_and_reverse_polls_do_not_roll_back_counter():
+    block = _extract_vault_block()
+    result = run_js(
+        f"""
+        const byId = {{}};
+        const mkEl = (id) => {{
+          const el = {{ id, textContent: '', disabled: false }};
+          byId[id] = el;
+          return el;
+        }};
+        mkEl('vlt-linked-otp-code');
+        mkEl('vlt-linked-otp-rem');
+        mkEl('vlt-linked-otp-copy');
+        mkEl('vlt-linked-hotp-next');
+        const $ = (id) => byId[id] ?? null;
+        const h = () => ({{}});
+        const icon = () => ({{}});
+        const toast = () => {{}};
+        const t = (k) => k;
+        const enc = encodeURIComponent;
+        const openTotpVaultModal = () => {{}};
+        const window = {{ addEventListener() {{}} }};
+        const setInterval = () => 1;
+        const clearInterval = () => {{}};
+        const setTimeout = () => 1;
+        const clearTimeout = () => {{}};
+        const polls = [];
+        const api = (method, path) => new Promise((res) => polls.push({{ path, res }}));
+        {block}
+
+        vaultOverlayOpen = true;
+        vaultSessionToken = 's';
+        vaultStatusState = {{ locked: false, needs_setup: false, corrupted: false }};
+        vaultSelectedId = 'login-1';
+        vaultSelectedDetail = {{
+          id: 'login-1', type: 'login', totp_entry_id: 'h1', linked_totp_locked: false,
+          linked_totp: {{ id: 'h1', otp_type: 'hotp', counter: 3, code: '333333', formatted_code: '333 333' }},
+        }};
+
+        // Two overlapping polls resolve in reverse order: #2 (slow) then #4 (fast) -> #4 must win
+        const pOld = loadVaultTotpOnly();
+        const pNew = loadVaultTotpOnly();
+        polls[1].res({{ entries: [{{ id: 'h1', otp_type: 'hotp', counter: 4, code: '444444', formatted_code: '444 444' }}] }});
+        await pNew;
+        polls[0].res({{ entries: [{{ id: 'h1', otp_type: 'hotp', counter: 2, code: '222222', formatted_code: '222 222' }}] }});
+        await pOld;
+        const afterReverse = {{
+          ctr: vaultSelectedDetail.linked_totp.counter,
+          code: byId['vlt-linked-otp-code'].textContent,
+          rem: byId['vlt-linked-otp-rem'].textContent,
+        }};
+
+        // Simulate poll started before Next invalidated vaultTotpReqId -> ignored
+        const pBeforeNext = loadVaultTotpOnly();
+        vaultTotpReqId += 1;
+        vaultSelectedDetail.linked_totp = {{ id: 'h1', otp_type: 'hotp', counter: 5, code: '555555', formatted_code: '555 555' }};
+        polls[2].res({{ entries: [{{ id: 'h1', otp_type: 'hotp', counter: 4, code: '444444', formatted_code: '444 444' }}] }});
+        await pBeforeNext;
+        console.log(JSON.stringify({{ afterReverse, afterNext: vaultSelectedDetail.linked_totp.counter }}));
+        """
+    )
+    assert result == {
+        "afterReverse": {"ctr": 4, "code": "444 444", "rem": "#4"},
+        "afterNext": 5,
+    }
+
+
+def test_vault_clipboard_failed_write_and_late_write_after_lock():
+    block = _extract_vault_block()
+    result = run_js(
+        f"""
+        let clipVal = '';
+        let writeCalls = [];
+        let pendingWriteB = null;
+        let failNext = false;
+        const timers = [];
+        const navigator = {{
+          clipboard: {{
+            readText: async () => clipVal,
+            writeText: async (v) => {{ writeCalls.push(v); clipVal = v; }},
+          }},
+        }};
+        const copyText = (v) => {{
+          if (failNext) return Promise.resolve(false);
+          if (v === 'C') return new Promise((res) => {{ pendingWriteB = () => {{ clipVal = 'C'; res(true); }}; }});
+          clipVal = v;
+          return Promise.resolve(true);
+        }};
+        const toast = () => {{}};
+        const t = (k) => k;
+        const $ = () => null;
+        const window = {{ addEventListener() {{}} }};
+        const setTimeout = (fn) => {{ timers.push(fn); return timers.length; }};
+        const clearTimeout = () => {{}};
+        const setInterval = () => 1;
+        const clearInterval = () => {{}};
+        const api = async () => ({{}});
+        {block}
+
+        // Case 1: Copy A succeeds, failed B must NOT cancel A's timer or clear A tracking
+        await copyVaultSecret('A', 'pw');
+        const timerA = timers.pop();
+        failNext = true;
+        const bOk = await copyVaultSecret('B', 'pw');
+        failNext = false;
+        const keptA = vaultLastCopiedSecret === 'A';
+        await timerA();
+        const clearedA = clipVal === '' && writeCalls[0] === '';
+
+        // Case 2: Start C, Lock fires before C finishes, then C finishes -> C immediately cleared
+        writeCalls = [];
+        clipVal = '';
+        const pC = copyVaultSecret('C', 'pw');
+        enterVaultLockedState(null);
+        pendingWriteB();
+        await pC;
+        const lateCCleared = clipVal === '' && writeCalls.includes('');
+
+        // Case 3: Start C, Lock fires, user copies unrelated 'OUTSIDE' before C finishes -> OUTSIDE preserved
+        writeCalls = [];
+        clipVal = '';
+        const pC2 = copyVaultSecret('C', 'pw');
+        enterVaultLockedState(null);
+        const origFn = pendingWriteB;
+        origFn();
+        clipVal = 'OUTSIDE';
+        await pC2;
+        const outsidePreserved = clipVal === 'OUTSIDE' && !writeCalls.includes('');
+
+        const old = copyVaultSecret('C');
+        const newer = copyVaultSecret('D');
+        pendingWriteB();
+        await Promise.all([old, newer]);
+        const newestWins = clipVal === 'D' && vaultLastCopiedSecret === 'D';
+        let resume;
+        navigator.clipboard.readText = () => new Promise(resolve => {{ resume = resolve; }});
+        const lockClear = clearVaultClipboardIfMatches({{ teardown: true }});
+        await clearVaultClipboardIfMatches({{ teardown: true }});
+        resume(clipVal);
+        await lockClear;
+        const clearedAfterBack = clipVal === '' && vaultClipboardTimer === null;
+        console.log(JSON.stringify({{ bOk, keptA, clearedA, lateCCleared, outsidePreserved, newestWins, clearedAfterBack }}));
+        """
+    )
+    assert result == {
+        "bOk": False,
+        "keptA": True,
+        "clearedA": True,
+        "lateCCleared": True,
+        "outsidePreserved": True,
+        "newestWins": True,
+        "clearedAfterBack": True,
+    }
+
+
+def test_vault_draft_survives_2fa_poll_and_folder_refresh():
+    block = _extract_vault_block()
+    result = run_js(
+        f"""
+        let editorRebuilds = 0;
+        const vaultSelEl = {{
+          id: 've-vault', value: 'v1', children: [],
+          replaceChildren(...kids) {{ this.children = kids; }},
+        }};
+        const nodes = {{
+          'vlt-rail': {{ replaceChildren() {{}} }},
+          'vlt-list-pane': {{ replaceChildren() {{}}, querySelector: () => null }},
+          'vlt-detail-pane': {{ replaceChildren() {{ editorRebuilds += 1; }}, scrollTop: 0 }},
+          've-vault': vaultSelEl,
+          'vault-count': {{ textContent: '' }},
+        }};
+        const $ = (id) => nodes[id] ?? null;
+        const h = (tag, props = {{}}, ...children) => ({{ tag, props, children, value: props.value ?? '' }});
+        const icon = () => ({{}});
+        const toast = () => {{}};
+        const t = (k) => k;
+        const enc = encodeURIComponent;
+        const openTotpVaultModal = () => {{}};
+        const window = {{ addEventListener() {{}} }};
+        const setInterval = () => 1;
+        const clearInterval = () => {{}};
+        const setTimeout = () => 1;
+        const clearTimeout = () => {{}};
+        let resolveTotp;
+        const api = (method, path) => {{
+          if (path === '/vault/status') return Promise.resolve({{ locked: false, needs_setup: false, corrupted: false, item_count: 1 }});
+          if (path.startsWith('/vault/vaults')) return Promise.resolve({{ vaults: [{{ id: 'v1', name: 'Work' }}, {{ id: 'v2', name: 'Extra' }}] }});
+          if (path.startsWith('/vault/items?')) return Promise.resolve({{ items: [] }});
+          if (path.startsWith('/vault/watchtower')) return Promise.resolve({{ total_flagged: 0 }});
+          if (path.startsWith('/totp/entries')) return new Promise((res) => {{ resolveTotp = res; }});
+          return Promise.resolve({{}});
+        }};
+        {block}
+
+        vaultOverlayOpen = true;
+        vaultSessionToken = 's';
+        vaultSection = 'totp';
+        vaultStatusState = {{ locked: false, needs_setup: false, corrupted: false }};
+        const pTotp = loadVaultTotpOnly();
+        vaultEditing = {{ mode: 'create', type: 'login', item: null }};
+        resolveTotp({{ entries: [] }});
+        await pTotp;
+        const afterTotpPoll = editorRebuilds;
+
+        // Non-silent loadVaultData during editing updates #ve-vault in place without rebuilding editor
+        resolveTotp = null;
+        const pFull = loadVaultData({{ silent: false }});
+        for (let i = 0; i < 10 && !resolveTotp; i += 1) await Promise.resolve();
+        if (resolveTotp) resolveTotp({{ entries: [] }});
+        await pFull;
+        console.log(JSON.stringify({{
+          afterTotpPoll,
+          afterFullLoad: editorRebuilds,
+          folderVal: vaultSelEl.value,
+          folderCount: vaultSelEl.children.length,
+        }}));
+        """
+    )
+    assert result == {
+        "afterTotpPoll": 0,
+        "afterFullLoad": 0,
+        "folderVal": "v1",
+        "folderCount": 2,
+    }
+
+
+def test_vault_reverse_section_and_search_discard_stale_list():
+    block = _extract_vault_block()
+    result = run_js(
+        f"""
+        const nodes = {{
+          'vlt-rail': {{ replaceChildren() {{}} }},
+          'vlt-list-pane': {{ replaceChildren() {{}}, querySelector: () => null }},
+          'vlt-detail-pane': {{ replaceChildren() {{}}, scrollTop: 0 }},
+          'vault-count': {{ textContent: '' }},
+        }};
+        const $ = (id) => nodes[id] ?? null;
+        const h = (tag, props = {{}}, ...children) => ({{ tag, props, children }});
+        const icon = () => ({{}});
+        const toast = () => {{}};
+        const t = (k) => k;
+        const enc = encodeURIComponent;
+        const openTotpVaultModal = () => {{}};
+        const window = {{ addEventListener() {{}} }};
+        const setInterval = () => 1;
+        const clearInterval = () => {{}};
+        const setTimeout = () => 1;
+        const clearTimeout = () => {{}};
+        const itemResolvers = {{}};
+        const api = (method, path) => {{
+          if (path === '/vault/status') return Promise.resolve({{ locked: false, needs_setup: false, corrupted: false, item_count: 1 }});
+          if (path.startsWith('/vault/vaults')) return Promise.resolve({{ vaults: [] }});
+          if (path.startsWith('/vault/watchtower')) return Promise.resolve({{ total_flagged: 0 }});
+          if (path.startsWith('/totp/entries')) return Promise.resolve({{ entries: [] }});
+          if (path.startsWith('/vault/items?')) {{
+            return new Promise((res) => {{ itemResolvers[path] = res; }});
+          }}
+          return Promise.resolve({{}});
+        }};
+        {block}
+
+        vaultOverlayOpen = true;
+        vaultSessionToken = 's';
+        vaultStatusState = {{ locked: false, needs_setup: false, corrupted: false }};
+
+        // Start Logins load, switch to Notes, Notes completes, then stale Logins completes
+        vaultSection = 'login';
+        const pLogin = loadVaultData({{ silent: true }});
+        await Promise.resolve();
+        await Promise.resolve();
+        vaultSection = 'note';
+        const pNote = loadVaultData({{ silent: true }});
+        await Promise.resolve();
+        await Promise.resolve();
+        itemResolvers['/vault/items?item_type=note']({{ items: [] }});
+        await pNote;
+        itemResolvers['/vault/items?item_type=login']({{ items: [{{ id: 'l1', type: 'login', title: 'StaleLogin' }}] }});
+        await pLogin;
+        const afterSwitch = vaultItems.length;
+
+        // Start query "First", change query to "Second", "Second" completes, stale "First" completes
+        vaultSection = 'all';
+        vaultQuery = 'First';
+        const pQ1 = loadVaultData({{ silent: true }});
+        await Promise.resolve();
+        await Promise.resolve();
+        vaultQuery = 'Second';
+        const pQ2 = loadVaultData({{ silent: true }});
+        await Promise.resolve();
+        await Promise.resolve();
+        itemResolvers['/vault/items?q=Second']({{ items: [{{ id: 's2', type: 'login', title: 'Second' }}] }});
+        await pQ2;
+        itemResolvers['/vault/items?q=First']({{ items: [{{ id: 'f1', type: 'login', title: 'First' }}] }});
+        await pQ1;
+        console.log(JSON.stringify({{ afterSwitch, ids: vaultItems.map((i) => i.id) }}));
+        """
+    )
+    assert result == {"afterSwitch": 0, "ids": ["s2"]}
+
+
+def test_vault_double_click_save_and_hotp_next_single_flight():
+    block = _extract_vault_block()
+    result = run_js(
+        f"""
+        const byId = {{}};
+        const mkEl = (tag, props = {{}}, ...children) => {{
+            const el = {{
+              tag, props, children, value: props.value ?? '', checked: false,
+              disabled: !!props.disabled, isConnected: true, style: {{}},
+              onsubmit: props.onsubmit, onclick: props.onclick,
+              dataset: {{}}, classList: {{ add() {{}}, remove() {{}}, toggle() {{}} }},
+              replaceChildren(...kids) {{ this.children = kids; }},
+              addEventListener() {{}},
+              querySelector() {{ return null; }},
+            }};
+          if (props.id) byId[props.id] = el;
+          return el;
+        }};
+        const nodes = {{
+          'vlt-rail': mkEl('aside', {{ id: 'vlt-rail' }}),
+          'vlt-list-pane': mkEl('section', {{ id: 'vlt-list-pane' }}),
+          'vlt-detail-pane': mkEl('section', {{ id: 'vlt-detail-pane' }}),
+          'vault-count': mkEl('span', {{ id: 'vault-count' }}),
+        }};
+        const $ = (id) => nodes[id] ?? byId[id] ?? null;
+        const h = mkEl;
+        const icon = (n) => ({{ icon: n }});
+        const toast = () => {{}};
+        const t = (k) => k;
+        const enc = encodeURIComponent;
+        const field = (lbl, el) => mkEl('div', {{}}, lbl, el);
+        const modal = () => {{}};
+        const copyText = async () => true;
+        const openTotpVaultModal = () => {{}};
+        const refreshTotpCount = async () => {{}};
+        const window = {{ addEventListener() {{}} }};
+        const setInterval = () => 1;
+        const clearInterval = () => {{}};
+        const setTimeout = () => 1;
+        const clearTimeout = () => {{}};
+        let savePosts = 0, hotpPosts = 0;
+        let resolveSave, resolveHotp;
+        const api = (method, path) => {{
+          if (method === 'POST' && path === '/vault/items') {{
+            savePosts += 1;
+            return new Promise((res) => {{ resolveSave = res; }});
+          }}
+          if (method === 'POST' && path.endsWith('/hotp-next')) {{
+            hotpPosts += 1;
+            return new Promise((res) => {{ resolveHotp = res; }});
+          }}
+          if (path === '/vault/status') return Promise.resolve({{ locked: false, needs_setup: false, corrupted: false, item_count: 1 }});
+          if (path.startsWith('/vault/vaults')) return Promise.resolve({{ vaults: [] }});
+          if (path.startsWith('/vault/items?')) return Promise.resolve({{ items: [] }});
+          if (path.startsWith('/vault/items/')) return Promise.resolve({{ id: 'l1', type: 'login', totp_entry_id: 'h1', linked_totp: {{ id: 'h1', otp_type: 'hotp', counter: 3, code: '333333', formatted_code: '333 333' }} }});
+          if (path.startsWith('/vault/watchtower')) return Promise.resolve({{ total_flagged: 0 }});
+          if (path.startsWith('/totp/entries')) return Promise.resolve({{ entries: [] }});
+          return Promise.resolve({{}});
+        }};
+        {block}
+
+        vaultOverlayOpen = true;
+        vaultSessionToken = 's';
+        vaultStatusState = {{ locked: false, needs_setup: false, corrupted: false }};
+        vaultEditing = {{ mode: 'create', type: 'login', item: null }};
+        renderVaultEditor(nodes['vlt-detail-pane']);
+        byId['ve-title'].value = 'OnlyOne';
+        const pS1 = byId['vlt-editor-form'].onsubmit({{ preventDefault() {{}} }});
+        const pS2 = byId['vlt-editor-form'].onsubmit({{ preventDefault() {{}} }});
+        resolveSave({{ id: 'new1', type: 'login', title: 'OnlyOne', tags: [] }});
+        await Promise.all([pS1, pS2]);
+
+        vaultSelectedId = 'l1';
+        vaultSelectedDetail = {{
+          id: 'l1', type: 'login', title: 'HotpLogin', totp_entry_id: 'h1', linked_totp_locked: false,
+          linked_totp: {{ id: 'h1', otp_type: 'hotp', counter: 2, code: '222222', formatted_code: '222 222' }},
+        }};
+        renderVaultDetail();
+        const pH1 = byId['vlt-linked-hotp-next'].onclick();
+        const pH2 = byId['vlt-linked-hotp-next'].onclick();
+        resolveHotp({{}});
+        await Promise.all([pH1, pH2]);
+
+        console.log(JSON.stringify({{ savePosts, hotpPosts }}));
+        """
+    )
+    assert result == {"savePosts": 1, "hotpPosts": 1}
+
+
+def _extract_download_fn() -> str:
+    start = PANEL.index("async function download(filename, text, type) {")
+    end = PANEL.index("function openCookies(p) {")
+    return PANEL[start:end]
+
+
+def test_vault_backup_export_uses_desktop_save_bridge_and_handles_cancel_error():
+    dl_fn = _extract_download_fn()
+    block = _extract_vault_block()
+    result = run_js(
+        f"""
+        const byId = {{}};
+        const appended = [];
+        const removed = [];
+        const clicked = [];
+        const mkEl = (tag, props = {{}}, ...kids) => {{
+          const el = {{
+            tag,
+            value: props.value ?? '',
+            checked: Boolean(props.checked),
+            disabled: Boolean(props.disabled),
+            className: props.class || '',
+            style: {{ display: 'none' }},
+            dataset: {{}},
+            type: props.type || '',
+            id: props.id || '',
+            href: props.href || '',
+            download: props.download || '',
+            textContent: '',
+            children: [],
+            isConnected: true,
+            classList: {{
+              add() {{}}, remove() {{}},
+              contains: () => false,
+            }},
+            addEventListener() {{}},
+            setAttribute() {{}},
+            replaceChildren(...c) {{
+              this.children = c;
+              const reg = (node) => {{
+                if (!node || typeof node !== 'object') return;
+                if (node.id) byId[node.id] = node;
+                if (Array.isArray(node.children)) node.children.forEach(reg);
+              }};
+              c.forEach(reg);
+            }},
+            click() {{ clicked.push({{ tag: this.tag, href: this.href, download: this.download, attached: appended.includes(this) }}); }},
+            remove() {{ removed.push(this); }},
+          }};
+          for (const [k, v] of Object.entries(props)) {{
+            if (k.startsWith('on')) el[k] = v;
+          }}
+          if (kids.length === 1 && typeof kids[0] === 'string') el.textContent = kids[0];
+          else el.children = kids.filter(Boolean);
+          if (el.id) byId[el.id] = el;
+          return el;
+        }};
+        const h = mkEl;
+        const field = (label, input) => mkEl('div', {{}}, label, input);
+        const icon = () => mkEl('span', {{}});
+        let modalRoot = null;
+        let modalOpts = null;
+        const modal = (builder, opts = {{}}) => {{ modalOpts = opts; modalRoot = builder(() => opts.onClose?.()); }};
+        const t = (k) => k;
+        const toast = () => {{}};
+        const $ = () => null;
+        const document = {{ body: {{ append(el) {{ appended.push(el); }} }} }};
+        const Blob = class {{ constructor(parts, opts) {{ this.parts = parts; this.opts = opts; }} }};
+        const URL = {{ createObjectURL: () => 'blob:fallback-1', revokeObjectURL: () => {{}} }};
+        const setTimeout = () => 1;
+        const clearTimeout = () => {{}};
+        const setInterval = () => 1;
+        const clearInterval = () => {{}};
+        let saveMode = 'cancel';
+        let saveCalls = 0;
+        let exportPosts = 0;
+        let resolveSave;
+        let holdExportPost = null;
+        const window = {{
+          addEventListener() {{}},
+          pywebview: {{
+            api: {{
+              save_file: async (filename, content) => {{
+                saveCalls += 1;
+                if (saveMode === 'cancel') return {{ saved: false, cancelled: true }};
+                if (saveMode === 'error') return {{ saved: false, cancelled: false, error: 'disk full' }};
+                if (saveMode === 'empty_error') return {{ saved: false, cancelled: false, error: '' }};
+                if (saveMode === 'malformed') return {{}};
+                if (saveMode === 'null') return null;
+                if (saveMode === 'false_only') return {{ saved: false }};
+                if (saveMode === 'hold') return new Promise((res) => {{ resolveSave = () => res({{ saved: true, cancelled: false, filename: 'picked.roncvault.json' }}); }});
+                return {{ saved: true, cancelled: false, filename }};
+              }},
+            }},
+          }},
+        }};
+        const api = async (method, path) => {{
+          if (method === 'POST' && path === '/vault/backup/export') {{
+            exportPosts += 1;
+            if (holdExportPost) return holdExportPost();
+            return {{ filename: 'server.roncvault.json', backup: {{ encrypted: true }} }};
+          }}
+          return {{}};
+        }};
+        {dl_fn}
+        {block}
+
+        vaultOverlayOpen = true;
+        vaultSessionToken = 's';
+        vaultStatusState = {{ locked: false, needs_setup: false, corrupted: false }};
+        openVaultBackupModal();
+        const findMsgNode = (root) => {{
+          if (!root || typeof root !== 'object') return null;
+          if (typeof root.className === 'string' && root.className.split(' ').includes('msg')) return root;
+          for (const k of (root.children || [])) {{
+            const got = findMsgNode(k);
+            if (got) return got;
+          }}
+          return null;
+        }};
+        const msgEl = findMsgNode(modalRoot);
+        byId['vb-exp-pw'].value = 'BackupPass!1';
+        await byId['vb-export-btn'].onclick();
+        const afterCancel = {{ pw: byId['vb-exp-pw'].value, cls: msgEl.className, txt: msgEl.textContent }};
+
+        // Error -> passphrase preserved, error shown
+        saveMode = 'error';
+        await byId['vb-export-btn'].onclick();
+        const afterError = {{ pw: byId['vb-exp-pw'].value, cls: msgEl.className, txt: msgEl.textContent }};
+
+        // Empty error / malformed / null / saved:false -> always msg err with fallback text & passphrase preserved
+        const badResults = {{}};
+        for (const mode of ['empty_error', 'malformed', 'null', 'false_only']) {{
+          saveMode = mode;
+          byId['vb-exp-pw'].value = 'BackupPass!Bad';
+          await byId['vb-export-btn'].onclick();
+          badResults[mode] = {{ pw: byId['vb-exp-pw'].value, cls: msgEl.className, nonEmpty: Boolean(msgEl.textContent) }};
+        }}
+
+        // Double click while pending -> only 1 POST (exportPosts goes 6 -> 7)
+        byId['vb-exp-pw'].value = 'BackupPass!1';
+        saveMode = 'hold';
+        const p1 = byId['vb-export-btn'].onclick();
+        const p2 = byId['vb-export-btn'].onclick();
+        await new Promise((r) => Promise.resolve().then(() => Promise.resolve().then(r)));
+        const frozenDuringSave = byId['vb-exp-pw'].disabled === true && byId['vb-inc-totp'].disabled === true && byId['vb-export-btn'].disabled === true;
+        resolveSave();
+        await Promise.all([p1, p2]);
+        const thawedAfterSave = byId['vb-exp-pw'].disabled === false && byId['vb-inc-totp'].disabled === false && byId['vb-export-btn'].disabled === false;
+        const afterOk = {{ pw: byId['vb-exp-pw'].value, cls: msgEl.className, txt: msgEl.textContent }};
+        const postsAfterDbl = exportPosts;
+
+        // Tab switch while export pending -> inputs stay disabled and re-enable on finish
+        byId['vb-exp-pw'].value = 'BackupPass!2';
+        saveMode = 'hold';
+        const pTab = byId['vb-export-btn'].onclick();
+        await new Promise((r) => Promise.resolve().then(() => Promise.resolve().then(r)));
+        const oldBtn = byId['vb-export-btn'];
+        oldBtn.isConnected = false;
+        byId['vb-tab-imp'].onclick({{ target: byId['vb-tab-imp'] }});
+        byId['vb-tab-exp'].onclick({{ target: byId['vb-tab-exp'] }});
+        const rebuiltBtn = byId['vb-export-btn'];
+        const disabledWhilePending = rebuiltBtn !== oldBtn && rebuiltBtn.disabled === true && byId['vb-exp-pw'].disabled === true && byId['vb-inc-totp'].disabled === true;
+        resolveSave();
+        await pTab;
+        const reenabledAfterTabSwitch = rebuiltBtn.disabled === false && byId['vb-exp-pw'].disabled === false && byId['vb-inc-totp'].disabled === false;
+
+        // Closing modal mid-POST skips opening OS Save dialog and wipes passphrase
+        const saveCallsBeforeClose = saveCalls;
+        let finishPost;
+        holdExportPost = () => new Promise((res) => {{ finishPost = () => res({{ filename: 'late.roncvault.json', backup: {{ encrypted: true }} }}); }});
+        byId['vb-exp-pw'].value = 'BackupPass!3';
+        const pClose = byId['vb-export-btn'].onclick();
+        modalOpts.onClose();
+        const pwClearedOnClose = byId['vb-exp-pw'].value === '';
+        finishPost();
+        await pClose;
+        holdExportPost = null;
+        const skippedSaveAfterClose = saveCalls === saveCallsBeforeClose;
+
+        // Without pywebview -> falls back to <a download> attached to document.body
+        delete window.pywebview;
+        const fb = await download('fb.json', '{{}}', 'application/json');
+        const fallbackAttached = clicked.length === 1 && clicked[0].attached === true && clicked[0].download === 'fb.json' && removed.length === 1;
+
+        console.log(JSON.stringify({{ afterCancel, afterError, badResults, frozenDuringSave, thawedAfterSave, afterOk, postsAfterDbl, disabledWhilePending, reenabledAfterTabSwitch, pwClearedOnClose, skippedSaveAfterClose, fb, fallbackAttached }}));
+        """
+    )
+    assert result == {
+        "afterCancel": {"pw": "BackupPass!1", "cls": "msg info", "txt": "vlt_bk_cancelled"},
+        "afterError": {"pw": "BackupPass!1", "cls": "msg err", "txt": "disk full"},
+        "badResults": {
+            mode: {"pw": "BackupPass!Bad", "cls": "msg err", "nonEmpty": True}
+            for mode in ("empty_error", "malformed", "null", "false_only")
+        },
+        "frozenDuringSave": True,
+        "thawedAfterSave": True,
+        "afterOk": {"pw": "", "cls": "msg ok", "txt": "picked.roncvault.json"},
+        "postsAfterDbl": 7,
+        "disabledWhilePending": True,
+        "reenabledAfterTabSwitch": True,
+        "pwClearedOnClose": True,
+        "skippedSaveAfterClose": True,
+        "fb": {"saved": True, "cancelled": False, "filename": "fb.json"},
+        "fallbackAttached": True,
+    }
+
+
+def test_cookies_export_rejects_empty_and_malformed_save_error():
+    dl_fn = _extract_download_fn()
+    start = PANEL.index("function openCookies(p) {")
+    end = PANEL.index("// --- MCP setup guide")
+    cookies_fn = PANEL[start:end]
+    result = run_js(
+        f"""
+        const toasts = [];
+        const mkEl = (tag, props = {{}}, ...kids) => {{
+          const el = {{
+            tag,
+            value: props.value ?? '',
+            disabled: Boolean(props.disabled),
+            className: props.class || '',
+            style: {{}},
+            dataset: {{}},
+            textContent: '',
+            children: [],
+            isConnected: true,
+            classList: {{ add() {{}}, remove() {{}}, contains: () => false }},
+            replaceChildren(...c) {{ this.children = c; }},
+            append(...c) {{ this.children.push(...c); }},
+          }};
+          for (const [k, v] of Object.entries(props)) {{
+            if (k.startsWith('on')) el[k] = v;
+          }}
+          if (kids.length === 1 && typeof kids[0] === 'string') el.textContent = kids[0];
+          else el.children = kids.filter(Boolean);
+          return el;
+        }};
+        const h = mkEl;
+        const icon = () => mkEl('span', {{}});
+        const modalHead = () => mkEl('div', {{}});
+        const t = (k) => k;
+        const toast = (m, isErr) => toasts.push({{ m, isErr: Boolean(isErr) }});
+        const enc = encodeURIComponent;
+        const running = new Set();
+        const profiles = [{{ name: 'demo', fingerprint: null }}];
+        let storageOffline = false;
+        let storageError = '';
+        let lang = 'en';
+        let syncOpenCookies = null;
+        let modalRoot = null;
+        const modal = (builder) => {{ modalRoot = builder(() => {{}}); }};
+        const api = async () => ({{
+          text: async () => '[]',
+          headers: {{ get: () => '2' }},
+        }});
+        let saveRes = {{ saved: false, cancelled: false, error: '' }};
+        const window = {{
+          pywebview: {{ api: {{ save_file: async () => saveRes }} }},
+        }};
+        const findNodes = (root, pred, out = []) => {{
+          if (!root || typeof root !== 'object') return out;
+          if (pred(root)) out.push(root);
+          for (const k of (root.children || [])) findNodes(k, pred, out);
+          return out;
+        }};
+        {dl_fn}
+        {cookies_fn}
+
+        openCookies({{ name: 'demo', fingerprint: null }});
+        const btns = findNodes(modalRoot, (n) => n.tag === 'button');
+        const msgEl = findNodes(modalRoot, (n) => n.className === 'msg')[0];
+
+        saveRes = {{ saved: false, cancelled: false, error: '' }};
+        await btns[0].onclick();
+        const emptyErr = {{ cls: msgEl.className, nonEmpty: Boolean(msgEl.textContent), toasts: toasts.length }};
+
+        saveRes = {{}};
+        await btns[0].onclick();
+        const malformedErr = {{ cls: msgEl.className, nonEmpty: Boolean(msgEl.textContent), toasts: toasts.length }};
+
+        saveRes = {{ saved: false, cancelled: true }};
+        await btns[0].onclick();
+        const cancelled = {{ cls: msgEl.className, txt: msgEl.textContent, toasts: toasts.length }};
+
+        saveRes = {{ saved: true, cancelled: false, filename: 'demo_cookies.json' }};
+        await btns[0].onclick();
+        const ok = {{ toasts: toasts.slice() }};
+
+        console.log(JSON.stringify({{ emptyErr, malformedErr, cancelled, ok }}));
+        """
+    )
+    assert result == {
+        "emptyErr": {"cls": "msg err", "nonEmpty": True, "toasts": 0},
+        "malformedErr": {"cls": "msg err", "nonEmpty": True, "toasts": 0},
+        "cancelled": {"cls": "msg info", "txt": "", "toasts": 0},
+        "ok": {"toasts": [{"m": "exported", "isErr": False}]},
+    }
+
+
+def test_totp_modal_backup_export_tab_switch_and_lock_guard():
+    dl_fn = _extract_download_fn()
+    start = PANEL.index('const TOTP_LOCK_MARKER_KEY = "foxprofile.totpLockUnresolved";')
+    end = PANEL.index("// --- Unified Secrets Vault V1 (Phase 3")
+    totp_fn = PANEL[start:end]
+    result = run_js(
+        f"""
+        const byId = {{}};
+        const allButtons = [];
+        const pendingModals = new Set();
+        const mkEl = (tag, props = {{}}, ...kids) => {{
+          const el = {{
+            tag,
+            value: props.value ?? '',
+            checked: Boolean(props.checked),
+            disabled: Boolean(props.disabled),
+            className: props.class || '',
+            style: {{ display: 'none' }},
+            dataset: {{}},
+            type: props.type || '',
+            id: props.id || '',
+            textContent: '',
+            children: [],
+            isConnected: true,
+            classList: {{ add() {{}}, remove() {{}}, toggle() {{}}, contains: () => false }},
+            addEventListener() {{}},
+            setAttribute() {{}},
+            replaceChildren(...c) {{
+              this.children = c;
+              const reg = (node) => {{
+                if (!node || typeof node !== 'object') return;
+                if (node.id) byId[node.id] = node;
+                if (node.tag === 'button') allButtons.push(node);
+                if (Array.isArray(node.children)) node.children.forEach(reg);
+              }};
+              c.forEach(reg);
+            }},
+            append(...c) {{ this.children.push(...c); }},
+            querySelector: () => null,
+            querySelectorAll: () => [],
+            focus() {{}},
+          }};
+          for (const [k, v] of Object.entries(props)) {{
+            if (k.startsWith('on')) el[k] = v;
+          }}
+          if (kids.length === 1 && typeof kids[0] === 'string') el.textContent = kids[0];
+          else el.children = kids.filter(Boolean);
+          if (el.id) byId[el.id] = el;
+          if (el.tag === 'button') allButtons.push(el);
+          return el;
+        }};
+        const h = mkEl;
+        const field = (label, input) => mkEl('div', {{}}, label, input);
+        const icon = () => mkEl('span', {{}});
+        const t = (k) => k;
+        const toast = () => {{}};
+        const $ = () => null;
+        const setTimeout = () => 1;
+        const clearTimeout = () => {{}};
+        const setInterval = () => 1;
+        const clearInterval = () => {{}};
+        const refreshTotpCount = () => {{}};
+        let modalOpts = null;
+        let modalRoot = null;
+        const modal = (builder, opts = {{}}) => {{ modalOpts = opts; modalRoot = builder(() => opts.onDismiss?.()); }};
+        const findNodes = (root, pred, out = []) => {{
+          if (!root || typeof root !== 'object') return out;
+          if (pred(root)) out.push(root);
+          for (const k of (root.children || [])) findNodes(k, pred, out);
+          return out;
+        }};
+        const refresh = () => {{}};
+        let saveMode = 'ok';
+        let saveCalls = 0;
+        let resolveSave;
+        let holdExportPost = null;
+        let holdLockPost = null;
+        let importFileClicks = 0;
+        const window = {{
+          pywebview: {{
+            api: {{
+              save_file: async (filename) => {{
+                saveCalls += 1;
+                if (saveMode === 'cancel') return {{ saved: false, cancelled: true }};
+                if (saveMode === 'error') return {{ saved: false, cancelled: false, error: 'io err' }};
+                if (saveMode === 'empty_error') return {{ saved: false, cancelled: false, error: '' }};
+                if (saveMode === 'malformed') return {{}};
+                if (saveMode === 'hold') return new Promise((res) => {{ resolveSave = () => res({{ saved: true, cancelled: false, filename }}); }});
+                if (saveMode === 'hold_cancel') return new Promise((res) => {{ resolveSave = () => res({{ saved: false, cancelled: true }}); }});
+                return {{ saved: true, cancelled: false, filename }};
+              }},
+            }},
+          }},
+        }};
+        let vaultSessionToken = null;
+        let totpSessionToken = 't';
+        let statusCalls = 0;
+        let entriesCalls = 0;
+        let exportPosts = 0;
+        let unlockPosts = 0;
+        let serverLocked = false;
+        const api = async (method, path) => {{
+          if (path === '/totp/status') {{
+            statusCalls += 1;
+            return {{ encrypted: true, paired: false, locked: serverLocked, entry_count: 0, groups: [], unsynced_profiles: 0 }};
+          }}
+          if (path.startsWith('/totp/entries')) {{
+            entriesCalls += 1;
+            return {{ entries: [], encrypted: true }};
+          }}
+          if (path === '/browser/running') return {{ running: [] }};
+          if (method === 'POST' && path === '/totp/unlock') {{
+            unlockPosts += 1;
+            serverLocked = false;
+            return {{ locked: false, paired: false }};
+          }}
+          if (method === 'POST' && path === '/totp/lock?standalone_only=true') {{
+            if (holdLockPost) return holdLockPost();
+            serverLocked = true;
+            return {{ locked: true, encrypted: true, paired: false }};
+          }}
+          if (method === 'POST' && path === '/totp/backup/import') {{
+            return {{ imported: 1, skipped: 0 }};
+          }}
+          if (method === 'POST' && path === '/totp/backup/export') {{
+            exportPosts += 1;
+            if (holdExportPost) return holdExportPost();
+            return {{ filename: 't.ronc2fa.json', backup: {{ entry_count: 1, encrypted: true }} }};
+          }}
+          return {{}};
+        }};
+        const totpApi = (method, path, body, opts) => api(method, path, body, opts);
+        const clearToast = () => {{}};
+        {dl_fn}
+        {totp_fn}
+
+        const flush = async () => {{ for (let i = 0; i < 20; i++) await Promise.resolve(); }};
+        openTotpVaultModal();
+        await flush();
+        // Fresh document gate: encrypted unpaired store must require explicit unlock before fetching entries
+        if (entriesCalls !== 0 || !byId['tv-unlock-pw']) throw new Error('expected fresh-doc lock gate');
+        byId['tv-unlock-pw'].value = 'legacy';
+        await findNodes(modalRoot, (n) => n.tag === 'form')[0].onsubmit({{ preventDefault() {{}} }});
+        await flush();
+        const tabs = findNodes(modalRoot, (n) => n.className.split(' ').includes('totp-tab'));
+        const getExportBtn = () => findNodes(modalRoot, (n) => n.tag === 'button' && n.children.includes('totp_bk_export'))[0];
+        const getImportBtn = () => findNodes(modalRoot, (n) => n.tag === 'button' && n.children.includes('totp_bk_import'))[0];
+        const getMsgEl = () => findNodes(modalRoot, (n) => n.className === 'msg' || n.className.startsWith('msg '))[0];
+        const getFileIn = () => findNodes(modalRoot, (n) => n.tag === 'input' && n.type === 'file')[0];
+
+        tabs[2].onclick(); // Security tab
+        byId['tv-bk-pw'].value = 'TotpBackup!1';
+        saveMode = 'cancel';
+        await getExportBtn().onclick();
+        const afterCancel = {{ pw: byId['tv-bk-pw'].value, cls: getMsgEl().className, txt: getMsgEl().textContent }};
+
+        saveMode = 'error';
+        await getExportBtn().onclick();
+        const afterError = {{ pw: byId['tv-bk-pw'].value, cls: getMsgEl().className, txt: getMsgEl().textContent }};
+
+        saveMode = 'empty_error';
+        await getExportBtn().onclick();
+        const afterEmptyError = {{ pw: byId['tv-bk-pw'].value, cls: getMsgEl().className, nonEmpty: Boolean(getMsgEl().textContent) }};
+
+        saveMode = 'malformed';
+        await getExportBtn().onclick();
+        const afterMalformed = {{ pw: byId['tv-bk-pw'].value, cls: getMsgEl().className, nonEmpty: Boolean(getMsgEl().textContent) }};
+
+        // Tab switch mid-export: persistent pw kept, controls frozen & import blocked, then Cancel preserves pw!
+        saveMode = 'hold_cancel';
+        byId['tv-bk-pw'].value = 'KeepAcrossTabs!9';
+        const persistentPwEl = byId['tv-bk-pw'];
+        const oldBtn = getExportBtn();
+        const pTab = oldBtn.onclick();
+        await flush();
+        oldBtn.isConnected = false;
+        tabs[0].onclick();
+        tabs[2].onclick();
+        const newBtn = getExportBtn();
+        const newImpBtn = getImportBtn();
+        const newFileIn = getFileIn();
+        newFileIn.click = () => {{ importFileClicks += 1; }};
+        newImpBtn.onclick();
+        const disabledAfterSwitch = (
+          newBtn !== oldBtn &&
+          newBtn.disabled === true &&
+          newImpBtn.disabled === true &&
+          newFileIn.disabled === true &&
+          persistentPwEl.disabled === true &&
+          importFileClicks === 0
+        );
+        resolveSave();
+        await pTab;
+        const afterTabCancel = {{
+          reenabled: newBtn.disabled === false && newImpBtn.disabled === false && newFileIn.disabled === false && persistentPwEl.disabled === false,
+          pw: persistentPwEl.value,
+          sameInput: byId['tv-bk-pw'] === persistentPwEl,
+          cls: getMsgEl().className,
+        }};
+
+        // Success while detached on Codes tab clears persistent pw
+        saveMode = 'hold';
+        persistentPwEl.value = 'ClearWhenDetached!9';
+        const pDetOk = newBtn.onclick();
+        await flush();
+        tabs[0].onclick();
+        resolveSave();
+        await pDetOk;
+        const clearedWhileDetached = persistentPwEl.value === '';
+
+        // Close mid-POST prevents save_file and clears persistent pw even if detached
+        tabs[2].onclick();
+        const savesBeforeClose = saveCalls;
+        let finishPost;
+        holdExportPost = () => new Promise((res) => {{ finishPost = () => res({{ filename: 'late.ronc2fa.json', backup: {{ entry_count: 1 }} }}); }});
+        persistentPwEl.value = 'TotpBackup!2';
+        const pClose = getExportBtn().onclick();
+        tabs[0].onclick();
+        modalOpts.onDismiss();
+        const clearedOnClose = persistentPwEl.value === '';
+        finishPost();
+        await pClose;
+        holdExportPost = null;
+        const skippedSaveOnClose = saveCalls === savesBeforeClose;
+
+        // Finding #3: encrypted unpaired 2FA Lock button racing completed Export POST
+        pendingModals.clear();
+        openTotpVaultModal();
+        await flush();
+        const tabs2 = findNodes(modalRoot, (n) => n.className.split(' ').includes('totp-tab'));
+        tabs2[2].onclick();
+        const exp2 = getExportBtn();
+        const lockPwEl = byId['tv-bk-pw'];
+        const lockBtn = findNodes(modalRoot, (n) => n.tag === 'button' && n.children.includes('totp_lock'))[0];
+        if (!lockBtn) throw new Error('missing lock button');
+        const savesBeforeLock = saveCalls;
+        let finishLockPost;
+        let finishServerLock;
+        holdExportPost = () => new Promise((res) => {{ finishLockPost = () => res({{ filename: 'locked.ronc2fa.json', backup: {{ entry_count: 1 }} }}); }});
+        holdLockPost = () => new Promise((_res, rej) => {{ finishServerLock = () => rej(new Error('lock 500')); }});
+        lockPwEl.value = 'TotpBackup!3';
+        const pLock = exp2.onclick();
+        lockBtn.onclick();
+        const clearedImmediatelyOnLock = lockPwEl.value === '';
+        finishLockPost();
+        await pLock;
+        const skippedSaveOnLock = saveCalls === savesBeforeLock;
+        // §6 #1 Case A: dismiss (Esc) & reopen while Lock failed (500) -> no entries fetch, unlock blocked, Retry Lock shown
+        modalOpts.onDismiss();
+        finishServerLock();
+        await flush();
+        const statusBeforeReopenFail = statusCalls;
+        const entriesBeforeReopenFail = entriesCalls;
+        openTotpVaultModal();
+        await flush();
+        const lockFailMsgShown = getMsgEl().className === 'msg err' && getMsgEl().textContent === 'lock 500' && lockPwEl.value === '';
+        const reopenFailBlocked = (
+          statusCalls === statusBeforeReopenFail &&
+          entriesCalls === entriesBeforeReopenFail &&
+          byId['tv-unlock-pw'].disabled === true &&
+          byId['tv-unlock-btn'].disabled === true &&
+          Boolean(byId['tv-lock-retry-btn'])
+        );
+        // Attempt submit while failed -> blocked
+        const unlockBeforeBlocked = unlockPosts;
+        const failForm = findNodes(modalRoot, (n) => n.tag === 'form')[0];
+        await failForm.onsubmit({{ preventDefault() {{}} }});
+        const submitBlockedWhileFailed = unlockPosts === unlockBeforeBlocked;
+        // Retry Lock -> pending blocks reopen too, then 200 enables Unlock (still locked!)
+        let finishRetryLock;
+        holdLockPost = () => new Promise((res) => {{ finishRetryLock = () => {{ serverLocked = true; res({{ locked: true }}); }}; }});
+        byId['tv-lock-retry-btn'].onclick();
+        modalOpts.onDismiss();
+        const statusBeforeReopenPending = statusCalls;
+        const entriesBeforeReopenPending = entriesCalls;
+        openTotpVaultModal();
+        await flush();
+        const reopenPendingBlocked = (
+          statusCalls === statusBeforeReopenPending &&
+          entriesCalls === entriesBeforeReopenPending &&
+          byId['tv-unlock-pw'].disabled === true &&
+          byId['tv-unlock-btn'].disabled === true
+        );
+        finishRetryLock();
+        await flush();
+        const unlockEnabledAfterLockOk = (
+          byId['tv-unlock-pw'].disabled === false &&
+          byId['tv-unlock-btn'].disabled === false &&
+          findNodes(modalRoot, (n) => n.id === 'tv-lock-retry-btn').length === 0
+        );
+        // Explicit Unlock succeeds & loads entries
+        byId['tv-unlock-pw'].value = 'legacy';
+        const okForm = findNodes(modalRoot, (n) => n.tag === 'form')[0];
+        await okForm.onsubmit({{ preventDefault() {{}} }});
+        await flush();
+        const unlockedExplicitly = unlockPosts === unlockBeforeBlocked + 1 && entriesCalls > entriesBeforeReopenPending;
+        holdExportPost = null;
+        holdLockPost = null;
+
+        // §6 #3: Successful 2FA backup import clears persistent bkPwIn (attached AND detached)
+        const tabs3 = findNodes(modalRoot, (n) => n.className.split(' ').includes('totp-tab'));
+        tabs3[2].onclick();
+        const impPwEl = byId['tv-bk-pw'];
+        impPwEl.value = 'SenderBackup!1';
+        const exportsBeforeImp = exportPosts;
+        const impFile = getFileIn();
+        await impFile.onchange({{ target: {{ files: [{{ text: async () => '{{}}' }}], value: 'x' }} }});
+        await flush();
+        tabs3[2].onclick();
+        const attachedImpCleared = byId['tv-bk-pw'].value === '';
+        await getExportBtn().onclick();
+        const exportBlockedAfterAttachedImp = exportPosts === exportsBeforeImp;
+
+        // Detached import (file read completes after switching to Codes)
+        impPwEl.value = 'SenderBackup!2';
+        let finishRead;
+        const pDetImp = impFile.onchange({{ target: {{ files: [{{ text: () => new Promise((res) => {{ finishRead = () => res('{{}}'); }}) }}], value: 'x' }} }});
+        tabs3[0].onclick();
+        finishRead();
+        await pDetImp;
+        await flush();
+        tabs3[2].onclick();
+        const detachedImpCleared = byId['tv-bk-pw'].value === '';
+        await getExportBtn().onclick();
+        const exportBlockedAfterDetachedImp = exportPosts === exportsBeforeImp;
+
+        console.log(JSON.stringify({{
+          afterCancel, afterError, afterEmptyError, afterMalformed,
+          disabledAfterSwitch, afterTabCancel, clearedWhileDetached,
+          clearedOnClose, skippedSaveOnClose,
+          clearedImmediatelyOnLock, skippedSaveOnLock, lockFailMsgShown,
+          reopenFailBlocked, submitBlockedWhileFailed, reopenPendingBlocked,
+          unlockEnabledAfterLockOk, unlockedExplicitly,
+          attachedImpCleared, exportBlockedAfterAttachedImp,
+          detachedImpCleared, exportBlockedAfterDetachedImp,
+        }}));
+        """
+    )
+    assert result == {
+        "afterCancel": {"pw": "TotpBackup!1", "cls": "msg info", "txt": "vlt_bk_cancelled"},
+        "afterError": {"pw": "TotpBackup!1", "cls": "msg err", "txt": "io err"},
+        "afterEmptyError": {"pw": "TotpBackup!1", "cls": "msg err", "nonEmpty": True},
+        "afterMalformed": {"pw": "TotpBackup!1", "cls": "msg err", "nonEmpty": True},
+        "disabledAfterSwitch": True,
+        "afterTabCancel": {
+            "reenabled": True,
+            "pw": "KeepAcrossTabs!9",
+            "sameInput": True,
+            "cls": "msg info",
+        },
+        "clearedWhileDetached": True,
+        "clearedOnClose": True,
+        "skippedSaveOnClose": True,
+        "clearedImmediatelyOnLock": True,
+        "skippedSaveOnLock": True,
+        "lockFailMsgShown": True,
+        "reopenFailBlocked": True,
+        "submitBlockedWhileFailed": True,
+        "reopenPendingBlocked": True,
+        "unlockEnabledAfterLockOk": True,
+        "unlockedExplicitly": True,
+        "attachedImpCleared": True,
+        "exportBlockedAfterAttachedImp": True,
+        "detachedImpCleared": True,
+        "exportBlockedAfterDetachedImp": True,
+    }
+
+
+def test_totp_standalone_unlock_lock_serialization_and_reload_persistence():
+    start = PANEL.index('const TOTP_LOCK_MARKER_KEY = "foxprofile.totpLockUnresolved";')
+    end = PANEL.index("// --- Unified Secrets Vault V1 (Phase 3")
+    totp_fn = PANEL[start:end]
+
+    def _run_doc(storage_seed, server_opts):
+        return run_js(
+            f"""
+            const memStorage = new Map(Object.entries({json.dumps(storage_seed)}));
+            const sessionStorage = {{
+              getItem: (k) => memStorage.has(k) ? memStorage.get(k) : null,
+              setItem: (k, v) => memStorage.set(k, String(v)),
+              removeItem: (k) => memStorage.delete(k),
+            }};
+            const byId = {{}};
+            const pendingModals = new Set();
+            const mkEl = (tag, props = {{}}, ...kids) => {{
+              const el = {{
+                tag, value: props.value ?? '', checked: Boolean(props.checked),
+                disabled: Boolean(props.disabled), className: props.class || '',
+                style: {{ display: 'none' }}, dataset: {{}}, type: props.type || '',
+                id: props.id || '', textContent: '', children: [], isConnected: true,
+                classList: {{ add() {{}}, remove() {{}}, toggle() {{}}, contains: () => false }},
+                addEventListener() {{}}, setAttribute() {{}},
+                replaceChildren(...c) {{
+                  this.children = c;
+                  const reg = (n) => {{
+                    if (!n || typeof n !== 'object') return;
+                    if (n.id) byId[n.id] = n;
+                    if (Array.isArray(n.children)) n.children.forEach(reg);
+                  }};
+                  c.forEach(reg);
+                }},
+                append(...c) {{ this.children.push(...c); }},
+                querySelector: () => null, querySelectorAll: () => [], focus() {{}},
+              }};
+              for (const [k, v] of Object.entries(props)) if (k.startsWith('on')) el[k] = v;
+              if (kids.length === 1 && typeof kids[0] === 'string') el.textContent = kids[0];
+              else el.children = kids.filter(Boolean);
+              if (el.id) byId[el.id] = el;
+              return el;
+            }};
+            const h = mkEl;
+            const field = (label, input) => mkEl('div', {{}}, label, input);
+            const icon = () => mkEl('span', {{}});
+            const t = (k) => k;
+            const toast = () => {{}};
+            const clearToast = () => {{}};
+            const $ = () => null;
+            const refresh = () => {{}};
+            const setTimeout = () => 1;
+            const clearTimeout = () => {{}};
+            const setInterval = () => 1;
+            const clearInterval = () => {{}};
+            let modalOpts = null;
+            let modalRoot = null;
+            const modal = (builder, opts = {{}}) => {{ modalOpts = opts; modalRoot = builder(() => opts.onDismiss?.()); }};
+            const findNodes = (root, pred, out = []) => {{
+              if (!root || typeof root !== 'object') return out;
+              if (pred(root)) out.push(root);
+              for (const k of (root.children || [])) findNodes(k, pred, out);
+              return out;
+            }};
+            const opts = {json.dumps(server_opts)};
+            let vaultSessionToken = null;
+            let totpSessionToken = null;
+            let serverLocked = Boolean(opts.locked);
+            let entriesCalls = 0;
+            let unlockCalls = 0;
+            let lockCalls = 0;
+            let holdUnlock = null;
+            let holdLock = null;
+            const order = [];
+            const totpApi = async (method, path) => {{
+              if (path === '/totp/status') return {{ encrypted: Boolean(opts.encrypted), paired: false, locked: serverLocked, entry_count: 1, groups: [], unsynced_profiles: 0 }};
+              if (path.startsWith('/totp/entries')) {{ entriesCalls += 1; return {{ entries: [], encrypted: Boolean(opts.encrypted) }}; }}
+              if (method === 'POST' && path === '/totp/unlock') {{
+                unlockCalls += 1;
+                if (holdUnlock) await holdUnlock();
+                serverLocked = false;
+                order.push('unlock_200');
+                return {{ locked: false }};
+              }}
+              if (method === 'POST' && path === '/totp/lock?standalone_only=true') {{
+                lockCalls += 1;
+                if (holdLock) await holdLock();
+                serverLocked = true;
+                order.push('lock_200');
+                return {{ locked: true }};
+              }}
+              return {{}};
+            }};
+            {totp_fn}
+            const flush = async () => {{ for (let i = 0; i < 25; i++) await Promise.resolve(); }};
+            const runScenario = async () => {{
+              if (opts.scenario === 'orders_ab') {{
+                openTotpVaultModal();
+                await flush();
+                // Order A: double submit sends only 1 unlock
+                let relU1;
+                holdUnlock = () => new Promise((r) => {{ relU1 = r; }});
+                byId['tv-unlock-pw'].value = 'pw';
+                const f = findNodes(modalRoot, (n) => n.tag === 'form')[0];
+                const pU1 = f.onsubmit({{ preventDefault() {{}} }});
+                const pU2 = f.onsubmit({{ preventDefault() {{}} }});
+                const orderA = {{ unlockCalls, pwDisabled: byId['tv-unlock-pw'].disabled, btnDisabled: byId['tv-unlock-btn'].disabled }};
+                relU1();
+                await Promise.all([pU1, pU2]);
+                await flush();
+                const lockBtn = findNodes(modalRoot, (n) => n.tag === 'button' && n.children.includes('totp_lock'))[0];
+                lockBtn.onclick();
+                await flush();
+                const orderALocked = serverLocked === true;
+
+                // Order B: Esc while outgoing Unlock #1 held -> reopen blocked -> Unlock #1 lands -> confirming Lock wins last!
+                order.length = 0;
+                const uBeforeB = unlockCalls;
+                let relB;
+                holdUnlock = () => new Promise((r) => {{ relB = r; }});
+                byId['tv-unlock-pw'].value = 'pw';
+                const fB = findNodes(modalRoot, (n) => n.tag === 'form')[0];
+                const pB = fB.onsubmit({{ preventDefault() {{}} }});
+                modalOpts.onDismiss();
+                const eBeforeReopen = entriesCalls;
+                openTotpVaultModal();
+                await flush();
+                const reopenBlocked = entriesCalls === eBeforeReopen && byId['tv-unlock-pw'].disabled === true && unlockCalls === uBeforeB + 1;
+                relB();
+                await pB;
+                await flush();
+                const orderB = {{ reopenBlocked, serverLocked, unlockCallsDiff: unlockCalls - uBeforeB, lastOp: order[order.length - 1], marker: sessionStorage.getItem('foxprofile.totpLockUnresolved') }};
+                console.log(JSON.stringify({{ orderA, orderALocked, orderB }}));
+              }} else if (opts.scenario === 'reload_marker') {{
+                openTotpVaultModal();
+                await flush();
+                const beforeRetry = {{
+                  status: totpLockStatus,
+                  entriesCalls,
+                  pwDisabled: byId['tv-unlock-pw'].disabled,
+                  hasRetry: findNodes(modalRoot, (n) => n.id === 'tv-lock-retry-btn').length === 1,
+                }};
+                byId['tv-lock-retry-btn'].onclick();
+                await flush();
+                const afterRetry = {{
+                  status: totpLockStatus,
+                  marker: sessionStorage.getItem('foxprofile.totpLockUnresolved'),
+                  pwDisabled: byId['tv-unlock-pw'].disabled,
+                  serverLocked,
+                }};
+                console.log(JSON.stringify({{ beforeRetry, afterRetry }}));
+              }} else if (opts.scenario === 'fresh_doc_encrypted') {{
+                openTotpVaultModal();
+                await flush();
+                console.log(JSON.stringify({{ entriesCalls, hasPw: Boolean(byId['tv-unlock-pw']), pwDisabled: byId['tv-unlock-pw']?.disabled }}));
+              }} else if (opts.scenario === 'fresh_doc_plaintext') {{
+                openTotpVaultModal();
+                await flush();
+                console.log(JSON.stringify({{ entriesCalls, hasPw: findNodes(modalRoot, (n) => n.id === 'tv-unlock-pw').length > 0 }}));
+              }} else if (opts.scenario === 'paired_supersedes') {{
+                openTotpVaultModal();
+                await flush();
+                let relU;
+                holdUnlock = () => new Promise((r) => {{ relU = r; }});
+                byId['tv-unlock-pw'].value = 'pw';
+                const fP = findNodes(modalRoot, (n) => n.tag === 'form')[0];
+                const pU = fP.onsubmit({{ preventDefault() {{}} }});
+                modalOpts.onDismiss();
+                const locksAfterFirst = lockCalls;
+                // Simulate /vault/setup or /vault/unlock superseding the pending standalone lock
+                vaultSessionToken = 'new-paired-session';
+                ++totpLockReqSeq;
+                ++totpLockGen;
+                totpStandaloneDocAuthed = false;
+                totpLockStatus = 'idle';
+                totpLockError = '';
+                _setTotpLockMarker(null);
+                relU();
+                await pU;
+                await flush();
+                console.log(JSON.stringify({{
+                  confirmingLockSkipped: lockCalls === locksAfterFirst,
+                  status: totpLockStatus,
+                  marker: sessionStorage.getItem('foxprofile.totpLockUnresolved'),
+                }}));
+              }}
+            }};
+            await runScenario();
+            """
+        )
+
+    assert _run_doc({}, {"scenario": "orders_ab", "encrypted": True, "locked": True}) == {
+        "orderA": {"unlockCalls": 1, "pwDisabled": True, "btnDisabled": True},
+        "orderALocked": True,
+        "orderB": {
+            "reopenBlocked": True,
+            "serverLocked": True,
+            "unlockCallsDiff": 1,
+            "lastOp": "lock_200",
+            "marker": None,
+        },
+    }
+    for marker in ("failed", "pending"):
+        assert _run_doc(
+            {"foxprofile.totpLockUnresolved": marker},
+            {"scenario": "reload_marker", "encrypted": True, "locked": False},
+        ) == {
+            "beforeRetry": {
+                "status": "failed",
+                "entriesCalls": 0,
+                "pwDisabled": True,
+                "hasRetry": True,
+            },
+            "afterRetry": {
+                "status": "idle",
+                "marker": None,
+                "pwDisabled": False,
+                "serverLocked": True,
+            },
+        }
+    assert _run_doc(
+        {}, {"scenario": "fresh_doc_encrypted", "encrypted": True, "locked": False}
+    ) == {
+        "entriesCalls": 0,
+        "hasPw": True,
+        "pwDisabled": False,
+    }
+    assert _run_doc(
+        {}, {"scenario": "fresh_doc_plaintext", "encrypted": False, "locked": False}
+    ) == {"entriesCalls": 1, "hasPw": False}
+    assert _run_doc({}, {"scenario": "paired_supersedes", "encrypted": True, "locked": True}) == {
+        "confirmingLockSkipped": True,
+        "status": "idle",
+        "marker": None,
+    }
+
+
+def test_totp_password_lock_and_paired_setup_serialization():
+    start = PANEL.index('const TOTP_LOCK_MARKER_KEY = "foxprofile.totpLockUnresolved";')
+    end = PANEL.index('$("vault-btn").onclick = openVaultOverlay;')
+    combined_js = PANEL[start:end]
+
+    def _run(opts):
+        return run_js(
+            f"""
+            const memStorage = new Map();
+            const sessionStorage = {{
+              getItem: (k) => memStorage.has(k) ? memStorage.get(k) : null,
+              setItem: (k, v) => memStorage.set(k, String(v)),
+              removeItem: (k) => memStorage.delete(k),
+            }};
+            const byId = {{}};
+            const pendingModals = new Set();
+            const mkEl = (tag, props = {{}}, ...kids) => {{
+              const el = {{
+                tag, value: props.value ?? '', checked: Boolean(props.checked),
+                disabled: Boolean(props.disabled), className: props.class || '',
+                style: {{ display: 'none' }}, dataset: {{}}, type: props.type || '',
+                id: props.id || '', textContent: '', children: [], isConnected: true,
+                classList: {{ add() {{}}, remove() {{}}, toggle() {{}}, contains: () => false }},
+                addEventListener() {{}}, setAttribute() {{}},
+                replaceChildren(...c) {{
+                  this.children = c.filter(Boolean);
+                  const reg = (n) => {{
+                    if (!n || typeof n !== 'object') return;
+                    if (n.id) byId[n.id] = n;
+                    if (Array.isArray(n.children)) n.children.forEach(reg);
+                  }};
+                  this.children.forEach(reg);
+                }},
+                append(...c) {{ this.children.push(...c); }},
+                querySelector: () => null, querySelectorAll: () => [], focus() {{}},
+              }};
+              for (const [k, v] of Object.entries(props)) if (k.startsWith('on')) el[k] = v;
+              if (kids.length === 1 && typeof kids[0] === 'string') el.textContent = kids[0];
+              else el.children = kids.filter(Boolean);
+              if (el.id) byId[el.id] = el;
+              return el;
+            }};
+            const h = mkEl;
+            const field = (label, input) => mkEl('div', {{}}, label, input);
+            const icon = () => mkEl('span', {{}});
+            const t = (k) => k;
+            const toast = () => {{}};
+            const clearToast = () => {{}};
+            const overlay = mkEl('div', {{ id: 'vault-overlay' }});
+            const $ = (id) => id === 'vault-overlay' ? overlay : (byId[id] || null);
+            const refresh = () => {{}};
+            const setTimeout = () => 1;
+            const clearTimeout = () => {{}};
+            const setInterval = () => 1;
+            const clearInterval = () => {{}};
+            let modalOpts = null;
+            let modalRoot = null;
+            const modal = (builder, opts = {{}}) => {{ modalOpts = opts; modalRoot = builder(() => opts.onDismiss?.()); }};
+            const findNodes = (root, pred, out = []) => {{
+              if (!root || typeof root !== 'object') return out;
+              if (pred(root)) out.push(root);
+              for (const k of (root.children || [])) findNodes(k, pred, out);
+              return out;
+            }};
+            const window = {{ addEventListener() {{}} }};
+            const opts = {json.dumps(opts)};
+            let serverLocked = Boolean(opts.locked);
+            let serverEncrypted = true;
+            let lockCalls = 0;
+            let setupCalls = 0;
+            let pwCalls = 0;
+            let holdPw = null;
+            let holdUnlock = null;
+            let holdLockFns = [];
+            let failNextLock = Boolean(opts.failFirstLock);
+            let loadCalls = 0;
+            const order = [];
+            const api = async (method, path, body) => {{
+              if (path === '/totp/status') return {{ encrypted: serverEncrypted, paired: false, locked: serverLocked, entry_count: 1, groups: [], unsynced_profiles: 0 }};
+              if (path.startsWith('/totp/entries')) {{ loadCalls += 1; return {{ entries: [], encrypted: serverEncrypted }}; }}
+              if (method === 'POST' && path === '/totp/unlock') {{
+                if (holdUnlock) await holdUnlock();
+                serverLocked = false;
+                order.push('unlock_200');
+                return {{ locked: false }};
+              }}
+              if (method === 'POST' && path === '/totp/password') {{
+                pwCalls += 1;
+                if (holdPw) await holdPw();
+                if (body?.remove) serverEncrypted = false;
+                order.push('pw_200');
+                return {{ encrypted: serverEncrypted, locked: false, paired: false }};
+              }}
+              if (method === 'POST' && path === '/totp/lock?standalone_only=true') {{
+                lockCalls += 1;
+                const idx = lockCalls;
+                const hook = holdLockFns.shift();
+                if (hook) await hook(idx);
+                if (failNextLock) {{
+                  failNextLock = false;
+                  order.push(`lock_${{idx}}_500`);
+                  const err = new Error('lock_500');
+                  err.status = 500;
+                  throw err;
+                }}
+                serverLocked = true;
+                order.push(`lock_${{idx}}_200`);
+                return {{ locked: true }};
+              }}
+              if (method === 'POST' && path === '/vault/setup') {{
+                setupCalls += 1;
+                order.push('setup_200');
+                return {{ session_token: 'v-tok', paired: true, needs_setup: false, locked: false }};
+              }}
+              if (path === '/vault/items') return {{ items: [] }};
+              if (path === '/vault/folders') return {{ folders: [] }};
+              return {{}};
+            }};
+            {combined_js}
+            const flush = async () => {{ for (let i = 0; i < 30; i++) await Promise.resolve(); }};
+            // Stub workspace renderer to avoid requiring unrelated DOM helpers.
+            loadVaultData = async () => {{ order.push('workspace_loaded'); }};
+
+            if (opts.scenario === 'pw_save_lock' || opts.scenario === 'pw_remove_lock') {{
+              openTotpVaultModal();
+              await flush();
+              byId['tv-unlock-pw'].value = 'orig123';
+              findNodes(modalRoot, (n) => n.tag === 'form')[0].onsubmit({{ preventDefault() {{}} }});
+              await flush();
+              const secTab = findNodes(modalRoot, (n) => n.className?.includes('totp-tab') && n.textContent === 'totp_tab_security')[0];
+              secTab.onclick();
+              await flush();
+              let relPw;
+              holdPw = () => new Promise((r) => {{ relPw = r; }});
+              const pwInputs = findNodes(modalRoot, (n) => n.tag === 'input' && n.type === 'password');
+              pwInputs[0].value = 'orig123';
+              if (opts.scenario === 'pw_save_lock') {{
+                pwInputs[1].value = 'newpass9';
+                pwInputs[2].value = 'newpass9';
+              }}
+              const btnId = opts.scenario === 'pw_save_lock' ? 'tv-pw-save-btn' : 'tv-pw-remove-btn';
+              const pAction = byId[btnId].onclick();
+              const disabledDuringPw = byId[btnId].disabled === true;
+              const loadsBeforeLock = loadCalls;
+              const lockBtn = findNodes(modalRoot, (n) => n.tag === 'button' && n.children.includes('totp_lock'))[0];
+              lockBtn.onclick();
+              await flush();
+              const locksBeforePwDone = lockCalls;
+              relPw();
+              await pAction;
+              await flush();
+              console.log(JSON.stringify({{
+                pwCalls,
+                disabledDuringPw,
+                locksBeforePwDone,
+                lockCalls,
+                serverLocked,
+                docAuthed: totpStandaloneDocAuthed,
+                noExtraLoad: loadCalls === loadsBeforeLock,
+                hasUnlockPrompt: Boolean(byId['tv-unlock-pw']),
+                lastOp: order[order.length - 1],
+              }}));
+            }} else if (opts.scenario === 'setup_waits_first_lock') {{
+              openTotpVaultModal();
+              await flush();
+              byId['tv-unlock-pw'].value = 'orig123';
+              findNodes(modalRoot, (n) => n.tag === 'form')[0].onsubmit({{ preventDefault() {{}} }});
+              await flush();
+              let relL1;
+              holdLockFns.push(() => new Promise((r) => {{ relL1 = r; }}));
+              findNodes(modalRoot, (n) => n.tag === 'button' && n.children.includes('totp_lock'))[0].onclick();
+              modalOpts.onDismiss();
+              vaultOverlayOpen = true;
+              vaultStatusState = {{ needs_setup: true, setup_state: 'state_b' }};
+              renderVaultGate();
+              byId['vlt-setup-cur-totp'].value = 'orig123';
+              byId['vlt-setup-pw'].value = 'MasterPass!9';
+              byId['vlt-setup-conf'].value = 'MasterPass!9';
+              const pSetup = byId['vlt-setup-form'].onsubmit({{ preventDefault() {{}} }});
+              await flush();
+              const setupBeforeLockDone = setupCalls;
+              relL1();
+              await pSetup;
+              await flush();
+              console.log(JSON.stringify({{ setupBeforeLockDone, setupCalls, order, sessionSet: Boolean(vaultSessionToken) }}));
+            }} else if (opts.scenario === 'setup_waits_both_locks') {{
+              openTotpVaultModal();
+              await flush();
+              let relU, relL1, relL2;
+              holdUnlock = () => new Promise((r) => {{ relU = r; }});
+              holdLockFns.push(() => new Promise((r) => {{ relL1 = r; }}));
+              holdLockFns.push(() => new Promise((r) => {{ relL2 = r; }}));
+              byId['tv-unlock-pw'].value = 'orig123';
+              const pU = findNodes(modalRoot, (n) => n.tag === 'form')[0].onsubmit({{ preventDefault() {{}} }});
+              modalOpts.onDismiss();
+              vaultOverlayOpen = true;
+              vaultStatusState = {{ needs_setup: true, setup_state: 'state_b' }};
+              renderVaultGate();
+              byId['vlt-setup-cur-totp'].value = 'orig123';
+              byId['vlt-setup-pw'].value = 'MasterPass!9';
+              byId['vlt-setup-conf'].value = 'MasterPass!9';
+              const pSetup = byId['vlt-setup-form'].onsubmit({{ preventDefault() {{}} }});
+              await flush();
+              const setupAtStart = setupCalls;
+              relL1();
+              relU();
+              await pU;
+              await flush();
+              const setupAfterFirstAndUnlock = setupCalls;
+              relL2();
+              await pSetup;
+              await flush();
+              console.log(JSON.stringify({{ setupAtStart, setupAfterFirstAndUnlock, setupCalls, lockCalls, sessionSet: Boolean(vaultSessionToken), lastTwo: order.slice(-2) }}));
+            }} else if (opts.scenario === 'setup_retry_after_lock_500') {{
+              openTotpVaultModal();
+              await flush();
+              byId['tv-unlock-pw'].value = 'orig123';
+              findNodes(modalRoot, (n) => n.tag === 'form')[0].onsubmit({{ preventDefault() {{}} }});
+              await flush();
+              findNodes(modalRoot, (n) => n.tag === 'button' && n.children.includes('totp_lock'))[0].onclick();
+              await flush();
+              modalOpts.onDismiss();
+              vaultOverlayOpen = true;
+              vaultStatusState = {{ needs_setup: true, setup_state: 'state_b' }};
+              renderVaultGate();
+              byId['vlt-setup-cur-totp'].value = 'orig123';
+              byId['vlt-setup-pw'].value = 'MasterPass!9';
+              byId['vlt-setup-conf'].value = 'MasterPass!9';
+              // First submit retries Lock -> still fails -> setupCalls stays 0, button re-enabled
+              failNextLock = true;
+              await byId['vlt-setup-form'].onsubmit({{ preventDefault() {{}} }});
+              await flush();
+              const afterFail = {{ setupCalls, status: totpLockStatus, btnDisabled: byId['vlt-setup-submit'].disabled }};
+              // Second submit retries Lock -> succeeds -> runs /vault/setup
+              await byId['vlt-setup-form'].onsubmit({{ preventDefault() {{}} }});
+              await flush();
+              console.log(JSON.stringify({{ afterFail, setupCalls, lockCalls, status: totpLockStatus, sessionSet: Boolean(vaultSessionToken) }}));
+            }}
+            """
+        )
+
+    assert _run({"scenario": "pw_save_lock", "locked": True}) == {
+        "pwCalls": 1,
+        "disabledDuringPw": True,
+        "locksBeforePwDone": 1,
+        "lockCalls": 2,
+        "serverLocked": True,
+        "docAuthed": False,
+        "noExtraLoad": True,
+        "hasUnlockPrompt": True,
+        "lastOp": "lock_2_200",
+    }
+    assert _run({"scenario": "pw_remove_lock", "locked": True}) == {
+        "pwCalls": 1,
+        "disabledDuringPw": True,
+        "locksBeforePwDone": 1,
+        "lockCalls": 2,
+        "serverLocked": True,
+        "docAuthed": False,
+        "noExtraLoad": True,
+        "hasUnlockPrompt": True,
+        "lastOp": "lock_2_200",
+    }
+    assert _run({"scenario": "setup_waits_first_lock", "locked": True}) == {
+        "setupBeforeLockDone": 0,
+        "setupCalls": 1,
+        "order": ["unlock_200", "lock_1_200", "setup_200", "workspace_loaded"],
+        "sessionSet": True,
+    }
+    assert _run({"scenario": "setup_waits_both_locks", "locked": True}) == {
+        "setupAtStart": 0,
+        "setupAfterFirstAndUnlock": 0,
+        "setupCalls": 1,
+        "lockCalls": 2,
+        "sessionSet": True,
+        "lastTwo": ["setup_200", "workspace_loaded"],
+    }
+    assert _run(
+        {"scenario": "setup_retry_after_lock_500", "locked": True, "failFirstLock": True}
+    ) == {
+        "afterFail": {"setupCalls": 0, "status": "failed", "btnDisabled": False},
+        "setupCalls": 1,
+        "lockCalls": 3,
+        "status": "idle",
+        "sessionSet": True,
+    }
+
+
+def test_r7_form_freeze_and_remove_before_lock_recovery():
+    start = PANEL.index('const TOTP_LOCK_MARKER_KEY = "foxprofile.totpLockUnresolved";')
+    end = PANEL.index('$("vault-btn").onclick = openVaultOverlay;')
+    combined_js = PANEL[start:end]
+
+    def _run(opts):
+        return run_js(
+            f"""
+            const memStorage = new Map();
+            const sessionStorage = {{
+              getItem: (k) => memStorage.has(k) ? memStorage.get(k) : null,
+              setItem: (k, v) => memStorage.set(k, String(v)),
+              removeItem: (k) => memStorage.delete(k),
+            }};
+            const byId = {{}};
+            const pendingModals = new Set();
+            const mkEl = (tag, props = {{}}, ...kids) => {{
+              const el = {{
+                tag, value: props.value ?? '', checked: Boolean(props.checked),
+                disabled: Boolean(props.disabled), className: props.class || '',
+                style: {{ display: 'none' }}, dataset: {{}}, type: props.type || '',
+                id: props.id || '', textContent: '', children: [], isConnected: true,
+                classList: {{ add() {{}}, remove() {{}}, toggle() {{}}, contains: () => false }},
+                addEventListener() {{}}, setAttribute() {{}},
+                replaceChildren(...c) {{
+                  this.children = c.filter(Boolean);
+                  const reg = (n) => {{
+                    if (!n || typeof n !== 'object') return;
+                    if (n.id) byId[n.id] = n;
+                    if (Array.isArray(n.children)) n.children.forEach(reg);
+                  }};
+                  this.children.forEach(reg);
+                }},
+                append(...c) {{ this.children.push(...c); }},
+                querySelector: () => null, querySelectorAll: () => [], focus() {{}},
+              }};
+              for (const [k, v] of Object.entries(props)) if (k.startsWith('on')) el[k] = v;
+              if (kids.length === 1 && typeof kids[0] === 'string') el.textContent = kids[0];
+              else el.children = kids.filter(Boolean);
+              if (el.id) byId[el.id] = el;
+              return el;
+            }};
+            const h = mkEl;
+            const field = (label, input) => mkEl('div', {{}}, label, input);
+            const icon = () => mkEl('span', {{}});
+            const t = (k) => k;
+            const toast = () => {{}};
+            const clearToast = () => {{}};
+            const overlay = mkEl('div', {{ id: 'vault-overlay' }});
+            const $ = (id) => id === 'vault-overlay' ? overlay : (byId[id] || null);
+            const refresh = () => {{}};
+            const setTimeout = () => 1;
+            const clearTimeout = () => {{}};
+            const setInterval = () => 1;
+            const clearInterval = () => {{}};
+            let modalOpts = null;
+            let modalRoot = null;
+            const modal = (builder, opts = {{}}) => {{ modalOpts = opts; modalRoot = builder(() => opts.onDismiss?.()); }};
+            const findNodes = (root, pred, out = []) => {{
+              if (!root || typeof root !== 'object') return out;
+              if (pred(root)) out.push(root);
+              for (const k of (root.children || [])) findNodes(k, pred, out);
+              return out;
+            }};
+            const window = {{ addEventListener() {{}} }};
+            const opts = {json.dumps(opts)};
+            let entriesCalls = 0;
+            let serverStatus = opts.serverStatus || {{ encrypted: true, paired: false, corrupted: false, locked: true, entry_count: 1, groups: [], unsynced_profiles: 0 }};
+            let holdLock = null;
+            let holdPw = null;
+            let failPw = Boolean(opts.failPw);
+            let failSetup = Boolean(opts.failSetup);
+            const api = async (method, path) => {{
+              if (path === '/totp/status') return {{ ...serverStatus }};
+              if (path.startsWith('/totp/entries')) {{ entriesCalls += 1; return {{ entries: [], encrypted: serverStatus.encrypted }}; }}
+              if (method === 'POST' && path === '/totp/unlock') {{
+                serverStatus.locked = false;
+                return {{ locked: false }};
+              }}
+              if (method === 'POST' && path === '/totp/lock?standalone_only=true') {{
+                if (holdLock) await holdLock();
+                if (opts.lock400) {{
+                  const e = new Error('Set a master password before locking the vault');
+                  e.status = 400;
+                  throw e;
+                }}
+                serverStatus.locked = true;
+                return {{ locked: true }};
+              }}
+              if (method === 'POST' && path === '/totp/password') {{
+                if (holdPw) await holdPw();
+                if (failPw) {{
+                  const e = new Error('bad pw');
+                  e.status = 403;
+                  throw e;
+                }}
+                return {{ encrypted: true, locked: false, paired: false }};
+              }}
+              if (method === 'POST' && path === '/vault/setup') {{
+                if (failSetup) {{
+                  const e = new Error('bad totp pw');
+                  e.status = 403;
+                  throw e;
+                }}
+                return {{ session_token: 'v-tok', paired: true, needs_setup: false, locked: false }};
+              }}
+              return {{}};
+            }};
+            {combined_js}
+            const flush = async () => {{ for (let i = 0; i < 30; i++) await Promise.resolve(); }};
+            loadVaultData = async () => {{}};
+
+            if (opts.scenario === 'setup_freeze') {{
+              openTotpVaultModal();
+              await flush();
+              byId['tv-unlock-pw'].value = 'orig123';
+              findNodes(modalRoot, (n) => n.tag === 'form')[0].onsubmit({{ preventDefault() {{}} }});
+              await flush();
+              let relL;
+              holdLock = () => new Promise((r) => {{ relL = r; }});
+              findNodes(modalRoot, (n) => n.tag === 'button' && n.children.includes('totp_lock'))[0].onclick();
+              modalOpts.onDismiss();
+              vaultOverlayOpen = true;
+              vaultStatusState = {{ needs_setup: true, setup_state: 'state_b' }};
+              renderVaultGate();
+              byId['vlt-setup-cur-totp'].value = 'orig123';
+              byId['vlt-setup-pw'].value = 'MasterPass!A';
+              byId['vlt-setup-conf'].value = 'MasterPass!A';
+              const pS = byId['vlt-setup-form'].onsubmit({{ preventDefault() {{}} }});
+              await flush();
+              const frozen = {{
+                cur: byId['vlt-setup-cur-totp'].disabled,
+                reuse: byId['vlt-setup-reuse'].disabled,
+                pw: byId['vlt-setup-pw'].disabled,
+                conf: byId['vlt-setup-conf'].disabled,
+                btn: byId['vlt-setup-submit'].disabled,
+              }};
+              relL();
+              await pS;
+              await flush();
+              const restored = {{
+                cur: byId['vlt-setup-cur-totp'].disabled,
+                reuse: byId['vlt-setup-reuse'].disabled,
+                pw: byId['vlt-setup-pw'].disabled,
+                conf: byId['vlt-setup-conf'].disabled,
+                btn: byId['vlt-setup-submit'].disabled,
+                pwVal: byId['vlt-setup-pw'].value,
+              }};
+              console.log(JSON.stringify({{ frozen, restored }}));
+            }} else if (opts.scenario === 'pw_freeze_redraw') {{
+              openTotpVaultModal();
+              await flush();
+              byId['tv-unlock-pw'].value = 'orig123';
+              findNodes(modalRoot, (n) => n.tag === 'form')[0].onsubmit({{ preventDefault() {{}} }});
+              await flush();
+              const secTab = findNodes(modalRoot, (n) => n.className?.includes('totp-tab') && n.textContent === 'totp_tab_security')[0];
+              secTab.onclick();
+              await flush();
+              let relPw;
+              holdPw = () => new Promise((r) => {{ relPw = r; }});
+              byId['tv-pw-cur'].value = 'orig123';
+              byId['tv-pw-new'].value = 'NewPass!A';
+              byId['tv-pw-conf'].value = 'NewPass!A';
+              const pPw = byId['tv-pw-save-btn'].onclick();
+              const lockBtn = findNodes(modalRoot, (n) => n.tag === 'button' && n.children.includes('totp_lock'))[0];
+              const frozenNow = {{
+                cur: byId['tv-pw-cur'].disabled,
+                nw: byId['tv-pw-new'].disabled,
+                cf: byId['tv-pw-conf'].disabled,
+                save: byId['tv-pw-save-btn'].disabled,
+                rm: byId['tv-pw-remove-btn'].disabled,
+                lockEnabled: !lockBtn.disabled,
+              }};
+              // Switch tab Codes -> Security: controls remain disabled & draft preserved
+              findNodes(modalRoot, (n) => n.className?.includes('totp-tab') && n.textContent === 'totp_tab_codes')[0].onclick();
+              findNodes(modalRoot, (n) => n.className?.includes('totp-tab') && n.textContent === 'totp_tab_security')[0].onclick();
+              await flush();
+              const frozenAfterTab = {{
+                cur: byId['tv-pw-cur'].disabled,
+                nw: byId['tv-pw-new'].disabled,
+                cf: byId['tv-pw-conf'].disabled,
+                save: byId['tv-pw-save-btn'].disabled,
+                rm: byId['tv-pw-remove-btn'].disabled,
+              }};
+              // Close and reopen while still in flight: new modal inputs also start disabled
+              modalOpts.onDismiss();
+              openTotpVaultModal();
+              await flush();
+              findNodes(modalRoot, (n) => n.className?.includes('totp-tab') && n.textContent === 'totp_tab_security')[0].onclick();
+              await flush();
+              const frozenOnReopen = {{
+                cur: byId['tv-pw-cur'].disabled,
+                save: byId['tv-pw-save-btn'].disabled,
+              }};
+              relPw();
+              await pPw;
+              await flush();
+              const restored = {{
+                cur: byId['tv-pw-cur'].disabled,
+                nw: byId['tv-pw-new'].disabled,
+                cf: byId['tv-pw-conf'].disabled,
+                save: byId['tv-pw-save-btn'].disabled,
+                rm: byId['tv-pw-remove-btn'].disabled,
+              }};
+              console.log(JSON.stringify({{ frozenNow, frozenAfterTab, frozenOnReopen, restored }}));
+            }} else if (opts.scenario === 'lock_400_recovery') {{
+              openTotpVaultModal();
+              await flush();
+              byId['tv-unlock-pw'].value = 'orig123';
+              findNodes(modalRoot, (n) => n.tag === 'form')[0].onsubmit({{ preventDefault() {{}} }});
+              await flush();
+              const entriesBefore = entriesCalls;
+              // Simulate Remove already completed on server before Lock returned 400
+              serverStatus = opts.afterLockStatus;
+              findNodes(modalRoot, (n) => n.tag === 'button' && n.children.includes('totp_lock'))[0].onclick();
+              await flush();
+              const beforeClick = {{
+                status: totpLockStatus,
+                marker: sessionStorage.getItem('foxprofile.totpLockUnresolved'),
+                unlockDisabled: byId['tv-unlock-pw']?.disabled,
+                hasRecoverBtn: findNodes(modalRoot, (n) => n.id === 'tv-lock-security-btn').length === 1,
+                hasRetryBtn: findNodes(modalRoot, (n) => n.id === 'tv-lock-retry-btn').length === 1,
+                extraEntries: entriesCalls - entriesBefore,
+              }};
+              let afterClick = null;
+              const recBtn = findNodes(modalRoot, (n) => n.id === 'tv-lock-security-btn')[0];
+              if (recBtn) {{
+                await recBtn.onclick();
+                await flush();
+                afterClick = {{
+                  status: totpLockStatus,
+                  marker: sessionStorage.getItem('foxprofile.totpLockUnresolved'),
+                  extraEntries: entriesCalls - entriesBefore,
+                  hasNewPw: findNodes(modalRoot, (n) => n.id === 'tv-pw-new').length === 1,
+                }};
+              }}
+              console.log(JSON.stringify({{ beforeClick, afterClick }}));
+            }}
+            """
+        )
+
+    assert _run({"scenario": "setup_freeze", "failSetup": True}) == {
+        "frozen": {"cur": True, "reuse": True, "pw": True, "conf": True, "btn": True},
+        "restored": {
+            "cur": False,
+            "reuse": False,
+            "pw": False,
+            "conf": False,
+            "btn": False,
+            "pwVal": "MasterPass!A",
+        },
+    }
+    assert _run({"scenario": "pw_freeze_redraw", "failPw": True}) == {
+        "frozenNow": {
+            "cur": True,
+            "nw": True,
+            "cf": True,
+            "save": True,
+            "rm": True,
+            "lockEnabled": True,
+        },
+        "frozenAfterTab": {"cur": True, "nw": True, "cf": True, "save": True, "rm": True},
+        "frozenOnReopen": {"cur": True, "save": True},
+        "restored": {"cur": False, "nw": False, "cf": False, "save": False, "rm": False},
+    }
+    # Intact unpaired plaintext -> explicit recovery to Security, zero entries read
+    assert _run(
+        {
+            "scenario": "lock_400_recovery",
+            "lock400": True,
+            "afterLockStatus": {
+                "encrypted": False,
+                "corrupted": False,
+                "paired": False,
+                "locked": False,
+                "entry_count": 2,
+                "groups": [],
+                "unsynced_profiles": 0,
+            },
+        }
+    ) == {
+        "beforeClick": {
+            "status": "unencrypted",
+            "marker": "failed",
+            "unlockDisabled": True,
+            "hasRecoverBtn": True,
+            "hasRetryBtn": False,
+            "extraEntries": 0,
+        },
+        "afterClick": {
+            "status": "idle",
+            "marker": None,
+            "extraEntries": 0,
+            "hasNewPw": True,
+        },
+    }
+    # Corrupt or still-encrypted 400 -> stays blocked (no recovery button)
+    for bad_status in (
+        {"encrypted": False, "corrupted": True, "paired": False, "error": "bad json"},
+        {"encrypted": True, "corrupted": False, "paired": False, "locked": True},
+    ):
+        assert _run(
+            {
+                "scenario": "lock_400_recovery",
+                "lock400": True,
+                "afterLockStatus": bad_status,
+            }
+        ) == {
+            "beforeClick": {
+                "status": "failed",
+                "marker": "failed",
+                "unlockDisabled": True,
+                "hasRecoverBtn": False,
+                "hasRetryBtn": True,
+                "extraEntries": 0,
+            },
+            "afterClick": None,
+        }
+
+
+def test_r8_reopened_security_setup_sync_and_open_2fa_freeze():
+    start = PANEL.index('const TOTP_LOCK_MARKER_KEY = "foxprofile.totpLockUnresolved";')
+    end = PANEL.index('$("vault-btn").onclick = openVaultOverlay;')
+    combined_js = PANEL[start:end]
+
+    def _run(opts):
+        return run_js(
+            f"""
+            const memStorage = new Map();
+            const sessionStorage = {{
+              getItem: (k) => memStorage.has(k) ? memStorage.get(k) : null,
+              setItem: (k, v) => memStorage.set(k, String(v)),
+              removeItem: (k) => memStorage.delete(k),
+            }};
+            const byId = {{}};
+            const pendingModals = new Set();
+            const mkEl = (tag, props = {{}}, ...kids) => {{
+              const el = {{
+                tag, value: props.value ?? '', checked: Boolean(props.checked),
+                disabled: Boolean(props.disabled), className: props.class || '',
+                style: {{ display: 'none' }}, dataset: {{}}, type: props.type || '',
+                id: props.id || '', textContent: '', children: [], isConnected: true,
+                classList: {{ add() {{}}, remove() {{}}, toggle() {{}}, contains: () => false }},
+                addEventListener() {{}}, setAttribute() {{}},
+                replaceChildren(...c) {{
+                  this.children = c.filter(Boolean);
+                  const reg = (n) => {{
+                    if (!n || typeof n !== 'object') return;
+                    if (n.id) byId[n.id] = n;
+                    if (Array.isArray(n.children)) n.children.forEach(reg);
+                  }};
+                  this.children.forEach(reg);
+                }},
+                append(...c) {{ this.children.push(...c); }},
+                querySelector: () => null, querySelectorAll: () => [], focus() {{}},
+              }};
+              for (const [k, v] of Object.entries(props)) if (k.startsWith('on')) el[k] = v;
+              if (kids.length === 1 && typeof kids[0] === 'string') el.textContent = kids[0];
+              else el.children = kids.filter(Boolean);
+              if (el.id) byId[el.id] = el;
+              return el;
+            }};
+            const h = mkEl;
+            const field = (label, input) => mkEl('div', {{}}, label, input);
+            const icon = () => mkEl('span', {{}});
+            const t = (k) => k;
+            const toast = () => {{}};
+            const clearToast = () => {{}};
+            const overlay = mkEl('div', {{ id: 'vault-overlay' }});
+            const $ = (id) => id === 'vault-overlay' ? overlay : (byId[id] || null);
+            const refresh = () => {{}};
+            const setTimeout = () => 1;
+            const clearTimeout = () => {{}};
+            const setInterval = () => 1;
+            const clearInterval = () => {{}};
+            let modalOpts = null;
+            let modalRoot = null;
+            const modal = (builder, opts = {{}}) => {{ modalOpts = opts; modalRoot = builder(() => opts.onDismiss?.()); }};
+            const findNodes = (root, pred, out = []) => {{
+              if (!root || typeof root !== 'object') return out;
+              if (pred(root)) out.push(root);
+              for (const k of (root.children || [])) findNodes(k, pred, out);
+              return out;
+            }};
+            const hasText = (root, txt) => findNodes(root, (n) => n.textContent === txt || (Array.isArray(n.children) && n.children.includes(txt))).length > 0;
+            const window = {{ addEventListener() {{}} }};
+            const opts = {json.dumps(opts)};
+            let entriesCalls = 0;
+            let setupBodies = [];
+            let pwBodies = [];
+            let serverEncrypted = Boolean(opts.startEncrypted);
+            let serverLocked = Boolean(opts.startEncrypted);
+            let holdPw = null;
+            let holdLock = null;
+            const api = async (method, path, body) => {{
+              if (path === '/totp/status') {{
+                return {{ encrypted: serverEncrypted, paired: false, corrupted: false, locked: serverLocked, entry_count: 2, groups: [], unsynced_profiles: 0 }};
+              }}
+              if (path === '/vault/status') {{
+                return {{
+                  initialized: false,
+                  needs_setup: true,
+                  setup_state: serverEncrypted ? 'state_b' : 'state_a',
+                  encrypted: false,
+                  paired: false,
+                  locked: true,
+                  corrupted: false,
+                }};
+              }}
+              if (path.startsWith('/totp/entries')) {{
+                entriesCalls += 1;
+                return {{ entries: [], encrypted: serverEncrypted }};
+              }}
+              if (method === 'POST' && path === '/totp/unlock') {{
+                serverLocked = false;
+                return {{ locked: false }};
+              }}
+              if (method === 'POST' && path === '/totp/lock?standalone_only=true') {{
+                if (holdLock) await holdLock();
+                serverLocked = true;
+                return {{ locked: true }};
+              }}
+              if (method === 'POST' && path === '/totp/password') {{
+                pwBodies.push(body || {{}});
+                if (holdPw) await holdPw();
+                serverEncrypted = !body?.remove;
+                return {{ encrypted: serverEncrypted, locked: false, paired: false }};
+              }}
+              if (method === 'POST' && path === '/vault/setup') {{
+                setupBodies.push(body || {{}});
+                if (opts.failSetup) {{
+                  const e = new Error('bad');
+                  e.status = 403;
+                  throw e;
+                }}
+                return {{ session_token: 'v-tok', paired: true, needs_setup: false, locked: false }};
+              }}
+              return {{}};
+            }};
+            {combined_js}
+            const flush = async () => {{ for (let i = 0; i < 40; i++) await Promise.resolve(); }};
+            loadVaultData = async () => {{}};
+
+            if (opts.scenario === 'reopen_remove_sync') {{
+              openTotpVaultModal();
+              await flush();
+              byId['tv-unlock-pw'].value = 'orig123';
+              findNodes(modalRoot, (n) => n.tag === 'form')[0].onsubmit({{ preventDefault() {{}} }});
+              await flush();
+              findNodes(modalRoot, (n) => n.className?.includes('totp-tab') && n.textContent === 'totp_tab_security')[0].onclick();
+              await flush();
+              let relPw;
+              holdPw = () => new Promise((r) => {{ relPw = r; }});
+              byId['tv-pw-cur'].value = 'orig123';
+              const pPw = byId['tv-pw-remove-btn'].onclick();
+              modalOpts.onDismiss();
+              openTotpVaultModal();
+              await flush();
+              findNodes(modalRoot, (n) => n.className?.includes('totp-tab') && n.textContent === 'totp_tab_security')[0].onclick();
+              await flush();
+              byId['tv-bk-pw'].value = 'bk-draft-1';
+              const entriesBefore = entriesCalls;
+              relPw();
+              await pPw;
+              await flush();
+              console.log(JSON.stringify({{
+                noticeOff: hasText(modalRoot, 'totp_sec_off'),
+                noticeOn: hasText(modalRoot, 'totp_sec_on'),
+                hasLockBtn: hasText(modalRoot, 'totp_lock'),
+                hasCurPw: findNodes(modalRoot, (n) => n.id === 'tv-pw-cur').length > 0,
+                hasRemoveBtn: findNodes(modalRoot, (n) => n.id === 'tv-pw-remove-btn').length > 0,
+                saveDisabled: byId['tv-pw-save-btn'].disabled,
+                newDisabled: byId['tv-pw-new'].disabled,
+                bkDraft: byId['tv-bk-pw'].value,
+                extraEntries: entriesCalls - entriesBefore,
+              }}));
+            }} else if (opts.scenario === 'reopen_set_first_pw_sync') {{
+              openTotpVaultModal();
+              await flush();
+              findNodes(modalRoot, (n) => n.className?.includes('totp-tab') && n.textContent === 'totp_tab_security')[0].onclick();
+              await flush();
+              let relPw;
+              holdPw = () => new Promise((r) => {{ relPw = r; }});
+              byId['tv-pw-new'].value = 'firstpw1';
+              byId['tv-pw-conf'].value = 'firstpw1';
+              const pPw = byId['tv-pw-save-btn'].onclick();
+              modalOpts.onDismiss();
+              openTotpVaultModal();
+              await flush();
+              findNodes(modalRoot, (n) => n.className?.includes('totp-tab') && n.textContent === 'totp_tab_security')[0].onclick();
+              await flush();
+              const entriesBefore = entriesCalls;
+              relPw();
+              await pPw;
+              await flush();
+              holdPw = null;
+              byId['tv-pw-cur'].value = 'firstpw1';
+              byId['tv-pw-new'].value = 'secondpw2';
+              byId['tv-pw-conf'].value = 'secondpw2';
+              await byId['tv-pw-save-btn'].onclick();
+              await flush();
+              console.log(JSON.stringify({{
+                noticeOn: hasText(modalRoot, 'totp_sec_on'),
+                hasLockBtn: hasText(modalRoot, 'totp_lock'),
+                hasCurPw: findNodes(modalRoot, (n) => n.id === 'tv-pw-cur').length > 0,
+                hasRemoveBtn: findNodes(modalRoot, (n) => n.id === 'tv-pw-remove-btn').length > 0,
+                extraEntries: entriesCalls - entriesBefore,
+                secondCurrentPw: pwBodies[1]?.current_password,
+              }}));
+            }} else if (opts.scenario === 'setup_sync_a_to_b') {{
+              vaultOverlayOpen = true;
+              vaultStatusState = {{ needs_setup: true, setup_state: 'state_a' }};
+              renderVaultGate();
+              byId['vlt-setup-pw'].value = 'MasterPass!B';
+              byId['vlt-setup-conf'].value = 'MasterPass!B';
+              byId['vlt-open-2fa-btn'].onclick();
+              await flush();
+              findNodes(modalRoot, (n) => n.className?.includes('totp-tab') && n.textContent === 'totp_tab_security')[0].onclick();
+              await flush();
+              let relPw;
+              holdPw = () => new Promise((r) => {{ relPw = r; }});
+              byId['tv-pw-new'].value = 'totppwA';
+              byId['tv-pw-conf'].value = 'totppwA';
+              const pPw = byId['tv-pw-save-btn'].onclick();
+              modalOpts.onDismiss();
+              const midFlight = {{
+                submitDisabled: byId['vlt-setup-submit'].disabled,
+                open2faDisabled: byId['vlt-open-2fa-btn'].disabled,
+              }};
+              relPw();
+              await pPw;
+              await flush();
+              const after = {{
+                hasCurTotp: findNodes(overlay, (n) => n.id === 'vlt-setup-cur-totp').length === 1,
+                hasReuse: findNodes(overlay, (n) => n.id === 'vlt-setup-reuse').length === 1,
+                pwDraft: byId['vlt-setup-pw'].value,
+                confDraft: byId['vlt-setup-conf'].value,
+                submitDisabled: byId['vlt-setup-submit'].disabled,
+              }};
+              byId['vlt-setup-cur-totp'].value = 'totppwA';
+              await byId['vlt-setup-form'].onsubmit({{ preventDefault() {{}} }});
+              await flush();
+              console.log(JSON.stringify({{ midFlight, after, setupBody: setupBodies[0] }}));
+            }} else if (opts.scenario === 'setup_sync_b_to_a') {{
+              vaultOverlayOpen = true;
+              vaultStatusState = {{ needs_setup: true, setup_state: 'state_b' }};
+              renderVaultGate();
+              byId['vlt-setup-pw'].value = 'MasterPass!B';
+              byId['vlt-setup-conf'].value = 'MasterPass!B';
+              byId['vlt-open-2fa-btn'].onclick();
+              await flush();
+              byId['tv-unlock-pw'].value = 'orig123';
+              findNodes(modalRoot, (n) => n.tag === 'form')[0].onsubmit({{ preventDefault() {{}} }});
+              await flush();
+              findNodes(modalRoot, (n) => n.className?.includes('totp-tab') && n.textContent === 'totp_tab_security')[0].onclick();
+              await flush();
+              let relPw;
+              holdPw = () => new Promise((r) => {{ relPw = r; }});
+              byId['tv-pw-cur'].value = 'orig123';
+              const pPw = byId['tv-pw-remove-btn'].onclick();
+              modalOpts.onDismiss();
+              relPw();
+              await pPw;
+              await flush();
+              const after = {{
+                hasCurTotp: findNodes(overlay, (n) => n.id === 'vlt-setup-cur-totp').length === 1,
+                hasReuse: findNodes(overlay, (n) => n.id === 'vlt-setup-reuse').length === 1,
+                pwDraft: byId['vlt-setup-pw'].value,
+                confDraft: byId['vlt-setup-conf'].value,
+                submitDisabled: byId['vlt-setup-submit'].disabled,
+              }};
+              await byId['vlt-setup-form'].onsubmit({{ preventDefault() {{}} }});
+              await flush();
+              console.log(JSON.stringify({{ after, setupBody: setupBodies[0] }}));
+            }} else if (opts.scenario === 'open_2fa_disabled_during_setup') {{
+              openTotpVaultModal();
+              await flush();
+              byId['tv-unlock-pw'].value = 'orig123';
+              findNodes(modalRoot, (n) => n.tag === 'form')[0].onsubmit({{ preventDefault() {{}} }});
+              await flush();
+              let relL;
+              holdLock = () => new Promise((r) => {{ relL = r; }});
+              findNodes(modalRoot, (n) => n.tag === 'button' && n.children.includes('totp_lock'))[0].onclick();
+              modalOpts.onDismiss();
+              vaultOverlayOpen = true;
+              vaultStatusState = {{ needs_setup: true, setup_state: 'state_b' }};
+              renderVaultGate();
+              byId['vlt-setup-cur-totp'].value = 'orig123';
+              byId['vlt-setup-pw'].value = 'MasterPass!A';
+              byId['vlt-setup-conf'].value = 'MasterPass!A';
+              const pS = byId['vlt-setup-form'].onsubmit({{ preventDefault() {{}} }});
+              await flush();
+              byId['vlt-open-2fa-btn'].onclick();
+              const mid = {{
+                open2faDisabled: byId['vlt-open-2fa-btn'].disabled,
+                modalOpen: pendingModals.has('totp'),
+              }};
+              relL();
+              await pS;
+              await flush();
+              console.log(JSON.stringify({{ mid, restored: !byId['vlt-open-2fa-btn'].disabled }}));
+            }}
+            """
+        )
+
+    assert _run({"scenario": "reopen_remove_sync", "startEncrypted": True}) == {
+        "noticeOff": True,
+        "noticeOn": False,
+        "hasLockBtn": False,
+        "hasCurPw": False,
+        "hasRemoveBtn": False,
+        "saveDisabled": False,
+        "newDisabled": False,
+        "bkDraft": "bk-draft-1",
+        "extraEntries": 0,
+    }
+    assert _run({"scenario": "reopen_set_first_pw_sync", "startEncrypted": False}) == {
+        "noticeOn": True,
+        "hasLockBtn": True,
+        "hasCurPw": True,
+        "hasRemoveBtn": True,
+        "extraEntries": 0,
+        "secondCurrentPw": "firstpw1",
+    }
+    assert _run({"scenario": "setup_sync_a_to_b", "startEncrypted": False}) == {
+        "midFlight": {"submitDisabled": True, "open2faDisabled": False},
+        "after": {
+            "hasCurTotp": True,
+            "hasReuse": True,
+            "pwDraft": "MasterPass!B",
+            "confDraft": "MasterPass!B",
+            "submitDisabled": False,
+        },
+        "setupBody": {"master_password": "MasterPass!B", "current_totp_password": "totppwA"},
+    }
+    assert _run({"scenario": "setup_sync_b_to_a", "startEncrypted": True}) == {
+        "after": {
+            "hasCurTotp": False,
+            "hasReuse": False,
+            "pwDraft": "MasterPass!B",
+            "confDraft": "MasterPass!B",
+            "submitDisabled": False,
+        },
+        "setupBody": {"master_password": "MasterPass!B"},
+    }
+    assert _run(
+        {"scenario": "open_2fa_disabled_during_setup", "startEncrypted": True, "failSetup": True}
+    ) == {
+        "mid": {"open2faDisabled": True, "modalOpen": False},
+        "restored": True,
+    }
+
+
+def test_r9_response_ordering_unknown_status_and_first_save_poll():
+    start = PANEL.index('const TOTP_LOCK_MARKER_KEY = "foxprofile.totpLockUnresolved";')
+    end = PANEL.index('$("vault-btn").onclick = openVaultOverlay;')
+    combined_js = PANEL[start:end]
+
+    def _run(opts):
+        return run_js(
+            f"""
+            const memStorage = new Map();
+            const sessionStorage = {{
+              getItem: (k) => memStorage.has(k) ? memStorage.get(k) : null,
+              setItem: (k, v) => memStorage.set(k, String(v)),
+              removeItem: (k) => memStorage.delete(k),
+            }};
+            const byId = {{}};
+            const pendingModals = new Set();
+            const intervals = [];
+            const mkEl = (tag, props = {{}}, ...kids) => {{
+              const el = {{
+                tag, value: props.value ?? '', checked: Boolean(props.checked),
+                disabled: Boolean(props.disabled), className: props.class || '',
+                style: {{ display: 'none' }}, dataset: {{}}, type: props.type || '',
+                id: props.id || '', textContent: '', children: [], isConnected: false,
+                classList: {{ add() {{}}, remove() {{}}, toggle() {{}}, contains: () => false }},
+                addEventListener() {{}}, setAttribute() {{}},
+                replaceChildren(...c) {{
+                  this.children = c.filter(Boolean);
+                  const reg = (n) => {{
+                    if (!n || typeof n !== 'object') return;
+                    n.isConnected = true;
+                    if (n.id) byId[n.id] = n;
+                    if (Array.isArray(n.children)) n.children.forEach(reg);
+                  }};
+                  this.children.forEach(reg);
+                }},
+                append(...c) {{ this.children.push(...c); }},
+                querySelector: () => null, querySelectorAll: () => [], focus() {{}},
+              }};
+              for (const [k, v] of Object.entries(props)) if (k.startsWith('on')) el[k] = v;
+              if (kids.length === 1 && typeof kids[0] === 'string') el.textContent = kids[0];
+              else el.children = kids.filter(Boolean);
+              if (el.id) byId[el.id] = el;
+              return el;
+            }};
+            const h = mkEl;
+            const field = (label, input) => mkEl('div', {{}}, label, input);
+            const icon = () => mkEl('span', {{}});
+            const t = (k) => k;
+            const toast = () => {{}};
+            const clearToast = () => {{}};
+            const overlay = mkEl('div', {{ id: 'vault-overlay' }});
+            const $ = (id) => id === 'vault-overlay' ? overlay : (byId[id] || null);
+            const refresh = () => {{}};
+            const profiles = [];
+            const refreshTotpCount = () => {{}};
+            const closeAllModals = () => {{ if (modalOpts?.onDismiss) modalOpts.onDismiss(); }};
+            const setTimeout = () => 1;
+            const clearTimeout = () => {{}};
+            const setInterval = (fn) => {{ intervals.push(fn); return intervals.length; }};
+            const clearInterval = () => {{}};
+            let modalOpts = null;
+            let modalRoot = null;
+            const modal = (builder, mOpts = {{}}) => {{ modalOpts = mOpts; modalRoot = builder(() => mOpts.onDismiss?.()); }};
+            const findNodes = (root, pred, out = []) => {{
+              if (!root || typeof root !== 'object') return out;
+              if (pred(root)) out.push(root);
+              for (const k of (root.children || [])) findNodes(k, pred, out);
+              return out;
+            }};
+            const hasText = (root, txt) => findNodes(root, (n) => n.textContent === txt || (Array.isArray(n.children) && n.children.includes(txt))).length > 0;
+            const window = {{ addEventListener() {{}} }};
+            const opts = {json.dumps(opts)};
+            let entriesCalls = 0;
+            let pwPostCalls = 0;
+            let setupBodies = [];
+            let serverEncrypted = Boolean(opts.startEncrypted);
+            let serverLocked = Boolean(opts.startEncrypted);
+            let blockTotpStatus = false;
+            let holdTotpStatus = null;
+            let holdVaultStatus = null;
+            let holdPwReplyAfterCommit = null;
+            let holdPwBeforeCommit = null;
+            let dropPwReplyAfterCommit = false;
+            let serverOpState = null;
+            const api = async (method, path, body, reqOpts = {{}}) => {{
+              const hdrOp = reqOpts?.extraHeaders?.['X-Totp-Password-Op'] || null;
+              if (path === '/totp/status') {{
+                if (holdTotpStatus) await holdTotpStatus();
+                if (blockTotpStatus) throw new Error('status blocked');
+                const snap = {{ encrypted: serverEncrypted, paired: false, corrupted: false, locked: serverLocked, entry_count: 2, groups: [], unsynced_profiles: 0 }};
+                if (hdrOp && serverOpState) snap.totp_password_op_state = serverOpState;
+                return snap;
+              }}
+              if (path === '/vault/status') {{
+                const snap = {{
+                  initialized: false,
+                  needs_setup: true,
+                  setup_state: serverEncrypted ? 'state_b' : 'state_a',
+                  encrypted: false,
+                  paired: false,
+                  locked: true,
+                  corrupted: false,
+                }};
+                if (holdVaultStatus) await holdVaultStatus(snap);
+                return snap;
+              }}
+              if (path.startsWith('/totp/entries')) {{
+                entriesCalls += 1;
+                return {{ entries: [{{ id: 'e1', issuer: 'Acme', account: 'a@b', code: '123456', formatted_code: '123 456', remaining: 20, period: 30, otp_type: 'totp', algorithm: 'SHA1', digits: 6 }}], encrypted: serverEncrypted }};
+              }}
+              if (method === 'POST' && path === '/totp/unlock') {{
+                serverLocked = false;
+                return {{ locked: false }};
+              }}
+              if (method === 'POST' && path === '/totp/password') {{
+                pwPostCalls += 1;
+                if (globalThis.__r9_fail400) globalThis.__r9_fail400();
+                if (holdPwBeforeCommit) await holdPwBeforeCommit();
+                serverEncrypted = !body?.remove;
+                if (holdPwReplyAfterCommit) await holdPwReplyAfterCommit();
+                if (dropPwReplyAfterCommit) throw new Error('network dropped');
+                return {{ encrypted: serverEncrypted, locked: false, paired: false, entry_count: 2 }};
+              }}
+              if (method === 'POST' && path === '/vault/setup') {{
+                setupBodies.push(body || {{}});
+                return {{ session_token: 'v-tok', paired: true, needs_setup: false, locked: false }};
+              }}
+              return {{}};
+            }};
+            {combined_js}
+            const flush = async () => {{ for (let i = 0; i < 40; i++) await Promise.resolve(); }};
+            // Keep original loadVaultData for setup_reopen_stale_status; stub only workspace render.
+            renderVaultWorkspace = () => {{}};
+
+            if (opts.scenario === 'remove_200_status_blocked') {{
+              openTotpVaultModal();
+              await flush();
+              byId['tv-unlock-pw'].value = 'orig123';
+              findNodes(modalRoot, (n) => n.tag === 'form')[0].onsubmit({{ preventDefault() {{}} }});
+              await flush();
+              findNodes(modalRoot, (n) => n.className?.includes('totp-tab') && n.textContent === 'totp_tab_security')[0].onclick();
+              await flush();
+              let relPw;
+              holdPwBeforeCommit = () => new Promise((r) => {{ relPw = r; }});
+              byId['tv-pw-cur'].value = 'orig123';
+              const pPw = byId['tv-pw-remove-btn'].onclick();
+              modalOpts.onDismiss();
+              openTotpVaultModal();
+              await flush();
+              findNodes(modalRoot, (n) => n.className?.includes('totp-tab') && n.textContent === 'totp_tab_security')[0].onclick();
+              await flush();
+              byId['tv-bk-pw'].value = 'bk-keep-1';
+              const entriesBefore = entriesCalls;
+              blockTotpStatus = true;
+              relPw();
+              await pPw;
+              await flush();
+              console.log(JSON.stringify({{
+                noticeOff: hasText(modalRoot, 'totp_sec_off'),
+                noticeOn: hasText(modalRoot, 'totp_sec_on'),
+                hasLockBtn: hasText(modalRoot, 'totp_lock'),
+                hasCurPw: findNodes(modalRoot, (n) => n.id === 'tv-pw-cur').length > 0,
+                hasRemoveBtn: findNodes(modalRoot, (n) => n.id === 'tv-pw-remove-btn').length > 0,
+                bkDraft: byId['tv-bk-pw'].value,
+                extraEntries: entriesCalls - entriesBefore,
+              }}));
+            }} else if (opts.scenario === 'dropped_post_unknown_and_retry') {{
+              openTotpVaultModal();
+              await flush();
+              byId['tv-unlock-pw'].value = 'orig123';
+              findNodes(modalRoot, (n) => n.tag === 'form')[0].onsubmit({{ preventDefault() {{}} }});
+              await flush();
+              findNodes(modalRoot, (n) => n.className?.includes('totp-tab') && n.textContent === 'totp_tab_security')[0].onclick();
+              await flush();
+              const entriesBefore = entriesCalls;
+              blockTotpStatus = true;
+              dropPwReplyAfterCommit = true;
+              byId['tv-pw-cur'].value = 'orig123';
+              await byId['tv-pw-remove-btn'].onclick();
+              await flush();
+              const whileBlocked = {{
+                noticeUnknown: hasText(modalRoot, 'totp_sec_unknown'),
+                noticeOn: hasText(modalRoot, 'totp_sec_on'),
+                hasRetryBtn: findNodes(modalRoot, (n) => n.id === 'tv-sec-retry-btn').length === 1,
+                hasLockBtn: hasText(modalRoot, 'totp_lock'),
+                extraEntries: entriesCalls - entriesBefore,
+              }};
+              blockTotpStatus = false;
+              await byId['tv-sec-retry-btn'].onclick();
+              await flush();
+              const afterRetry = {{
+                noticeOff: hasText(modalRoot, 'totp_sec_off'),
+                noticeUnknown: hasText(modalRoot, 'totp_sec_unknown'),
+                hasLockBtn: hasText(modalRoot, 'totp_lock'),
+                extraEntries: entriesCalls - entriesBefore,
+              }};
+              console.log(JSON.stringify({{ whileBlocked, afterRetry }}));
+            }} else if (opts.scenario === 'setup_reopen_stale_status') {{
+              openVaultOverlay();
+              await flush();
+              byId['vlt-open-2fa-btn'].onclick();
+              await flush();
+              findNodes(modalRoot, (n) => n.className?.includes('totp-tab') && n.textContent === 'totp_tab_security')[0].onclick();
+              await flush();
+              let relPw;
+              holdPwBeforeCommit = () => new Promise((r) => {{ relPw = r; }});
+              byId['tv-pw-new'].value = 'totppwA';
+              byId['tv-pw-conf'].value = 'totppwA';
+              const pPw = byId['tv-pw-save-btn'].onclick();
+              await flush();
+              modalOpts.onDismiss();
+              closeVaultOverlay();
+              let relSt;
+              let firstHeld = true;
+              holdVaultStatus = () => {{
+                if (!firstHeld) return Promise.resolve();
+                firstHeld = false;
+                return new Promise((r) => {{ relSt = r; }});
+              }};
+              const pOpen = openVaultOverlay();
+              await flush();
+              relPw();
+              await pPw;
+              await flush();
+              relSt();
+              await pOpen;
+              await flush();
+              const hasCurTotp = findNodes(overlay, (n) => n.id === 'vlt-setup-cur-totp').length === 1;
+              const hasReuse = findNodes(overlay, (n) => n.id === 'vlt-setup-reuse').length === 1;
+              byId['vlt-setup-cur-totp'].value = 'totppwA';
+              byId['vlt-setup-pw'].value = 'MasterPass!B';
+              byId['vlt-setup-conf'].value = 'MasterPass!B';
+              await byId['vlt-setup-form'].onsubmit({{ preventDefault() {{}} }});
+              await flush();
+              console.log(JSON.stringify({{ hasCurTotp, hasReuse, setupBody: setupBodies[0] }}));
+            }} else if (opts.scenario === 'setup_dropped_post_reply') {{
+              openVaultOverlay();
+              await flush();
+              byId['vlt-setup-pw'].value = 'MasterPass!B';
+              byId['vlt-setup-conf'].value = 'MasterPass!B';
+              byId['vlt-open-2fa-btn'].onclick();
+              await flush();
+              if (opts.startEncrypted) {{
+                byId['tv-unlock-pw'].value = 'orig123';
+                findNodes(modalRoot, (n) => n.tag === 'form')[0].onsubmit({{ preventDefault() {{}} }});
+                await flush();
+              }}
+              findNodes(modalRoot, (n) => n.className?.includes('totp-tab') && n.textContent === 'totp_tab_security')[0].onclick();
+              await flush();
+              dropPwReplyAfterCommit = true;
+              if (opts.startEncrypted) {{
+                byId['tv-pw-cur'].value = 'orig123';
+                await byId['tv-pw-remove-btn'].onclick();
+              }} else {{
+                byId['tv-pw-new'].value = 'totppwA';
+                byId['tv-pw-conf'].value = 'totppwA';
+                await byId['tv-pw-save-btn'].onclick();
+              }}
+              modalOpts.onDismiss();
+              await flush();
+              const hasCurTotp = findNodes(overlay, (n) => n.id === 'vlt-setup-cur-totp').length === 1;
+              const pwDraft = byId['vlt-setup-pw'].value;
+              if (!opts.startEncrypted) byId['vlt-setup-cur-totp'].value = 'totppwA';
+              await byId['vlt-setup-form'].onsubmit({{ preventDefault() {{}} }});
+              await flush();
+              console.log(JSON.stringify({{ hasCurTotp, pwDraft, pwPostCalls, setupBody: setupBodies[0] }}));
+            }} else if (opts.scenario === 'first_save_poll_after_commit_before_reply') {{
+              openTotpVaultModal();
+              await flush();
+              findNodes(modalRoot, (n) => n.className?.includes('totp-tab') && n.textContent === 'totp_tab_add')[0].onclick();
+              await flush();
+              byId['tv-issuer'].value = 'DraftIssuer';
+              findNodes(modalRoot, (n) => n.className?.includes('totp-tab') && n.textContent === 'totp_tab_security')[0].onclick();
+              await flush();
+              byId['tv-bk-pw'].value = 'bk-draft-9';
+              let relReply;
+              holdPwReplyAfterCommit = () => new Promise((r) => {{ relReply = r; }});
+              byId['tv-pw-new'].value = 'firstpw1';
+              byId['tv-pw-conf'].value = 'firstpw1';
+              const pPw = byId['tv-pw-save-btn'].onclick();
+              await flush();
+              // Poll fires AFTER server committed encrypted=true, BEFORE POST reply arrives
+              await intervals[intervals.length - 1]();
+              await flush();
+              const mid = {{
+                hasUnlock: findNodes(modalRoot, (n) => n.id === 'tv-unlock-pw').length > 0,
+                bkDraft: byId['tv-bk-pw'].value,
+                issuerDraft: byId['tv-issuer'].value,
+              }};
+              if (opts.dropReply) {{
+                dropPwReplyAfterCommit = true;
+              }}
+              relReply();
+              await pPw;
+              await flush();
+              const after = {{
+                hasUnlock: findNodes(modalRoot, (n) => n.id === 'tv-unlock-pw').length > 0,
+                noticeOn: hasText(modalRoot, 'totp_sec_on'),
+                hasLockBtn: hasText(modalRoot, 'totp_lock'),
+                hasCurPw: findNodes(modalRoot, (n) => n.id === 'tv-pw-cur').length > 0,
+                bkDraft: byId['tv-bk-pw'].value,
+                issuerDraft: byId['tv-issuer'].value,
+              }};
+              console.log(JSON.stringify({{ mid, after }}));
+            }} else if (opts.scenario === 'tab_switch_during_delayed_status_read') {{
+              openTotpVaultModal();
+              await flush();
+              byId['tv-unlock-pw'].value = 'orig123';
+              findNodes(modalRoot, (n) => n.tag === 'form')[0].onsubmit({{ preventDefault() {{}} }});
+              await flush();
+              findNodes(modalRoot, (n) => n.className?.includes('totp-tab') && n.textContent === 'totp_tab_security')[0].onclick();
+              await flush();
+              let relPw;
+              holdPwBeforeCommit = () => new Promise((r) => {{ relPw = r; }});
+              byId['tv-pw-cur'].value = 'orig123';
+              const pPw = byId['tv-pw-remove-btn'].onclick();
+              modalOpts.onDismiss();
+              openTotpVaultModal();
+              await flush();
+              findNodes(modalRoot, (n) => n.className?.includes('totp-tab') && n.textContent === 'totp_tab_security')[0].onclick();
+              await flush();
+              let relSt;
+              holdTotpStatus = () => new Promise((r) => {{ relSt = r; }});
+              holdPwBeforeCommit = null;
+              dropPwReplyAfterCommit = true;
+              relPw();
+              await pPw;
+              await flush();
+              // Switch Security -> Add -> Security while GET /totp/status is held
+              findNodes(modalRoot, (n) => n.className?.includes('totp-tab') && n.textContent === 'totp_tab_add')[0].onclick();
+              findNodes(modalRoot, (n) => n.className?.includes('totp-tab') && n.textContent === 'totp_tab_security')[0].onclick();
+              const disabledDuringRead = {{
+                nw: byId['tv-pw-new'] ? byId['tv-pw-new'].disabled : null,
+                saveCount: findNodes(modalRoot, (n) => n.id === 'tv-pw-save-btn').length,
+                rmCount: findNodes(modalRoot, (n) => n.id === 'tv-pw-remove-btn').length,
+                retry: findNodes(modalRoot, (n) => n.id === 'tv-sec-retry-btn')[0]?.disabled ?? null,
+              }};
+              relSt();
+              await flush();
+              const afterRead = {{
+                nw: byId['tv-pw-new']?.disabled ?? null,
+                save: findNodes(modalRoot, (n) => n.id === 'tv-pw-save-btn')[0]?.disabled ?? null,
+                retryCount: findNodes(modalRoot, (n) => n.id === 'tv-sec-retry-btn').length,
+              }};
+              console.log(JSON.stringify({{ disabledDuringRead, afterRead }}));
+            }} else if (opts.scenario === 'tab_switch_known_delayed_read') {{
+              openTotpVaultModal();
+              await flush();
+              findNodes(modalRoot, (n) => n.className?.includes('totp-tab') && n.textContent === 'totp_tab_security')[0].onclick();
+              await flush();
+              let relSt;
+              holdTotpStatus = () => new Promise((r) => {{ relSt = r; }});
+              // Simulate set_first failing with 400 so totpStatusUnknown stays false while refreshPw runs
+              let failFirst400 = true;
+              dropPwReplyAfterCommit = false;
+              const runBtn = findNodes(modalRoot, (n) => n.id === 'tv-pw-save-btn')[0];
+              byId['tv-pw-new'].value = 'firstpw1';
+              byId['tv-pw-conf'].value = 'firstpw1';
+              // Temporarily override totpApi for this single call via a global hook flag
+              globalThis.__r9_fail400 = () => {{ if (failFirst400) {{ failFirst400 = false; const e = new Error('rejected'); e.status = 400; throw e; }} }};
+              await runBtn.onclick();
+              await flush();
+              // Switch Security -> Add -> Security while GET /totp/status (refreshPw) is held
+              findNodes(modalRoot, (n) => n.className?.includes('totp-tab') && n.textContent === 'totp_tab_add')[0].onclick();
+              findNodes(modalRoot, (n) => n.className?.includes('totp-tab') && n.textContent === 'totp_tab_security')[0].onclick();
+              const disabledDuringRead = {{
+                nw: findNodes(modalRoot, (n) => n.id === 'tv-pw-new')[0]?.disabled ?? null,
+                save: findNodes(modalRoot, (n) => n.id === 'tv-pw-save-btn')[0]?.disabled ?? null,
+              }};
+              relSt();
+              await flush();
+              const afterRead = {{
+                nw: findNodes(modalRoot, (n) => n.id === 'tv-pw-new')[0]?.disabled ?? null,
+                save: findNodes(modalRoot, (n) => n.id === 'tv-pw-save-btn')[0]?.disabled ?? null,
+              }};
+              console.log(JSON.stringify({{ disabledDuringRead, afterRead }}));
+            }}
+            """
+        )
+
+    assert _run({"scenario": "remove_200_status_blocked", "startEncrypted": True}) == {
+        "noticeOff": True,
+        "noticeOn": False,
+        "hasLockBtn": False,
+        "hasCurPw": False,
+        "hasRemoveBtn": False,
+        "bkDraft": "bk-keep-1",
+        "extraEntries": 0,
+    }
+    assert _run({"scenario": "dropped_post_unknown_and_retry", "startEncrypted": True}) == {
+        "whileBlocked": {
+            "noticeUnknown": True,
+            "noticeOn": False,
+            "hasRetryBtn": True,
+            "hasLockBtn": False,
+            "extraEntries": 0,
+        },
+        "afterRetry": {
+            "noticeOff": True,
+            "noticeUnknown": False,
+            "hasLockBtn": False,
+            "extraEntries": 0,
+        },
+    }
+    assert _run({"scenario": "setup_reopen_stale_status", "startEncrypted": False}) == {
+        "hasCurTotp": True,
+        "hasReuse": True,
+        "setupBody": {"master_password": "MasterPass!B", "current_totp_password": "totppwA"},
+    }
+    assert _run({"scenario": "setup_dropped_post_reply", "startEncrypted": False}) == {
+        "hasCurTotp": True,
+        "pwDraft": "MasterPass!B",
+        "pwPostCalls": 1,
+        "setupBody": {"master_password": "MasterPass!B", "current_totp_password": "totppwA"},
+    }
+    assert _run({"scenario": "setup_dropped_post_reply", "startEncrypted": True}) == {
+        "hasCurTotp": False,
+        "pwDraft": "MasterPass!B",
+        "pwPostCalls": 1,
+        "setupBody": {"master_password": "MasterPass!B"},
+    }
+    assert _run(
+        {"scenario": "first_save_poll_after_commit_before_reply", "startEncrypted": False}
+    ) == {
+        "mid": {"hasUnlock": False, "bkDraft": "bk-draft-9", "issuerDraft": "DraftIssuer"},
+        "after": {
+            "hasUnlock": False,
+            "noticeOn": True,
+            "hasLockBtn": True,
+            "hasCurPw": True,
+            "bkDraft": "bk-draft-9",
+            "issuerDraft": "DraftIssuer",
+        },
+    }
+    # Failed/dropped first write after commit must still require Unlock verification
+    dropped_first = _run(
+        {
+            "scenario": "first_save_poll_after_commit_before_reply",
+            "startEncrypted": False,
+            "dropReply": True,
+        }
+    )
+    assert dropped_first["mid"]["hasUnlock"] is False
+    assert dropped_first["after"]["hasUnlock"] is True
+    # Tab switch during delayed status read keeps Retry button disabled (unknown) and unlocks after read
+    assert _run({"scenario": "tab_switch_during_delayed_status_read", "startEncrypted": True}) == {
+        "disabledDuringRead": {"nw": True, "saveCount": 0, "rmCount": 0, "retry": True},
+        "afterRead": {"nw": False, "save": False, "retryCount": 0},
+    }
+    # Tab switch during delayed status read on known state keeps Save and New Password disabled
+    assert _run({"scenario": "tab_switch_known_delayed_read", "startEncrypted": False}) == {
+        "disabledDuringRead": {"nw": True, "save": True},
+        "afterRead": {"nw": False, "save": False},
+    }
+
+
+def test_r10_early_disconnect_blank_reopen_and_header_lock_unknown():
+    """Cover Codex §18 #1-#4 deterministically: early disconnect before commit, Setup sync, blank reopen on 403, and header Lock on Add/Codes."""
+    start = PANEL.index('const TOTP_LOCK_MARKER_KEY = "foxprofile.totpLockUnresolved";')
+    end = PANEL.index('$("vault-btn").onclick = openVaultOverlay;')
+    combined_js = PANEL[start:end]
+
+    def _run(opts: dict):
+        return run_js(
+            f"""
+            const memStorage = new Map();
+            const sessionStorage = {{
+              getItem: (k) => memStorage.has(k) ? memStorage.get(k) : null,
+              setItem: (k, v) => memStorage.set(k, String(v)),
+              removeItem: (k) => memStorage.delete(k),
+            }};
+            const byId = {{}};
+            const pendingModals = new Set();
+            const intervals = [];
+            const mkEl = (tag, props = {{}}, ...kids) => {{
+              const el = {{
+                tag, value: props.value ?? '', checked: Boolean(props.checked),
+                disabled: Boolean(props.disabled), className: props.class || '',
+                style: {{ display: 'none' }}, dataset: {{}}, type: props.type || '',
+                id: props.id || '', textContent: '', children: [], isConnected: false,
+                classList: {{ add() {{}}, remove() {{}}, toggle() {{}}, contains: () => false }},
+                addEventListener() {{}}, setAttribute() {{}},
+                replaceChildren(...c) {{
+                  this.children = c.filter(Boolean);
+                  const reg = (n) => {{
+                    if (!n || typeof n !== 'object') return;
+                    n.isConnected = true;
+                    if (n.id) byId[n.id] = n;
+                    if (Array.isArray(n.children)) n.children.forEach(reg);
+                  }};
+                  this.children.forEach(reg);
+                }},
+                append(...c) {{ this.children.push(...c); }},
+                querySelector: () => null, querySelectorAll: () => [], focus() {{}},
+              }};
+              for (const [k, v] of Object.entries(props)) if (k.startsWith('on')) el[k] = v;
+              if (kids.length === 1 && typeof kids[0] === 'string') el.textContent = kids[0];
+              else el.children = kids.filter(Boolean);
+              if (el.id) byId[el.id] = el;
+              return el;
+            }};
+            const h = mkEl;
+            const field = (label, input) => mkEl('div', {{}}, label, input);
+            const icon = () => mkEl('span', {{}});
+            const t = (k) => k;
+            const toast = () => {{}};
+            const clearToast = () => {{}};
+            const overlay = mkEl('div', {{ id: 'vault-overlay' }});
+            const $ = (id) => id === 'vault-overlay' ? overlay : (byId[id] || null);
+            const refresh = () => {{}};
+            const profiles = [];
+            const refreshTotpCount = () => {{}};
+            const closeAllModals = () => {{ if (modalOpts?.onDismiss) modalOpts.onDismiss(); }};
+            const setTimeout = () => 1;
+            const clearTimeout = () => {{}};
+            const setInterval = (fn) => {{ intervals.push(fn); return intervals.length; }};
+            const clearInterval = () => {{}};
+            let modalOpts = null;
+            let modalRoot = null;
+            const modal = (builder, mOpts = {{}}) => {{ modalOpts = mOpts; modalRoot = builder(() => mOpts.onDismiss?.()); }};
+            const findNodes = (root, pred, out = []) => {{
+              if (!root || typeof root !== 'object') return out;
+              if (pred(root)) out.push(root);
+              for (const k of (root.children || [])) findNodes(k, pred, out);
+              return out;
+            }};
+            const hasText = (root, txt) => findNodes(root, (n) => n.textContent === txt || (Array.isArray(n.children) && n.children.includes(txt))).length > 0;
+            const window = {{ addEventListener() {{}} }};
+            const opts = {json.dumps(opts)};
+            let entriesCalls = 0;
+            let pwPostCalls = 0;
+            let setupBodies = [];
+            let serverEncrypted = Boolean(opts.startEncrypted);
+            let serverLocked = Boolean(opts.startEncrypted);
+            let blockTotpStatus = false;
+            let holdTotpStatus = null;
+            let holdTotpEntries = null;
+            let holdPwReject403 = null;
+            let dropPwBeforeCommit = false;
+            let dropPwReplyAfterCommit = false;
+            let holdPwReplyAfterCommit = null;
+            let holdLock = null;
+            let serverOpState = null;
+            const api = async (method, path, body, reqOpts = {{}}) => {{
+              const hdrOp = reqOpts?.extraHeaders?.['X-Totp-Password-Op'] || null;
+              if (path === '/totp/status') {{
+                if (holdTotpStatus) await holdTotpStatus();
+                if (blockTotpStatus) throw new Error('status blocked');
+                const snap = {{ encrypted: serverEncrypted, paired: false, corrupted: false, locked: serverLocked, entry_count: 2, groups: [], unsynced_profiles: 0 }};
+                if (hdrOp && serverOpState) snap.totp_password_op_state = serverOpState;
+                return snap;
+              }}
+              if (path === '/vault/status') {{
+                return {{
+                  initialized: false,
+                  needs_setup: true,
+                  setup_state: serverEncrypted ? 'state_b' : 'state_a',
+                  encrypted: false,
+                  paired: false,
+                  locked: true,
+                  corrupted: false,
+                }};
+              }}
+              if (path.startsWith('/totp/entries')) {{
+                entriesCalls += 1;
+                if (holdTotpEntries) await holdTotpEntries();
+                return {{ entries: [
+                  {{ id: 'e1', issuer: 'Acme', account: 'a@b', code: '111111', formatted_code: '111 111', remaining: 20, period: 30, otp_type: 'totp', algorithm: 'SHA1', digits: 6 }},
+                  {{ id: 'e2', issuer: 'Beta', account: 'b@c', code: '222222', formatted_code: '222 222', remaining: 20, period: 30, otp_type: 'totp', algorithm: 'SHA1', digits: 6 }},
+                ], encrypted: serverEncrypted }};
+              }}
+              if (method === 'POST' && path === '/totp/unlock') {{
+                serverLocked = false;
+                return {{ locked: false }};
+              }}
+              if (method === 'POST' && path.startsWith('/totp/lock')) {{
+                if (holdLock) await holdLock();
+                serverLocked = true;
+                return {{ locked: true }};
+              }}
+              if (method === 'POST' && path === '/totp/password') {{
+                pwPostCalls += 1;
+                if (holdPwReject403) {{
+                  await holdPwReject403();
+                  const e = new Error('wrong password');
+                  e.status = 403;
+                  throw e;
+                }}
+                if (dropPwBeforeCommit) throw new Error('early disconnect');
+                serverEncrypted = !body?.remove;
+                if (holdPwReplyAfterCommit) await holdPwReplyAfterCommit();
+                if (dropPwReplyAfterCommit) throw new Error('network dropped');
+                return {{ encrypted: serverEncrypted, locked: false, paired: false, entry_count: 2 }};
+              }}
+              if (method === 'POST' && path === '/vault/setup') {{
+                setupBodies.push(body || {{}});
+                return {{ session_token: 'v-tok', paired: true, needs_setup: false, locked: false }};
+              }}
+              return {{}};
+            }};
+            {combined_js}
+            const flush = async () => {{ for (let i = 0; i < 40; i++) await Promise.resolve(); }};
+            renderVaultWorkspace = () => {{}};
+
+            const openAndUnlockToSecurity = async () => {{
+              openTotpVaultModal();
+              await flush();
+              if (opts.startEncrypted) {{
+                byId['tv-unlock-pw'].value = 'orig123';
+                findNodes(modalRoot, (n) => n.tag === 'form')[0].onsubmit({{ preventDefault() {{}} }});
+                await flush();
+              }}
+              findNodes(modalRoot, (n) => n.className?.includes('totp-tab') && n.textContent === 'totp_tab_security')[0].onclick();
+              await flush();
+            }};
+
+            if (opts.scenario === 'early_disconnect_remove_keeps_unknown') {{
+              await openAndUnlockToSecurity();
+              const entriesBefore = entriesCalls;
+              // Disconnect BEFORE commit; automatic status read returns old encrypted=true
+              dropPwBeforeCommit = true;
+              byId['tv-pw-cur'].value = 'orig123';
+              await byId['tv-pw-remove-btn'].onclick();
+              await flush();
+              const afterEarlyRead = {{
+                noticeUnknown: hasText(modalRoot, 'totp_sec_unknown'),
+                noticeOn: hasText(modalRoot, 'totp_sec_on'),
+                hasLockBtn: hasText(modalRoot, 'totp_lock'),
+                hasRemoveBtn: findNodes(modalRoot, (n) => n.id === 'tv-pw-remove-btn').length > 0,
+                hasRetryBtn: findNodes(modalRoot, (n) => n.id === 'tv-sec-retry-btn').length === 1,
+                extraEntries: entriesCalls - entriesBefore,
+              }};
+              // Server commits late, then next 2 status reads fail
+              serverEncrypted = false;
+              blockTotpStatus = true;
+              await intervals[intervals.length - 1]();
+              await intervals[intervals.length - 1]();
+              await flush();
+              const afterFailedReads = {{
+                noticeUnknown: hasText(modalRoot, 'totp_sec_unknown'),
+                noticeOn: hasText(modalRoot, 'totp_sec_on'),
+                hasLockBtn: hasText(modalRoot, 'totp_lock'),
+                hasRemoveBtn: findNodes(modalRoot, (n) => n.id === 'tv-pw-remove-btn').length > 0,
+                hasRetryBtn: findNodes(modalRoot, (n) => n.id === 'tv-sec-retry-btn').length === 1,
+                extraEntries: entriesCalls - entriesBefore,
+              }};
+              // Restore status reads -> poll transitions to plaintext
+              blockTotpStatus = false;
+              await intervals[intervals.length - 1]();
+              await flush();
+              const afterRestore = {{
+                noticeOff: hasText(modalRoot, 'totp_sec_off'),
+                noticeUnknown: hasText(modalRoot, 'totp_sec_unknown'),
+                hasLockBtn: hasText(modalRoot, 'totp_lock'),
+                extraEntries: entriesCalls - entriesBefore,
+              }};
+              console.log(JSON.stringify({{ afterEarlyRead, afterFailedReads, afterRestore }}));
+            }} else if (opts.scenario === 'early_disconnect_remove_manual_retry_still_encrypted') {{
+              await openAndUnlockToSecurity();
+              dropPwBeforeCommit = true;
+              byId['tv-pw-cur'].value = 'orig123';
+              await byId['tv-pw-remove-btn'].onclick();
+              await flush();
+              const beforeRetry = {{
+                noticeUnknown: hasText(modalRoot, 'totp_sec_unknown'),
+                hasLockBtn: hasText(modalRoot, 'totp_lock'),
+              }};
+              // Server explicitly reports op rejected (still encrypted=true); Retry resolves it
+              serverOpState = 'rejected';
+              await byId['tv-sec-retry-btn'].onclick();
+              await flush();
+              const afterRetry = {{
+                noticeOn: hasText(modalRoot, 'totp_sec_on'),
+                noticeUnknown: hasText(modalRoot, 'totp_sec_unknown'),
+                hasLockBtn: hasText(modalRoot, 'totp_lock'),
+              }};
+              console.log(JSON.stringify({{ beforeRetry, afterRetry }}));
+            }} else if (opts.scenario === 'early_disconnect_setup_open_dialog') {{
+              openVaultOverlay();
+              await flush();
+              byId['vlt-setup-pw'].value = 'MasterPass!B';
+              byId['vlt-setup-conf'].value = 'MasterPass!B';
+              byId['vlt-open-2fa-btn'].onclick();
+              await flush();
+              if (opts.startEncrypted) {{
+                byId['tv-unlock-pw'].value = 'orig123';
+                findNodes(modalRoot, (n) => n.tag === 'form')[0].onsubmit({{ preventDefault() {{}} }});
+                await flush();
+              }}
+              findNodes(modalRoot, (n) => n.className?.includes('totp-tab') && n.textContent === 'totp_tab_security')[0].onclick();
+              await flush();
+              // Disconnect before commit; early status reads still see old state
+              dropPwBeforeCommit = true;
+              if (opts.startEncrypted) {{
+                byId['tv-pw-cur'].value = 'orig123';
+                await byId['tv-pw-remove-btn'].onclick();
+              }} else {{
+                byId['tv-pw-new'].value = 'totppwA';
+                byId['tv-pw-conf'].value = 'totppwA';
+                await byId['tv-pw-save-btn'].onclick();
+              }}
+              await flush();
+              // Late server commit happens while 2FA modal is still open
+              serverEncrypted = !opts.startEncrypted;
+              await intervals[intervals.length - 1]();
+              await flush();
+              modalOpts.onDismiss();
+              await flush();
+              const hasCurTotp = findNodes(overlay, (n) => n.id === 'vlt-setup-cur-totp').length === 1;
+              const hasReuse = findNodes(overlay, (n) => n.id === 'vlt-setup-reuse').length === 1;
+              const pwDraft = byId['vlt-setup-pw'].value;
+              if (!opts.startEncrypted) byId['vlt-setup-cur-totp'].value = 'totppwA';
+              await byId['vlt-setup-form'].onsubmit({{ preventDefault() {{}} }});
+              await flush();
+              console.log(JSON.stringify({{ hasCurTotp, hasReuse, pwDraft, pwPostCalls, setupBody: setupBodies[0] }}));
+            }} else if (opts.scenario === 'early_disconnect_setup_closed_dialog') {{
+              openVaultOverlay();
+              await flush();
+              byId['vlt-setup-pw'].value = 'MasterPass!B';
+              byId['vlt-setup-conf'].value = 'MasterPass!B';
+              byId['vlt-open-2fa-btn'].onclick();
+              await flush();
+              if (opts.startEncrypted) {{
+                byId['tv-unlock-pw'].value = 'orig123';
+                findNodes(modalRoot, (n) => n.tag === 'form')[0].onsubmit({{ preventDefault() {{}} }});
+                await flush();
+              }}
+              findNodes(modalRoot, (n) => n.className?.includes('totp-tab') && n.textContent === 'totp_tab_security')[0].onclick();
+              await flush();
+              dropPwBeforeCommit = true;
+              if (opts.startEncrypted) {{
+                byId['tv-pw-cur'].value = 'orig123';
+                await byId['tv-pw-remove-btn'].onclick();
+              }} else {{
+                byId['tv-pw-new'].value = 'totppwA';
+                byId['tv-pw-conf'].value = 'totppwA';
+                await byId['tv-pw-save-btn'].onclick();
+              }}
+              // Close 2FA modal BEFORE server commits
+              modalOpts.onDismiss();
+              await flush();
+              serverEncrypted = !opts.startEncrypted;
+              // First submit MUST refresh Setup instead of sending stale POST /vault/setup
+              await byId['vlt-setup-form'].onsubmit({{ preventDefault() {{}} }});
+              await flush();
+              const staleSetupSent = setupBodies.length;
+              const hasCurTotp = findNodes(overlay, (n) => n.id === 'vlt-setup-cur-totp').length === 1;
+              const pwDraft = byId['vlt-setup-pw'].value;
+              if (!opts.startEncrypted) byId['vlt-setup-cur-totp'].value = 'totppwA';
+              await byId['vlt-setup-form'].onsubmit({{ preventDefault() {{}} }});
+              await flush();
+              console.log(JSON.stringify({{ staleSetupSent, hasCurTotp, pwDraft, pwPostCalls, setupBody: setupBodies[0] }}));
+            }} else if (opts.scenario === 'rejected_write_beats_reopen_load') {{
+              await openAndUnlockToSecurity();
+              let rel403;
+              holdPwReject403 = () => new Promise((r) => {{ rel403 = r; }});
+              byId['tv-pw-cur'].value = 'wrong';
+              let pPw;
+              if (opts.op === 'change') {{
+                byId['tv-pw-new'].value = 'newpass1';
+                byId['tv-pw-conf'].value = 'newpass1';
+                pPw = byId['tv-pw-save-btn'].onclick();
+              }} else {{
+                pPw = byId['tv-pw-remove-btn'].onclick();
+              }}
+              await flush();
+              // Reopen standalone 2FA and hold opening status OR entries response
+              modalOpts.onDismiss();
+              let relLoad;
+              if (opts.holdTarget === 'entries') {{
+                holdTotpEntries = () => new Promise((r) => {{ relLoad = r; }});
+              }} else {{
+                holdTotpStatus = () => new Promise((r) => {{ relLoad = r; }});
+              }}
+              openTotpVaultModal();
+              await flush();
+              // Deliver 403 FIRST while opening read is still pending
+              holdTotpStatus = null;
+              holdTotpEntries = null;
+              rel403();
+              try {{ await pPw; }} catch {{}}
+              await flush();
+              if (relLoad) relLoad();
+              await flush();
+              const tabCount = findNodes(modalRoot, (n) => n.tag === 'button' && n.className?.includes('totp-tab')).length;
+              const rowCount = findNodes(modalRoot, (n) => n.className?.includes('totp-row')).length;
+              const hasUnlock = findNodes(modalRoot, (n) => n.id === 'tv-unlock-pw').length > 0;
+              console.log(JSON.stringify({{ tabCount, rowCount, hasUnlock }}));
+            }} else if (opts.scenario === 'rejected_write_drawn_security_no_entries') {{
+              await openAndUnlockToSecurity();
+              const entriesBefore = entriesCalls;
+              holdPwReject403 = () => Promise.resolve();
+              byId['tv-pw-cur'].value = 'wrong';
+              try {{ await byId['tv-pw-remove-btn'].onclick(); }} catch {{}}
+              await flush();
+              console.log(JSON.stringify({{ extraEntries: entriesCalls - entriesBefore }}));
+            }} else if (opts.scenario === 'rejected_write_lock_precedence') {{
+              await openAndUnlockToSecurity();
+              let rel403;
+              holdPwReject403 = () => new Promise((r) => {{ rel403 = r; }});
+              byId['tv-pw-cur'].value = 'wrong';
+              const pPw = byId['tv-pw-remove-btn'].onclick();
+              await flush();
+              modalOpts.onDismiss();
+              let relLock;
+              holdLock = () => new Promise((r) => {{ relLock = r; }});
+              const pLock = requestStandaloneTotpLock();
+              openTotpVaultModal();
+              await flush();
+              const entriesBefore = entriesCalls;
+              rel403();
+              try {{ await pPw; }} catch {{}}
+              await flush();
+              const mid = {{ hasUnlock: findNodes(modalRoot, (n) => n.id === 'tv-unlock-pw').length > 0, extraEntries: entriesCalls - entriesBefore }};
+              holdLock = null;
+              relLock();
+              await pLock;
+              await flush();
+              console.log(JSON.stringify({{ mid, finalUnlock: findNodes(modalRoot, (n) => n.id === 'tv-unlock-pw').length > 0 }}));
+            }} else if (opts.scenario === 'unknown_hides_header_lock_on_tab') {{
+              await openAndUnlockToSecurity();
+              let relReply;
+              holdPwReplyAfterCommit = () => new Promise((r) => {{ relReply = r; }});
+              byId['tv-pw-cur'].value = 'orig123';
+              const pPw = byId['tv-pw-remove-btn'].onclick();
+              await flush();
+              // Switch to Add or Codes while Remove is in flight
+              const tabKey = opts.tab === 'add' ? 'totp_tab_add' : 'totp_tab_codes';
+              findNodes(modalRoot, (n) => n.className?.includes('totp-tab') && n.textContent === tabKey)[0].onclick();
+              await flush();
+              dropPwReplyAfterCommit = true;
+              blockTotpStatus = true;
+              relReply();
+              await pPw;
+              await flush();
+              const onTab = {{
+                hasLockBtn: hasText(modalRoot, 'totp_lock'),
+              }};
+              // Switch to Security -> shows unknown + Retry, still no Lock
+              findNodes(modalRoot, (n) => n.className?.includes('totp-tab') && n.textContent === 'totp_tab_security')[0].onclick();
+              await flush();
+              const onSecurity = {{
+                noticeUnknown: hasText(modalRoot, 'totp_sec_unknown'),
+                hasRetryBtn: findNodes(modalRoot, (n) => n.id === 'tv-sec-retry-btn').length === 1,
+                hasLockBtn: hasText(modalRoot, 'totp_lock'),
+              }};
+              blockTotpStatus = false;
+              await intervals[intervals.length - 1]();
+              await flush();
+              const afterRestore = {{
+                noticeOff: hasText(modalRoot, 'totp_sec_off'),
+                noticeUnknown: hasText(modalRoot, 'totp_sec_unknown'),
+                hasLockBtn: hasText(modalRoot, 'totp_lock'),
+              }};
+              console.log(JSON.stringify({{ onTab, onSecurity, afterRestore }}));
+            }} else if (opts.scenario === 'closed_vault_setup_reopen_codes_not_blank') {{
+              // Gatekeeper R10 P1 regression: open+close Vault Setup (stale setup_state),
+              // toggle standalone password externally (epoch still equals verifiedEpoch),
+              // reopen standalone 2FA on Codes tab -> must NOT self-invalidate its own entries load.
+              openVaultOverlay();
+              await flush();
+              closeVaultOverlay();
+              await flush();
+              serverEncrypted = !opts.startEncrypted;
+              serverLocked = serverEncrypted;
+              const epochBefore = totpWriteEpoch;
+              openTotpVaultModal();
+              await flush();
+              if (serverEncrypted) {{
+                byId['tv-unlock-pw'].value = 'totppwA';
+                findNodes(modalRoot, (n) => n.tag === 'form')[0].onsubmit({{ preventDefault() {{}} }});
+                await flush();
+              }}
+              const firstOpen = {{
+                tabCount: findNodes(modalRoot, (n) => n.tag === 'button' && n.className?.includes('totp-tab')).length,
+                rowCount: findNodes(modalRoot, (n) => n.className?.includes('totp-row')).length,
+                hasUnlock: findNodes(modalRoot, (n) => n.id === 'tv-unlock-pw').length > 0,
+                epochBumped: totpWriteEpoch === epochBefore + 1,
+              }};
+              // Subsequent poll must NOT keep bumping totpWriteEpoch
+              const epochMid = totpWriteEpoch;
+              await intervals[intervals.length - 1]();
+              await flush();
+              console.log(JSON.stringify({{ firstOpen, epochStableOnPoll: totpWriteEpoch === epochMid }}));
+            }}
+            """
+        )
+
+    assert _run({"scenario": "early_disconnect_remove_keeps_unknown", "startEncrypted": True}) == {
+        "afterEarlyRead": {
+            "noticeUnknown": True,
+            "noticeOn": False,
+            "hasLockBtn": False,
+            "hasRemoveBtn": False,
+            "hasRetryBtn": True,
+            "extraEntries": 0,
+        },
+        "afterFailedReads": {
+            "noticeUnknown": True,
+            "noticeOn": False,
+            "hasLockBtn": False,
+            "hasRemoveBtn": False,
+            "hasRetryBtn": True,
+            "extraEntries": 0,
+        },
+        "afterRestore": {
+            "noticeOff": True,
+            "noticeUnknown": False,
+            "hasLockBtn": False,
+            "extraEntries": 0,
+        },
+    }
+    assert _run(
+        {"scenario": "early_disconnect_remove_manual_retry_still_encrypted", "startEncrypted": True}
+    ) == {
+        "beforeRetry": {"noticeUnknown": True, "hasLockBtn": False},
+        "afterRetry": {"noticeOn": True, "noticeUnknown": False, "hasLockBtn": True},
+    }
+    assert _run({"scenario": "early_disconnect_setup_open_dialog", "startEncrypted": False}) == {
+        "hasCurTotp": True,
+        "hasReuse": True,
+        "pwDraft": "MasterPass!B",
+        "pwPostCalls": 1,
+        "setupBody": {"master_password": "MasterPass!B", "current_totp_password": "totppwA"},
+    }
+    assert _run({"scenario": "early_disconnect_setup_open_dialog", "startEncrypted": True}) == {
+        "hasCurTotp": False,
+        "hasReuse": False,
+        "pwDraft": "MasterPass!B",
+        "pwPostCalls": 1,
+        "setupBody": {"master_password": "MasterPass!B"},
+    }
+    assert _run({"scenario": "early_disconnect_setup_closed_dialog", "startEncrypted": False}) == {
+        "staleSetupSent": 0,
+        "hasCurTotp": True,
+        "pwDraft": "MasterPass!B",
+        "pwPostCalls": 1,
+        "setupBody": {"master_password": "MasterPass!B", "current_totp_password": "totppwA"},
+    }
+    assert _run({"scenario": "early_disconnect_setup_closed_dialog", "startEncrypted": True}) == {
+        "staleSetupSent": 0,
+        "hasCurTotp": False,
+        "pwDraft": "MasterPass!B",
+        "pwPostCalls": 1,
+        "setupBody": {"master_password": "MasterPass!B"},
+    }
+    assert _run(
+        {
+            "scenario": "rejected_write_beats_reopen_load",
+            "startEncrypted": True,
+            "op": "remove",
+            "holdTarget": "status",
+        }
+    ) == {"tabCount": 3, "rowCount": 2, "hasUnlock": False}
+    assert _run(
+        {
+            "scenario": "rejected_write_beats_reopen_load",
+            "startEncrypted": True,
+            "op": "change",
+            "holdTarget": "entries",
+        }
+    ) == {"tabCount": 3, "rowCount": 2, "hasUnlock": False}
+    assert _run(
+        {"scenario": "rejected_write_drawn_security_no_entries", "startEncrypted": True}
+    ) == {"extraEntries": 0}
+    assert _run({"scenario": "rejected_write_lock_precedence", "startEncrypted": True}) == {
+        "mid": {"hasUnlock": True, "extraEntries": 0},
+        "finalUnlock": True,
+    }
+    for tab in ("add", "codes"):
+        assert _run(
+            {"scenario": "unknown_hides_header_lock_on_tab", "startEncrypted": True, "tab": tab}
+        ) == {
+            "onTab": {"hasLockBtn": False},
+            "onSecurity": {"noticeUnknown": True, "hasRetryBtn": True, "hasLockBtn": False},
+            "afterRestore": {"noticeOff": True, "noticeUnknown": False, "hasLockBtn": False},
+        }
+    # Gatekeeper R10 P1 regression: stale closed Vault Setup must not blank Codes reopen/unlock
+    for start_enc in (False, True):
+        assert _run(
+            {
+                "scenario": "closed_vault_setup_reopen_codes_not_blank",
+                "startEncrypted": start_enc,
+            }
+        ) == {
+            "firstOpen": {
+                "tabCount": 3,
+                "rowCount": 2,
+                "hasUnlock": False,
+                "epochBumped": True,
+            },
+            "epochStableOnPoll": True,
+        }
+
+
+def test_r11_op_settlement_reload_init_error_and_setup_coalesce():
+    """Cover Codex §20 #1-#4 deterministically: Retry/reload pending op, Setup wait, init error Retry panel, and Setup refresh coalescing."""
+    start = PANEL.index('const TOTP_LOCK_MARKER_KEY = "foxprofile.totpLockUnresolved";')
+    end = PANEL.index('$("vault-btn").onclick = openVaultOverlay;')
+    combined_js = PANEL[start:end]
+
+    def _run(opts: dict):
+        return run_js(
+            f"""
+            const opts = {json.dumps(opts)};
+            const memStorage = new Map();
+            if (opts.seedPendingOp) {{
+              memStorage.set('foxprofile.totpPwOpPending', JSON.stringify(opts.seedPendingOp));
+            }}
+            const sessionStorage = {{
+              getItem: (k) => memStorage.has(k) ? memStorage.get(k) : null,
+              setItem: (k, v) => memStorage.set(k, String(v)),
+              removeItem: (k) => memStorage.delete(k),
+            }};
+            const byId = {{}};
+            const pendingModals = new Set();
+            const intervals = [];
+            const timeouts = [];
+            const mkEl = (tag, props = {{}}, ...kids) => {{
+              const el = {{
+                tag, value: props.value ?? '', checked: Boolean(props.checked),
+                disabled: Boolean(props.disabled), className: props.class || '',
+                style: {{ display: 'none' }}, dataset: {{}}, type: props.type || '',
+                id: props.id || '', textContent: '', children: [], isConnected: false,
+                classList: {{ add() {{}}, remove() {{}}, toggle() {{}}, contains: () => false }},
+                addEventListener() {{}}, setAttribute() {{}},
+                replaceChildren(...c) {{
+                  this.children = c.filter(Boolean);
+                  const reg = (n) => {{
+                    if (!n || typeof n !== 'object') return;
+                    n.isConnected = true;
+                    if (n.id) byId[n.id] = n;
+                    if (Array.isArray(n.children)) n.children.forEach(reg);
+                  }};
+                  this.children.forEach(reg);
+                }},
+                append(...c) {{ this.children.push(...c); }},
+                querySelector: () => null, querySelectorAll: () => [], focus() {{}},
+              }};
+              for (const [k, v] of Object.entries(props)) if (k.startsWith('on')) el[k] = v;
+              if (kids.length === 1 && typeof kids[0] === 'string') el.textContent = kids[0];
+              else el.children = kids.filter(Boolean);
+              if (el.id) byId[el.id] = el;
+              return el;
+            }};
+            const h = mkEl;
+            const field = (label, input) => mkEl('div', {{}}, label, input);
+            const icon = () => mkEl('span', {{}});
+            const t = (k) => k;
+            const toast = () => {{}};
+            const clearToast = () => {{}};
+            const overlay = mkEl('div', {{ id: 'vault-overlay' }});
+            const $ = (id) => id === 'vault-overlay' ? overlay : (byId[id] || null);
+            const refresh = () => {{}};
+            const profiles = [];
+            const refreshTotpCount = () => {{}};
+            const closeAllModals = () => {{ if (modalOpts?.onDismiss) modalOpts.onDismiss(); }};
+            const setTimeout = (fn) => {{ timeouts.push(fn); return timeouts.length; }};
+            const clearTimeout = () => {{}};
+            const setInterval = (fn) => {{ intervals.push(fn); return intervals.length; }};
+            const clearInterval = () => {{}};
+            let modalOpts = null;
+            let modalRoot = null;
+            const modal = (builder, mOpts = {{}}) => {{ modalOpts = mOpts; modalRoot = builder(() => mOpts.onDismiss?.()); }};
+            const findNodes = (root, pred, out = []) => {{
+              if (!root || typeof root !== 'object') return out;
+              if (pred(root)) out.push(root);
+              for (const k of (root.children || [])) findNodes(k, pred, out);
+              return out;
+            }};
+            const hasText = (root, txt) => findNodes(root, (n) => n.textContent === txt || (Array.isArray(n.children) && n.children.includes(txt))).length > 0;
+            const window = {{ addEventListener() {{}} }};
+            let serverEncrypted = Boolean(opts.startEncrypted);
+            let serverLocked = Boolean(opts.startEncrypted);
+            let serverOpPending = Boolean(opts.startOpPending);
+            let serverOpState = opts.startOpState || null;
+            let blockTotpStatus = false;
+            let failNextTotpStatus = 0;
+            let holdTotpStatus = null;
+            let holdVaultStatus = null;
+            let vaultStatusCalls = 0;
+            let holdPwReject403 = null;
+            let holdPwReplyAfterCommit = null;
+            let dropPwBeforeCommit = false;
+            let dropPwReplyAfterCommit = false;
+            let holdLock = null;
+            let setupBodies = [];
+            let lastOpHeader = null;
+            const api = async (method, path, body, reqOpts = {{}}) => {{
+              const hdrOp = reqOpts?.extraHeaders?.['X-Totp-Password-Op'] || null;
+              if (hdrOp) lastOpHeader = hdrOp;
+              if (path === '/totp/status') {{
+                if (holdTotpStatus) await holdTotpStatus();
+                if (failNextTotpStatus > 0) {{ failNextTotpStatus -= 1; throw new Error('temp read failure'); }}
+                if (blockTotpStatus) throw new Error('status blocked');
+                const snap = {{
+                  encrypted: serverEncrypted, paired: false, corrupted: false,
+                  locked: serverLocked, entry_count: 2, groups: [], unsynced_profiles: 0,
+                  totp_password_op_pending: serverOpPending,
+                }};
+                if (hdrOp && serverOpState) snap.totp_password_op_state = serverOpState;
+                return snap;
+              }}
+              if (path === '/vault/status') {{
+                vaultStatusCalls += 1;
+                if (holdVaultStatus) await holdVaultStatus();
+                return {{
+                  initialized: false,
+                  needs_setup: true,
+                  setup_state: serverEncrypted ? 'state_b' : 'state_a',
+                  encrypted: false,
+                  paired: false,
+                  locked: true,
+                  corrupted: false,
+                  totp_password_op_pending: serverOpPending,
+                }};
+              }}
+              if (path.startsWith('/totp/entries')) {{
+                return {{ entries: [
+                  {{ id: 'e1', issuer: 'Acme', account: 'a@b', code: '111111', formatted_code: '111 111', remaining: 20, period: 30, otp_type: 'totp', algorithm: 'SHA1', digits: 6 }},
+                  {{ id: 'e2', issuer: 'Beta', account: 'b@c', code: '222222', formatted_code: '222 222', remaining: 20, period: 30, otp_type: 'totp', algorithm: 'SHA1', digits: 6 }},
+                ], encrypted: serverEncrypted }};
+              }}
+              if (method === 'POST' && path === '/totp/unlock') {{
+                serverLocked = false;
+                return {{ locked: false }};
+              }}
+              if (method === 'POST' && path.startsWith('/totp/lock')) {{
+                if (holdLock) await holdLock();
+                serverLocked = true;
+                return {{ locked: true }};
+              }}
+              if (method === 'POST' && path === '/totp/password') {{
+                if (holdPwReject403) {{
+                  await holdPwReject403();
+                  const e = new Error('wrong password');
+                  e.status = 403;
+                  throw e;
+                }}
+                if (dropPwBeforeCommit) throw new Error('early disconnect');
+                serverEncrypted = !body?.remove;
+                if (holdPwReplyAfterCommit) await holdPwReplyAfterCommit();
+                if (dropPwReplyAfterCommit) throw new Error('network dropped');
+                return {{ encrypted: serverEncrypted, locked: false, paired: false, entry_count: 2 }};
+              }}
+              if (method === 'POST' && path === '/vault/setup') {{
+                setupBodies.push(body || {{}});
+                return {{ session_token: 'v-tok', paired: true, needs_setup: false, locked: false }};
+              }}
+              return {{}};
+            }};
+            {combined_js}
+            const flush = async () => {{ for (let i = 0; i < 40; i++) await Promise.resolve(); }};
+            renderVaultWorkspace = () => {{}};
+
+            const openAndUnlockToSecurity = async () => {{
+              openTotpVaultModal();
+              await flush();
+              if (opts.startEncrypted) {{
+                byId['tv-unlock-pw'].value = 'orig123';
+                findNodes(modalRoot, (n) => n.tag === 'form')[0].onsubmit({{ preventDefault() {{}} }});
+                await flush();
+              }}
+              findNodes(modalRoot, (n) => n.className?.includes('totp-tab') && n.textContent === 'totp_tab_security')[0].onclick();
+              await flush();
+            }};
+
+            if (opts.scenario === 'retry_held_prewrite_pending_keeps_unknown') {{
+              await openAndUnlockToSecurity();
+              dropPwBeforeCommit = true;
+              serverOpPending = true;
+              serverOpState = 'pending';
+              byId['tv-pw-cur'].value = 'orig123';
+              await byId['tv-pw-remove-btn'].onclick();
+              await flush();
+              // Server commits while manual Retry response is held with old pending snapshot
+              let relRetry;
+              holdTotpStatus = () => new Promise((r) => {{ relRetry = r; }});
+              const pRetry = byId['tv-sec-retry-btn'].onclick();
+              await flush();
+              relRetry();
+              await pRetry;
+              await flush();
+              const afterRetry = {{
+                noticeUnknown: hasText(modalRoot, 'totp_sec_unknown'),
+                noticeOn: hasText(modalRoot, 'totp_sec_on'),
+                hasLockBtn: hasText(modalRoot, 'totp_lock'),
+                hasRetryBtn: findNodes(modalRoot, (n) => n.id === 'tv-sec-retry-btn').length === 1,
+                markerKept: memStorage.has('foxprofile.totpPwOpPending'),
+              }};
+              // Next poll sees committed plaintext -> resolves and clears sessionStorage marker
+              holdTotpStatus = null;
+              serverEncrypted = false;
+              serverOpPending = false;
+              serverOpState = 'committed';
+              await intervals[intervals.length - 1]();
+              await flush();
+              const afterCommitted = {{
+                noticeOff: hasText(modalRoot, 'totp_sec_off'),
+                noticeUnknown: hasText(modalRoot, 'totp_sec_unknown'),
+                hasLockBtn: hasText(modalRoot, 'totp_lock'),
+                markerCleared: !memStorage.has('foxprofile.totpPwOpPending'),
+              }};
+              console.log(JSON.stringify({{ afterRetry, afterCommitted }}));
+            }} else if (opts.scenario === 'reload_unlock_before_commit_keeps_unknown') {{
+              await openAndUnlockToSecurity();
+              const beforeFail = {{
+                noticeUnknown: hasText(modalRoot, 'totp_sec_unknown'),
+                noticeOn: hasText(modalRoot, 'totp_sec_on'),
+                hasLockBtn: hasText(modalRoot, 'totp_lock'),
+                hasRetryBtn: findNodes(modalRoot, (n) => n.id === 'tv-sec-retry-btn').length === 1,
+                sentOpHeader: lastOpHeader,
+              }};
+              blockTotpStatus = true;
+              await intervals[intervals.length - 1]();
+              await intervals[intervals.length - 1]();
+              await flush();
+              const afterFailedPolls = {{
+                noticeUnknown: hasText(modalRoot, 'totp_sec_unknown'),
+                noticeOn: hasText(modalRoot, 'totp_sec_on'),
+                hasLockBtn: hasText(modalRoot, 'totp_lock'),
+              }};
+              blockTotpStatus = false;
+              serverEncrypted = false;
+              serverOpPending = false;
+              serverOpState = 'committed';
+              await intervals[intervals.length - 1]();
+              await flush();
+              console.log(JSON.stringify({{
+                beforeFail,
+                afterFailedPolls,
+                afterCommitted: {{
+                  noticeOff: hasText(modalRoot, 'totp_sec_off'),
+                  markerCleared: !memStorage.has('foxprofile.totpPwOpPending'),
+                }},
+              }}));
+            }} else if (opts.scenario === 'confirmed_rejected_recovers_security_and_setup') {{
+              openVaultOverlay();
+              await flush();
+              byId['vlt-setup-pw'].value = 'MasterPass!B';
+              byId['vlt-setup-conf'].value = 'MasterPass!B';
+              serverOpPending = false;
+              serverOpState = 'rejected';
+              await byId['vlt-setup-form'].onsubmit({{ preventDefault() {{}} }});
+              await flush();
+              console.log(JSON.stringify({{
+                setupBody: setupBodies[0],
+                markerCleared: !memStorage.has('foxprofile.totpPwOpPending'),
+              }}));
+            }} else if (opts.scenario === 'setup_submit_held_prewrite_pending_waits_no_stale_post') {{
+              openVaultOverlay();
+              await flush();
+              byId['vlt-setup-pw'].value = 'MasterPass!B';
+              byId['vlt-setup-conf'].value = 'MasterPass!B';
+              await byId['vlt-setup-form'].onsubmit({{ preventDefault() {{}} }});
+              await flush();
+              const duringWait = {{
+                staleSetupSent: setupBodies.length,
+                waitShown: hasText(overlay, 'vlt_setup_wait_totp'),
+                draftKept: byId['vlt-setup-pw'].value === 'MasterPass!B',
+                hasCurTotp: findNodes(overlay, (n) => n.id === 'vlt-setup-cur-totp').length === 1,
+              }};
+              // Server commits A -> scheduled recheck updates form to state_b keeping draft B
+              serverEncrypted = true;
+              serverOpPending = false;
+              serverOpState = 'committed';
+              await timeouts[timeouts.length - 1]();
+              await flush();
+              const afterRecheck = {{
+                hasCurTotp: findNodes(overlay, (n) => n.id === 'vlt-setup-cur-totp').length === 1,
+                draftKept: byId['vlt-setup-pw'].value === 'MasterPass!B',
+              }};
+              byId['vlt-setup-cur-totp'].value = 'totppwA';
+              await byId['vlt-setup-form'].onsubmit({{ preventDefault() {{}} }});
+              await flush();
+              console.log(JSON.stringify({{ duringWait, afterRecheck, setupBody: setupBodies[0] }}));
+            }} else if (opts.scenario === 'failed_replacement_get_renders_init_retry_panel') {{
+              await openAndUnlockToSecurity();
+              let relPw;
+              if (opts.mode === 'reject403') {{
+                holdPwReject403 = () => new Promise((r) => {{ relPw = r; }});
+              }} else {{
+                holdPwReplyAfterCommit = () => new Promise((r) => {{ relPw = r; }});
+                dropPwReplyAfterCommit = true;
+              }}
+              byId['tv-pw-cur'].value = 'orig123';
+              const pPw = byId['tv-pw-remove-btn'].onclick();
+              await flush();
+              modalOpts.onDismiss();
+              let relOld;
+              holdTotpStatus = () => new Promise((r) => {{ relOld = r; }});
+              openTotpVaultModal();
+              await flush();
+              // Deliver 403 / dropped 200 first, fail ONLY the replacement GET, then release older GET
+              holdTotpStatus = null;
+              failNextTotpStatus = 1;
+              relPw();
+              try {{ await pPw; }} catch {{}}
+              await flush();
+              if (relOld) relOld();
+              await flush();
+              const onErrorPanel = {{
+                hasInitRetry: findNodes(modalRoot, (n) => n.id === 'tv-init-retry-btn').length === 1,
+                tabCount: findNodes(modalRoot, (n) => n.tag === 'button' && n.className?.includes('totp-tab')).length,
+                rowCount: findNodes(modalRoot, (n) => n.className?.includes('totp-row')).length,
+                hasLockBtn: hasText(modalRoot, 'totp_lock'),
+              }};
+              // Clicking Retry recovers cleanly
+              await byId['tv-init-retry-btn'].onclick();
+              await flush();
+              const afterRetry = {{
+                tabCount: findNodes(modalRoot, (n) => n.tag === 'button' && n.className?.includes('totp-tab')).length,
+                rowCount: findNodes(modalRoot, (n) => n.className?.includes('totp-row')).length,
+                hasUnlock: findNodes(modalRoot, (n) => n.id === 'tv-unlock-pw').length > 0,
+              }};
+              console.log(JSON.stringify({{ onErrorPanel, afterRetry }}));
+            }} else if (opts.scenario === 'slow_setup_refresh_coalesces_across_polls') {{
+              openVaultOverlay();
+              await flush();
+              byId['vlt-open-2fa-btn'].onclick();
+              await flush();
+              findNodes(modalRoot, (n) => n.className?.includes('totp-tab') && n.textContent === 'totp_tab_security')[0].onclick();
+              await flush();
+              const callsBefore = vaultStatusCalls;
+              let relVaultStatus;
+              holdVaultStatus = () => new Promise((r) => {{ relVaultStatus = r; }});
+              byId['tv-pw-new'].value = 'totppwA';
+              byId['tv-pw-conf'].value = 'totppwA';
+              await byId['tv-pw-save-btn'].onclick();
+              await flush();
+              // Two 1s polls fire while GET /vault/status is still in flight
+              await intervals[intervals.length - 1]();
+              await intervals[intervals.length - 1]();
+              await flush();
+              const callsMid = vaultStatusCalls - callsBefore;
+              relVaultStatus();
+              await flush();
+              console.log(JSON.stringify({{
+                callsMid,
+                callsAfter: vaultStatusCalls - callsBefore,
+                hasCurTotp: findNodes(overlay, (n) => n.id === 'vlt-setup-cur-totp').length === 1,
+                submitDisabled: byId['vlt-setup-submit'].disabled,
+              }}));
+            }}
+            """
+        )
+
+    assert _run(
+        {"scenario": "retry_held_prewrite_pending_keeps_unknown", "startEncrypted": True}
+    ) == {
+        "afterRetry": {
+            "noticeUnknown": True,
+            "noticeOn": False,
+            "hasLockBtn": False,
+            "hasRetryBtn": True,
+            "markerKept": True,
+        },
+        "afterCommitted": {
+            "noticeOff": True,
+            "noticeUnknown": False,
+            "hasLockBtn": False,
+            "markerCleared": True,
+        },
+    }
+    assert _run(
+        {
+            "scenario": "reload_unlock_before_commit_keeps_unknown",
+            "startEncrypted": True,
+            "startOpPending": True,
+            "startOpState": "pending",
+            "seedPendingOp": {"opId": "op_reload_1", "kind": "remove"},
+        }
+    ) == {
+        "beforeFail": {
+            "noticeUnknown": True,
+            "noticeOn": False,
+            "hasLockBtn": False,
+            "hasRetryBtn": True,
+            "sentOpHeader": "op_reload_1",
+        },
+        "afterFailedPolls": {
+            "noticeUnknown": True,
+            "noticeOn": False,
+            "hasLockBtn": False,
+        },
+        "afterCommitted": {
+            "noticeOff": True,
+            "markerCleared": True,
+        },
+    }
+    assert _run(
+        {
+            "scenario": "confirmed_rejected_recovers_security_and_setup",
+            "startEncrypted": False,
+            "startOpPending": False,
+            "startOpState": "rejected",
+            "seedPendingOp": {"opId": "op_rej_1", "kind": "set_first"},
+        }
+    ) == {
+        "setupBody": {"master_password": "MasterPass!B"},
+        "markerCleared": True,
+    }
+    assert _run(
+        {
+            "scenario": "setup_submit_held_prewrite_pending_waits_no_stale_post",
+            "startEncrypted": False,
+            "startOpPending": True,
+            "startOpState": "pending",
+            "seedPendingOp": {"opId": "op_set_wait", "kind": "set_first"},
+        }
+    ) == {
+        "duringWait": {
+            "staleSetupSent": 0,
+            "waitShown": True,
+            "draftKept": True,
+            "hasCurTotp": False,
+        },
+        "afterRecheck": {
+            "hasCurTotp": True,
+            "draftKept": True,
+        },
+        "setupBody": {"master_password": "MasterPass!B", "current_totp_password": "totppwA"},
+    }
+    for mode in ("reject403", "dropped200"):
+        res = _run(
+            {
+                "scenario": "failed_replacement_get_renders_init_retry_panel",
+                "startEncrypted": True,
+                "mode": mode,
+            }
+        )
+        assert res["onErrorPanel"] == {
+            "hasInitRetry": True,
+            "tabCount": 0,
+            "rowCount": 0,
+            "hasLockBtn": False,
+        }
+        assert res["afterRetry"]["tabCount"] == 3
+        assert res["afterRetry"]["rowCount"] == 2
+        assert res["afterRetry"]["hasUnlock"] is False
+    assert _run(
+        {"scenario": "slow_setup_refresh_coalesces_across_polls", "startEncrypted": False}
+    ) == {
+        "callsMid": 1,
+        "callsAfter": 1,
+        "hasCurTotp": True,
+        "submitDisabled": False,
+    }
+
+
+def test_r12_pre_reg_not_seen_cancel_and_setup_recheck_recovery():
+    """Cover Codex §22 #1-#3 and Gatekeeper R11 P3 #1 deterministically."""
+    start = PANEL.index('const TOTP_LOCK_MARKER_KEY = "foxprofile.totpLockUnresolved";')
+    end = PANEL.index('$("vault-btn").onclick = openVaultOverlay;')
+    combined_js = PANEL[start:end]
+
+    def _run(opts: dict):
+        return run_js(
+            f"""
+            const opts = {json.dumps(opts)};
+            const memStorage = new Map();
+            if (opts.seedPendingOp) {{
+              memStorage.set('foxprofile.totpPwOpPending', JSON.stringify(opts.seedPendingOp));
+            }}
+            const sessionStorage = {{
+              getItem: (k) => memStorage.has(k) ? memStorage.get(k) : null,
+              setItem: (k, v) => memStorage.set(k, String(v)),
+              removeItem: (k) => memStorage.delete(k),
+            }};
+            const byId = {{}};
+            const pendingModals = new Set();
+            const intervals = [];
+            const timeouts = [];
+            const mkEl = (tag, props = {{}}, ...kids) => {{
+              const el = {{
+                tag, value: props.value ?? '', checked: Boolean(props.checked),
+                disabled: Boolean(props.disabled), className: props.class || '',
+                style: {{ display: 'none' }}, dataset: {{}}, type: props.type || '',
+                id: props.id || '', textContent: '', children: [], isConnected: false,
+                classList: {{ add() {{}}, remove() {{}}, toggle() {{}}, contains() {{ return false; }} }},
+                addEventListener(ev, fn) {{ el['on' + ev] = fn; }},
+                removeEventListener() {{}},
+                focus() {{}},
+                click() {{ return el.onclick?.({{ preventDefault() {{}} }}); }},
+                querySelector() {{ return null; }},
+                querySelectorAll() {{ return []; }},
+                replaceChildren(...n) {{
+                  el.children = n.flat().filter((x) => x !== null && x !== undefined && x !== false);
+                  el.textContent = el.children.filter((x) => typeof x === 'string').join('');
+                  const reg = (node) => {{
+                    if (!node || typeof node !== 'object') return;
+                    node.isConnected = true;
+                    if (node.id) byId[node.id] = node;
+                    if (Array.isArray(node.children)) node.children.forEach(reg);
+                  }};
+                  el.children.forEach(reg);
+                }},
+                append(...n) {{ el.children.push(...n.flat().filter(Boolean)); }},
+              }};
+              for (const [k, v] of Object.entries(props || {{}})) {{
+                if (k.startsWith('on')) el[k] = v;
+              }}
+              if (el.id) byId[el.id] = el;
+              el.replaceChildren(...kids);
+              return el;
+            }};
+            const overlay = mkEl('div', {{ id: 'vault-overlay' }});
+            const $ = (id) => id === 'vault-overlay' ? overlay : (byId[id] || null);
+            const h = mkEl;
+            const icon = () => mkEl('span');
+            const field = (_lbl, input) => mkEl('label', {{}}, input);
+            const t = (k) => k;
+            const toast = () => {{}};
+            const clearToast = () => {{}};
+            const refresh = () => {{}};
+            const clearInterval = () => {{}};
+            const setInterval = (fn) => {{ intervals.push(fn); return intervals.length; }};
+            const setTimeout = (fn) => {{ timeouts.push(fn); return timeouts.length; }};
+            const clearTimeout = () => {{}};
+            let modalOpts = null;
+            let modalRoot = null;
+            const modal = (builder, mOpts = {{}}) => {{ modalOpts = mOpts; modalRoot = builder(() => mOpts.onDismiss?.()); }};
+            const findNodes = (root, pred, out = []) => {{
+              if (!root || typeof root !== 'object') return out;
+              if (pred(root)) out.push(root);
+              for (const k of (root.children || [])) findNodes(k, pred, out);
+              return out;
+            }};
+            const hasText = (root, txt) => findNodes(root, (n) => n.textContent === txt || (Array.isArray(n.children) && n.children.includes(txt))).length > 0;
+            const window = {{ addEventListener() {{}} }};
+            let serverEncrypted = Boolean(opts.startEncrypted);
+            let serverLocked = Boolean(opts.startEncrypted);
+            let serverOpPending = Boolean(opts.startOpPending);
+            let serverOpState = opts.startOpState || null;
+            let failVaultStatus = 0;
+            let holdTotpStatus = null;
+            let cancelCalls = 0;
+            let setupBodies = [];
+            let onCancel = null;
+            const api = async (method, path, body, reqOpts = {{}}) => {{
+              const hdrOp = reqOpts?.extraHeaders?.['X-Totp-Password-Op'] || null;
+              if (method === 'POST' && path === '/totp/password/cancel') {{
+                cancelCalls += 1;
+                if (onCancel) return onCancel(hdrOp);
+                serverOpPending = false;
+                serverOpState = 'cancelled';
+                return {{
+                  encrypted: serverEncrypted, paired: false, corrupted: false,
+                  locked: serverLocked, entry_count: 2, groups: [], unsynced_profiles: 0,
+                  totp_password_op_pending: false, totp_password_op_state: 'cancelled',
+                }};
+              }}
+              if (path === '/totp/status') {{
+                if (holdTotpStatus) await holdTotpStatus(hdrOp);
+                const snap = {{
+                  encrypted: serverEncrypted, paired: false, corrupted: false,
+                  locked: serverLocked, entry_count: 2, groups: [], unsynced_profiles: 0,
+                  totp_password_op_pending: serverOpPending,
+                }};
+                if (hdrOp && serverOpState) snap.totp_password_op_state = serverOpState;
+                return snap;
+              }}
+              if (path === '/vault/status') {{
+                if (failVaultStatus > 0) {{ failVaultStatus -= 1; throw new Error('recheck failed'); }}
+                return {{
+                  initialized: false,
+                  needs_setup: true,
+                  setup_state: serverEncrypted ? 'state_b' : 'state_a',
+                  encrypted: false,
+                  paired: false,
+                  locked: true,
+                  corrupted: false,
+                  totp_password_op_pending: serverOpPending,
+                }};
+              }}
+              if (path.startsWith('/totp/entries')) {{
+                return {{ entries: [], encrypted: serverEncrypted }};
+              }}
+              if (method === 'POST' && path === '/totp/unlock') {{
+                serverLocked = false;
+                return {{ locked: false }};
+              }}
+              if (method === 'POST' && path === '/totp/password') {{
+                throw new Error('early disconnect');
+              }}
+              if (method === 'POST' && path === '/vault/setup') {{
+                setupBodies.push(body || {{}});
+                return {{ session_token: 'v-tok', paired: true, needs_setup: false, locked: false }};
+              }}
+              return {{}};
+            }};
+            {combined_js}
+            const flush = async () => {{ for (let i = 0; i < 40; i++) await Promise.resolve(); }};
+            renderVaultWorkspace = () => {{}};
+
+            if (opts.scenario === 'pre_reg_not_seen_retry_keeps_unknown_until_cancel') {{
+              openTotpVaultModal();
+              await flush();
+              byId['tv-unlock-pw'].value = 'orig123';
+              findNodes(modalRoot, (n) => n.tag === 'form')[0].onsubmit({{ preventDefault() {{}} }});
+              await flush();
+              findNodes(modalRoot, (n) => n.className?.includes('totp-tab') && n.textContent === 'totp_tab_security')[0].onclick();
+              await flush();
+              serverOpPending = false;
+              serverOpState = 'not_seen';
+              byId['tv-pw-cur'].value = 'orig123';
+              await byId['tv-pw-remove-btn'].onclick();
+              await flush();
+              await byId['tv-sec-retry-btn'].onclick();
+              await flush();
+              const afterRetry = {{
+                noticeUnknown: hasText(modalRoot, 'totp_sec_unknown'),
+                noticeOn: hasText(modalRoot, 'totp_sec_on'),
+                hasLockBtn: hasText(modalRoot, 'totp_lock'),
+                hasCancelBtn: findNodes(modalRoot, (n) => n.id === 'tv-sec-cancel-op-btn').length === 1,
+                markerKept: memStorage.has('foxprofile.totpPwOpPending'),
+              }};
+              await byId['tv-sec-cancel-op-btn'].onclick();
+              await flush();
+              const afterCancel = {{
+                noticeOn: hasText(modalRoot, 'totp_sec_on'),
+                noticeUnknown: hasText(modalRoot, 'totp_sec_unknown'),
+                hasLockBtn: hasText(modalRoot, 'totp_lock'),
+                markerCleared: !memStorage.has('foxprofile.totpPwOpPending'),
+                cancelCalls,
+              }};
+              console.log(JSON.stringify({{ afterRetry, afterCancel }}));
+            }} else if (opts.scenario === 'pre_reg_setup_not_seen_never_clears_or_sends_stale') {{
+              openVaultOverlay();
+              await flush();
+              byId['vlt-setup-pw'].value = 'MasterPass!B';
+              byId['vlt-setup-conf'].value = 'MasterPass!B';
+              await byId['vlt-setup-form'].onsubmit({{ preventDefault() {{}} }});
+              await flush();
+              const afterNotSeen = {{
+                staleSetupSent: setupBodies.length,
+                waitShown: hasText(overlay, 'vlt_setup_wait_totp'),
+                hasCancelBtn: findNodes(overlay, (n) => n.id === 'vlt-setup-cancel-op-btn').length === 1,
+                markerKept: memStorage.has('foxprofile.totpPwOpPending'),
+                draftKept: byId['vlt-setup-pw'].value === 'MasterPass!B',
+              }};
+              // Clicking Submit again while still not_seen still refuses to send stale Setup POST
+              await byId['vlt-setup-form'].onsubmit({{ preventDefault() {{}} }});
+              await flush();
+              const afterSecondClick = {{ staleSetupSent: setupBodies.length }};
+              if (opts.resolveBy === 'commit') {{
+                serverEncrypted = true;
+                serverOpPending = false;
+                serverOpState = 'committed';
+                await timeouts[timeouts.length - 1]();
+                await flush();
+                const hasCurTotp = findNodes(overlay, (n) => n.id === 'vlt-setup-cur-totp').length === 1;
+                byId['vlt-setup-cur-totp'].value = 'totppwA';
+                await byId['vlt-setup-form'].onsubmit({{ preventDefault() {{}} }});
+                await flush();
+                console.log(JSON.stringify({{ afterNotSeen, afterSecondClick, hasCurTotp, setupBody: setupBodies[0] }}));
+              }} else {{
+                await byId['vlt-setup-cancel-op-btn'].onclick();
+                await flush();
+                await byId['vlt-setup-form'].onsubmit({{ preventDefault() {{}} }});
+                await flush();
+                console.log(JSON.stringify({{ afterNotSeen, afterSecondClick, cancelCalls, setupBody: setupBodies[0], markerCleared: !memStorage.has('foxprofile.totpPwOpPending') }}));
+              }}
+            }} else if (opts.scenario === 'setup_recheck_error_recovery') {{
+              openVaultOverlay();
+              await flush();
+              byId['vlt-setup-pw'].value = 'MasterPass!B';
+              byId['vlt-setup-conf'].value = 'MasterPass!B';
+              await byId['vlt-setup-form'].onsubmit({{ preventDefault() {{}} }});
+              await flush();
+              // Server commits while automatic rechecks fail
+              serverEncrypted = true;
+              serverOpPending = false;
+              serverOpState = 'committed';
+              failVaultStatus = opts.failCount;
+              await timeouts[timeouts.length - 1]();
+              await flush();
+              if (opts.failCount === 1) {{
+                // 1st failure schedules 1 automatic retry
+                await timeouts[timeouts.length - 1]();
+                await flush();
+                console.log(JSON.stringify({{
+                  hasCurTotp: findNodes(overlay, (n) => n.id === 'vlt-setup-cur-totp').length === 1,
+                  draftKept: byId['vlt-setup-pw'].value === 'MasterPass!B',
+                  autoSubmitted: setupBodies.length,
+                }}));
+              }} else {{
+                await timeouts[timeouts.length - 1]();
+                await flush();
+                const onErr = {{
+                  errShown: hasText(overlay, 'vlt_setup_recheck_failed'),
+                  hasRetryCheck: findNodes(overlay, (n) => n.id === 'vlt-setup-retry-check-btn').length === 1,
+                  autoSubmitted: setupBodies.length,
+                }};
+                await byId['vlt-setup-retry-check-btn'].onclick();
+                await flush();
+                console.log(JSON.stringify({{
+                  onErr,
+                  afterClick: {{
+                    hasCurTotp: findNodes(overlay, (n) => n.id === 'vlt-setup-cur-totp').length === 1,
+                    draftKept: byId['vlt-setup-pw'].value === 'MasterPass!B',
+                    autoSubmitted: setupBodies.length,
+                  }},
+                }}));
+              }}
+            }} else if (opts.scenario === 'refresh_second_get_stale_op_id_does_not_clear_newer_op') {{
+              openVaultOverlay();
+              await flush();
+              let relGet;
+              let holdOnce = true;
+              holdTotpStatus = (hdrOp) => {{
+                if (!holdOnce) {{
+                  if (hdrOp === 'op_newer_2') serverOpState = 'not_seen';
+                  return Promise.resolve();
+                }}
+                holdOnce = false;
+                return new Promise((r) => {{ relGet = r; }});
+              }};
+              const pRef = vaultSetupGateHook.refreshFromServer();
+              await flush();
+              // Simulate a newer op2 replacing op1 while op1's follow-up GET is still in flight
+              _setTotpPendingOp({{ opId: 'op_newer_2', kind: 'set_first' }});
+              serverOpState = 'rejected';
+              relGet();
+              await pRef;
+              await flush();
+              console.log(JSON.stringify({{
+                opStillNewer: totpPendingOp?.opId === 'op_newer_2',
+                markerKept: memStorage.has('foxprofile.totpPwOpPending'),
+              }}));
+            }} else if (opts.scenario === 'setup_settled_rejected_clears_security_unknown') {{
+              openVaultOverlay();
+              await flush();
+              // Simulate early disconnect settled as rejected by Setup overlay before opening 2FA modal
+              const afterSetup = {{
+                unknownFlag: totpStatusUnknown,
+                uncertainKind: totpUncertainWriteKind,
+                markerCleared: !memStorage.has('foxprofile.totpPwOpPending'),
+              }};
+              // Subsequent 2FA open sends headerless GET /totp/status and must NOT stick on unknown
+              serverOpState = null;
+              openTotpVaultModal();
+              await flush();
+              findNodes(modalRoot, (n) => n.className?.includes('totp-tab') && n.textContent === 'totp_tab_security')[0].onclick();
+              await flush();
+              const onSecurity = {{
+                unknownFlag: totpStatusUnknown,
+                noticeUnknown: hasText(modalRoot, 'totp_sec_unknown'),
+                noticeOff: hasText(modalRoot, 'totp_sec_off'),
+                hasSaveBtn: findNodes(modalRoot, (n) => n.id === 'tv-pw-save-btn').length === 1,
+              }};
+              console.log(JSON.stringify({{ afterSetup, onSecurity }}));
+            }}
+            """
+        )
+
+    assert _run(
+        {
+            "scenario": "pre_reg_not_seen_retry_keeps_unknown_until_cancel",
+            "startEncrypted": True,
+        }
+    ) == {
+        "afterRetry": {
+            "noticeUnknown": True,
+            "noticeOn": False,
+            "hasLockBtn": False,
+            "hasCancelBtn": True,
+            "markerKept": True,
+        },
+        "afterCancel": {
+            "noticeOn": True,
+            "noticeUnknown": False,
+            "hasLockBtn": True,
+            "markerCleared": True,
+            "cancelCalls": 1,
+        },
+    }
+    assert _run(
+        {
+            "scenario": "pre_reg_setup_not_seen_never_clears_or_sends_stale",
+            "startEncrypted": False,
+            "startOpPending": False,
+            "startOpState": "not_seen",
+            "seedPendingOp": {"opId": "op_ns_setup", "kind": "set_first"},
+            "resolveBy": "commit",
+        }
+    ) == {
+        "afterNotSeen": {
+            "staleSetupSent": 0,
+            "waitShown": True,
+            "hasCancelBtn": True,
+            "markerKept": True,
+            "draftKept": True,
+        },
+        "afterSecondClick": {"staleSetupSent": 0},
+        "hasCurTotp": True,
+        "setupBody": {"master_password": "MasterPass!B", "current_totp_password": "totppwA"},
+    }
+    assert _run(
+        {
+            "scenario": "pre_reg_setup_not_seen_never_clears_or_sends_stale",
+            "startEncrypted": False,
+            "startOpPending": False,
+            "startOpState": "not_seen",
+            "seedPendingOp": {"opId": "op_ns_cancel", "kind": "set_first"},
+            "resolveBy": "cancel",
+        }
+    ) == {
+        "afterNotSeen": {
+            "staleSetupSent": 0,
+            "waitShown": True,
+            "hasCancelBtn": True,
+            "markerKept": True,
+            "draftKept": True,
+        },
+        "afterSecondClick": {"staleSetupSent": 0},
+        "cancelCalls": 1,
+        "setupBody": {"master_password": "MasterPass!B"},
+        "markerCleared": True,
+    }
+    assert _run(
+        {
+            "scenario": "setup_recheck_error_recovery",
+            "startEncrypted": False,
+            "startOpPending": True,
+            "startOpState": "pending",
+            "seedPendingOp": {"opId": "op_rc_1", "kind": "set_first"},
+            "failCount": 1,
+        }
+    ) == {"hasCurTotp": True, "draftKept": True, "autoSubmitted": 0}
+    assert _run(
+        {
+            "scenario": "setup_recheck_error_recovery",
+            "startEncrypted": False,
+            "startOpPending": True,
+            "startOpState": "pending",
+            "seedPendingOp": {"opId": "op_rc_2", "kind": "set_first"},
+            "failCount": 2,
+        }
+    ) == {
+        "onErr": {"errShown": True, "hasRetryCheck": True, "autoSubmitted": 0},
+        "afterClick": {"hasCurTotp": True, "draftKept": True, "autoSubmitted": 0},
+    }
+    assert _run(
+        {
+            "scenario": "refresh_second_get_stale_op_id_does_not_clear_newer_op",
+            "startEncrypted": False,
+            "startOpPending": False,
+            "startOpState": "not_seen",
+            "seedPendingOp": {"opId": "op_older_1", "kind": "set_first"},
+        }
+    ) == {"opStillNewer": True, "markerKept": True}
+    assert _run(
+        {
+            "scenario": "setup_settled_rejected_clears_security_unknown",
+            "startEncrypted": False,
+            "startOpPending": False,
+            "startOpState": "rejected",
+            "seedPendingOp": {"opId": "op_rej_setup_first", "kind": "set_first"},
+        }
+    ) == {
+        "afterSetup": {"unknownFlag": False, "uncertainKind": None, "markerCleared": True},
+        "onSecurity": {
+            "unknownFlag": False,
+            "noticeUnknown": False,
+            "noticeOff": True,
+            "hasSaveBtn": True,
+        },
+    }
+
+
+def test_r13_cross_dialog_sync_two_writes_and_cancel_races():
+    start = PANEL.index('const TOTP_LOCK_MARKER_KEY = "foxprofile.totpLockUnresolved";')
+    end = PANEL.index('$("vault-btn").onclick = openVaultOverlay;')
+    combined_js = PANEL[start:end]
+
+    def _run(opts):
+        return run_js(
+            f"""
+            const memStorage = new Map();
+            const sessionStorage = {{
+              getItem: (k) => memStorage.has(k) ? memStorage.get(k) : null,
+              setItem: (k, v) => memStorage.set(k, String(v)),
+              removeItem: (k) => memStorage.delete(k),
+            }};
+            const opts = {json.dumps(opts)};
+            if (opts.seedPendingOp) {{
+              memStorage.set('foxprofile.totpPwOpPending', JSON.stringify(opts.seedPendingOp));
+            }}
+            const byId = {{}};
+            function makeEl(tag, props = {{}}, ...children) {{
+              const el = {{
+                tag,
+                className: props.class || props.className || '',
+                id: props.id || '',
+                value: props.value !== undefined ? String(props.value) : '',
+                checked: !!props.checked,
+                disabled: !!props.disabled,
+                type: props.type || '',
+                style: {{ display: '' }},
+                dataset: {{}},
+                textContent: '',
+                isConnected: true,
+                children: [],
+                listeners: {{}},
+                classList: {{
+                  add(c) {{ if (!el.className.split(/\\s+/).includes(c)) el.className = (el.className + ' ' + c).trim(); }},
+                  remove(c) {{ el.className = el.className.split(/\\s+/).filter((x) => x !== c).join(' '); }},
+                  toggle(c, force) {{
+                    const has = el.className.split(/\\s+/).includes(c);
+                    const next = force === undefined ? !has : !!force;
+                    if (next) this.add(c); else this.remove(c);
+                  }},
+                }},
+                addEventListener(ev, fn) {{ (el.listeners[ev] ||= []).push(fn); }},
+                focus() {{}},
+                click() {{ if (this.onclick) return this.onclick({{ preventDefault() {{}} }}); }},
+                appendChild(c) {{ if (c) this.children.push(c); return c; }},
+                replaceChildren(...cs) {{
+                  this.children = cs.filter((c) => c !== null && c !== undefined && c !== false);
+                  this.textContent = '';
+                  for (const c of this.children) {{
+                    if (typeof c === 'string') this.textContent += c;
+                  }}
+                }},
+                querySelector() {{ return null; }},
+                querySelectorAll() {{ return []; }},
+              }};
+              for (const [k, v] of Object.entries(props)) {{
+                if (k.startsWith('on') && typeof v === 'function') el[k] = v;
+              }}
+              el.replaceChildren(...children.flat());
+              if (el.id) byId[el.id] = el;
+              return el;
+            }}
+            function findNodes(root, pred, out = []) {{
+              if (!root || typeof root !== 'object') return out;
+              if (pred(root)) out.push(root);
+              for (const c of root.children || []) findNodes(c, pred, out);
+              return out;
+            }}
+            function hasText(root, needle) {{
+              if (!root) return false;
+              if (typeof root === 'string') return root.includes(needle);
+              if ((root.textContent || '').includes(needle)) return true;
+              return (root.children || []).some((c) => hasText(c, needle));
+            }}
+            const overlay = makeEl('div', {{ id: 'vault-overlay' }});
+            byId['vault-overlay'] = overlay;
+            const $ = (id) => id === 'vault-overlay' ? overlay : (byId[id] || null);
+            const h = makeEl;
+            const icon = () => makeEl('span');
+            const field = (lbl, inp) => makeEl('label', {{}}, lbl, inp);
+            const t = (k) => k;
+            const enc = encodeURIComponent;
+            const refresh = () => {{}};
+            const toast = () => {{}};
+            const clearToast = () => {{}};
+            const confirmModal = async () => true;
+            const profiles = [];
+            const pendingModals = new Set();
+            const timeouts = [];
+            const setTimeout = (fn) => {{ timeouts.push(fn); return timeouts.length; }};
+            const clearTimeout = () => {{}};
+            const setInterval = () => 1;
+            const clearInterval = () => {{}};
+            const window = {{ addEventListener() {{}}, removeEventListener() {{}} }};
+            const document = {{ activeElement: null, body: {{ appendChild() {{}}, classList: {{ add() {{}}, remove() {{}} }} }}, addEventListener() {{}}, removeEventListener() {{}} }};
+            const navigator = {{ clipboard: {{ writeText: async () => {{}} }} }};
+            let serverEncrypted = !!opts.startEncrypted;
+            let serverOpPending = !!opts.startOpPending;
+            let serverOpState = opts.startOpState ?? null;
+            let failTotpStatus = 0;
+            let cancelCalls = 0;
+            let vaultStatusCalls = 0;
+            let totpPostCalls = 0;
+            let setupBodies = [];
+            let holdTotpStatus = null;
+            let holdVaultStatus = null;
+            let holdTotpPost = null;
+            let dropNextTotpPost = false;
+            let releaseCancel;
+            let modalRoot = null;
+            const modal = (builder, mOpts = {{}}) => {{ modalRoot = builder(() => mOpts.onDismiss?.()); }};
+            const api = async (method, path, body, reqOpts = {{}}) => {{
+              const hdrOp = reqOpts?.extraHeaders?.['X-Totp-Password-Op'] || null;
+              if (method === 'GET' && path === '/vault/status') {{
+                vaultStatusCalls++;
+                if (holdVaultStatus) await holdVaultStatus(vaultStatusCalls);
+                return {{
+                  initialized: false,
+                  needs_setup: true,
+                  setup_state: serverEncrypted ? 'state_b' : 'state_a',
+                  encrypted: false,
+                  paired: false,
+                  locked: true,
+                  corrupted: false,
+                  totp_password_op_pending: serverOpPending,
+                }};
+              }}
+              if (method === 'POST' && path === '/vault/setup') {{
+                setupBodies.push(body);
+                return {{ session_token: 'tok-ok', paired: true, needs_setup: false, locked: false }};
+              }}
+              if (method === 'GET' && path === '/totp/status') {{
+                if (holdTotpStatus) await holdTotpStatus(hdrOp);
+                if (failTotpStatus > 0) {{ failTotpStatus--; throw Object.assign(new Error('net'), {{ status: 0 }}); }}
+                const out = {{
+                  encrypted: serverEncrypted,
+                  locked: false,
+                  paired: false,
+                  corrupted: false,
+                  entry_count: 1,
+                  groups: [],
+                  unsynced_profiles: 0,
+                  totp_password_op_pending: serverOpPending,
+                }};
+                if (hdrOp) out.totp_password_op_state = serverOpState ?? 'not_seen';
+                return out;
+              }}
+              if (method === 'GET' && path.startsWith('/totp/entries')) {{
+                if (failTotpStatus > 0) {{ throw Object.assign(new Error('net'), {{ status: 0 }}); }}
+                return {{ encrypted: serverEncrypted, entries: [], running_profiles: [], groups: [], unsynced_profiles: 0 }};
+              }}
+              if (method === 'POST' && path === '/totp/password/cancel') {{
+                cancelCalls++;
+                if (opts.holdCancel) await new Promise((resolve) => {{ releaseCancel = resolve; }});
+                serverOpPending = false;
+                serverOpState = opts.outcome || 'cancelled';
+                return {{
+                  encrypted: serverEncrypted,
+                  locked: false,
+                  paired: false,
+                  corrupted: false,
+                  entry_count: 1,
+                  groups: [],
+                  unsynced_profiles: 0,
+                  totp_password_op_pending: false,
+                  totp_password_op_state: serverOpState,
+                }};
+              }}
+              if (method === 'POST' && path === '/totp/password') {{
+                totpPostCalls++;
+                if (holdTotpPost) await holdTotpPost(body, totpPostCalls);
+                if (dropNextTotpPost) {{
+                  dropNextTotpPost = false;
+                  throw Object.assign(new Error('drop'), {{ status: 0 }});
+                }}
+                serverEncrypted = !body.remove;
+                serverOpPending = false;
+                serverOpState = 'committed';
+                return {{
+                  encrypted: serverEncrypted,
+                  locked: false,
+                  paired: false,
+                  corrupted: false,
+                  entry_count: 1,
+                  groups: [],
+                  unsynced_profiles: 0,
+                  totp_password_op_pending: false,
+                  totp_password_op_state: 'committed',
+                }};
+              }}
+              return {{}};
+            }};
+            const flush = async (n = 8) => {{ for (let i = 0; i < n; i++) await Promise.resolve(); }};
+            {combined_js}
+
+            if (opts.scenario === 'change_before_setup_catches_up') {{
+              openVaultOverlay();
+              await flush();
+              let releaseFirst;
+              holdVaultStatus = () => new Promise(resolve => {{ releaseFirst = resolve; }});
+              await submitTotpPassword({{ new_password: 'first-2fa' }});
+              const before = vaultSetupGateHook.isStateB();
+              holdVaultStatus = null;
+              await submitTotpPassword({{ current_password: 'first-2fa', new_password: 'second-2fa' }});
+              await flush();
+              releaseFirst();
+              await flush();
+              console.log(JSON.stringify({{
+                before, after: vaultSetupGateHook.isStateB(), totpPostCalls,
+                result: hasText(overlay, 'totp_change_committed'),
+                hint: hasText(overlay, 'vlt_setup_b_hint'),
+              }}));
+            }} else if (opts.scenario === 'change') {{
+              openVaultOverlay();
+              await flush();
+              const cur = byId['vlt-setup-cur-totp'];
+              cur.value = 'old-2fa';
+              byId['vlt-setup-pw'].value = byId['vlt-setup-conf'].value = 'vault-draft';
+              const submit = () => byId['vlt-setup-form'].onsubmit({{ preventDefault() {{}} }});
+              totpStandaloneDocAuthed = true;
+              openTotpVaultModal();
+              await flush();
+              findNodes(modalRoot, n => n.textContent === 'totp_tab_security')[0].onclick();
+              await flush();
+              const fields = ['tv-pw-cur', 'tv-pw-new', 'tv-pw-conf'].map(id => byId[id]);
+              fields[0].value = 'old-2fa';
+              fields[1].value = fields[2].value = 'new-2fa';
+              dropNextTotpPost = opts.via !== 'save';
+              await byId['tv-pw-save-btn'].onclick();
+              await flush(20);
+              let disabled = false;
+              if (opts.via === 'security') {{
+                const cancel = byId['tv-sec-cancel-op-btn'].onclick();
+                totpLockActiveModal.syncLockState({{ checkStatus: true }});
+                await flush();
+                disabled = byId['tv-sec-cancel-op-btn'].disabled;
+                byId['tv-sec-cancel-op-btn'].onclick();
+                releaseCancel();
+                if (cancelCalls === 1) await cancel;
+              }} else if (opts.via === 'setup') {{
+                await submit();
+                await byId['vlt-setup-cancel-op-btn'].onclick();
+              }} else if (opts.via === 'poll') {{
+                serverOpState = opts.outcome;
+                totpLockActiveModal.syncLockState({{ checkStatus: true }});
+              }} else if (opts.via === 'recheck') {{
+                serverOpState = opts.outcome;
+                cur.value = 'new-2fa';
+                cur.oninput();
+                await vaultSetupGateHook.refreshFromServer();
+              }}
+              await flush(20);
+              const key = 'totp_change_' + opts.outcome;
+              const result = {{
+                cancelCalls, disabled,
+                security: hasText(modalRoot, key),
+                setup: hasText(overlay, key),
+                fields: fields.map(el => !!el.value),
+                current: cur.value === 'old-2fa' ? 'old' : cur.value === 'new-2fa' ? 'new' : cur.value ? 'other' : 'empty',
+                draft: ['vlt-setup-pw', 'vlt-setup-conf'].every(id => byId[id].value === 'vault-draft'),
+              }};
+              await submit();
+              result.posts = setupBodies.length;
+              console.log(JSON.stringify(result));
+            }} else if (opts.scenario === 'f1a_held_not_seen_after_setup_remove') {{
+              totpStandaloneDocAuthed = true;
+              openTotpVaultModal();
+              await flush();
+              findNodes(modalRoot, (n) => n.className?.includes('totp-tab') && n.textContent === 'totp_tab_security')[0].onclick();
+              await flush();
+              // Hold an automatic not_seen status read before Setup settles Remove
+              let relHeld;
+              holdTotpStatus = () => new Promise((r) => {{ relHeld = r; }});
+              const pOld = totpLockActiveModal.syncLockState({{ checkStatus: true }});
+              await flush();
+              // Now Remove finishes on server and Setup settles it
+              holdTotpStatus = null;
+              serverEncrypted = false;
+              serverOpPending = false;
+              serverOpState = 'committed';
+              failTotpStatus = 99;
+              openVaultOverlay();
+              await flush();
+              // Deliver stale held not_seen reply -> must be discarded
+              relHeld();
+              await pOld;
+              await flush();
+              const afterStale = {{
+                noticeUnknown: hasText(modalRoot, 'totp_sec_unknown'),
+                noticeOn: hasText(modalRoot, 'totp_sec_on'),
+                hasRemoveBtn: findNodes(modalRoot, (n) => n.id === 'tv-pw-remove-btn').length === 1,
+                hasRetryBtn: findNodes(modalRoot, (n) => n.id === 'tv-sec-retry-btn').length === 1,
+              }};
+              // Next good read recovers plaintext
+              failTotpStatus = 0;
+              byId['tv-sec-retry-btn'].onclick();
+              await flush();
+              const afterGood = {{
+                noticeOff: hasText(modalRoot, 'totp_sec_off'),
+                noticeUnknown: hasText(modalRoot, 'totp_sec_unknown'),
+                hasSaveBtn: findNodes(modalRoot, (n) => n.id === 'tv-pw-save-btn').length === 1,
+              }};
+              console.log(JSON.stringify({{ afterStale, afterGood }}));
+            }} else if (opts.scenario === 'f1b_add_to_security_after_setup_with_failed_reads') {{
+              totpStandaloneDocAuthed = !!opts.startEncrypted;
+              openTotpVaultModal();
+              await flush();
+              findNodes(modalRoot, (n) => n.className?.includes('totp-tab') && n.textContent === 'totp_tab_add')[0].onclick();
+              await flush();
+              serverEncrypted = opts.targetEncrypted;
+              serverOpPending = false;
+              serverOpState = 'committed';
+              failTotpStatus = 99;
+              openVaultOverlay();
+              await flush();
+              findNodes(modalRoot, (n) => n.className?.includes('totp-tab') && n.textContent === 'totp_tab_security')[0].onclick();
+              await flush();
+              console.log(JSON.stringify({{
+                noticeUnknown: hasText(modalRoot, 'totp_sec_unknown'),
+                noticeOn: hasText(modalRoot, 'totp_sec_on'),
+                noticeOff: hasText(modalRoot, 'totp_sec_off'),
+                hasRetryBtn: findNodes(modalRoot, (n) => n.id === 'tv-sec-retry-btn').length === 1,
+              }}));
+            }} else if (opts.scenario === 'f1c_normal_remove_200_survives_failed_followups') {{
+              totpStandaloneDocAuthed = true;
+              openTotpVaultModal();
+              await flush();
+              findNodes(modalRoot, (n) => n.className?.includes('totp-tab') && n.textContent === 'totp_tab_security')[0].onclick();
+              await flush();
+              openVaultOverlay();
+              await flush();
+              failTotpStatus = 99;
+              byId['tv-pw-cur'].value = 'oldpw';
+              await byId['tv-pw-remove-btn'].onclick();
+              await flush();
+              console.log(JSON.stringify({{
+                noticeOff: hasText(modalRoot, 'totp_sec_off'),
+                noticeOn: hasText(modalRoot, 'totp_sec_on'),
+                noticeUnknown: hasText(modalRoot, 'totp_sec_unknown'),
+                hasCurInput: findNodes(modalRoot, (n) => n.id === 'tv-pw-cur').length === 1,
+              }}));
+            }} else if (opts.scenario === 'f2_two_writes_delayed_first_setup_reply') {{
+              openVaultOverlay();
+              await flush();
+              // Write #1 succeeds, but Setup's vault/status refresh is delayed
+              let relVs;
+              holdVaultStatus = (n) => (n === 2 ? new Promise((r) => {{ relVs = r; }}) : Promise.resolve());
+              serverEncrypted = opts.firstEncrypted;
+              serverOpPending = false;
+              serverOpState = 'committed';
+              const p1 = vaultSetupGateHook.refreshFromServer();
+              await flush();
+              // Write #2 starts and disconnects before registration (not_seen)
+              _setTotpPendingOp({{ opId: 'op_second_ns', kind: opts.secondKind }});
+              totpStatusUnknown = true;
+              totpUncertainWriteKind = opts.secondKind;
+              vaultSetupAmbiguous = true;
+              serverOpPending = false;
+              serverOpState = 'not_seen';
+              holdVaultStatus = null;
+              relVs();
+              await p1;
+              await flush();
+              const afterFirstCatchup = {{
+                formIsStateB: vaultSetupGateHook.isStateB(),
+                markerKept: totpPendingOp?.opId === 'op_second_ns',
+              }};
+              // Clicking Setup submit reads state matching Write #1, MUST keep Write #2 marker & offer Cancel!
+              byId['vlt-setup-pw'].value = 'MasterPass!2';
+              byId['vlt-setup-conf'].value = 'MasterPass!2';
+              if (byId['vlt-setup-cur-totp']) byId['vlt-setup-cur-totp'].value = 'totp1';
+              await byId['vlt-setup-form'].onsubmit({{ preventDefault() {{}} }});
+              await flush();
+              const afterSubmitAttempt = {{
+                staleSetupSent: setupBodies.length,
+                markerKept: totpPendingOp?.opId === 'op_second_ns',
+                hasCancelBtn: findNodes(overlay, (n) => n.id === 'vlt-setup-cancel-op-btn').length === 1,
+                waitShown: hasText(overlay, 'vlt_setup_wait_totp'),
+              }};
+              // Now Write #2 finishes on server -> Setup catches up & clears marker
+              serverEncrypted = opts.secondEncrypted;
+              serverOpState = 'committed';
+              await vaultSetupGateHook.refreshFromServer();
+              await flush();
+              console.log(JSON.stringify({{
+                afterFirstCatchup,
+                afterSubmitAttempt,
+                finalStateB: vaultSetupGateHook.isStateB(),
+                finalMarkerCleared: !memStorage.has('foxprofile.totpPwOpPending'),
+              }}));
+            }} else if (opts.scenario === 'f3_setup_cancel_during_slow_recheck') {{
+              openVaultOverlay();
+              await flush();
+              // First submit discovers not_seen and renders Cancel button
+              byId['vlt-setup-pw'].value = 'MasterPass!3';
+              byId['vlt-setup-conf'].value = 'MasterPass!3';
+              if (byId['vlt-setup-cur-totp']) byId['vlt-setup-cur-totp'].value = 'totp3';
+              await byId['vlt-setup-form'].onsubmit({{ preventDefault() {{}} }});
+              await flush();
+              let relSlowVs;
+              let holdOne = true;
+              holdVaultStatus = () => {{
+                if (!holdOne) return Promise.resolve();
+                holdOne = false;
+                return new Promise((r) => {{ relSlowVs = r; }});
+              }};
+              const pSlow = timeouts[timeouts.length - 1]();
+              await flush();
+              const btn = byId['vlt-setup-cancel-op-btn'];
+              const btnEnabledDuringCheck = btn && !btn.disabled;
+              await btn.onclick();
+              await flush();
+              const cancelsSent = cancelCalls;
+              holdVaultStatus = null;
+              if (relSlowVs) relSlowVs();
+              await pSlow;
+              await flush();
+              console.log(JSON.stringify({{
+                btnEnabledDuringCheck,
+                cancelsSent,
+                markerCleared: !memStorage.has('foxprofile.totpPwOpPending'),
+                waitCleared: !hasText(overlay, 'vlt_setup_wait_totp'),
+              }}));
+            }} else if (opts.scenario === 'f4_security_cancel_clears_setup_wait_preserves_errors') {{
+              openVaultOverlay();
+              await flush();
+              byId['vlt-setup-pw'].value = 'MasterPass!4';
+              byId['vlt-setup-conf'].value = 'MasterPass!4';
+              await byId['vlt-setup-form'].onsubmit({{ preventDefault() {{}} }});
+              await flush();
+              const waitShownBefore = hasText(overlay, 'vlt_setup_wait_totp');
+              openTotpVaultModal();
+              await flush();
+              findNodes(modalRoot, (n) => n.className?.includes('totp-tab') && n.textContent === 'totp_tab_security')[0].onclick();
+              await flush();
+              await byId['tv-sec-cancel-op-btn'].onclick();
+              await flush();
+              const afterSecCancel = {{
+                waitShownBefore,
+                waitCleared: !hasText(overlay, 'vlt_setup_wait_totp'),
+                hintShown: hasText(overlay, 'vlt_setup_a_hint'),
+                hasCancelBtn: findNodes(overlay, (n) => n.id === 'vlt-setup-cancel-op-btn').length === 1,
+                draftKept: byId['vlt-setup-pw'].value === 'MasterPass!4',
+                autoSubmitted: setupBodies.length,
+              }};
+              // Unrelated validation error MUST NOT be clobbered by background refresh
+              byId['vlt-setup-pw'].value = '123';
+              await byId['vlt-setup-form'].onsubmit({{ preventDefault() {{}} }});
+              await flush();
+              await vaultSetupGateHook.refreshFromServer();
+              await flush();
+              console.log(JSON.stringify({{
+                afterSecCancel,
+                shortErrKept: hasText(overlay, 'vlt_setup_short'),
+              }}));
+            }}
+            """
+        )
+
+    assert _run(
+        {
+            "scenario": "f1a_held_not_seen_after_setup_remove",
+            "startEncrypted": True,
+            "startOpPending": False,
+            "startOpState": "not_seen",
+            "seedPendingOp": {"opId": "op_f1a_rm", "kind": "remove"},
+        }
+    ) == {
+        "afterStale": {
+            "noticeUnknown": True,
+            "noticeOn": False,
+            "hasRemoveBtn": False,
+            "hasRetryBtn": True,
+        },
+        "afterGood": {"noticeOff": True, "noticeUnknown": False, "hasSaveBtn": True},
+    }
+    assert _run(
+        {
+            "scenario": "f1b_add_to_security_after_setup_with_failed_reads",
+            "startEncrypted": True,
+            "targetEncrypted": False,
+            "startOpPending": False,
+            "startOpState": "not_seen",
+            "seedPendingOp": {"opId": "op_f1b_rm", "kind": "remove"},
+        }
+    ) == {"noticeUnknown": True, "noticeOn": False, "noticeOff": False, "hasRetryBtn": True}
+    assert _run(
+        {
+            "scenario": "f1b_add_to_security_after_setup_with_failed_reads",
+            "startEncrypted": False,
+            "targetEncrypted": True,
+            "startOpPending": False,
+            "startOpState": "not_seen",
+            "seedPendingOp": {"opId": "op_f1b_sf", "kind": "set_first"},
+        }
+    ) == {"noticeUnknown": True, "noticeOn": False, "noticeOff": False, "hasRetryBtn": True}
+    assert _run(
+        {
+            "scenario": "f1c_normal_remove_200_survives_failed_followups",
+            "startEncrypted": True,
+        }
+    ) == {"noticeOff": True, "noticeOn": False, "noticeUnknown": False, "hasCurInput": False}
+    assert _run(
+        {
+            "scenario": "f2_two_writes_delayed_first_setup_reply",
+            "startEncrypted": False,
+            "firstEncrypted": True,
+            "secondKind": "remove",
+            "secondEncrypted": False,
+        }
+    ) == {
+        "afterFirstCatchup": {"formIsStateB": True, "markerKept": True},
+        "afterSubmitAttempt": {
+            "staleSetupSent": 0,
+            "markerKept": True,
+            "hasCancelBtn": True,
+            "waitShown": True,
+        },
+        "finalStateB": False,
+        "finalMarkerCleared": True,
+    }
+    assert _run(
+        {
+            "scenario": "f2_two_writes_delayed_first_setup_reply",
+            "startEncrypted": True,
+            "firstEncrypted": False,
+            "secondKind": "set_first",
+            "secondEncrypted": True,
+        }
+    ) == {
+        "afterFirstCatchup": {"formIsStateB": False, "markerKept": True},
+        "afterSubmitAttempt": {
+            "staleSetupSent": 0,
+            "markerKept": True,
+            "hasCancelBtn": True,
+            "waitShown": True,
+        },
+        "finalStateB": True,
+        "finalMarkerCleared": True,
+    }
+    assert _run(
+        {
+            "scenario": "f3_setup_cancel_during_slow_recheck",
+            "startEncrypted": True,
+            "startOpPending": False,
+            "startOpState": "not_seen",
+            "seedPendingOp": {"opId": "op_f3_rm", "kind": "remove"},
+        }
+    ) == {
+        "btnEnabledDuringCheck": True,
+        "cancelsSent": 1,
+        "markerCleared": True,
+        "waitCleared": True,
+    }
+    assert _run(
+        {
+            "scenario": "f3_setup_cancel_during_slow_recheck",
+            "startEncrypted": False,
+            "startOpPending": False,
+            "startOpState": "not_seen",
+            "seedPendingOp": {"opId": "op_f3_sf", "kind": "set_first"},
+        }
+    ) == {
+        "btnEnabledDuringCheck": True,
+        "cancelsSent": 1,
+        "markerCleared": True,
+        "waitCleared": True,
+    }
+    assert _run(
+        {
+            "scenario": "f4_security_cancel_clears_setup_wait_preserves_errors",
+            "startEncrypted": False,
+            "startOpPending": False,
+            "startOpState": "not_seen",
+            "seedPendingOp": {"opId": "op_f4_sf", "kind": "set_first"},
+        }
+    ) == {
+        "afterSecCancel": {
+            "waitShownBefore": True,
+            "waitCleared": True,
+            "hintShown": True,
+            "hasCancelBtn": False,
+            "draftKept": True,
+            "autoSubmitted": 0,
+        },
+        "shortErrKept": True,
+    }
+
+    assert _run({"scenario": "change_before_setup_catches_up"}) == {
+        "before": False,
+        "after": True,
+        "totpPostCalls": 2,
+        "result": True,
+        "hint": True,
+    }
+    for via in ("save", "security", "setup", "poll", "recheck"):
+        for outcome in ("committed", "cancelled", "rejected"):
+            if via == "save" and outcome != "committed":
+                continue
+            committed = outcome == "committed"
+            current = "new" if via == "recheck" else "empty" if committed else "old"
+            assert _run(
+                {
+                    "scenario": "change",
+                    "via": via,
+                    "outcome": outcome,
+                    "startEncrypted": True,
+                    "holdCancel": via == "security",
+                }
+            ) == {
+                "cancelCalls": int(via in ("security", "setup")),
+                "disabled": via == "security",
+                "security": True,
+                "setup": True,
+                "fields": [not committed] * 3,
+                "current": current,
+                "draft": True,
+                "posts": int(current != "empty"),
+            }, (via, outcome)
+
+
+def test_vault_clipboard_native_bridge_and_fallback_races():
+    block = _extract_vault_block()
+    result = run_js(
+        f"""
+        let nativeClip = null;
+        let nativeSupported = true;
+        let failNextNative = false;
+        let holdNativeWrite = null;
+        let holdNativeClear = null;
+        let webClip = '';
+        const toasts = [];
+        const timers = [];
+        const navigator = {{
+          clipboard: {{
+            readText: async () => {{ throw new Error('NotAllowedError'); }},
+            writeText: async (v) => {{ webClip = v; }},
+          }},
+        }};
+        const copyText = async (v) => {{ webClip = v; return true; }};
+        const toast = (m) => toasts.push(m);
+        const t = (k) => k;
+        const $ = () => null;
+        const setTimeout = (fn) => {{ timers.push(fn); return timers.length; }};
+        const clearTimeout = () => {{}};
+        const setInterval = () => 1;
+        const clearInterval = () => {{}};
+        const api = async () => ({{}});
+        const window = {{
+          addEventListener() {{}},
+          pywebview: {{
+            api: {{
+              clipboard_write: (v) => {{
+                if (!nativeSupported) return Promise.resolve({{ supported: false, ok: false }});
+                if (failNextNative) return Promise.resolve({{ supported: true, ok: false }});
+                if (holdNativeWrite) return holdNativeWrite(v);
+                nativeClip = v;
+                return Promise.resolve({{ supported: true, ok: true }});
+              }},
+              clipboard_clear_if_matches: (exp) => {{
+                if (!nativeSupported) return Promise.resolve({{ supported: false, ok: false, cleared: false }});
+                if (holdNativeClear) return holdNativeClear(exp);
+                const cleared = nativeClip === exp;
+                if (cleared) nativeClip = null;
+                return Promise.resolve({{ supported: true, ok: true, cleared }});
+              }},
+            }},
+          }},
+        }};
+        {block}
+
+        // 1. Even with navigator.clipboard.readText throwing NotAllowedError, native bridge clears A
+        await copyVaultSecret('A', 'pw');
+        const wroteA = nativeClip === 'A';
+        await timers.pop()();
+        const clearedA = nativeClip === null && toasts.includes('vlt_clip_cleared');
+
+        // 2. External clipboard text preserved
+        await copyVaultSecret('A', 'pw');
+        nativeClip = 'OUTSIDE';
+        await timers.pop()();
+        const preservedOutside = nativeClip === 'OUTSIDE';
+
+        // 3. Failed write B keeps A's timer & clears A
+        nativeClip = null;
+        await copyVaultSecret('A', 'pw');
+        const timerA = timers.pop();
+        failNextNative = true;
+        const bOk = await copyVaultSecret('B', 'pw');
+        failNextNative = false;
+        const keptA = vaultLastCopiedSecret === 'A' && nativeClip === 'A';
+        await timerA();
+        const clearedAAfterFailedB = nativeClip === null;
+
+        // 4. Late write C after Lock immediately cleared via native bridge
+        let finishC;
+        holdNativeWrite = (v) => new Promise((res) => {{ finishC = () => {{ nativeClip = v; res({{ supported: true, ok: true }}); }}; }});
+        const pC = copyVaultSecret('C', 'pw');
+        holdNativeWrite = null;
+        enterVaultLockedState(null);
+        finishC();
+        await pC;
+        const lateCCleared = nativeClip === null;
+
+        // 5. Repeated teardown keeps in-flight native clear alive
+        await copyVaultSecret('D', 'pw');
+        let finishClear;
+        holdNativeClear = (exp) => new Promise((res) => {{
+          finishClear = () => {{
+            const cleared = nativeClip === exp;
+            if (cleared) nativeClip = null;
+            res({{ supported: true, ok: true, cleared }});
+          }};
+        }});
+        const lock1 = clearVaultClipboardIfMatches({{ teardown: true }});
+        await clearVaultClipboardIfMatches({{ teardown: true }});
+        finishClear();
+        await lock1;
+        holdNativeClear = null;
+        const clearedAfterRepeatTeardown = nativeClip === null;
+
+        // 6. Unsupported native bridge falls back to copyText / navigator.clipboard
+        nativeSupported = false;
+        const fbOk = await copyVaultSecret('E', 'pw');
+        const fellBackToWeb = fbOk && webClip === 'E' && vaultLastCopiedNative === false;
+
+        console.log(JSON.stringify({{
+          wroteA, clearedA, preservedOutside, bOk, keptA,
+          clearedAAfterFailedB, lateCCleared, clearedAfterRepeatTeardown, fellBackToWeb,
+        }}));
+        """
+    )
+    assert result == {
+        "wroteA": True,
+        "clearedA": True,
+        "preservedOutside": True,
+        "bOk": False,
+        "keptA": True,
+        "clearedAAfterFailedB": True,
+        "lateCCleared": True,
+        "clearedAfterRepeatTeardown": True,
+        "fellBackToWeb": True,
+    }
+
+
+def _r15_combined_js() -> str:
+    start = PANEL.index('const TOTP_LOCK_MARKER_KEY = "foxprofile.totpLockUnresolved";')
+    end = PANEL.index('$("vault-btn").onclick = openVaultOverlay;')
+    return PANEL[start:end]
+
+
+def _r15_dom_preamble(opts: dict) -> str:
+    return f"""
+            const memStorage = new Map();
+            const sessionStorage = {{
+              getItem: (k) => memStorage.has(k) ? memStorage.get(k) : null,
+              setItem: (k, v) => memStorage.set(k, String(v)),
+              removeItem: (k) => memStorage.delete(k),
+            }};
+            const opts = {json.dumps(opts)};
+            if (opts.seedPendingOp) {{
+              memStorage.set('foxprofile.totpPwOpPending', JSON.stringify(opts.seedPendingOp));
+            }}
+            const byId = {{}};
+            const toasts = [];
+            function makeEl(tag, props = {{}}, ...children) {{
+              const el = {{
+                tag,
+                className: props.class || props.className || '',
+                id: props.id || '',
+                value: props.value !== undefined ? String(props.value) : '',
+                checked: !!props.checked,
+                disabled: !!props.disabled,
+                type: props.type || '',
+                style: {{ display: '' }},
+                dataset: {{}},
+                textContent: '',
+                isConnected: true,
+                children: [],
+                listeners: {{}},
+                classList: {{
+                  add(c) {{ if (!el.className.split(/\\s+/).includes(c)) el.className = (el.className + ' ' + c).trim(); }},
+                  remove(c) {{ el.className = el.className.split(/\\s+/).filter((x) => x !== c).join(' '); }},
+                  toggle(c, force) {{
+                    const has = el.className.split(/\\s+/).includes(c);
+                    const next = force === undefined ? !has : !!force;
+                    if (next) this.add(c); else this.remove(c);
+                  }},
+                }},
+                addEventListener(ev, fn) {{ (el.listeners[ev] ||= []).push(fn); }},
+                focus() {{}},
+                click() {{ if (this.onclick) return this.onclick({{ preventDefault() {{}} }}); }},
+                appendChild(c) {{ if (c) this.children.push(c); return c; }},
+                replaceChildren(...cs) {{
+                  this.children = cs.filter((c) => c !== null && c !== undefined && c !== false);
+                  this.textContent = '';
+                  for (const c of this.children) {{
+                    if (typeof c === 'string') this.textContent += c;
+                  }}
+                }},
+                querySelector() {{ return null; }},
+                querySelectorAll() {{ return []; }},
+              }};
+              for (const [k, v] of Object.entries(props)) {{
+                if (k.startsWith('on') && typeof v === 'function') el[k] = v;
+              }}
+              el.replaceChildren(...children.flat());
+              if (el.id) byId[el.id] = el;
+              return el;
+            }}
+            function findNodes(root, pred, out = []) {{
+              if (!root || typeof root !== 'object') return out;
+              if (pred(root)) out.push(root);
+              for (const c of root.children || []) findNodes(c, pred, out);
+              return out;
+            }}
+            function hasText(root, needle) {{
+              if (!root) return false;
+              if (typeof root === 'string') return root.includes(needle);
+              if ((root.textContent || '').includes(needle)) return true;
+              return (root.children || []).some((c) => hasText(c, needle));
+            }}
+            const overlay = makeEl('div', {{ id: 'vault-overlay' }});
+            byId['vault-overlay'] = overlay;
+            const $ = (id) => id === 'vault-overlay' ? overlay : (byId[id] || null);
+            const h = makeEl;
+            const icon = () => makeEl('span');
+            const field = (lbl, inp) => makeEl('label', {{}}, lbl, inp);
+            const t = (k) => k;
+            const enc = encodeURIComponent;
+            const refresh = () => {{}};
+            const toast = (m, isErr = false) => toasts.push({{ m, isErr }});
+            const clearToast = () => {{}};
+            const profiles = [];
+            const pendingModals = new Set();
+            const timeouts = [];
+            const setTimeout = (fn, ms = 0) => {{ fn._ms = ms; timeouts.push(fn); return timeouts.length; }};
+            const clearTimeout = () => {{}};
+            const setInterval = () => 1;
+            const clearInterval = () => {{}};
+            const document = {{ activeElement: null, body: {{ appendChild() {{}}, classList: {{ add() {{}}, remove() {{}} }} }}, addEventListener() {{}}, removeEventListener() {{}} }};
+            let modalRoot = null;
+            let modalOpts = {{}};
+            const modal = (builder, mOpts = {{}}) => {{
+              modalOpts = mOpts;
+              modalRoot = builder(() => {{
+                mOpts.onClose?.();
+                mOpts.onDismiss?.();
+              }});
+            }};
+            const closeAllModals = () => {{
+              if (modalOpts.onClose) modalOpts.onClose();
+              if (modalOpts.onDismiss) modalOpts.onDismiss();
+              modalRoot = null;
+              modalOpts = {{}};
+            }};
+            const flush = async (n = 16) => {{ for (let i = 0; i < n; i++) await Promise.resolve(); }};
+    """
+
+
+def test_r15_totp_modal_copy_uses_vault_clipboard_and_clears_on_lock():
+    combined_js = _r15_combined_js()
+    result = run_js(
+        f"""
+        {_r15_dom_preamble({})}
+        let nativeClip = null;
+        let nativeWrites = 0;
+        let nativeClears = 0;
+        let failWrite = false;
+        let webWrites = 0;
+        const copyText = async () => {{ webWrites++; return true; }};
+        const navigator = {{
+          clipboard: {{
+            readText: async () => {{ throw new Error('NotAllowedError'); }},
+            writeText: async () => {{ webWrites++; }},
+          }},
+        }};
+        const window = {{
+          addEventListener() {{}},
+          pywebview: {{
+            api: {{
+              clipboard_write: async (v) => {{
+                nativeWrites++;
+                if (failWrite) return {{ supported: true, ok: false }};
+                nativeClip = v;
+                return {{ supported: true, ok: true }};
+              }},
+              clipboard_clear_if_matches: async (exp) => {{
+                nativeClears++;
+                const cleared = nativeClip === exp;
+                if (cleared) nativeClip = null;
+                return {{ supported: true, ok: true, cleared }};
+              }},
+            }},
+          }},
+        }};
+        const api = async (method, path) => {{
+          if (method === 'GET' && path === '/totp/status') {{
+            return {{ encrypted: true, locked: false, paired: false, corrupted: false, entry_count: 1, groups: [], unsynced_profiles: 0 }};
+          }}
+          if (method === 'GET' && path.startsWith('/totp/entries')) {{
+            return {{
+              encrypted: true,
+              entries: [{{ id: 'e1', issuer: 'Demo', account: 'a@b.c', code: '123456', formatted_code: '123 456', otp_type: 'totp', algorithm: 'SHA1', digits: 6, period: 30, remaining: 25 }}],
+              running_profiles: [],
+              groups: [],
+              unsynced_profiles: 0,
+            }};
+          }}
+          if (method === 'POST' && path.startsWith('/totp/lock')) {{
+            return {{ encrypted: true, locked: true, paired: false, corrupted: false, entry_count: 1 }};
+          }}
+          return {{}};
+        }};
+        {combined_js}
+
+        totpStandaloneDocAuthed = true;
+        openTotpVaultModal();
+        await flush();
+
+        // 1. Copy inside modal uses native bridge + tracks secret for 30s auto-clear
+        const codeBox = () => findNodes(modalRoot, (n) => (n.className || '').includes('totp-code-box'))[0];
+        await codeBox().onclick();
+        await flush();
+        const afterCopy = {{ nativeWrites, webWrites, nativeClip, tracked: vaultLastCopiedSecret === '123456' }};
+        await timeouts.find((fn) => fn._ms === VAULT_CLIPBOARD_CLEAR_MS)();
+        await flush();
+        const afterTimer = {{ nativeClip, nativeClears }};
+
+        // 2. Copy again, then Lock clears immediately via native bridge
+        await codeBox().onclick();
+        await flush();
+        const clipBeforeLock = nativeClip;
+        const clearsBeforeLock = nativeClears;
+        requestStandaloneTotpLock();
+        await flush();
+        const afterLock = {{ clipBeforeLock, nativeClip, clearsDelta: nativeClears - clearsBeforeLock }};
+
+        // 3. Failed write shows totp_copy_fail once (no duplicate copy_failed toast)
+        closeAllModals();
+        totpLockStatus = 'idle';
+        totpStandaloneDocAuthed = true;
+        openTotpVaultModal();
+        await flush();
+        toasts.length = 0;
+        failWrite = true;
+        await codeBox().onclick();
+        await flush();
+        const failToasts = toasts.map((x) => x.m);
+
+        console.log(JSON.stringify({{ afterCopy, afterTimer, afterLock, failToasts }}));
+        """
+    )
+    assert result == {
+        "afterCopy": {"nativeWrites": 1, "webWrites": 0, "nativeClip": "123456", "tracked": True},
+        "afterTimer": {"nativeClip": None, "nativeClears": 1},
+        "afterLock": {"clipBeforeLock": "123456", "nativeClip": None, "clearsDelta": 1},
+        "failToasts": ["totp_copy_fail"],
+    }
+
+
+def test_r15_locked_card_change_outcome_and_setup_open_wait():
+    combined_js = _r15_combined_js()
+
+    def _run(opts):
+        return run_js(
+            f"""
+            {_r15_dom_preamble(opts)}
+            const window = {{ addEventListener() {{}} }};
+            const navigator = {{ clipboard: {{ writeText: async () => {{}} }} }};
+            const copyText = async () => true;
+            let serverEncrypted = true;
+            let serverOpPending = false;
+            let serverOpState = opts.serverOpState ?? null;
+            let holdPwPost = null;
+            let releasePwPost = null;
+            const api = async (method, path, body, reqOpts = {{}}) => {{
+              const hdrOp = reqOpts?.extraHeaders?.['X-Totp-Password-Op'] || null;
+              if (method === 'GET' && path === '/vault/status') {{
+                return {{
+                  initialized: false,
+                  needs_setup: true,
+                  setup_state: serverEncrypted ? 'state_b' : 'state_a',
+                  encrypted: false,
+                  paired: false,
+                  locked: true,
+                  corrupted: false,
+                  totp_password_op_pending: serverOpPending,
+                }};
+              }}
+              if (method === 'GET' && path === '/totp/status') {{
+                const out = {{
+                  encrypted: serverEncrypted,
+                  locked: false,
+                  paired: false,
+                  corrupted: false,
+                  entry_count: 1,
+                  groups: [],
+                  unsynced_profiles: 0,
+                  totp_password_op_pending: serverOpPending,
+                }};
+                if (hdrOp) out.totp_password_op_state = serverOpState ?? 'not_seen';
+                return out;
+              }}
+              if (method === 'GET' && path.startsWith('/totp/entries')) {{
+                return {{ encrypted: serverEncrypted, entries: [], running_profiles: [], groups: [], unsynced_profiles: 0 }};
+              }}
+              if (method === 'POST' && path === '/totp/unlock') {{
+                return {{ locked: false, paired: false, unlocked_entries: 1 }};
+              }}
+              if (method === 'POST' && path === '/totp/lock?standalone_only=true') {{
+                return {{ locked: true, encrypted: serverEncrypted, paired: false }};
+              }}
+              if (method === 'POST' && path === '/totp/password') {{
+                if (holdPwPost) await new Promise((r) => {{ releasePwPost = r; }});
+                serverOpState = 'committed';
+                return {{
+                  encrypted: true,
+                  locked: false,
+                  paired: false,
+                  corrupted: false,
+                  entry_count: 1,
+                  groups: [],
+                  unsynced_profiles: 0,
+                  totp_password_op_pending: false,
+                  totp_password_op_state: 'committed',
+                }};
+              }}
+              return {{}};
+            }};
+            {combined_js}
+
+            if (opts.scenario === 'reload_settled_on_lock_card') {{
+              openTotpVaultModal();
+              await flush();
+              const onLock = {{
+                hasUnlock: !!byId['tv-unlock-pw'],
+                markerCleared: !memStorage.has('foxprofile.totpPwOpPending'),
+                hasOutcome: hasText(modalRoot, 'totp_change_' + opts.serverOpState),
+              }};
+              byId['tv-unlock-pw'].value = 'pw';
+              await findNodes(modalRoot, (n) => n.tag === 'form')[0].onsubmit({{ preventDefault() {{}} }});
+              await flush();
+              findNodes(modalRoot, (n) => n.textContent === 'totp_tab_security')[0].onclick();
+              await flush();
+              console.log(JSON.stringify({{
+                onLock,
+                afterUnlockHasOutcome: hasText(modalRoot, 'totp_change_' + opts.serverOpState),
+              }}));
+            }} else if (opts.scenario === 'lock_during_inflight_change') {{
+              totpStandaloneDocAuthed = true;
+              openTotpVaultModal();
+              await flush();
+              findNodes(modalRoot, (n) => n.textContent === 'totp_tab_security')[0].onclick();
+              await flush();
+              byId['tv-pw-cur'].value = 'oldpw';
+              byId['tv-pw-new'].value = byId['tv-pw-conf'].value = 'newpw!';
+              holdPwPost = true;
+              const pSave = byId['tv-pw-save-btn'].onclick();
+              await flush();
+              const pLock = requestStandaloneTotpLock();
+              await flush();
+              releasePwPost();
+              await Promise.all([pSave, pLock]);
+              await flush();
+              const hasOutcomeOnLock = hasText(modalRoot, 'totp_change_committed');
+              byId['tv-unlock-pw'].value = 'newpw!';
+              await findNodes(modalRoot, (n) => n.tag === 'form')[0].onsubmit({{ preventDefault() {{}} }});
+              await flush();
+              findNodes(modalRoot, (n) => n.textContent === 'totp_tab_security')[0].onclick();
+              await flush();
+              console.log(JSON.stringify({{
+                hasOutcomeOnLock,
+                staleAfterUnlock: hasText(modalRoot, 'totp_change_committed'),
+              }}));
+            }} else if (opts.scenario === 'normal_change_lock_unlock') {{
+              totpStandaloneDocAuthed = true;
+              openTotpVaultModal();
+              await flush();
+              findNodes(modalRoot, (n) => n.textContent === 'totp_tab_security')[0].onclick();
+              await flush();
+              byId['tv-pw-cur'].value = 'oldpw';
+              byId['tv-pw-new'].value = byId['tv-pw-conf'].value = 'newpw!';
+              await byId['tv-pw-save-btn'].onclick();
+              await flush();
+              const shownRightAfter = hasText(modalRoot, 'totp_change_committed');
+              requestStandaloneTotpLock();
+              await flush();
+              const shownOnLock = hasText(modalRoot, 'totp_change_committed');
+              byId['tv-unlock-pw'].value = 'newpw!';
+              await findNodes(modalRoot, (n) => n.tag === 'form')[0].onsubmit({{ preventDefault() {{}} }});
+              await flush();
+              findNodes(modalRoot, (n) => n.textContent === 'totp_tab_security')[0].onclick();
+              await flush();
+              console.log(JSON.stringify({{
+                shownRightAfter,
+                shownOnLock,
+                staleAfterUnlock: hasText(modalRoot, 'totp_change_committed'),
+              }}));
+            }} else if (opts.scenario === 'setup_open_shows_wait_and_cancel') {{
+              openVaultOverlay();
+              await flush();
+              console.log(JSON.stringify({{
+                waitShown: hasText(overlay, 'vlt_setup_wait_totp'),
+                hasCancelBtn: findNodes(overlay, (n) => n.id === 'vlt-setup-cancel-op-btn').length === 1,
+              }}));
+            }}
+            """
+        )
+
+    for state in ("committed", "rejected"):
+        assert _run(
+            {
+                "scenario": "reload_settled_on_lock_card",
+                "seedPendingOp": {"opId": f"op_rel_{state}", "kind": "change"},
+                "serverOpState": state,
+            }
+        ) == {
+            "onLock": {"hasUnlock": True, "markerCleared": True, "hasOutcome": True},
+            "afterUnlockHasOutcome": False,
+        }
+    assert _run({"scenario": "lock_during_inflight_change"}) == {
+        "hasOutcomeOnLock": True,
+        "staleAfterUnlock": False,
+    }
+    assert _run({"scenario": "normal_change_lock_unlock"}) == {
+        "shownRightAfter": True,
+        "shownOnLock": False,
+        "staleAfterUnlock": False,
+    }
+    assert _run(
+        {
+            "scenario": "setup_open_shows_wait_and_cancel",
+            "seedPendingOp": {"opId": "op_open_ns", "kind": "change"},
+            "serverOpState": "not_seen",
+        }
+    ) == {"waitShown": True, "hasCancelBtn": True}
+
+
+def test_r15_vault_settings_and_resync_busy_guard_and_close_wipe():
+    combined_js = _r15_combined_js()
+    result = run_js(
+        f"""
+        {_r15_dom_preamble({})}
+        const window = {{ addEventListener() {{}} }};
+        const navigator = {{ clipboard: {{ writeText: async () => {{}} }} }};
+        const copyText = async () => true;
+        let rotPosts = 0;
+        let resyncPosts = 0;
+        let releaseRot = null;
+        let releaseResync = null;
+        const api = async (method, path) => {{
+          if (method === 'POST' && path === '/vault/password') {{
+            rotPosts++;
+            await new Promise((r) => {{ releaseRot = r; }});
+            return {{ ok: true }};
+          }}
+          if (method === 'POST' && path === '/vault/resync-totp') {{
+            resyncPosts++;
+            await new Promise((r) => {{ releaseResync = r; }});
+            return {{ locked: false, needs_setup: false, corrupted: false }};
+          }}
+          if (method === 'GET' && path === '/vault/status') {{
+            return {{ locked: false, needs_setup: false, corrupted: false, item_count: 0 }};
+          }}
+          if (method === 'GET' && path.startsWith('/vault/vaults')) return {{ vaults: [] }};
+          if (method === 'GET' && path.startsWith('/vault/items')) return {{ items: [] }};
+          if (method === 'GET' && path.startsWith('/vault/watchtower')) return {{ total_flagged: 0, weak_passwords: [], reused_passwords: [], expired_api_keys: [], expiring_api_keys: [] }};
+          if (method === 'GET' && path.startsWith('/totp/entries')) return {{ entries: [], running_profiles: [] }};
+          return {{}};
+        }};
+        {combined_js}
+
+        // 1. Settings rotate double-click sends only 1 POST and locks with vlt_rot_ok
+        vaultSessionToken = 'sess-1';
+        vaultOverlayOpen = true;
+        openVaultSettingsModal();
+        byId['vs-rot-cur'].value = 'MasterOld!1';
+        byId['vs-rot-new'].value = 'MasterNew!2';
+        const pRot1 = byId['vs-rot-btn'].onclick();
+        const rotDisabled = byId['vs-rot-btn'].disabled;
+        const rotInputsDisabled = byId['vs-rot-cur'].disabled && byId['vs-rot-new'].disabled;
+        await byId['vs-rot-btn'].onclick();
+        releaseRot();
+        await pRot1;
+        await flush();
+        const rotGateOk = hasText(overlay, 'vlt_rot_ok');
+
+        // 2. Settings close wipes password inputs
+        openVaultSettingsModal();
+        const sCur = byId['vs-rot-cur'];
+        const sNew = byId['vs-rot-new'];
+        sCur.value = 'draft-cur';
+        sNew.value = 'draft-new';
+        closeAllModals();
+        const settingsWiped = sCur.value === '' && sNew.value === '';
+
+        // 3. Resync double-submit sends only 1 POST
+        vaultSessionToken = 'sess-2';
+        openVaultResyncModal();
+        const resyncForm = findNodes(modalRoot, (n) => n.tag === 'form')[0];
+        byId['vr-master'].value = 'MasterNew!2';
+        byId['vr-old-totp'].value = 'old2fa';
+        const pRes1 = resyncForm.onsubmit({{ preventDefault() {{}} }});
+        const resyncDisabled = byId['vr-submit'].disabled;
+        const resyncInputsDisabled = byId['vr-master'].disabled && byId['vr-old-totp'].disabled;
+        await resyncForm.onsubmit({{ preventDefault() {{}} }});
+        releaseResync();
+        await pRes1;
+        await flush();
+
+        // 4. Resync close wipes password inputs
+        openVaultResyncModal();
+        const rM = byId['vr-master'];
+        const rO = byId['vr-old-totp'];
+        rM.value = 'm-draft';
+        rO.value = 'o-draft';
+        closeAllModals();
+        const resyncWiped = rM.value === '' && rO.value === '';
+
+        console.log(JSON.stringify({{
+          rotPosts, rotDisabled, rotInputsDisabled, rotGateOk, settingsWiped,
+          resyncPosts, resyncDisabled, resyncInputsDisabled, resyncWiped,
+        }}));
+        """
+    )
+    assert result == {
+        "rotPosts": 1,
+        "rotDisabled": True,
+        "rotInputsDisabled": True,
+        "rotGateOk": True,
+        "settingsWiped": True,
+        "resyncPosts": 1,
+        "resyncDisabled": True,
+        "resyncInputsDisabled": True,
+        "resyncWiped": True,
+    }
+
+
+def test_r16_settings_save_serialized_across_escape_reopen():
+    combined_js = _r15_combined_js()
+    result = run_js(
+        f"""
+        {_r15_dom_preamble({})}
+        const window = {{ addEventListener() {{}} }};
+        const navigator = {{ clipboard: {{ writeText: async () => {{}} }} }};
+        const copyText = async () => true;
+        const refreshTotpCount = () => {{}};
+        const patchBodies = [];
+        const releasePatches = [];
+        let lockPosts = 0;
+        const api = async (method, path, body) => {{
+          if (method === 'PATCH' && path === '/vault/settings') {{
+            patchBodies.push(body.auto_lock_minutes);
+            await new Promise((r) => {{ releasePatches.push(r); }});
+            return {{ auto_lock_minutes: body.auto_lock_minutes }};
+          }}
+          if (method === 'POST' && path === '/vault/lock') {{
+            lockPosts++;
+            return {{ locked: true, needs_setup: false, corrupted: false }};
+          }}
+          if (method === 'GET' && path === '/vault/status') {{
+            return {{ locked: false, needs_setup: false, corrupted: false, item_count: 0, auto_lock_minutes: patchBodies[patchBodies.length - 1] ?? 15 }};
+          }}
+          if (method === 'GET' && path.startsWith('/vault/vaults')) return {{ vaults: [] }};
+          if (method === 'GET' && path.startsWith('/vault/items')) return {{ items: [] }};
+          if (method === 'GET' && path.startsWith('/vault/watchtower')) return {{ total_flagged: 0, weak_passwords: [], reused_passwords: [], expired_api_keys: [], expiring_api_keys: [] }};
+          if (method === 'GET' && path.startsWith('/totp/entries')) return {{ entries: [], running_profiles: [] }};
+          return {{}};
+        }};
+        {combined_js}
+
+        // 1. Hold PATCH Off (0), Escape/close modal, reopen -> controls stay disabled, 2nd click sends 0 extra PATCHes
+        vaultSessionToken = 'sess-1';
+        vaultOverlayOpen = true;
+        vaultStatusState = {{ locked: false, needs_setup: false, corrupted: false, auto_lock_minutes: 15 }};
+        openVaultSettingsModal();
+        byId['vs-autolock'].value = '0';
+        const pSave1 = byId['vs-save-btn'].onclick();
+        closeAllModals();
+        openVaultSettingsModal();
+        const reopenState = {{
+          saveDisabled: byId['vs-save-btn'].disabled,
+          selDisabled: byId['vs-autolock'].disabled,
+          rotDisabled: byId['vs-rot-btn'].disabled,
+          workingShown: hasText(modalRoot, 'working'),
+        }};
+        byId['vs-autolock'].value = '5';
+        await byId['vs-save-btn'].onclick();
+        const patchesBeforeRelease = [...patchBodies];
+        releasePatches[0]();
+        await pSave1;
+        await flush();
+        const afterFirstSettled = {{
+          selValue: byId['vs-autolock'].value,
+          savedShown: hasText(modalRoot, 'vlt_set_saved'),
+          saveReenabled: !byId['vs-save-btn'].disabled,
+          stateAutoLock: vaultStatusState.auto_lock_minutes,
+        }};
+
+        // 2. Subsequent Save 5m succeeds and updates server/state
+        byId['vs-autolock'].value = '5';
+        const pSave2 = byId['vs-save-btn'].onclick();
+        releasePatches[1]();
+        await pSave2;
+        await flush();
+        const afterSecond = {{
+          patchBodies: [...patchBodies],
+          selValue: byId['vs-autolock'].value,
+          stateAutoLock: vaultStatusState.auto_lock_minutes,
+        }};
+
+        // 3. Close wipes password drafts and Lock works while Save is in flight
+        const curDraft = byId['vs-rot-cur'];
+        const newDraft = byId['vs-rot-new'];
+        curDraft.value = 'old-draft';
+        newDraft.value = 'new-draft';
+        byId['vs-autolock'].value = '30';
+        const pSave3 = byId['vs-save-btn'].onclick();
+        await lockVault(false);
+        await flush();
+        const lockWorks = lockPosts === 1 && !vaultSessionToken && curDraft.value === '' && newDraft.value === '';
+        releasePatches[2]();
+        await pSave3;
+        await flush();
+        const stillLocked = !vaultSessionToken && findNodes(overlay, (n) => n.id === 'vlt-unlock-pw').length === 1;
+
+        console.log(JSON.stringify({{
+          reopenState, patchesBeforeRelease, afterFirstSettled, afterSecond, lockWorks, stillLocked,
+        }}));
+        """
+    )
+    assert result == {
+        "reopenState": {
+            "saveDisabled": True,
+            "selDisabled": True,
+            "rotDisabled": True,
+            "workingShown": True,
+        },
+        "patchesBeforeRelease": [0],
+        "afterFirstSettled": {
+            "selValue": "0",
+            "savedShown": True,
+            "saveReenabled": True,
+            "stateAutoLock": 0,
+        },
+        "afterSecond": {
+            "patchBodies": [0, 5],
+            "selValue": "5",
+            "stateAutoLock": 5,
+        },
+        "lockWorks": True,
+        "stillLocked": True,
+    }
+
+
+def test_r16_rotation_survives_poll_lock_lost_reply_and_new_unlock():
+    combined_js = _r15_combined_js()
+
+    def _run(scenario):
+        return run_js(
+            f"""
+            {_r15_dom_preamble({"scenario": scenario})}
+            const window = {{ addEventListener() {{}} }};
+            const navigator = {{ clipboard: {{ writeText: async () => {{}} }} }};
+            const copyText = async () => true;
+            const refreshTotpCount = () => {{}};
+            let releaseRot = null;
+            let rejectRot = null;
+            let settingsPatches = 0;
+            const api = async (method, path) => {{
+              if (method === 'POST' && path === '/vault/password') {{
+                return await new Promise((resolve, reject) => {{ releaseRot = resolve; rejectRot = reject; }});
+              }}
+              if (method === 'PATCH' && path === '/vault/settings') {{
+                settingsPatches++;
+                return {{ auto_lock_minutes: 0 }};
+              }}
+              if (method === 'POST' && path === '/vault/unlock') {{
+                return {{ session_token: 'sess-new', locked: false, needs_setup: false, corrupted: false }};
+              }}
+              if (method === 'GET' && path === '/vault/status') {{
+                return {{ locked: false, needs_setup: false, corrupted: false, item_count: 0 }};
+              }}
+              if (method === 'GET' && path.startsWith('/vault/vaults')) return {{ vaults: [] }};
+              if (method === 'GET' && path.startsWith('/vault/items')) return {{ items: [] }};
+              if (method === 'GET' && path.startsWith('/vault/watchtower')) return {{ total_flagged: 0, weak_passwords: [], reused_passwords: [], expired_api_keys: [], expiring_api_keys: [] }};
+              if (method === 'GET' && path.startsWith('/totp/entries')) return {{ entries: [], running_profiles: [] }};
+              return {{}};
+            }};
+            {combined_js}
+
+            vaultSessionToken = 'sess-1';
+            vaultOverlayOpen = true;
+            openVaultSettingsModal();
+            byId['vs-rot-cur'].value = 'MasterOld!1';
+            byId['vs-rot-new'].value = 'MasterNew!2';
+            const pRot = byId['vs-rot-btn'].onclick();
+            const saveDisabledDuringRot = byId['vs-save-btn'].disabled;
+            await byId['vs-save-btn'].onclick();
+
+            if (opts.scenario === 'poll_lock_then_200') {{
+              enterVaultLockedState({{ locked: true, needs_setup: false, corrupted: false }});
+              const duringLock = {{
+                hasWorking: hasText(overlay, 'working'),
+                hasOkEarly: hasText(overlay, 'vlt_rot_ok'),
+              }};
+              releaseRot({{ locked: true, rotated: true }});
+              await pRot;
+              await flush();
+              console.log(JSON.stringify({{
+                saveDisabledDuringRot, settingsPatches, duringLock,
+                hasOkAfter: hasText(overlay, 'vlt_rot_ok'),
+              }}));
+            }} else if (opts.scenario === 'poll_lock_then_500') {{
+              enterVaultLockedState({{ locked: true, needs_setup: false, corrupted: false }});
+              rejectRot(Object.assign(new Error('Server down'), {{ status: 500 }}));
+              await pRot;
+              await flush();
+              console.log(JSON.stringify({{
+                saveDisabledDuringRot, settingsPatches,
+                hasUnconfirmed: hasText(overlay, 'vlt_rot_unconfirmed'),
+                hasOk: hasText(overlay, 'vlt_rot_ok'),
+              }}));
+            }} else if (opts.scenario === 'direct_network_error') {{
+              rejectRot(new Error('Failed to fetch'));
+              await pRot;
+              await flush();
+              console.log(JSON.stringify({{
+                saveDisabledDuringRot, settingsPatches,
+                locked: !vaultSessionToken,
+                hasUnconfirmed: hasText(overlay, 'vlt_rot_unconfirmed'),
+                hasOk: hasText(overlay, 'vlt_rot_ok'),
+              }}));
+            }} else if (opts.scenario === 'poll_lock_then_403') {{
+              enterVaultLockedState({{ locked: true, needs_setup: false, corrupted: false }});
+              rejectRot(Object.assign(new Error('bad pw'), {{ status: 403, vaultReason: 'invalid_passphrase' }}));
+              await pRot;
+              await flush();
+              console.log(JSON.stringify({{
+                saveDisabledDuringRot, settingsPatches,
+                hasErr: hasText(overlay, 'vlt_unlock_err'),
+                hasOk: hasText(overlay, 'vlt_rot_ok'),
+              }}));
+            }} else if (opts.scenario === 'poll_lock_unlock_new_then_late_200') {{
+              enterVaultLockedState({{ locked: true, needs_setup: false, corrupted: false }});
+              byId['vlt-unlock-pw'].value = 'MasterNew!2';
+              await findNodes(overlay, (n) => n.tag === 'form')[0].onsubmit({{ preventDefault() {{}} }});
+              await flush();
+              releaseRot({{ locked: true, rotated: true }});
+              await pRot;
+              await flush();
+              console.log(JSON.stringify({{
+                saveDisabledDuringRot, settingsPatches,
+                token: vaultSessionToken,
+                hasOk: hasText(overlay, 'vlt_rot_ok'),
+              }}));
+            }}
+            """
+        )
+
+    assert _run("poll_lock_then_200") == {
+        "saveDisabledDuringRot": True,
+        "settingsPatches": 0,
+        "duringLock": {"hasWorking": True, "hasOkEarly": False},
+        "hasOkAfter": True,
+    }
+    assert _run("poll_lock_then_500") == {
+        "saveDisabledDuringRot": True,
+        "settingsPatches": 0,
+        "hasUnconfirmed": True,
+        "hasOk": False,
+    }
+    assert _run("direct_network_error") == {
+        "saveDisabledDuringRot": True,
+        "settingsPatches": 0,
+        "locked": True,
+        "hasUnconfirmed": True,
+        "hasOk": False,
+    }
+    assert _run("poll_lock_then_403") == {
+        "saveDisabledDuringRot": True,
+        "settingsPatches": 0,
+        "hasErr": True,
+        "hasOk": False,
+    }
+    assert _run("poll_lock_unlock_new_then_late_200") == {
+        "saveDisabledDuringRot": True,
+        "settingsPatches": 0,
+        "token": "sess-new",
+        "hasOk": False,
+    }
+
+
+def test_r16_reload_setup_first_race_and_direct_403_during_lock():
+    combined_js = _r15_combined_js()
+
+    def _run(opts):
+        return run_js(
+            f"""
+            {_r15_dom_preamble(opts)}
+            const window = {{ addEventListener() {{}} }};
+            const navigator = {{ clipboard: {{ writeText: async () => {{}} }} }};
+            const copyText = async () => true;
+            const statusResolvers = [];
+            let releasePw = null;
+            let rejectPw = null;
+            let serverOpState = opts.serverOpState ?? 'not_seen';
+            let holdStatus = !!opts.holdStatus;
+            const api = async (method, path, body, reqOpts = {{}}) => {{
+              const hdrOp = reqOpts?.extraHeaders?.['X-Totp-Password-Op'] || null;
+              if (method === 'GET' && path === '/vault/status') {{
+                return {{
+                  initialized: false,
+                  needs_setup: true,
+                  setup_state: 'state_b',
+                  encrypted: false,
+                  paired: false,
+                  locked: true,
+                  corrupted: false,
+                  totp_password_op_pending: false,
+                }};
+              }}
+              if (method === 'GET' && path === '/totp/status') {{
+                if (holdStatus) {{
+                  await new Promise((r) => {{ statusResolvers.push(r); }});
+                }}
+                const out = {{
+                  encrypted: true,
+                  locked: false,
+                  paired: false,
+                  corrupted: false,
+                  entry_count: 1,
+                  groups: [],
+                  unsynced_profiles: 0,
+                  totp_password_op_pending: false,
+                }};
+                if (hdrOp) out.totp_password_op_state = serverOpState;
+                return out;
+              }}
+              if (method === 'GET' && path.startsWith('/totp/entries')) {{
+                return {{ encrypted: true, entries: [], running_profiles: [], groups: [], unsynced_profiles: 0 }};
+              }}
+              if (method === 'POST' && path === '/totp/password/cancel') {{
+                serverOpState = 'cancelled';
+                return {{
+                  encrypted: true,
+                  locked: false,
+                  paired: false,
+                  corrupted: false,
+                  entry_count: 1,
+                  groups: [],
+                  unsynced_profiles: 0,
+                  totp_password_op_pending: false,
+                  totp_password_op_state: 'cancelled',
+                }};
+              }}
+              if (method === 'POST' && path === '/totp/unlock') {{
+                return {{ locked: false, paired: false, unlocked_entries: 1 }};
+              }}
+              if (method === 'POST' && path === '/totp/lock?standalone_only=true') {{
+                return {{ locked: true, encrypted: true, paired: false }};
+              }}
+              if (method === 'POST' && path === '/totp/password') {{
+                return await new Promise((resolve, reject) => {{ releasePw = resolve; rejectPw = reject; }});
+              }}
+              return {{}};
+            }};
+            {combined_js}
+
+            if (opts.scenario === 'setup_first_race') {{
+              openVaultOverlay();
+              await flush();
+              openTotpVaultModal();
+              await flush();
+              // Release Setup's /totp/status read FIRST, then 2FA dialog's read
+              statusResolvers[0]();
+              await flush();
+              const afterSetupFirst = {{
+                setupHas: hasText(overlay, 'totp_change_' + opts.serverOpState),
+                lockHas: hasText(modalRoot, 'totp_change_' + opts.serverOpState),
+              }};
+              statusResolvers[1]();
+              await flush();
+              holdStatus = false;
+              byId['tv-unlock-pw'].value = 'pw';
+              await findNodes(modalRoot, (n) => n.tag === 'form')[0].onsubmit({{ preventDefault() {{}} }});
+              await flush();
+              findNodes(modalRoot, (n) => n.textContent === 'totp_tab_security')[0].onclick();
+              await flush();
+              console.log(JSON.stringify({{
+                afterSetupFirst,
+                afterUnlockHas: hasText(modalRoot, 'totp_change_' + opts.serverOpState),
+              }}));
+            }} else if (opts.scenario === 'setup_cancel_with_lock_card') {{
+              openVaultOverlay();
+              await flush();
+              openTotpVaultModal();
+              await flush();
+              await byId['vlt-setup-cancel-op-btn'].onclick();
+              await flush();
+              console.log(JSON.stringify({{
+                setupHas: hasText(overlay, 'totp_change_cancelled'),
+                lockHas: hasText(modalRoot, 'totp_change_cancelled'),
+              }}));
+            }} else if (opts.scenario === 'direct_reject_during_lock') {{
+              openVaultOverlay();
+              await flush();
+              totpStandaloneDocAuthed = true;
+              openTotpVaultModal();
+              await flush();
+              findNodes(modalRoot, (n) => n.textContent === 'totp_tab_security')[0].onclick();
+              await flush();
+              byId['tv-pw-cur'].value = 'wrong';
+              byId['tv-pw-new'].value = byId['tv-pw-conf'].value = 'newpw!';
+              const pSave = byId['tv-pw-save-btn'].onclick();
+              await flush();
+              const pLock = requestStandaloneTotpLock();
+              await flush();
+              rejectPw(Object.assign(new Error('Invalid TOTP vault passphrase'), {{ status: opts.status }}));
+              await Promise.all([pSave, pLock]);
+              await flush();
+              console.log(JSON.stringify({{
+                markerPresent: memStorage.has('foxprofile.totpPwOpPending'),
+                lockHasRejected: hasText(modalRoot, 'totp_change_rejected'),
+                setupHasRejected: hasText(overlay, 'totp_change_rejected'),
+              }}));
+            }} else if (opts.scenario === 'direct_403_no_lock') {{
+              openVaultOverlay();
+              await flush();
+              totpStandaloneDocAuthed = true;
+              openTotpVaultModal();
+              await flush();
+              findNodes(modalRoot, (n) => n.textContent === 'totp_tab_security')[0].onclick();
+              await flush();
+              byId['tv-pw-cur'].value = 'wrong';
+              byId['tv-pw-new'].value = byId['tv-pw-conf'].value = 'newpw!';
+              const pSave = byId['tv-pw-save-btn'].onclick();
+              await flush();
+              rejectPw(Object.assign(new Error('Invalid TOTP vault passphrase'), {{ status: 403 }}));
+              await pSave;
+              await flush();
+              console.log(JSON.stringify({{
+                hasSpecificErr: hasText(modalRoot, 'Invalid TOTP vault passphrase'),
+                hasDupRejected: hasText(modalRoot, 'totp_change_rejected'),
+              }}));
+            }}
+            """
+        )
+
+    for state in ("committed", "rejected"):
+        assert _run(
+            {
+                "scenario": "setup_first_race",
+                "holdStatus": True,
+                "seedPendingOp": {"opId": f"op_race_{state}", "kind": "change"},
+                "serverOpState": state,
+            }
+        ) == {
+            "afterSetupFirst": {"setupHas": True, "lockHas": True},
+            "afterUnlockHas": False,
+        }
+    assert _run(
+        {
+            "scenario": "setup_cancel_with_lock_card",
+            "seedPendingOp": {"opId": "op_cancel_lc", "kind": "change"},
+            "serverOpState": "not_seen",
+        }
+    ) == {"setupHas": True, "lockHas": True}
+    assert _run({"scenario": "direct_reject_during_lock", "status": 403}) == {
+        "markerPresent": False,
+        "lockHasRejected": True,
+        "setupHasRejected": True,
+    }
+    assert _run({"scenario": "direct_reject_during_lock", "status": 500}) == {
+        "markerPresent": True,
+        "lockHasRejected": False,
+        "setupHasRejected": False,
+    }
+    assert _run({"scenario": "direct_reject_during_lock", "status": 409}) == {
+        "markerPresent": False,
+        "lockHasRejected": False,
+        "setupHasRejected": False,
+    }
+    assert _run({"scenario": "direct_403_no_lock"}) == {
+        "hasSpecificErr": True,
+        "hasDupRejected": False,
+    }
+
+
+def test_r17_settings_back_to_profiles_and_lost_reply_recheck():
+    combined_js = _r15_combined_js()
+    result = run_js(
+        f"""
+        {_r15_dom_preamble({})}
+        const window = {{ addEventListener() {{}} }};
+        const navigator = {{ clipboard: {{ writeText: async () => {{}} }} }};
+        const copyText = async () => true;
+        const refreshTotpCount = () => {{}};
+        const patchBodies = [];
+        const releasePatches = [];
+        let patchMode = 'hold'; // 'hold' | 'drop'
+        let serverAutoLock = 15;
+        let statusMode = 'ok'; // 'ok' | 'fail' | 'hold'
+        let releaseStatus = null;
+        let lockPosts = 0;
+        const api = async (method, path, body) => {{
+          if (method === 'PATCH' && path === '/vault/settings') {{
+            patchBodies.push(body.auto_lock_minutes);
+            if (patchMode === 'drop') {{
+              serverAutoLock = body.auto_lock_minutes;
+              throw new Error('Failed to fetch');
+            }}
+            await new Promise((r) => {{ releasePatches.push(r); }});
+            serverAutoLock = body.auto_lock_minutes;
+            return {{ auto_lock_minutes: body.auto_lock_minutes }};
+          }}
+          if (method === 'POST' && path === '/vault/lock') {{
+            lockPosts++;
+            return {{ locked: true, needs_setup: false, corrupted: false }};
+          }}
+          if (method === 'GET' && path === '/vault/status') {{
+            if (statusMode === 'fail') throw new Error('Status down');
+            if (statusMode === 'hold') {{
+              await new Promise((r) => {{ releaseStatus = r; }});
+            }}
+            return {{ locked: false, needs_setup: false, corrupted: false, item_count: 0, auto_lock_minutes: serverAutoLock }};
+          }}
+          if (method === 'GET' && path.startsWith('/vault/vaults')) return {{ vaults: [] }};
+          if (method === 'GET' && path.startsWith('/vault/items')) return {{ items: [] }};
+          if (method === 'GET' && path.startsWith('/vault/watchtower')) return {{ total_flagged: 0, weak_passwords: [], reused_passwords: [], expired_api_keys: [], expiring_api_keys: [] }};
+          if (method === 'GET' && path.startsWith('/totp/entries')) return {{ entries: [], running_profiles: [] }};
+          return {{}};
+        }};
+        {combined_js}
+
+        // #1: Hold PATCH Off (0), Escape -> Back to Profiles -> Vault -> Settings keeps controls disabled
+        vaultSessionToken = 'sess-1';
+        vaultOverlayOpen = true;
+        vaultStatusState = {{ locked: false, needs_setup: false, corrupted: false, auto_lock_minutes: 15 }};
+        openVaultSettingsModal();
+        byId['vs-autolock'].value = '0';
+        const pSave1 = byId['vs-save-btn'].onclick();
+        closeAllModals();
+        closeVaultOverlay();
+        openVaultOverlay();
+        await flush();
+        openVaultSettingsModal();
+        const afterBackReopen = {{
+          saveDisabled: byId['vs-save-btn'].disabled,
+          selDisabled: byId['vs-autolock'].disabled,
+          selValue: byId['vs-autolock'].value,
+          workingShown: hasText(modalRoot, 'working'),
+        }};
+        byId['vs-autolock'].value = '5';
+        await byId['vs-save-btn'].onclick();
+        const patchesWhileHeld = [...patchBodies];
+        releasePatches[0]();
+        await pSave1;
+        await flush();
+        const afterRelease0 = {{
+          selValue: byId['vs-autolock'].value,
+          stateAutoLock: vaultStatusState.auto_lock_minutes,
+          savedShown: hasText(modalRoot, 'vlt_set_saved'),
+          saveReenabled: !byId['vs-save-btn'].disabled,
+        }};
+        byId['vs-autolock'].value = '5';
+        const pSave2 = byId['vs-save-btn'].onclick();
+        releasePatches[1]();
+        await pSave2;
+        await flush();
+        const afterSave5 = {{ patchBodies: [...patchBodies], selValue: byId['vs-autolock'].value, serverAutoLock }};
+
+        // #2a: Lost Save reply (server committed 0) does NOT revert to 15; failed recheck shows retry -> Retry syncs to 0
+        patchMode = 'drop';
+        statusMode = 'fail';
+        byId['vs-autolock'].value = '0';
+        await byId['vs-save-btn'].onclick();
+        await flush();
+        const afterLostAndFailRecheck = {{
+          selValue: byId['vs-autolock'].value,
+          recheckVisible: byId['vs-recheck-btn'].style.display === '',
+          unconfirmedShown: hasText(modalRoot, 'vlt_set_unconfirmed'),
+        }};
+        statusMode = 'ok';
+        await byId['vs-recheck-btn'].onclick();
+        await flush();
+        const afterRetryRecheck = {{
+          selValue: byId['vs-autolock'].value,
+          stateAutoLock: vaultStatusState.auto_lock_minutes,
+          recheckHidden: byId['vs-recheck-btn'].style.display === 'none',
+          savedShown: hasText(modalRoot, 'vlt_set_saved'),
+        }};
+
+        // #2b: Newer user edit (30) while recheck is held is NOT overwritten by server 0
+        statusMode = 'hold';
+        byId['vs-autolock'].value = '0';
+        await byId['vs-save-btn'].onclick();
+        await flush();
+        byId['vs-autolock'].value = '30';
+        for (const fn of (byId['vs-autolock'].listeners.change || [])) fn({{ target: byId['vs-autolock'] }});
+        releaseStatus();
+        await flush();
+        const afterDirtyRecheck = {{
+          selValue: byId['vs-autolock'].value,
+          stateAutoLock: vaultStatusState.auto_lock_minutes,
+          syncedShown: hasText(modalRoot, 'vlt_set_synced'),
+        }};
+
+        // #1b: Lock during in-flight PATCH ignores late reply and mounts exactly 1 unlock input
+        patchMode = 'hold';
+        statusMode = 'ok';
+        byId['vs-autolock'].value = '60';
+        const pSave3 = byId['vs-save-btn'].onclick();
+        await lockVault(false);
+        await flush();
+        releasePatches[2]();
+        await pSave3;
+        await flush();
+        const lockOk = lockPosts === 1 && !vaultSessionToken && findNodes(overlay, (n) => n.id === 'vlt-unlock-pw').length === 1;
+
+        console.log(JSON.stringify({{
+          afterBackReopen, patchesWhileHeld, afterRelease0, afterSave5,
+          afterLostAndFailRecheck, afterRetryRecheck, afterDirtyRecheck, lockOk,
+        }}));
+        """
+    )
+    assert result == {
+        "afterBackReopen": {
+            "saveDisabled": True,
+            "selDisabled": True,
+            "selValue": "0",
+            "workingShown": True,
+        },
+        "patchesWhileHeld": [0],
+        "afterRelease0": {
+            "selValue": "0",
+            "stateAutoLock": 0,
+            "savedShown": True,
+            "saveReenabled": True,
+        },
+        "afterSave5": {"patchBodies": [0, 5], "selValue": "5", "serverAutoLock": 5},
+        "afterLostAndFailRecheck": {
+            "selValue": "0",
+            "recheckVisible": True,
+            "unconfirmedShown": True,
+        },
+        "afterRetryRecheck": {
+            "selValue": "0",
+            "stateAutoLock": 0,
+            "recheckHidden": True,
+            "savedShown": True,
+        },
+        "afterDirtyRecheck": {
+            "selValue": "30",
+            "stateAutoLock": 0,
+            "syncedShown": True,
+        },
+        "lockOk": True,
+    }
+
+
+def test_r17_rotation_delivery_while_on_profiles():
+    combined_js = _r15_combined_js()
+
+    def _run(mode):
+        return run_js(
+            f"""
+            {_r15_dom_preamble({"mode": mode})}
+            const window = {{ addEventListener() {{}} }};
+            const navigator = {{ clipboard: {{ writeText: async () => {{}} }} }};
+            const copyText = async () => true;
+            const refreshTotpCount = () => {{}};
+            let releaseRot = null;
+            let rejectRot = null;
+            let serverLocked = false;
+            const api = async (method, path) => {{
+              if (method === 'POST' && path === '/vault/password') {{
+                return await new Promise((resolve, reject) => {{ releaseRot = resolve; rejectRot = reject; }});
+              }}
+              if (method === 'POST' && path === '/vault/unlock') {{
+                serverLocked = false;
+                return {{ session_token: 'sess-new', locked: false, needs_setup: false, corrupted: false }};
+              }}
+              if (method === 'GET' && path === '/vault/status') {{
+                return {{ locked: serverLocked, needs_setup: false, corrupted: false, item_count: 0 }};
+              }}
+              if (method === 'GET' && path.startsWith('/vault/vaults')) return {{ vaults: [] }};
+              if (method === 'GET' && path.startsWith('/vault/items')) return {{ items: [] }};
+              if (method === 'GET' && path.startsWith('/vault/watchtower')) return {{ total_flagged: 0, weak_passwords: [], reused_passwords: [], expired_api_keys: [], expiring_api_keys: [] }};
+              if (method === 'GET' && path.startsWith('/totp/entries')) return {{ entries: [], running_profiles: [] }};
+              return {{}};
+            }};
+            {combined_js}
+
+            vaultSessionToken = 'sess-1';
+            vaultOverlayOpen = true;
+            openVaultSettingsModal();
+            byId['vs-rot-cur'].value = 'MasterOld!1';
+            byId['vs-rot-new'].value = 'MasterNew!2';
+            const pRot = byId['vs-rot-btn'].onclick();
+            closeAllModals();
+            closeVaultOverlay();
+
+            serverLocked = true;
+            if (opts.mode === 'ok') {{
+              releaseRot({{ locked: true, rotated: true }});
+            }} else if (opts.mode === 'drop') {{
+              rejectRot(new Error('Failed to fetch'));
+            }}
+            await pRot;
+            await flush();
+
+            await openVaultOverlay();
+            await flush();
+            const firstOpen = {{
+              hasOk: hasText(overlay, 'vlt_rot_ok'),
+              hasUnconfirmed: hasText(overlay, 'vlt_rot_unconfirmed'),
+              hasUnlockInput: findNodes(overlay, (n) => n.id === 'vlt-unlock-pw').length === 1,
+            }};
+
+            // Closing and reopening again must NOT replay the consumed outcome
+            closeVaultOverlay();
+            await openVaultOverlay();
+            await flush();
+            const secondOpen = {{
+              hasOk: hasText(overlay, 'vlt_rot_ok'),
+              hasUnconfirmed: hasText(overlay, 'vlt_rot_unconfirmed'),
+            }};
+
+            console.log(JSON.stringify({{ firstOpen, secondOpen }}));
+            """
+        )
+
+    assert _run("ok") == {
+        "firstOpen": {"hasOk": True, "hasUnconfirmed": False, "hasUnlockInput": True},
+        "secondOpen": {"hasOk": False, "hasUnconfirmed": False},
+    }
+    assert _run("drop") == {
+        "firstOpen": {"hasOk": False, "hasUnconfirmed": True, "hasUnlockInput": True},
+        "secondOpen": {"hasOk": False, "hasUnconfirmed": False},
+    }
+
+
+def test_r17_dialog_first_third_read_and_delayed_backup_error():
+    combined_js = _r15_combined_js()
+
+    def _run(opts):
+        return run_js(
+            f"""
+            {_r15_dom_preamble(opts)}
+            const window = {{ addEventListener() {{}} }};
+            const navigator = {{ clipboard: {{ writeText: async () => {{}} }} }};
+            const copyText = async () => true;
+            const statusResolvers = [];
+            let statusCallCount = 0;
+            let rejectBk = null;
+            let releasePw = null;
+            const serverOpState = opts.serverOpState ?? 'committed';
+            let holdStatusNow = !!opts.holdStatus;
+            const api = async (method, path, body, reqOpts = {{}}) => {{
+              const hdrOp = reqOpts?.extraHeaders?.['X-Totp-Password-Op'] || null;
+              if (method === 'GET' && path === '/vault/status') {{
+                return {{
+                  initialized: false,
+                  needs_setup: true,
+                  setup_state: 'state_b',
+                  encrypted: false,
+                  paired: false,
+                  locked: true,
+                  corrupted: false,
+                  totp_password_op_pending: false,
+                }};
+              }}
+              if (method === 'GET' && path === '/totp/status') {{
+                statusCallCount++;
+                const idx = statusCallCount;
+                if (holdStatusNow) {{
+                  await new Promise((r) => {{ statusResolvers.push({{ r, idx }}); }});
+                }}
+                const out = {{
+                  encrypted: true,
+                  locked: false,
+                  paired: false,
+                  corrupted: false,
+                  entry_count: 1,
+                  groups: [],
+                  unsynced_profiles: 0,
+                  totp_password_op_pending: false,
+                }};
+                // Plain 3rd read returns NO totp_password_op_state
+                if (hdrOp && idx <= 2) out.totp_password_op_state = serverOpState;
+                return out;
+              }}
+              if (method === 'GET' && path.startsWith('/totp/entries')) {{
+                return {{ encrypted: true, entries: [], running_profiles: [], groups: [], unsynced_profiles: 0 }};
+              }}
+              if (method === 'POST' && path === '/totp/unlock') {{
+                return {{ locked: false, paired: false, unlocked_entries: 1 }};
+              }}
+              if (method === 'POST' && path === '/totp/lock?standalone_only=true') {{
+                return {{ locked: true, encrypted: true, paired: false }};
+              }}
+              if (method === 'POST' && path === '/totp/backup/import') {{
+                return await new Promise((_, reject) => {{ rejectBk = reject; }});
+              }}
+              if (method === 'POST' && path === '/totp/password') {{
+                return await new Promise((resolve) => {{ releasePw = resolve; }});
+              }}
+              return {{}};
+            }};
+            {combined_js}
+
+            if (opts.scenario === 'dialog_first_third_read') {{
+              openVaultOverlay();
+              await flush();
+              openTotpVaultModal();
+              await flush();
+              // Dialog-first: release index 1 (Dialog) FIRST, then index 0 (Setup), then force 3rd plain GET
+              statusResolvers[1].r();
+              await flush();
+              const afterDialog = {{
+                setupHas: hasText(overlay, 'totp_change_' + serverOpState),
+                lockHas: hasText(modalRoot, 'totp_change_' + serverOpState),
+              }};
+              statusResolvers[0].r();
+              await flush();
+              // Force a 3rd plain GET /totp/status (no op header, no totp_password_op_state) through Setup hook
+              vaultSetupAmbiguous = true;
+              const pThird = vaultSetupGateHook.refreshFromServer();
+              await flush();
+              while (statusResolvers.length > 0) {{
+                const next = statusResolvers.shift();
+                if (next && next.idx >= 3) next.r();
+              }}
+              await pThird;
+              await flush();
+              const afterThird = {{
+                statusCallCount,
+                setupHas: hasText(overlay, 'totp_change_' + serverOpState),
+                lockHas: hasText(modalRoot, 'totp_change_' + serverOpState),
+              }};
+              // Unlock clears lock card notice
+              holdStatusNow = false;
+              byId['tv-unlock-pw'].value = 'pw';
+              await findNodes(modalRoot, (n) => n.tag === 'form')[0].onsubmit({{ preventDefault() {{}} }});
+              await flush();
+              findNodes(modalRoot, (n) => n.textContent === 'totp_tab_security')[0].onclick();
+              await flush();
+              console.log(JSON.stringify({{
+                afterDialog, afterThird,
+                afterUnlockHas: hasText(modalRoot, 'totp_change_' + serverOpState),
+              }}));
+            }} else if (opts.scenario === 'delayed_backup_error') {{
+              openVaultOverlay();
+              await flush();
+              totpStandaloneDocAuthed = true;
+              openTotpVaultModal();
+              await flush();
+              findNodes(modalRoot, (n) => n.textContent === 'totp_tab_security')[0].onclick();
+              await flush();
+              byId['tv-bk-pw'].value = '12345678';
+              const fileInput = findNodes(modalRoot, (n) => n.tag === 'input' && n.type === 'file')[0];
+              const pBk = fileInput.onchange({{ target: {{ files: [{{ text: async () => '{{}}' }}], value: 'x' }} }});
+              await flush();
+              byId['tv-pw-cur'].value = 'oldpw!';
+              byId['tv-pw-new'].value = byId['tv-pw-conf'].value = 'newpw!';
+              const pSave = byId['tv-pw-save-btn'].onclick();
+              await flush();
+              releasePw({{ encrypted: true, paired: false, corrupted: false, entry_count: 1, groups: [], unsynced_profiles: 0 }});
+              await pSave;
+              await flush();
+              rejectBk(Object.assign(new Error('Invalid backup format'), {{ status: 400 }}));
+              await pBk;
+              await flush();
+              console.log(JSON.stringify({{
+                secHasCommitted: hasText(modalRoot, 'totp_change_committed'),
+                setupHasCommitted: hasText(overlay, 'totp_change_committed'),
+                hasBackupErr: hasText(modalRoot, 'Invalid backup format'),
+              }}));
+            }}
+            """
+        )
+
+    for state in ("committed", "rejected"):
+        res = _run(
+            {
+                "scenario": "dialog_first_third_read",
+                "holdStatus": True,
+                "seedPendingOp": {"opId": f"op_df_{state}", "kind": "change"},
+                "serverOpState": state,
+            }
+        )
+        assert res["afterDialog"] == {"setupHas": True, "lockHas": True}
+        assert res["afterThird"]["setupHas"] is True
+        assert res["afterThird"]["lockHas"] is True
+        assert res["afterThird"]["statusCallCount"] >= 3
+        assert res["afterUnlockHas"] is False
+
+    assert _run({"scenario": "delayed_backup_error", "holdStatus": False}) == {
+        "secHasCommitted": True,
+        "setupHasCommitted": True,
+        "hasBackupErr": True,
+    }
+
+
+def test_r18_settings_save_seq_header_reopen_render_stale_poll_and_superseded_recheck():
+    combined_js = _r15_combined_js()
+    result = run_js(
+        f"""
+        {_r15_dom_preamble({})}
+        const window = {{ addEventListener() {{}} }};
+        const navigator = {{ clipboard: {{ writeText: async () => {{}} }} }};
+        const copyText = async () => true;
+        const refreshTotpCount = () => {{}};
+        const sentSeqs = [];
+        const sentVersions = [];
+        let serverAutoLock = 15;
+        let serverSettingsVersion = 0;
+        let patchMode = 'ok'; // 'ok' | 'drop' | 'hold'
+        let rotMode = 'ok'; // 'ok' | 'hold_403'
+        const patchQueue = [];
+        const rotQueue = [];
+        const statusQueue = [];
+        const vaultsQueue = [];
+        let statusBehavior = 'ok'; // 'ok' | 'fail' | 'hold' | '423'
+        let vaultsBehavior = 'ok'; // 'ok' | 'hold'
+        const api = async (method, path, body, reqOpts = {{}}) => {{
+          if (method === 'PATCH' && path === '/vault/settings') {{
+            sentSeqs.push(reqOpts?.extraHeaders?.['X-Vault-Save-Seq'] || null);
+            sentVersions.push(reqOpts?.extraHeaders?.['X-Vault-Settings-Version'] ?? null);
+            if (patchMode === 'hold') {{
+              return await new Promise((resolve, reject) => {{
+                patchQueue.push({{ body, resolve, reject }});
+              }});
+            }}
+            if (patchMode === 'drop') {{
+              serverAutoLock = body.auto_lock_minutes;
+              serverSettingsVersion += 1;
+              throw new Error('Failed to fetch');
+            }}
+            serverAutoLock = body.auto_lock_minutes;
+            serverSettingsVersion += 1;
+            return {{ auto_lock_minutes: body.auto_lock_minutes, settings_version: serverSettingsVersion }};
+          }}
+          if (method === 'POST' && path === '/vault/password' && rotMode === 'hold_403') {{
+            return await new Promise((_resolve, reject) => {{
+              rotQueue.push(() => {{
+                const err = new Error('invalid_passphrase');
+                err.status = 403;
+                err.vaultReason = 'invalid_passphrase';
+                reject(err);
+              }});
+            }});
+          }}
+          if (method === 'GET' && path === '/vault/status') {{
+            if (statusBehavior === 'fail') throw new Error('Status down');
+            if (statusBehavior === '423') {{
+              const err = new Error('locked');
+              err.status = 423;
+              throw err;
+            }}
+            if (statusBehavior === 'hold') {{
+              return await new Promise((resolve, reject) => {{ statusQueue.push({{ resolve, reject }}); }});
+            }}
+            return {{ locked: false, needs_setup: false, corrupted: false, item_count: 0, auto_lock_minutes: serverAutoLock, settings_version: serverSettingsVersion }};
+          }}
+          if (method === 'GET' && path.startsWith('/vault/vaults')) {{
+            if (vaultsBehavior === 'hold') {{
+              return await new Promise((resolve, reject) => {{ vaultsQueue.push({{ resolve, reject }}); }});
+            }}
+            return {{ vaults: [] }};
+          }}
+          if (method === 'GET' && path.startsWith('/vault/items')) return {{ items: [] }};
+          if (method === 'GET' && path.startsWith('/vault/watchtower')) return {{ total_flagged: 0, weak_passwords: [], reused_passwords: [], expired_api_keys: [], expiring_api_keys: [] }};
+          if (method === 'GET' && path.startsWith('/totp/entries')) return {{ entries: [], running_profiles: [] }};
+          return {{}};
+        }};
+        {combined_js}
+
+        // #1: Strictly increasing X-Vault-Save-Seq header on PATCH /vault/settings
+        vaultSessionToken = 'sess-1';
+        vaultOverlayOpen = true;
+        vaultStatusState = {{ locked: false, needs_setup: false, corrupted: false, auto_lock_minutes: 15 }};
+        openVaultSettingsModal();
+        byId['vs-autolock'].value = '5';
+        await byId['vs-save-btn'].onclick();
+        await flush();
+        byId['vs-autolock'].value = '15';
+        await byId['vs-save-btn'].onclick();
+        await flush();
+        const seqHeaders = [...sentSeqs];
+        const strictlyIncreasing = seqHeaders.length === 2 && Number(seqHeaders[1]) > Number(seqHeaders[0]);
+
+        // #2: Delayed recheck resolving while reopen /vault/vaults is held must NOT blank workspace
+        const reopenResults = {{}};
+        for (const order of ['recheck_first', 'vaults_first']) {{
+          statusQueue.length = 0;
+          vaultsQueue.length = 0;
+          patchMode = 'drop';
+          statusBehavior = 'hold';
+          vaultsBehavior = 'ok';
+          openVaultSettingsModal();
+          byId['vs-autolock'].value = '0';
+          await byId['vs-save-btn'].onclick();
+          await flush();
+          closeAllModals();
+          closeVaultOverlay();
+          statusBehavior = 'ok';
+          vaultsBehavior = 'hold';
+          const pOpen = openVaultOverlay();
+          await flush();
+          if (order === 'recheck_first') {{
+            statusQueue.shift().resolve({{ locked: false, needs_setup: false, corrupted: false, item_count: 0, auto_lock_minutes: 0 }});
+            await flush();
+            vaultsQueue.shift().resolve({{ vaults: [] }});
+          }} else {{
+            vaultsQueue.shift().resolve({{ vaults: [] }});
+            await flush();
+            statusQueue.shift().resolve({{ locked: false, needs_setup: false, corrupted: false, item_count: 0, auto_lock_minutes: 0 }});
+          }}
+          await pOpen;
+          await flush();
+          reopenResults[order] = {{
+            childCount: overlay.children.length,
+            hasBack: findNodes(overlay, (n) => n.id === 'vlt-back-btn').length === 1,
+            hasLock: findNodes(overlay, (n) => n.id === 'vlt-lock-btn').length === 1,
+          }};
+          statusBehavior = 'ok';
+          vaultsBehavior = 'ok';
+        }}
+
+        // Without versions use request order. With versions the first request can read last.
+        const reopenedPolicies = [];
+        for (const [versioned, order] of [[false,[0,1]], [false,[1,0]], [true,[0,1]], [true,[1,0]]]) {{
+          vaultStatusState.auto_lock_minutes = 15;
+          patchMode = 'drop';
+          statusBehavior = 'hold';
+          openVaultSettingsModal();
+          byId['vs-autolock'].value = '0';
+          await byId['vs-save-btn'].onclick();
+          await flush();
+          closeAllModals();
+          closeVaultOverlay();
+          const reopening = openVaultOverlay();
+          await flush();
+          const reads = statusQueue.splice(0);
+          for (const i of order) {{
+            const latest = versioned ? i === 0 : i === 1;
+            reads[i].resolve({{ locked: false, needs_setup: false, corrupted: false,
+              auto_lock_minutes: latest ? 0 : 15,
+              ...(versioned ? {{ settings_version: serverSettingsVersion - (latest ? 0 : 1) }} : {{}}) }});
+            await flush();
+          }}
+          await reopening;
+          openVaultSettingsModal();
+          reopenedPolicies.push([vaultStatusState.auto_lock_minutes, byId['vs-autolock'].value,
+            hasText(byId['vlt-autolock-pill'], 'vlt_autolock_off'),
+            !versioned || (vaultSettingsVersion === serverSettingsVersion &&
+              vaultStatusState.settings_version === serverSettingsVersion)]);
+          closeAllModals();
+        }}
+
+        // #3: Pre-Save poll returning 15m after lost Off (0) + failed recheck must NOT clear unconfirmed
+        serverAutoLock = 15;
+        vaultStatusState.auto_lock_minutes = 15;
+        statusQueue.length = 0;
+        statusBehavior = 'hold';
+        const pOldPoll = loadVaultData({{ silent: true, fromPoll: true }});
+        await flush();
+        openVaultSettingsModal();
+        patchMode = 'drop';
+        statusBehavior = 'fail';
+        byId['vs-autolock'].value = '0';
+        await byId['vs-save-btn'].onclick();
+        await flush();
+        // Even a higher revision cannot settle a different save generation.
+        statusQueue.shift().resolve({{ locked: false, needs_setup: false, corrupted: false, item_count: 0,
+          auto_lock_minutes: 15, settings_version: serverSettingsVersion }});
+        await pOldPoll;
+        await flush();
+        const afterOldPoll = {{
+          selValue: byId['vs-autolock'].value,
+          stateAutoLock: vaultStatusState.auto_lock_minutes,
+          recheckVisible: byId['vs-recheck-btn'].style.display === '',
+          unconfirmedShown: hasText(modalRoot, 'vlt_set_unconfirmed'),
+          syncedShown: hasText(modalRoot, 'vlt_set_synced'),
+        }};
+        // Next fresh poll settles to 0
+        statusBehavior = 'ok';
+        await loadVaultData({{ silent: true, fromPoll: true }});
+        await flush();
+        const afterFreshPoll = {{
+          selValue: byId['vs-autolock'].value,
+          stateAutoLock: vaultStatusState.auto_lock_minutes,
+          recheckHidden: byId['vs-recheck-btn'].style.display === 'none',
+          savedShown: hasText(modalRoot, 'vlt_set_saved'),
+        }};
+
+        // #4a: Held recheck failing AFTER newer poll already settled Off must NOT restore warning or Retry
+        statusQueue.length = 0;
+        statusBehavior = 'hold';
+        patchMode = 'drop';
+        byId['vs-autolock'].value = '0';
+        await byId['vs-save-btn'].onclick();
+        await flush();
+        statusBehavior = 'ok';
+        await loadVaultData({{ silent: true, fromPoll: true }});
+        await flush();
+        statusQueue.shift().reject(new Error('late timeout'));
+        await flush();
+        const afterLateRecheckFail = {{
+          selValue: byId['vs-autolock'].value,
+          recheckHidden: byId['vs-recheck-btn'].style.display === 'none',
+          savedShown: hasText(modalRoot, 'vlt_set_saved'),
+          unconfirmedShown: hasText(modalRoot, 'vlt_set_unconfirmed'),
+        }};
+        await loadVaultData({{ silent: true, fromPoll: true }});
+        await flush();
+        const afterNextCleanPoll = {{
+          recheckHidden: byId['vs-recheck-btn'].style.display === 'none',
+          savedShown: hasText(modalRoot, 'vlt_set_saved'),
+          unconfirmedShown: hasText(modalRoot, 'vlt_set_unconfirmed'),
+        }};
+
+        // #4b: Held recheck returning authoritative 423 still locks the Vault
+        statusQueue.length = 0;
+        statusBehavior = 'hold';
+        patchMode = 'drop';
+        byId['vs-autolock'].value = '0';
+        await byId['vs-save-btn'].onclick();
+        await flush();
+        const err423 = new Error('locked');
+        err423.status = 423;
+        statusQueue.shift().reject(err423);
+        await flush();
+        const lockedOn423 = !vaultSessionToken && findNodes(overlay, (n) => n.id === 'vlt-unlock-pw').length === 1;
+
+        // R20 (§35 #3): Changing selection clears prior success, poll preserves edit, pending Save shows working
+        vaultSessionToken = 'sess-r20';
+        vaultOverlayOpen = true;
+        serverAutoLock = 15;
+        serverSettingsVersion = 0;
+        vaultStatusState = {{ locked: false, needs_setup: false, corrupted: false, auto_lock_minutes: 15, settings_version: 0 }};
+        vaultSettingsVersion = 0;
+        statusBehavior = 'ok';
+        patchMode = 'ok';
+        openVaultSettingsModal();
+        byId['vs-autolock'].value = '0';
+        await byId['vs-save-btn'].onclick();
+        await flush();
+        const versionHeadersSent = sentVersions.slice(-1)[0];
+        const savedAfterOff = hasText(byId['vs-policy-msg'], 'vlt_set_saved') && byId['vs-policy-msg'].className.includes('ok');
+        byId['vs-autolock'].value = '5';
+        for (const fn of (byId['vs-autolock'].listeners.change || [])) fn({{ target: byId['vs-autolock'] }});
+        await loadVaultData({{ silent: true, fromPoll: true }});
+        await flush();
+        const dirtyEditClearedSaved = byId['vs-autolock'].value === '5' && byId['vs-policy-msg'].style.display === 'none' && !hasText(byId['vs-policy-msg'], 'vlt_set_saved');
+        patchMode = 'hold';
+        const pHoldSave = byId['vs-save-btn'].onclick();
+        await flush();
+        const pendingSaveWorking = byId['vs-save-btn'].disabled && hasText(byId['vs-policy-msg'], 'working') && byId['vs-policy-msg'].className.includes('info');
+        const heldPatch = patchQueue.shift();
+        serverAutoLock = heldPatch.body.auto_lock_minutes;
+        serverSettingsVersion += 1;
+        heldPatch.resolve({{ auto_lock_minutes: serverAutoLock, settings_version: serverSettingsVersion }});
+        await pHoldSave;
+        await flush();
+        const settledSaveOk = !byId['vs-save-btn'].disabled && hasText(byId['vs-policy-msg'], 'vlt_set_saved');
+
+        // R20 (§35 #4): Delayed policy recheck must NOT overwrite password validation error in #vs-rotation-msg
+        patchMode = 'drop';
+        statusBehavior = 'hold';
+        statusQueue.length = 0;
+        byId['vs-autolock'].value = '0';
+        await byId['vs-save-btn'].onclick();
+        await flush();
+        byId['vs-rot-new'].value = 'short';
+        await byId['vs-rot-btn'].onclick();
+        await flush();
+        statusQueue.shift().resolve({{ locked: false, needs_setup: false, corrupted: false, item_count: 0, auto_lock_minutes: 0, settings_version: serverSettingsVersion }});
+        await flush();
+        const separatedMsgs = {{
+          policySaved: hasText(byId['vs-policy-msg'], 'vlt_set_saved'),
+          rotShortErr: hasText(byId['vs-rotation-msg'], 'vlt_setup_short'),
+          draftKept: byId['vs-rot-new'].value === 'short',
+        }};
+
+        // R20 Finding #1A: Reopen Settings while recheck is in flight keeps info style (not err)
+        statusQueue.length = 0;
+        byId['vs-autolock'].value = '5';
+        await byId['vs-save-btn'].onclick();
+        await flush();
+        closeAllModals();
+        openVaultSettingsModal();
+        const reopenRecheck = {{
+          isInfo: byId['vs-policy-msg'].className.includes('info'),
+          isErr: byId['vs-policy-msg'].className.includes('err'),
+          hasText: hasText(byId['vs-policy-msg'], 'vlt_set_rechecking'),
+        }};
+        statusQueue.shift().reject(new Error('recheck down'));
+        await flush();
+
+        // R20 Finding #1B: Reopen Settings during held Rotate 403 while policy unconfirmed preserves #vs-policy-msg + Retry
+        rotMode = 'hold_403';
+        byId['vs-rot-cur'].value = 'WrongPass!9';
+        byId['vs-rot-new'].value = 'NewValid!99';
+        const pRot = byId['vs-rot-btn'].onclick();
+        await flush();
+        closeAllModals();
+        openVaultSettingsModal();
+        rotQueue.shift()();
+        await pRot;
+        await flush();
+        const reopenRotUnconfirmed = {{
+          recheckVisible: byId['vs-recheck-btn'].style.display === '',
+          policyVisible: byId['vs-policy-msg'].style.display === 'block',
+          policyIsErr: byId['vs-policy-msg'].className.includes('err'),
+          policyText: hasText(byId['vs-policy-msg'], 'vlt_set_unconfirmed'),
+          rotErr: hasText(byId['vs-rotation-msg'], 'vlt_unlock_err'),
+        }};
+        rotMode = 'ok';
+        statusBehavior = 'ok';
+        patchMode = 'ok';
+
+        console.log(JSON.stringify({{
+          seqHeaders, strictlyIncreasing, reopenResults, reopenedPolicies, afterOldPoll, afterFreshPoll,
+          afterLateRecheckFail, afterNextCleanPoll, lockedOn423,
+          versionHeadersSent, savedAfterOff, dirtyEditClearedSaved, pendingSaveWorking, settledSaveOk,
+          separatedMsgs, reopenRecheck, reopenRotUnconfirmed,
+        }}));
+        """
+    )
+    assert result["strictlyIncreasing"] is True
+    assert result["reopenedPolicies"] == [[0, "0", True, True]] * 4
+    assert result["reopenResults"] == {
+        "recheck_first": {"childCount": 2, "hasBack": True, "hasLock": True},
+        "vaults_first": {"childCount": 2, "hasBack": True, "hasLock": True},
+    }
+    assert result["afterOldPoll"] == {
+        "selValue": "0",
+        "stateAutoLock": 15,
+        "recheckVisible": True,
+        "unconfirmedShown": True,
+        "syncedShown": False,
+    }
+    assert result["afterFreshPoll"] == {
+        "selValue": "0",
+        "stateAutoLock": 0,
+        "recheckHidden": True,
+        "savedShown": True,
+    }
+    assert result["afterLateRecheckFail"] == {
+        "selValue": "0",
+        "recheckHidden": True,
+        "savedShown": True,
+        "unconfirmedShown": False,
+    }
+    assert result["afterNextCleanPoll"] == {
+        "recheckHidden": True,
+        "savedShown": True,
+        "unconfirmedShown": False,
+    }
+    assert result["lockedOn423"] is True
+    assert result["versionHeadersSent"] == "0"
+    assert result["savedAfterOff"] is True
+    assert result["dirtyEditClearedSaved"] is True
+    assert result["pendingSaveWorking"] is True
+    assert result["settledSaveOk"] is True
+    assert result["separatedMsgs"] == {
+        "policySaved": True,
+        "rotShortErr": True,
+        "draftKept": True,
+    }
+    assert result["reopenRecheck"] == {"isInfo": True, "isErr": False, "hasText": True}
+    assert result["reopenRotUnconfirmed"] == {
+        "recheckVisible": True,
+        "policyVisible": True,
+        "policyIsErr": True,
+        "policyText": True,
+        "rotErr": True,
+    }

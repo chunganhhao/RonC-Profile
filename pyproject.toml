@@ -35,6 +35,9 @@ known-first-party = ["src"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests", "chrome_engine/tests"]
+markers = [
+    "live_e2e: opt-in real loopback + headless Chromium / AppKit E2E tests (set RONC_LIVE_E2E=1)",
+]
 
 [tool.ruff.lint.per-file-ignores]
 # Standalone scripts that drive a running RonC Profile; one must edit sys.path first.

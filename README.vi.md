@@ -34,6 +34,7 @@ RonC Profile quản lý các profile trình duyệt chống phát hiện: mỗi 
 - [Tính năng](#tính-năng)
 - [Yêu cầu](#yêu-cầu)
 - [Bắt đầu nhanh](#bắt-đầu-nhanh)
+- [Kho hợp nhất](#kho-hợp-nhất)
 - [Timezone, locale và Kiểm tra IP](#timezone-locale-và-kiểm-tra-ip)
 - [Chế độ server và web panel](#chế-độ-server-và-web-panel)
 - [MCP: cho AI điều khiển trình duyệt](#mcp-cho-ai-điều-khiển-trình-duyệt)
@@ -98,6 +99,15 @@ python -m src.main          # Cửa sổ desktop Flet cổ điển
 - **Windows bấm đúp:** mở `run_ronc_profile.bat` (mặc định mở Flet `src.main`; thêm `--webview` để thử `src.webview_app`).
 
 Ứng dụng mở cửa sổ quản lý và chạy API tại `http://127.0.0.1:8000` (cổng loopback trống tự động với `src.webview_app`); tài liệu API ở `/docs`. Đặt `FOXPROFILE_LANG=vi` để dùng giao diện tiếng Việt.
+
+## Kho hợp nhất
+
+Chạy `python -m src.webview_app`, chọn **Kho Mật khẩu** để quản lý thông tin đăng nhập, khóa API, ghi chú bảo mật và 2FA liên kết. Bản Flet cổ điển chỉ có hộp thoại 2FA, không có toàn bộ giao diện Kho.
+
+1. **Khởi tạo hoặc nâng cấp.** Trước khi nâng cấp, đóng mọi ứng dụng đang dùng kho và lưu một bản sao ngoại tuyến có bảo vệ của `totp_vault.json` cũ (có thể chứa bí mật chưa mã hóa). Nếu được hỏi, nhập mật khẩu 2FA hiện tại. Mật khẩu cũ dài 6–7 ký tự chỉ dùng để xác thực. Đặt và xác nhận Master Password mạnh, tối thiểu 8 ký tự, rồi chọn **Khởi tạo Kho**. Kiểm tra đúng tài khoản trước khi liên kết 2FA với mục đăng nhập. Sau khi ghép kho, giữ `secrets_vault.json`, `totp_vault.json` và tệp ẩn `.ronc_vault_paired.json` cùng nhau. Không trộn tệp từ các lần sao lưu khác nhau.
+2. **Khóa khi rời máy.** Bấm **Khóa**, đừng chỉ quay lại màn hình trước. Trong **Cài đặt**, chọn thời gian tự khóa khi không thao tác (mặc định 15 phút). Sau 30 giây, Kho sẽ thử xóa giá trị vừa sao chép nếu nội dung bảng tạm vẫn khớp. Thiếu quyền đọc bảng tạm hoặc đóng ứng dụng có thể khiến giá trị đó còn lại.
+3. **Sao lưu.** Vào **Sao lưu → Xuất**, giữ chọn **Bao gồm kho 2FA** để mang theo mã liên kết sang kho mới. Đặt mật khẩu sao lưu riêng, mạnh, tối thiểu 8 ký tự và cất riêng với tệp. Bấm **Xuất Backup**, hoàn tất hộp thoại lưu rồi xác nhận tệp `.roncvault.json` tồn tại và không rỗng. Tên tệp hiện trên giao diện chưa chứng minh đã lưu thành công.
+4. **Khôi phục.** Thao tác này nhập gộp dữ liệu, không đưa kho về trạng thái cũ. Nếu kho đích đã có dữ liệu, hãy sao lưu trước. Khởi tạo hoặc mở kho đích bằng Master Password của kho đó. Vào **Sao lưu → Khôi phục**, chọn tệp, nhập **mật khẩu sao lưu** rồi bấm **Xem trước khôi phục**. Kiểm tra `items_to_import` và `totp_to_import`. Dừng nếu `conflicts` hoặc `unresolved` khác dự kiến. Giữ `reject` trừ khi chủ động muốn giữ cả hai mục 2FA xung đột (`keep_both`). Xem trước lại sau mỗi thay đổi rồi bấm **Khôi phục Backup**. Khóa và mở lại để kiểm tra tài khoản cùng liên kết 2FA. Không bấm **Mã +1** để thử HOTP vì thao tác này tăng bộ đếm.
 
 ## Timezone, locale và Kiểm tra IP
 

@@ -10,9 +10,12 @@ Python process. Flet desktop (`src/main.py`) remains untouched.
 from __future__ import annotations
 
 import argparse
+import contextlib
+import inspect
 import os
 import socket
 import sys
+import tempfile
 import threading
 import time
 import urllib.request
@@ -107,16 +110,247 @@ def _apply_macos_chrome(ns_window: Any, theme_name: str, *, _appkit: Any = None)
         return False
 
 
-class _DesktopBridge:
-    """Small pywebview js_api bridge for syncing native macOS window chrome with UI theme."""
+def _sanitize_download_filename(filename: Any) -> str:
+    raw = Path(str(filename or "")).name
+    cleaned = "".join(ch for ch in raw if ord(ch) >= 32 and ord(ch) != 127)
+    return "export.json" if cleaned in ("", ".", "..") else cleaned
 
-    def __init__(self) -> None:
+
+_MACOS_SECRET_PASTEBOARD_MARKERS = (
+    "org.nspasteboard.ConcealedType",
+    "org.nspasteboard.TransientType",
+)
+
+
+def _gtk_picker_confirms_overwrite(gui: Any) -> bool:
+    """Return True when the installed pywebview GTK backend enables overwrite confirmation (#1912)."""
+    browser_view = getattr(gui, "BrowserView", None)
+    method = getattr(browser_view, "create_file_dialog", None)
+    if method is None:
+        return False
+    try:
+        return "set_do_overwrite_confirmation" in inspect.getsource(method)
+    except (OSError, TypeError):
+        return False
+
+
+class _DesktopBridge:
+    """Small pywebview js_api bridge for native chrome, atomic saves, and macOS clipboard."""
+
+    def __init__(self, *, _appkit: Any = None, _pasteboard_factory: Any = None) -> None:
         self._window: Any = None
         self._lock = threading.Lock()
+        self._save_lock = threading.Lock()
+        self._clipboard_lock = threading.Lock()
+        self._closed = False
+        self._last_secret: str | None = None
+        self._appkit = _appkit
+        self._pasteboard_factory = _pasteboard_factory
 
     def bind(self, window: Any) -> None:
         with self._lock:
             self._window = window
+
+    def save_file(self, filename: str, content: str) -> dict[str, Any]:
+        """Prompt with the OS Save dialog and atomically replace the destination file."""
+        if not self._save_lock.acquire(blocking=False):
+            return {"saved": False, "cancelled": True, "busy": True}
+        try:
+            if not isinstance(content, str):
+                return {"saved": False, "cancelled": False, "error": "Invalid file content."}
+            with self._lock:
+                win = self._window
+            if win is None:
+                return {
+                    "saved": False,
+                    "cancelled": False,
+                    "error": "Desktop window is unavailable.",
+                }
+            import webview
+
+            save_type = getattr(
+                getattr(webview, "FileDialog", None),
+                "SAVE",
+                getattr(webview, "SAVE_DIALOG", 30),
+            )
+            downloads = Path.home() / "Downloads"
+            directory = str(downloads) if downloads.is_dir() else ""
+            safe_name = _sanitize_download_filename(filename)
+            selected = win.create_file_dialog(
+                save_type,
+                directory=directory,
+                save_filename=safe_name,
+            )
+            if isinstance(selected, (tuple, list)):
+                dest_str = str(selected[0]) if selected and selected[0] else ""
+            elif isinstance(selected, str):
+                dest_str = selected
+            else:
+                dest_str = ""
+            if not dest_str:
+                return {"saved": False, "cancelled": True}
+
+            dest = Path(dest_str)
+            # shortcut: pywebview 6.2.1 GTK FileChooser lacks do-overwrite-confirmation (fixed upstream in r0x0r/pywebview#1912); auto-disables once min pywebview includes #1912.
+            gui = getattr(win, "gui", None)
+            if (
+                getattr(gui, "renderer", None) == "gtkwebkit2"
+                and not _gtk_picker_confirms_overwrite(gui)
+                and os.path.lexists(dest)
+                and not dest.is_dir()
+            ):
+                confirm = getattr(win, "create_confirmation_dialog", None)
+                if not callable(confirm):
+                    return {"saved": False, "cancelled": True}
+                try:
+                    confirmed = confirm(
+                        "Overwrite file?",
+                        f'"{dest.name}" already exists. Replace it?',
+                    )
+                except Exception as exc:
+                    return {
+                        "saved": False,
+                        "cancelled": False,
+                        "error": str(exc) or type(exc).__name__,
+                    }
+                if confirmed is False:
+                    return {"saved": False, "cancelled": True}
+                if confirmed is not True:
+                    return {
+                        "saved": False,
+                        "cancelled": False,
+                        "error": "Could not confirm file overwrite.",
+                    }
+            tmp_path: str | None = None
+            try:
+                data = content.encode("utf-8")
+                with tempfile.NamedTemporaryFile(
+                    mode="wb",
+                    dir=str(dest.parent),
+                    prefix=f".{dest.name}.",
+                    suffix=".tmp",
+                    delete=False,
+                ) as tmp:
+                    tmp_path = tmp.name
+                    tmp.write(data)
+                    tmp.flush()
+                    os.fsync(tmp.fileno())
+                os.replace(tmp_path, dest)
+                tmp_path = None
+                return {"saved": True, "cancelled": False, "filename": dest.name}
+            except Exception as exc:
+                if tmp_path is not None:
+                    with contextlib.suppress(OSError):
+                        os.unlink(tmp_path)
+                return {
+                    "saved": False,
+                    "cancelled": False,
+                    "error": str(exc) or type(exc).__name__,
+                }
+        finally:
+            self._save_lock.release()
+
+    def _get_macos_pasteboard(self) -> tuple[Any, Any] | None:
+        if self._pasteboard_factory is not None:
+            str_type = getattr(self._appkit, "NSPasteboardTypeString", None)
+            if str_type is None:
+                try:
+                    import AppKit
+
+                    str_type = AppKit.NSPasteboardTypeString
+                except ImportError:
+                    str_type = "public.utf8-plain-text"
+            return (self._pasteboard_factory(), str_type)
+        if sys.platform != "darwin":
+            return None
+        appkit = self._appkit
+        if appkit is None:
+            try:
+                import AppKit as appkit
+            except ImportError:
+                return None
+        return (appkit.NSPasteboard.generalPasteboard(), appkit.NSPasteboardTypeString)
+
+    def _mark_macos_pasteboard_secret(self, pb: Any) -> None:
+        set_data = getattr(pb, "setData_forType_", None)
+        if not callable(set_data):
+            return
+        ns_data = getattr(self._appkit, "NSData", None)
+        if ns_data is None and sys.platform == "darwin":
+            try:
+                import Foundation
+
+                ns_data = Foundation.NSData
+            except ImportError:
+                ns_data = None
+        if ns_data is not None:
+            empty = ns_data.data()
+        elif self._pasteboard_factory is not None:
+            empty = b""
+        else:
+            return
+        for marker in _MACOS_SECRET_PASTEBOARD_MARKERS:
+            with contextlib.suppress(Exception):
+                set_data(empty, marker)
+
+    def clipboard_write(self, text: str) -> dict[str, Any]:
+        """Write text to macOS NSPasteboard and track it for exact-match cleanup."""
+        val = str(text)
+        with self._clipboard_lock:
+            if self._closed:
+                return {"supported": True, "ok": False}
+            pair = self._get_macos_pasteboard()
+            if pair is None:
+                return {"supported": False, "ok": False}
+            pb, str_type = pair
+            try:
+                pb.clearContents()
+                ok = bool(pb.setString_forType_(val, str_type))
+                if ok:
+                    self._mark_macos_pasteboard_secret(pb)
+                    self._last_secret = val
+                return {"supported": True, "ok": ok}
+            except Exception:
+                return {"supported": True, "ok": False}
+
+    def clipboard_clear_if_matches(self, expected: str) -> dict[str, Any]:
+        """Clear macOS NSPasteboard only if its string content matches expected verbatim."""
+        exp = str(expected)
+        with self._clipboard_lock:
+            if self._closed:
+                return {"supported": True, "ok": False, "cleared": False}
+            pair = self._get_macos_pasteboard()
+            if pair is None:
+                return {"supported": False, "ok": False, "cleared": False}
+            pb, str_type = pair
+            try:
+                cur = pb.stringForType_(str_type)
+                cleared = False
+                if cur == exp:
+                    pb.clearContents()
+                    cleared = True
+                if self._last_secret == exp:
+                    self._last_secret = None
+                return {"supported": True, "ok": True, "cleared": cleared}
+            except Exception:
+                return {"supported": True, "ok": False, "cleared": False}
+
+    def _cleanup_clipboard(self) -> None:
+        with self._clipboard_lock:
+            self._closed = True
+            exp = self._last_secret
+            if exp is None:
+                return
+            self._last_secret = None
+            pair = self._get_macos_pasteboard()
+            if pair is None:
+                return
+            pb, str_type = pair
+            try:
+                if pb.stringForType_(str_type) == exp:
+                    pb.clearContents()
+            except Exception:
+                pass
 
     def set_theme(self, theme_name: str) -> None:
         normalized = "dark" if str(theme_name) == "dark" else "light"
@@ -224,12 +458,12 @@ def main() -> None:
     server_thread.start()
 
     logger = get_logger("webview")
+    bridge = _DesktopBridge()
     try:
         _wait_for_server(f"{base_url}/", server_thread)
         logger.info("RonC Profile pywebview window on %s", base_url)
         initial_theme = _initial_theme(PREFERENCES_FILE)
         bg = _DARK_BG if initial_theme == "dark" else _LIGHT_BG
-        bridge = _DesktopBridge()
         win = webview.create_window(
             "RonC Profile",
             url=panel_url,
@@ -240,13 +474,18 @@ def main() -> None:
             background_color=bg,
         )
         bridge.bind(win)
+        if win is not None and hasattr(getattr(win, "events", None), "closed"):
+            win.events.closed += lambda *_: bridge._cleanup_clipboard()
         if win is not None and sys.platform == "darwin":
             if hasattr(win.events, "before_show"):
                 win.events.before_show += lambda: bridge.set_theme(initial_theme)
             win.events.shown += lambda: bridge.set_theme(initial_theme)
+        # Enable native Save dialogs for fallback <a download> links on all desktop OSes.
+        webview.settings["ALLOW_DOWNLOADS"] = True
         # macOS requires webview.start() on the main thread.
         webview.start(private_mode=False)
     finally:
+        bridge._cleanup_clipboard()
         server.should_exit = True
         server_thread.join(timeout=3.0)
         container.browser_launcher.shutdown_all()

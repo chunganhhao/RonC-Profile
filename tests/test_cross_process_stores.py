@@ -71,7 +71,7 @@ def test_unicode_alias_reenters_same_store_lease(tmp_path):
     if not nfd.exists() or not nfd.samefile(nfc):
         pytest.skip("filesystem does not alias canonical Unicode spellings")
     with store_lease(nfc), store_lease(nfd):
-        assert lease._STORE_OWNER.key == unicodedata.normalize("NFC", str(nfc.resolve()))
+        assert lease._STORE_OWNER.keys == {unicodedata.normalize("NFC", str(nfc.resolve()))}
 
 
 def _archive(name: str) -> bytes:

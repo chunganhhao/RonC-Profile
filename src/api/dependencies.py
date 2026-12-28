@@ -60,3 +60,9 @@ def get_totp_vault(
     container: Container = Depends(_container),
 ):
     return container.totp_vault
+
+
+def get_vault_coordinator(
+    container: Container = Depends(_container),
+):
+    return container.vault_coordinator

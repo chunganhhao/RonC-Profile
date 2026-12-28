@@ -20,7 +20,7 @@ if TYPE_CHECKING:
 
 
 def require_encodable(fields: dict[str, Any]) -> None:
-    """Refuse text with unpaired surrogates: once stored, no response can encode it."""
+    """Refuse text with unpaired surrogates or excessive nesting before storage."""
     for field, value in fields.items():
         try:
             json.dumps(value, ensure_ascii=False).encode("utf-8")
@@ -28,6 +28,8 @@ def require_encodable(fields: dict[str, Any]) -> None:
             raise HTTPException(
                 status_code=400, detail=f"{field} contains invalid Unicode characters"
             ) from exc
+        except RecursionError as exc:
+            raise HTTPException(status_code=400, detail=f"{field} is too deeply nested") from exc
 
 
 def require_profile(name: str, pm: IProfileManager) -> Profile:

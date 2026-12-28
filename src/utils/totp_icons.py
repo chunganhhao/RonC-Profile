@@ -51,6 +51,18 @@ _SERVICES: list[tuple[tuple[str, ...], str, str, str, str]] = [
     (("proton", "protonmail"), "PM", "#6D4AFF", "#FFFFFF", "Proton"),
     (("zalo",), "ZL", "#0068FF", "#FFFFFF", "Zalo"),
     (("dropbox",), "DB", "#0061FF", "#FFFFFF", "Dropbox"),
+    (("namecheap",), "NC", "#DE3723", "#FFFFFF", "Namecheap"),
+    (("daytona",), "DT", "#0F172A", "#FFFFFF", "Daytona"),
+    (("godaddy",), "GD", "#1BDBDB", "#111827", "GoDaddy"),
+    (("supabase",), "SB", "#3ECF8E", "#111827", "Supabase"),
+    (("render",), "RN", "#46E3B7", "#111827", "Render"),
+    (("huggingface", "hugging face"), "HF", "#FFD21E", "#111827", "HuggingFace"),
+    (("gemini",), "GM", "#4285F4", "#FFFFFF", "Gemini"),
+    (("deepseek",), "DS", "#4D6BFE", "#FFFFFF", "DeepSeek"),
+    (("groq",), "GQ", "#F55036", "#FFFFFF", "Groq"),
+    (("resend",), "RS", "#111827", "#FFFFFF", "Resend"),
+    (("twilio",), "TL", "#F22F46", "#FFFFFF", "Twilio"),
+    (("linear",), "LN", "#5E6AD2", "#FFFFFF", "Linear"),
 ]
 
 _FALLBACK_PALETTE: tuple[tuple[str, str], ...] = (

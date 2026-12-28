@@ -18,7 +18,13 @@ from ...core.strings import get_string
 from ...services.totp.vault import (
     VaultCorruptionError,
     VaultLockedError,
+    VaultPairingError,
     VaultPassphraseError,
+)
+from ...services.vault.crypto import (
+    TOTP_BACKUP_MAX_WIRE_BYTES,
+    VaultConflictError,
+    VaultThrottleError,
 )
 from ...utils.qr_decode import (
     MAX_QR_IMAGE_BYTES,
@@ -84,6 +90,9 @@ def open_totp_vault_dialog(
         "syncing_uri": False,
         "adv_open": False,
         "delete_confirm_id": None,
+        "delete_confirm_version": None,
+        "delete_confirm_state_token": None,
+        "last_groups": [],
         "copied_id": None,
         "copied_code": None,
         "copied_until": 0.0,
@@ -173,6 +182,8 @@ def open_totp_vault_dialog(
         state["copied_code"] = None
         state["copied_until"] = 0.0
         state["delete_confirm_id"] = None
+        state["delete_confirm_version"] = None
+        state["delete_confirm_state_token"] = None
         codes_list.controls = []
         filters_row.controls = []
         autofill_picker_bar.visible = False
@@ -184,6 +195,7 @@ def open_totp_vault_dialog(
         confirm_pw_field.value = ""
         backup_pw_field.value = ""
         _clear_feedback()
+        unlock_pw_field.value = ""
         unlock_err.value = ""
         unlock_err.visible = False
 
@@ -205,6 +217,11 @@ def open_totp_vault_dialog(
             return
         try:
             vault.unlock(pw)
+        except (VaultThrottleError, VaultPairingError, VaultConflictError) as exc:
+            unlock_err.value = str(exc)
+            unlock_err.visible = True
+            _safe_update(unlock_err)
+            return
         except (VaultPassphraseError, VaultCorruptionError, ValueError):
             unlock_err.value = get_string("totp_unlock_failed")
             unlock_err.visible = True
@@ -484,6 +501,19 @@ def open_totp_vault_dialog(
         state["scope"] = scope_id
         _rebuild_codes_list(notify=True)
 
+    def _current_filter_kwargs() -> dict[str, Any]:
+        scope = state["scope"]
+        kwargs: dict[str, Any] = {"query": state["search"] or None}
+        if scope == "favorites":
+            kwargs["favorites_only"] = True
+        elif scope == "linked":
+            kwargs["linked_only"] = True
+        elif scope == "standalone":
+            kwargs["standalone_only"] = True
+        elif scope.startswith("group:"):
+            kwargs["group"] = scope.split(":", 1)[1]
+        return kwargs
+
     def _rebuild_codes_list(notify: bool = False) -> None:
         if not state["active"]:
             return
@@ -492,20 +522,33 @@ def open_totp_vault_dialog(
             if st.get("corrupted") or st["locked"]:
                 _render_shell(notify=notify)
                 return
-            scope = state["scope"]
-            kwargs: dict[str, Any] = {"query": state["search"] or None}
-            if scope == "favorites":
-                kwargs["favorites_only"] = True
-            elif scope == "linked":
-                kwargs["linked_only"] = True
-            elif scope == "standalone":
-                kwargs["standalone_only"] = True
-            elif scope.startswith("group:"):
-                kwargs["group"] = scope.split(":", 1)[1]
-            entries = vault.list_entries(**kwargs)
+            groups = list(st.get("groups") or [])
+            if (
+                state["scope"].startswith("group:")
+                and state["scope"].split(":", 1)[1] not in groups
+            ):
+                state["scope"] = "all"
+            cur_state_tok = vault.paired_state_token()
+            entries = vault.list_entries(**_current_filter_kwargs(), include_version=True)
         except (VaultLockedError, VaultCorruptionError):
             _render_shell(notify=notify)
             return
+
+        state["last_groups"] = groups
+        new_subtitle = get_string("totp_subtitle", count=st["entry_count"])
+        subtitle_changed = subtitle_text.value != new_subtitle
+        subtitle_text.value = new_subtitle
+
+        if state["delete_confirm_id"] is not None:
+            armed = next((e for e in entries if e["id"] == state["delete_confirm_id"]), None)
+            if (
+                armed is None
+                or armed.get("row_version") != state["delete_confirm_version"]
+                or state["delete_confirm_state_token"] != cur_state_tok
+            ):
+                state["delete_confirm_id"] = None
+                state["delete_confirm_version"] = None
+                state["delete_confirm_state_token"] = None
 
         running_set = bl.running_profile_names()
         chip_controls: list[ft.Control] = [
@@ -514,7 +557,7 @@ def open_totp_vault_dialog(
             _filter_chip("linked", get_string("totp_scope_linked")),
             _filter_chip("standalone", get_string("totp_scope_standalone")),
         ]
-        for g in st["groups"]:
+        for g in groups:
             chip_controls.append(_filter_chip(f"group:{g}", g))
         filters_row.controls = chip_controls
 
@@ -554,7 +597,11 @@ def open_totp_vault_dialog(
                     and state["copied_code"] == item["code"]
                     and now_mono < state["copied_until"]
                 )
-                confirm_del = state["delete_confirm_id"] == eid
+                confirm_del = (
+                    state["delete_confirm_id"] == eid
+                    and state["delete_confirm_version"] == item.get("row_version")
+                    and state["delete_confirm_state_token"] == cur_state_tok
+                )
 
                 meta_pills: list[ft.Control] = []
                 if item.get("group"):
@@ -654,6 +701,7 @@ def open_totp_vault_dialog(
                     "bar": bar_ctrl,
                     "otp_type": otp_type,
                     "period": period,
+                    "row_version": item.get("row_version"),
                     "last_key": (item["code"], rem),
                 }
 
@@ -723,19 +771,59 @@ def open_totp_vault_dialog(
                     return _on_click
 
                 def _make_delete(entry_item: dict[str, Any]):
+                    rendered_state_tok = cur_state_tok
+
                     def _on_click(_: object = None) -> None:
-                        if state["delete_confirm_id"] != entry_item["id"]:
+                        item_ver = entry_item.get("row_version")
+                        if (
+                            state["delete_confirm_id"] != entry_item["id"]
+                            or state["delete_confirm_version"] != item_ver
+                            or state["delete_confirm_state_token"] != rendered_state_tok
+                        ):
                             state["delete_confirm_id"] = entry_item["id"]
+                            state["delete_confirm_version"] = item_ver
+                            state["delete_confirm_state_token"] = rendered_state_tok
                             _rebuild_codes_list(notify=True)
                             return
                         state["delete_confirm_id"] = None
+                        state["delete_confirm_version"] = None
+                        state["delete_confirm_state_token"] = None
                         try:
-                            vault.delete_entry(entry_item["id"])
+                            deleted = vault.delete_entry(
+                                entry_item["id"],
+                                expected_version=item_ver,
+                                expected_state_token=rendered_state_tok,
+                            )
                         except VaultLockedError:
                             _render_shell(notify=True)
+                            if not state["is_locked"]:
+                                _show_feedback(
+                                    get_string("totp_delete_unlock_full_vault"), error=True
+                                )
+                            return
+                        except VaultConflictError as exc:
+                            _render_shell(notify=True)
+                            if not state["is_locked"]:
+                                msg = (
+                                    get_string(
+                                        "totp_delete_changed_toast", issuer=entry_item["issuer"]
+                                    )
+                                    if exc.code == "entry_changed"
+                                    else str(exc)
+                                )
+                                _show_feedback(msg, error=True)
                             return
                         except Exception as exc:
                             _show_feedback(str(exc), error=True)
+                            return
+                        if not deleted:
+                            _render_shell(notify=True)
+                            _show_feedback(
+                                get_string(
+                                    "totp_already_deleted_toast", issuer=entry_item["issuer"]
+                                ),
+                                error=True,
+                            )
                             return
                         _show_feedback(
                             get_string("totp_deleted_toast", issuer=entry_item["issuer"])
@@ -915,6 +1003,8 @@ def open_totp_vault_dialog(
             state["row_live"] = row_live
         codes_list.controls = rows
         if notify:
+            if subtitle_changed:
+                _safe_update(subtitle_text)
             _safe_update(filters_row)
             _safe_update(codes_list)
 
@@ -1507,10 +1597,16 @@ def open_totp_vault_dialog(
     def _read_picked_file_bytes(
         picked: Any, *, max_bytes: int, limit_label: str = "Image"
     ) -> bytes | None:
+        if max_bytes % (1024 * 1024) == 0:
+            limit_str = f"{max_bytes // (1024 * 1024)} MB"
+        elif max_bytes >= 1024 * 1024:
+            limit_str = f"{max_bytes / (1024 * 1024):.1f} MB"
+        else:
+            limit_str = f"{max_bytes} bytes"
         raw = getattr(picked, "bytes", None)
         if isinstance(raw, (bytes, bytearray)):
             if len(raw) > max_bytes:
-                raise ValueError(f"{limit_label} exceeds 10 MB limit")
+                raise ValueError(f"{limit_label} exceeds {limit_str} limit")
             return bytes(raw)
         path = getattr(picked, "path", None)
         if not path:
@@ -1518,7 +1614,7 @@ def open_totp_vault_dialog(
         with open(path, "rb") as fp:
             data = fp.read(max_bytes + 1)
         if len(data) > max_bytes:
-            raise ValueError(f"{limit_label} exceeds 10 MB limit")
+            raise ValueError(f"{limit_label} exceeds {limit_str} limit")
         return data
 
     async def _do_import_qr_image(_: object = None) -> None:
@@ -1913,7 +2009,7 @@ def open_totp_vault_dialog(
             return
         try:
             raw = _read_picked_file_bytes(
-                files[0], max_bytes=MAX_QR_IMAGE_BYTES, limit_label="Backup"
+                files[0], max_bytes=TOTP_BACKUP_MAX_WIRE_BYTES, limit_label="Backup"
             )
             if raw is None:
                 return
@@ -2120,6 +2216,8 @@ def open_totp_vault_dialog(
         state["tab"] = tab_id
         if tab_id != "add":
             state["delete_confirm_id"] = None
+            state["delete_confirm_version"] = None
+            state["delete_confirm_state_token"] = None
         _clear_feedback()
         _render_shell(notify=True)
 
@@ -2139,6 +2237,9 @@ def open_totp_vault_dialog(
             body_host.content = _build_locked_view()
         else:
             state["is_locked"] = False
+            unlock_pw_field.value = ""
+            unlock_err.value = ""
+            unlock_err.visible = False
             subtitle_text.value = get_string("totp_subtitle", count=st["entry_count"])
             header_actions_row.controls = (
                 [
@@ -2164,7 +2265,9 @@ def open_totp_vault_dialog(
             elif state["tab"] == "security":
                 body_host.content = _build_security_tab()
             else:
-                body_host.content = _build_codes_tab()
+                codes_tab = _build_codes_tab()
+                if not state["is_locked"]:
+                    body_host.content = codes_tab
 
         if notify:
             _safe_update(container)
@@ -2178,23 +2281,53 @@ def open_totp_vault_dialog(
                     break
                 st = vault.status()
                 if st.get("corrupted") or st["locked"]:
-                    if not state["is_locked"] or st.get("corrupted"):
+                    expected_locked_sub = (
+                        get_string("totp_corrupted_title")
+                        if st.get("corrupted")
+                        else get_string("totp_subtitle_locked", count=st["entry_count"])
+                    )
+                    if not state["is_locked"] or subtitle_text.value != expected_locked_sub:
                         _render_shell(notify=True)
+                    continue
+                if state["is_locked"]:
+                    _render_shell(notify=True)
                     continue
                 if state["tab"] != "codes":
                     continue
                 with row_live_lock:
                     row_live = dict(state["row_live"])
-                if not row_live:
-                    continue
+                armed_delete = state["delete_confirm_id"] is not None
                 try:
-                    entries = vault.list_entries()
+                    entries = vault.list_entries(**_current_filter_kwargs(), include_version=True)
+                    cur_state_tok = vault.paired_state_token() if armed_delete else None
                 except (VaultLockedError, VaultCorruptionError):
                     _render_shell(notify=True)
                     continue
                 if not state["active"]:
                     break
+                expected_subtitle = get_string("totp_subtitle", count=st["entry_count"])
+                if subtitle_text.value != expected_subtitle:
+                    subtitle_text.value = expected_subtitle
+                    _safe_update(subtitle_text)
                 by_id = {e["id"]: e for e in entries}
+                needs_rebuild = (
+                    set(by_id.keys()) != set(row_live.keys())
+                    or any(
+                        by_id[eid].get("row_version") != widgets.get("row_version")
+                        for eid, widgets in row_live.items()
+                    )
+                    or (
+                        armed_delete
+                        and state["delete_confirm_id"] is not None
+                        and cur_state_tok != state["delete_confirm_state_token"]
+                    )
+                    or list(st.get("groups") or []) != state["last_groups"]
+                )
+                if needs_rebuild:
+                    _rebuild_codes_list(notify=True)
+                    continue
+                if not row_live:
+                    continue
                 changed_any = False
                 now_mono = time.monotonic()
                 with row_live_lock:

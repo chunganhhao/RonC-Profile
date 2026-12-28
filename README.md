@@ -34,6 +34,7 @@ RonC Profile manages anti-detect browser profiles: each profile is a separate id
 - [Features](#features)
 - [Requirements](#requirements)
 - [Quick start](#quick-start)
+- [Unified Vault](#unified-vault)
 - [Timezone, locale and Check IP](#timezone-locale-and-check-ip)
 - [Server mode and web panel](#server-mode-and-web-panel)
 - [MCP: let AI agents drive the browser](#mcp-let-ai-agents-drive-the-browser)
@@ -98,6 +99,15 @@ python -m src.main          # Classic Flet desktop window
 - **Windows 1-click:** double-click `run_ronc_profile.bat` (defaults to classic Flet `src.main`; pass `--webview` to try `src.webview_app`).
 
 The app opens the manager window and serves the API on `http://127.0.0.1:8000` (random free loopback port in `src.webview_app`); API docs are at `/docs`. Set `FOXPROFILE_LANG=vi` for the Vietnamese UI.
+
+## Unified Vault
+
+Run `python -m src.webview_app` and select **Vault** for logins, API keys, secure notes and linked 2FA. The classic Flet app offers the 2FA dialog, not the full Vault panel.
+
+1. **Set up or upgrade.** Before upgrading, close all clients and make a protected offline copy of your old `totp_vault.json` (it may contain plaintext secrets). If prompted, enter the existing 2FA password. A legacy 6–7 character password works for verification only. Choose and confirm a strong Master Password (at least 8 characters), then select **Initialize Vault**. Check your accounts before linking a login to a 2FA entry. After pairing, keep `secrets_vault.json`, `totp_vault.json` and the hidden `.ronc_vault_paired.json` together. Never mix files from different snapshots.
+2. **Lock when leaving.** Use **Lock**, not just the back button. **Settings** controls idle auto-lock (default: 15 minutes). The panel tries to clear the last copied value after 30 seconds if it still matches. Clipboard permissions or closing the app can prevent cleanup.
+3. **Back up.** In **Backup → Export**, leave **Include 2FA Vault** checked to carry linked codes to a new vault. Choose a separate strong backup passphrase (at least 8 characters) and store it separately from the file. Click **Export Backup**, finish saving and verify that the `.roncvault.json` file exists and is not empty. The displayed filename alone does not confirm a save.
+4. **Restore.** Restore merges entries; it does not roll the vault back. Back up an existing destination first. Initialize or unlock the destination with its own Master Password. In **Backup → Restore**, select the file, enter the **backup passphrase** and click **Preview Restore**. Check `items_to_import` and `totp_to_import`. Stop if `conflicts` or `unresolved` is unexpected. Keep `reject` unless you deliberately want to retain both conflicting 2FA entries (`keep_both`). Preview again after changes, then click **Restore Backup**. Lock and reopen to verify the account and linked 2FA. Do not press **Next +1** to check HOTP: it advances the counter.
 
 ## Timezone, locale and Check IP
 

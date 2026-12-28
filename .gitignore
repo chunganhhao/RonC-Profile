@@ -185,6 +185,11 @@ warming_tasks.json
 extensions.json
 extensions_data/
 totp_vault.json
+secrets_vault.json
+*.roncvault.json
+.ronc_vault_tx.json
+.ronc_vault_paired.json
+.tx-*.tmp
 preferences.json
 logs/
 

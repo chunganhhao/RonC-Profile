@@ -123,6 +123,7 @@ class Api:
         self.auth = {"Authorization": f"Bearer {token}"} if token else {}
         self.client = TestClient(
             create_app(self.container),
+            client=("127.0.0.1", 50000),
             base_url="http://127.0.0.1",
             raise_server_exceptions=False,
             headers=self.auth,
@@ -163,6 +164,15 @@ class Api:
             assert created.status_code == 201, created.text
             extensions = [created.json()]
         self.ids["ext_id"] = extensions[0]["id"]
+        vc = self.container.vault_coordinator
+        if vc.is_paired_on_disk():
+            import os
+
+            for p in (config.SECRETS_VAULT_FILE, vc.marker_path, vc.journal_path):
+                with contextlib.suppress(FileNotFoundError):
+                    os.unlink(p)
+            vc.lock_all()
+            self.container.secrets_vault._last_store_key = None
         totp_status = c.get("/api/v1/totp/status").json()
         if totp_status.get("encrypted") or totp_status.get("locked"):
             vault_path = config.TOTP_VAULT_FILE
@@ -184,6 +194,8 @@ class Api:
             assert created.status_code == 201, created.text
             totp_entries = [created.json()]
         self.ids["entry_id"] = totp_entries[0]["id"]
+        self.ids.setdefault("item_id", "seed-item")
+        self.ids.setdefault("vault_id", "seed-vault")
 
     def url(self, path: str, **overrides: str) -> str:
         values = {"name": "seed", "index": "0", **self.ids, **overrides}
@@ -247,6 +259,7 @@ def make_api(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "EXTENSIONS_FILE", str(tmp_path / "extensions.json"))
     monkeypatch.setattr(config, "EXTENSIONS_DIR", str(tmp_path / "extensions"))
     monkeypatch.setattr(config, "TOTP_VAULT_FILE", str(tmp_path / "totp_vault.json"))
+    monkeypatch.setattr(config, "SECRETS_VAULT_FILE", str(tmp_path / "secrets_vault.json"))
     monkeypatch.setenv("FOXPROFILE_CORE_HOME", str(tmp_path / "core-staging"))
     monkeypatch.setenv("FOXPROFILE_CORE_BACKUP_HOME", str(tmp_path / "core-backups"))
     monkeypatch.setattr(chrome_prefetch, "start", lambda log=None: False)
@@ -299,7 +312,16 @@ def _short(value: Any) -> str:
 
 def test_every_router_is_fuzzed(make_api):
     paths = {path for _, path, _ in make_api().operations}
-    for prefix in ("profiles", "browser", "proxy", "extensions", "warming", "cores", "totp"):
+    for prefix in (
+        "profiles",
+        "browser",
+        "proxy",
+        "extensions",
+        "warming",
+        "cores",
+        "totp",
+        "vault",
+    ):
         assert any(p.startswith(f"/api/v1/{prefix}") for p in paths), prefix
 
 
@@ -379,6 +401,13 @@ def test_wrong_json_types_never_return_500(make_api):
         ),
         ("POST", "/api/v1/totp/import", {"text": LONE_SURROGATE}),
         ("POST", "/api/v1/totp/password", {"new_password": LONE_SURROGATE + "abcdef"}),
+        ("POST", "/api/v1/vault/setup", {"master_password": LONE_SURROGATE + "12345678"}),
+        ("POST", "/api/v1/vault/unlock", {"password": LONE_SURROGATE + "12345678"}),
+        (
+            "POST",
+            "/api/v1/vault/import",
+            {"format": "env", "text": "KEY=" + LONE_SURROGATE},
+        ),
         ("POST", "/api/v1/profiles/parse-account", {"text": LONE_SURROGATE}),
     ],
 )

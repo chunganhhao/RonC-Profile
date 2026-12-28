@@ -67,6 +67,21 @@ class Container:
 
     @property
     def totp_vault(self):
-        from ..services.totp.vault import TotpVaultService
+        return self.vault_coordinator.totp_vault
 
-        return self._get("tv", TotpVaultService)
+    @property
+    def secrets_vault(self):
+        return self.vault_coordinator.secrets_vault
+
+    @property
+    def vault_coordinator(self):
+        def _build():
+            from ..services.totp.vault import TotpVaultService
+            from ..services.vault.coordinator import VaultCoordinator
+            from ..services.vault.secrets_vault import SecretsVaultService
+
+            sv = SecretsVaultService()
+            tv = TotpVaultService(auto_load=False)
+            return VaultCoordinator(secrets_vault=sv, totp_vault=tv)
+
+        return self._get("vc", _build)

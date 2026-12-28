@@ -257,6 +257,57 @@ def _retry_lease(acquire, timeout: float, timeout_error: type[TimeoutError] | No
         yield
 
 
+def _path_identity_key(path) -> tuple[int, int, tuple[str, ...]]:
+    """Return a physical identity key catching symlinks, hard links, and case variants."""
+    raw = Path(path)
+    # Resolve existing symlinks first; strict=False handles dangling/uncreated leaves.
+    resolved = raw.resolve(strict=False)
+    parts_after: list[str] = []
+    cur = resolved
+    while not cur.exists():
+        parent = cur.parent
+        if parent == cur:
+            break
+        parts_after.append(unicodedata.normalize("NFC", cur.name).casefold())
+        cur = parent
+    st = os.stat(cur)
+    return (st.st_dev, st.st_ino, tuple(reversed(parts_after)))
+
+
+def assert_distinct_physical_files(paths) -> list[str]:
+    """Validate that paired vault paths refer to distinct physical files."""
+    path_list = [str(p) for p in paths]
+    seen_keys: list[str] = []
+    seen_identities: list[tuple[int, int, tuple[str, ...]]] = []
+    seen_existing: list[str] = []
+    for p in path_list:
+        key = _lease_key(p)
+        if key in seen_keys:
+            raise ValueError("Paired vault paths must refer to distinct physical files")
+        if os.path.exists(p):
+            for ex in seen_existing:
+                try:
+                    if os.path.samefile(p, ex):
+                        raise ValueError("Paired vault paths must refer to distinct physical files")
+                except FileNotFoundError:
+                    pass
+            seen_existing.append(p)
+        ident = _path_identity_key(p)
+        if ident in seen_identities:
+            raise ValueError("Paired vault paths must refer to distinct physical files")
+        seen_keys.append(key)
+        seen_identities.append(ident)
+    return path_list
+
+
+def _thread_held_keys() -> set[str]:
+    keys = getattr(_STORE_OWNER, "keys", None)
+    if keys is None:
+        keys = set()
+        _STORE_OWNER.keys = keys
+    return keys
+
+
 @contextmanager
 def _store_lease_once(path, deadline: float | None = None):
     key = _lease_key(path)
@@ -265,16 +316,16 @@ def _store_lease_once(path, deadline: float | None = None):
     elif not _STORE_MUTEX.acquire(timeout=max(0, deadline - time.monotonic())):
         raise StoreLeaseTimeout()
     try:
-        if getattr(_STORE_OWNER, "key", None) == key:
+        held = _thread_held_keys()
+        if key in held:
             yield
         else:
             with profile_lease(path):
-                previous = getattr(_STORE_OWNER, "key", None)
-                _STORE_OWNER.key = key
+                held.add(key)
                 try:
                     yield
                 finally:
-                    _STORE_OWNER.key = previous
+                    held.discard(key)
     finally:
         _STORE_MUTEX.release()
 
@@ -285,6 +336,44 @@ def store_lease(path, *, timeout: float = 0):
         _retry_lease(lambda deadline: _store_lease_once(path, deadline), timeout, StoreLeaseTimeout)
         if timeout
         else _store_lease_once(path)
+    ):
+        yield
+
+
+@contextmanager
+def _multi_store_lease_once(sorted_paths: list[str], deadline: float | None = None):
+    if deadline is None:
+        _STORE_MUTEX.acquire()
+    elif not _STORE_MUTEX.acquire(timeout=max(0, deadline - time.monotonic())):
+        raise StoreLeaseTimeout()
+    try:
+        held = _thread_held_keys()
+        with ExitStack() as stack:
+            for p in sorted_paths:
+                key = _lease_key(p)
+                if key in held:
+                    continue
+                stack.enter_context(profile_lease(p))
+                held.add(key)
+                stack.callback(held.discard, key)
+            yield
+    finally:
+        _STORE_MUTEX.release()
+
+
+@contextmanager
+def multi_store_lease(paths, *, timeout: float = 0):
+    """Acquire leases for multiple distinct physical files in deterministic sorted order."""
+    path_list = assert_distinct_physical_files(paths)
+    sorted_paths = sorted(path_list, key=_lease_key)
+    with (
+        _retry_lease(
+            lambda deadline: _multi_store_lease_once(sorted_paths, deadline),
+            timeout,
+            StoreLeaseTimeout,
+        )
+        if timeout
+        else _multi_store_lease_once(sorted_paths)
     ):
         yield
 

@@ -31,6 +31,9 @@ The following third-party files or unmodified patches/fixtures are stored direct
 - **JetBrains Mono font (`src/assets/fonts/JetBrainsMono.ttf`)**
   - **Source & Copyright:** `Copyright 2020 The JetBrains Mono Project Authors` ([JetBrains/JetBrainsMono](https://github.com/JetBrains/JetBrainsMono)).
   - **License:** SIL Open Font License, Version 1.1 — full license text in [`src/assets/fonts/OFL-JetBrainsMono.txt`](src/assets/fonts/OFL-JetBrainsMono.txt).
+- **Apple Password Manager change-password URLs (`src/assets/vault/change_password_urls.json`)**
+  - **Source & Copyright:** Unmodified `quirks/change-password-URLs.json` from [apple/password-manager-resources](https://github.com/apple/password-manager-resources) (commit `c82a0d0e1cc137568ba49e79a214a936c3d5bcb3`, `70,139` bytes, SHA-256 `a423e9e858d00ed051b928718be27ddcfb48e047f10f76adc3093b87dd0918fd`), `Copyright 2020 - 2026 Apple Inc.`.
+  - **License:** MIT License (`LICENSE.md`).
 - **Community & documentation conventions**
   - **[Contributor Covenant v2.1](https://www.contributor-covenant.org/version/2/1/code_of_conduct/)** (CC BY 4.0) adapted in [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md).
   - **[Keep a Changelog 1.1.0](https://keepachangelog.com/)** format used in [`CHANGELOG.md`](CHANGELOG.md).
@@ -86,6 +89,7 @@ Declared in [`requirements.txt`](requirements.txt), [`requirements-dev.txt`](req
 | `python-dotenv` | https://github.com/theskumar/python-dotenv | Saurabh Kumar | BSD-3-Clause | `.env` configuration loader |
 | `tzdata` | https://github.com/python/tzdata | Python Software Foundation / IANA | Apache-2.0 (data: Public Domain) | Timezone database (Windows/Linux) |
 | `maxminddb` | https://github.com/maxmind/MaxMind-DB-Reader-python | MaxMind, Inc. | Apache-2.0 | GeoIP `.mmdb` reader (`camoucat[geoip]`) |
+| `zxcvbn` | https://github.com/dwolfhub/zxcvbn-python | Daniel Wolf | MIT | Offline password strength estimation |
 | `pytest` *(dev)* | https://github.com/pytest-dev/pytest | pytest-dev | MIT | Test runner |
 | `ruff` *(dev)* | https://github.com/astral-sh/ruff | Astral Software Inc. | MIT | Linter & formatter |
 | `httpx2` *(dev)* | https://github.com/pydantic/httpx2 | Pydantic / Tom Christie | BSD-3-Clause | HTTP test client |

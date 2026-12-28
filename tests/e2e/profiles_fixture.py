@@ -24,6 +24,8 @@ def main():
             "CORE_HOME": "cores",
             "CORE_BACKUP_HOME": "backups",
             "CHROME_HOME": "chrome",
+            "TOTP_VAULT_FILE": "totp_vault.json",
+            "SECRETS_VAULT_FILE": "secrets_vault.json",
         }.items():
             os.environ["FOXPROFILE_" + key] = str(root / name)
         os.environ["FOXPROFILE_API_TOKEN"] = "fixture-token-" + "t" * 32
