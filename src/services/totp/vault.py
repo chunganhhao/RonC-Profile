@@ -1355,15 +1355,20 @@ class TotpVaultService:
             "entries": [e.to_public_dict() for e in imported_entries],
         }
 
-    def _snapshot_existing_secrets_locked(self) -> set[str] | None:
-        if self._corrupt_error or self._locked:
-            return None
-        return {e.secret for e in self._entries.values()}
+    def snapshot_existing_secrets(self) -> set[str] | None:
+        """Return a point-in-time snapshot of stored secrets, or None if locked/corrupt."""
+        with self._lock:
+            if self._corrupt_error or self._locked:
+                return None
+            return {e.secret for e in self._entries.values()}
 
     @staticmethod
-    def _count_unsynced_profiles_for_secrets(
-        pm: IProfileManager, existing_secrets: set[str]
+    def count_unsynced_profiles_for_secrets(
+        pm: IProfileManager, existing_secrets: set[str] | None
     ) -> int:
+        """Count profiles whose 2FA secret is missing from `existing_secrets` without holding vault locks."""
+        if existing_secrets is None:
+            return 0
         count = 0
         for p in pm.list_profiles():
             raw = getattr(p, "two_fa_secret", None)
@@ -1374,19 +1379,10 @@ class TotpVaultService:
                 count += 1
         return count
 
-    def _count_unsynced_profiles_locked(self, pm: IProfileManager) -> int:
-        existing_secrets = self._snapshot_existing_secrets_locked()
-        if existing_secrets is None:
-            return 0
-        return self._count_unsynced_profiles_for_secrets(pm, existing_secrets)
-
     def count_unsynced_profiles(self, pm: IProfileManager) -> int:
         self.reload()
-        with self._lock:
-            existing_secrets = self._snapshot_existing_secrets_locked()
-        if existing_secrets is None:
-            return 0
-        return self._count_unsynced_profiles_for_secrets(pm, existing_secrets)
+        existing_secrets = self.snapshot_existing_secrets()
+        return self.count_unsynced_profiles_for_secrets(pm, existing_secrets)
 
     def import_from_profiles(
         self,

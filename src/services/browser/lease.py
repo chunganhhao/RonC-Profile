@@ -364,13 +364,12 @@ def store_lease(path, *, timeout: float = 0):
 
 
 @contextmanager
-def _multi_store_lease_once(sorted_paths: list[str], deadline: float | None = None):
-    keys = [_lease_key(p) for p in sorted_paths]
+def _multi_store_lease_once(sorted_items: list[tuple[str, str]], deadline: float | None = None):
     with ExitStack() as stack:
-        for key in keys:
+        for key, _ in sorted_items:
             stack.enter_context(_acquire_store_mutex(key, deadline))
         held = _thread_held_keys()
-        for p, key in zip(sorted_paths, keys, strict=True):
+        for key, p in sorted_items:
             if key in held:
                 continue
             stack.enter_context(profile_lease(p))
@@ -383,15 +382,15 @@ def _multi_store_lease_once(sorted_paths: list[str], deadline: float | None = No
 def multi_store_lease(paths, *, timeout: float = 0):
     """Acquire leases for multiple distinct physical files in deterministic sorted order."""
     path_list = assert_distinct_physical_files(paths)
-    sorted_paths = sorted(path_list, key=_lease_key)
+    sorted_items = sorted(((_lease_key(p), p) for p in path_list), key=lambda item: item[0])
     with (
         _retry_lease(
-            lambda deadline: _multi_store_lease_once(sorted_paths, deadline),
+            lambda deadline: _multi_store_lease_once(sorted_items, deadline),
             timeout,
             StoreLeaseTimeout,
         )
         if timeout
-        else _multi_store_lease_once(sorted_paths)
+        else _multi_store_lease_once(sorted_items)
     ):
         yield
 

@@ -193,14 +193,10 @@ def list_totp_entries(
                 standalone_only=(scope == "standalone"),
             )
             st = vc.get_totp_status(tokens[0], pm=None, totp_session_token=tokens[1])
-            existing_secrets = vault._snapshot_existing_secrets_locked()
+            existing_secrets = vault.snapshot_existing_secrets()
     except Exception as exc:
         raise _handle_vault_error(exc) from exc
-    unsynced_profiles = (
-        vault._count_unsynced_profiles_for_secrets(pm, existing_secrets)
-        if existing_secrets is not None
-        else 0
-    )
+    unsynced_profiles = vault.count_unsynced_profiles_for_secrets(pm, existing_secrets)
     running = sorted(bl.running_profile_names())
     return {
         "entries": items,
