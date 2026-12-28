@@ -28,6 +28,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); version
 - Fixed JXA QR payload parsing when the JSON marker appears inside the decoded payload (`raw.split(_JXA_JSON_MARKER, 1)`).
 - Resolved Vault and standalone 2FA lock, tab-switch, input-freeze, and concurrent export/import race conditions.
 - Stabilized cross-platform CI and Web E2E viewer tests (`tests/viewer.e2e.ts`) and desktop launcher tests (`tests/test_vault_desktop.py`).
+- Fixed Windows Camoufox startup deadlock in `watch_launcher` by replacing blocking synchronous pipe `os.read(0)` with non-blocking Win32 `PeekNamedPipe` polling on a duplicated non-inheritable handle (removing the `win32` `xfail` on `test_runner_releases_profile_after_launcher_is_killed[camoufox]`), and made live Vault E2E Chromium discovery cross-platform (`PLAYWRIGHT_BROWSERS_PATH` plus Windows/Linux/macOS default Playwright caches).
+- Added native `SIGTERM`/`SIGINT` graceful shutdown (`_native_signal_shutdown` using `GLib.unix_signal_add` on Linux/GTK, `PyObjCTools.MachSignals` on macOS, and a non-blocking watcher fallback) with early-signal `@_shown_call` deadlock protection in `src.webview_app` so clipboard, HTTP server, and browser sessions tear down cleanly; deflaked `tests/test_vault_live_e2e.py` and `tests/warming.e2e.ts`.
 
 ## 2.5.0 - 2026-12-22
 

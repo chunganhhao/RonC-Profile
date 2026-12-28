@@ -28,6 +28,8 @@
 - Sửa tách JSON khi giải mã QR bằng JXA nếu marker xuất hiện bên trong dữ liệu payload (`raw.split(_JXA_JSON_MARKER, 1)`).
 - Xử lý triệt để các lỗi tranh chấp khóa phiên, chuyển tab, khóa ô nhập và xuất/nhập đồng thời trong Kho Vault và hộp thoại 2FA độc lập.
 - Ổn định CI đa nền tảng, kiểm thử Web E2E viewer (`tests/viewer.e2e.ts`) và kiểm thử launcher desktop (`tests/test_vault_desktop.py`).
+- Sửa deadlock khởi động Camoufox trên Windows trong `watch_launcher` bằng cách thay `os.read(0)` chặn trên pipe đồng bộ bằng polling không chặn `PeekNamedPipe` của Win32 trên handle nhân bản không kế thừa (gỡ bỏ `xfail` trên `win32` cho `test_runner_releases_profile_after_launcher_is_killed[camoufox]`), đồng thời mở rộng tìm nhị phân Chromium đa nền tảng cho Live Vault E2E (`PLAYWRIGHT_BROWSERS_PATH` và cache mặc định trên Windows/Linux/macOS).
+- Bổ sung cơ chế tắt an toàn khi nhận `SIGTERM`/`SIGINT` trên desktop (`_native_signal_shutdown` dùng `GLib.unix_signal_add` trên Linux/GTK, `PyObjCTools.MachSignals` trên macOS và luồng theo dõi dự phòng không chặn) kèm bảo vệ chống deadlock `@_shown_call` khi tín hiệu đến sớm trong `src.webview_app` để luôn dọn bảng tạm, máy chủ HTTP và tiến trình trình duyệt; loại bỏ race condition trong `tests/test_vault_live_e2e.py` và `tests/warming.e2e.ts`.
 
 ## 2.5.0 - 2026-12-22
 
