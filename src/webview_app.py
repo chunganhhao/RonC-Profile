@@ -53,6 +53,14 @@ def _initial_bg_color(prefs_path: str | Path) -> str:
     return _DARK_BG if _initial_theme(prefs_path) == "dark" else _LIGHT_BG
 
 
+def _desktop_icon_path(platform: str | None = None) -> str | None:
+    """Return the platform-appropriate RonC app icon path if present."""
+    plat = sys.platform if platform is None else platform
+    filename = "icon.ico" if plat == "win32" else "icon.png"
+    path = Path(__file__).resolve().parent / "assets" / filename
+    return str(path) if path.is_file() else None
+
+
 def _hex_to_rgb(color_hex: str) -> tuple[float, float, float]:
     raw = color_hex.lstrip("#")
     return (
@@ -60,6 +68,28 @@ def _hex_to_rgb(color_hex: str) -> tuple[float, float, float]:
         int(raw[2:4], 16) / 255.0,
         int(raw[4:6], 16) / 255.0,
     )
+
+
+def _apply_macos_bundle_name(app_name: str = "RonC Profile", *, _appkit: Any = None) -> bool:
+    """Set macOS NSBundle display/menu name before Cocoa initializes."""
+    appkit = _appkit
+    if appkit is None:
+        if sys.platform != "darwin":
+            return False
+        try:
+            import AppKit as appkit
+        except ImportError:
+            return False
+    try:
+        bundle = appkit.NSBundle.mainBundle()
+        info = bundle.localizedInfoDictionary() or bundle.infoDictionary()
+        if info is None:
+            return False
+        info["CFBundleName"] = app_name
+        info["CFBundleDisplayName"] = app_name
+        return True
+    except Exception:
+        return False
 
 
 def _apply_macos_chrome(ns_window: Any, theme_name: str, *, _appkit: Any = None) -> bool:
@@ -711,6 +741,8 @@ def main() -> None:
         webview = None
         use_webview = not args.browser
         if use_webview:
+            if sys.platform == "darwin":
+                _apply_macos_bundle_name()
             try:
                 import webview as _webview
             except ImportError:
@@ -752,6 +784,9 @@ def main() -> None:
                 start_kwargs: dict[str, Any] = {"private_mode": False}
                 if sys.platform == "win32":
                     start_kwargs["gui"] = "edgechromium"
+                icon_path = _desktop_icon_path()
+                if icon_path:
+                    start_kwargs["icon"] = icon_path
                 # macOS requires webview.start() on the main thread.
                 with _native_signal_shutdown(win):
                     webview.start(**start_kwargs)
