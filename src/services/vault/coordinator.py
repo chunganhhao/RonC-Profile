@@ -1510,7 +1510,7 @@ class VaultCoordinator:
             _EXPENSIVE_OP_SEM.release()
 
     def unlock_totp_direct(self, password: str) -> int:
-        """Direct Flet unlock sharing throttle, semaphore, and expiring local session (#7)."""
+        """Direct local unlock sharing throttle, semaphore, and expiring local session (#7)."""
         _paired, res = self.unlock_totp_api(password)
         return int(res["unlocked_entries"])
 
@@ -2045,7 +2045,7 @@ class VaultCoordinator:
             _EXPENSIVE_OP_SEM.release()
 
     def rotate_master_password_direct(self, current_password: str, new_password: str) -> None:
-        """Direct Flet rotation entrypoint routed through the coordinator."""
+        """Direct local rotation entrypoint routed through the coordinator."""
         if not _EXPENSIVE_OP_SEM.acquire(timeout=0.05):
             raise VaultThrottleError(1)
         try:

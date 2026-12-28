@@ -712,8 +712,7 @@ async def _run_child_async(tmp: pathlib.Path) -> dict:
             assert chrome_persona.persona_path(pr_dir).read_bytes() == pr_persona_snap
             malformed_statuses.append(m_res.status_code)
 
-        # 9. File & edit boundary checks: publish Path.replace temp cleanup, partial 1600x1000 migration,
-        #    and uninitialized Flet CPU-only race preserving B's seed/brand.
+        # 9. File & edit boundary checks: publish Path.replace temp cleanup and partial 1600x1000 migration.
         orig_path_replace = pathlib.Path.replace
         publish_bytes: list[int] = []
 

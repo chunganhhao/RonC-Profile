@@ -194,7 +194,7 @@ Every profile is one identity with one device, set down like the data page of a 
 
 The system is dense and made for scanning. Operators keep tens to hundreds of profiles open all day, so the profile list is a ruled table rather than a grid of cards. Every row has the same columns, height and baseline. Colour carries meaning. Fox orange marks things you can press. Stamp inks mark state: violet for live, green for ok, red for error and amber for warnings. Paper and ink cover everything else. The world explicitly refuses the category's dark card dashboard with coloured OS tiles and orange-on-black.
 
-Two surfaces share this one system. The web panel (`src/web/index.html`, CSS custom properties on `:root`) is the token source. The Flet desktop app (`src/ui/theme/colors.py`, `styles.py`) mirrors the same values under its own key names. Where Flet cannot match the web, the differences are recorded below.
+Both desktop (`src/webview_app.py`) and browser surfaces render the same single-file UI (`src/web/index.html`, CSS custom properties on `:root`), so tokens, layout, and states stay identical across desktop and web.
 
 **Key Characteristics:**
 - Light security-paper ground with hairline rules. A passport-cover green rail carries the guilloché.
@@ -317,7 +317,6 @@ Buttons are solid and quiet. The fill colour says what kind of action it is.
 - **Style:** raised paper with a 1px rule-strong border, 8px corners and 40px height on web. Labels sit above the field at 12.5px/600 in ink-2. Hints are 12px in ink-3. Selects use a drawn chevron.
 - **Focus:** the border turns cover green, with a 3px cover-tinted halo on web. The caret is fox orange.
 - **Disabled:** sunk paper with ink-3 text. Example: the engine field, which is fixed after creation.
-- **Desktop difference:** Flet dropdowns cannot go below 48px, so desktop text fields keep Material's 48px height to stay aligned with them. Desktop labels sit above the fields as separate text rather than floating.
 
 ### Navigation (the cover rail)
 - From top to bottom: brand (RonC mark, `RonC Profile` at 18px/700, subtitle in cover-muted), a full-width orange Create button, the filter list (`Tất cả`, `Đang chạy`, `Có proxy`, `Không proxy`, `Engine Chrome`), MCP and API links, and the language segment (`Tiếng Việt` / `English`).
@@ -331,7 +330,7 @@ Buttons are solid and quiet. The fill colour says what kind of action it is.
 ### The Entry Stamp (signature)
 The entry stamp is the profile's state, marked like a rubber stamp on a passport page.
 - **Live:** violet ink with a double rule (a 1.5px frame plus a 1px outer ring 2px out), rotated -4°. It reads `ĐANG CHẠY` / `RUNNING` with the launch time (HH:MM) beneath. A 35% white wash sits under the ink.
-- **Starting / Stopping:** ink-2 on a single thin rule with no outer ring, reading `ĐANG MỞ` / `ĐANG DỪNG`. The web panel uses a dashed 1.5px rule tilted -2°. The desktop uses a solid 1px rule set straight, because Flet borders cannot be dashed.
+- **Starting / Stopping:** ink-2 on a single thin dashed rule (1.5px, tilted -2°) with no outer ring, reading `ĐANG MỞ` / `ĐANG DỪNG`.
 - **Failed:** red ink on a single 1.5px rule, rotated -4°, with the text struck through (`LỖI` / `FAILED`). Hovering it on web shows the error.
 - **Idle:** no stamp. It shows plain `Đã dừng` in ink-3 at 13px.
 - **Motion:** on web, a stamp that has just gone live lands once (0.34s, `cubic-bezier(.16,1,.3,1)`). It scales from 1.55× at -11° down to 1× at -4°, fading in from 25%. It never loops. The animation is removed under `prefers-reduced-motion`. The desktop stamp is static.

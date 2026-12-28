@@ -459,7 +459,7 @@ def _run_webview_main(monkeypatch, *, platform: str, args: list[str], fake_webvi
     monkeypatch.setattr(
         webview_app,
         "_run_browser_server_loop",
-        lambda url, _logger: calls["fallback"].append(url),
+        lambda url, _logger, *_a: calls["fallback"].append(url),
     )
 
     real_import = builtins.__import__
@@ -546,3 +546,33 @@ def test_webview_import_error_falls_back_to_browser_without_exit(monkeypatch):
     )
     assert calls["started"] == []
     assert calls["fallback"] == ["http://127.0.0.1:19999/"]
+
+
+def test_run_browser_server_loop_exits_when_server_thread_stops(monkeypatch):
+    from src import webview_app
+
+    opened = []
+    waits = []
+    alive_states = iter([True, False])
+
+    class _FakeThread:
+        def is_alive(self) -> bool:
+            return next(alive_states, False)
+
+    class _FakeEvent:
+        def set(self) -> None:
+            return None
+
+        def wait(self, timeout: float) -> bool:
+            waits.append(timeout)
+            return False
+
+    monkeypatch.setattr(
+        webview_app, "_open_browser_fallback", lambda url: opened.append(url) or "chrome-app"
+    )
+    monkeypatch.setattr(webview_app.threading, "Event", _FakeEvent)
+    monkeypatch.setattr(webview_app.threading, "current_thread", lambda: object())
+
+    webview_app._run_browser_server_loop("http://127.0.0.1:19999/", Mock(), _FakeThread())
+    assert opened == ["http://127.0.0.1:19999/"]
+    assert waits == [0.5]

@@ -6,7 +6,7 @@
 
 web
 
-Two surfaces share one product: a desktop app built with Flet (Python, Flutter renderer; `src/ui/`) and a browser web panel served by the FastAPI server (`src/web/index.html`, one file, no build step). Neither follows iOS/Android native design language.
+Two surfaces share one UI: a `pywebview` desktop shell (`src/webview_app.py`, with Chromium `--app` / browser fallback) and a browser web panel, both serving the same single-file frontend (`src/web/index.html`, no build step). Neither follows iOS/Android native design language.
 
 ## Users
 
@@ -24,7 +24,7 @@ Open source (MIT), runs on the user's own machine or VPS, no account and no per-
 
 ## Operating Context
 
-- Desktop: `python -m src.main` on Windows, macOS or Linux; the API runs alongside on `127.0.0.1:8000`.
+- Desktop: `python -m src.main` (or `python -m src.webview_app`) on Windows, macOS or Linux; the API runs alongside on a random free loopback port (override with `--port`).
 - Server: `python -m src.server` on a VPS behind HTTPS; the web panel at `/` is token-protected and includes a remote screen view that accepts clicks and typing.
 - Core tasks: create/edit a profile (name, engine, OS, proxy, timezone, locale), launch/stop, bulk launch/stop/delete, search by name or proxy, check proxy, Check IP (exit IP vs Cloudflare/ipinfo/ip-api with warnings), cookie export/import (JSON, Netscape), new fingerprint, profile ZIP export/import, connect an AI agent over MCP, read the activity log.
 - Sessions are long; users scan many cards at once and repeat the same actions many times a day.
@@ -33,8 +33,8 @@ Open source (MIT), runs on the user's own machine or VPS, no account and no per-
 
 - Profile fields: name, engine (`camoufox` | `chrome`, fixed after creation), OS (`windows` | `macos` | `linux`), proxy (`[scheme://][user:pass@]host:port` or `host:port:user:pass`), optional pinned timezone (IANA) and locale.
 - Cookie and fingerprint operations require the profile's browser to be stopped.
-- Desktop UI is limited to what Flet 1.0 controls can render; the web panel is a single static HTML file with inline CSS/JS and no external requests at runtime (it must work offline and on a locked-down VPS).
-- All UI strings live in `src/core/strings.py` (desktop) and the panel's own dictionary, in both `vi` and `en`.
+- The desktop window renders the same single static HTML file (`src/web/index.html`, inline CSS/JS, no external requests at runtime so it works offline and on a locked-down VPS) inside `pywebview` (WebView2 on Windows, WKWebView on macOS, WebKitGTK on Linux), falling back to a Chromium `--app` window or default browser when needed.
+- UI strings live in the panel's `I18N` dictionary (plus shared backend strings in `src/core/strings.py`), in both `vi` and `en`.
 
 ## Brand Commitments
 

@@ -65,7 +65,7 @@ src/
     browser/    Camoufox/Chrome launching, fingerprints, cookies, page control (control.py)
     profile/    profile storage and ZIP export/import
     proxy/      proxy checking and Check IP (GeoIP cross-check)
-  ui/           Flet desktop UI: components, dialogs, actions
+  webview_app.py  pywebview desktop window + browser fallback
   utils/        name validation, proxy parsing
 tests/          pytest suite
 ```
@@ -145,7 +145,7 @@ src/
     browser/    khởi chạy Camoufox/Chrome, vân tay, cookie, điều khiển trang (control.py)
     profile/    lưu, xuất/nhập profile
     proxy/      kiểm tra proxy, Kiểm tra IP (đối chiếu GeoIP)
-  ui/           giao diện Flet: components, dialogs, actions
+  webview_app.py  cửa sổ desktop pywebview + fallback trình duyệt
   utils/        kiểm tra tên, phân tích proxy
 tests/          pytest
 ```

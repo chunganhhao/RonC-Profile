@@ -91,7 +91,7 @@ def _parse_jxa_json(stdout: str, default: str):
     """Parse JSON payload from osascript stdout, ignoring noisy Vision/CoreML VM diagnostics."""
     raw = stdout or ""
     if _JXA_JSON_MARKER in raw:
-        payload = raw.rsplit(_JXA_JSON_MARKER, 1)[1].strip()
+        payload = raw.split(_JXA_JSON_MARKER, 1)[1].strip()
     else:
         payload = raw.strip() or default
     return json.loads(payload)

@@ -473,7 +473,9 @@ def _open_browser_fallback(url: str) -> str:
     return "default-browser"
 
 
-def _run_browser_server_loop(url: str, logger: Any) -> None:
+def _run_browser_server_loop(
+    url: str, logger: Any, server_thread: threading.Thread | None = None
+) -> None:
     """Keep the loopback panel server alive until interrupted when running in browser mode."""
     stop_event = threading.Event()
     prev_handlers: dict[int, Any] = {}
@@ -488,7 +490,7 @@ def _run_browser_server_loop(url: str, logger: Any) -> None:
     try:
         mode = _open_browser_fallback(url)
         logger.info("RonC Profile browser fallback (%s) on %s — press Ctrl+C to stop", mode, url)
-        while not stop_event.wait(0.5):
+        while (server_thread is None or server_thread.is_alive()) and not stop_event.wait(0.5):
             pass
     except KeyboardInterrupt:
         pass
@@ -605,9 +607,9 @@ def main() -> None:
                 logger.warning(
                     "pywebview failed to start (%s); falling back to browser window.", exc
                 )
-                _run_browser_server_loop(f"{base_url}/", logger)
+                _run_browser_server_loop(f"{base_url}/", logger, server_thread)
         else:
-            _run_browser_server_loop(f"{base_url}/", logger)
+            _run_browser_server_loop(f"{base_url}/", logger, server_thread)
     finally:
         bridge._cleanup_clipboard()
         server.should_exit = True

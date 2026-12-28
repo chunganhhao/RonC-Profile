@@ -1627,3 +1627,19 @@ def test_codex_r5_p1_4_fill_otp_dom_external_form_deep_divs_and_controls():
                 await browser.close()
 
     asyncio.run(_run())
+
+
+def test_parse_jxa_json_handles_marker_inside_payload():
+    import json
+
+    from src.utils.qr_decode import _JXA_JSON_MARKER, _parse_jxa_json
+
+    marker_payload = f"otpauth://totp/Test?secret=JBSWY3DPEHPK3PXP&issuer={_JXA_JSON_MARKER}Demo"
+    noisy_list = f"E5RT warning line\n{_JXA_JSON_MARKER}{json.dumps([marker_payload])}\n"
+    assert _parse_jxa_json(noisy_list, "[]") == [marker_payload]
+
+    noisy_dict = (
+        f"CoreML log line\n"
+        f"{_JXA_JSON_MARKER}{json.dumps({'kind': 'text', 'payloads': [marker_payload]})}\n"
+    )
+    assert _parse_jxa_json(noisy_dict, "{}") == {"kind": "text", "payloads": [marker_payload]}
