@@ -1,42 +1,59 @@
 <div align="center">
-  <img src="src/assets/icon.png" width="112" alt="RonC Profile logo" />
-  <h1>RonC Profile</h1>
-  <p><strong>Quản lý nhiều profile trình duyệt chống phát hiện, miễn phí và mã nguồn mở</strong></p>
-  <p>Mỗi profile có fingerprint thiết bị, cookie và proxy riêng · Hai engine: Camoufox/Camoucat (Firefox) và Chrome (Fury / fingerprint-chromium) · Giao diện tiếng Anh và tiếng Việt · REST API và MCP cho tự động hóa</p>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="src/assets/icon.png" />
+    <source media="(prefers-color-scheme: light)" srcset="src/assets/logo-light.png" />
+    <img src="src/assets/icon.png" width="104" alt="RonC Profile logo" />
+  </picture>
 
+  <h1>RonC Profile</h1>
+  <p><strong>Quản lý nhiều profile trình duyệt chống phát hiện — miễn phí, mã nguồn mở, hai engine</strong></p>
   <p>
-    <a href="https://github.com/chunganhhao/RonC-Profile/actions/workflows/ci.yml"><img src="https://github.com/chunganhhao/RonC-Profile/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
-    <a href="https://github.com/chunganhhao/RonC-Profile/releases/latest"><img src="https://img.shields.io/github/v/release/chunganhhao/RonC-Profile" alt="Release" /></a>
-    <img src="https://img.shields.io/badge/python-3.10%2B-blue" alt="Python 3.10+" />
-    <img src="https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey" alt="Windows | macOS | Linux" />
-    <a href="LICENSE"><img src="https://img.shields.io/github/license/chunganhhao/RonC-Profile" alt="MIT License" /></a>
+    Fingerprint thiết bị cố định, cookie &amp; proxy riêng · <strong>Camoufox / Camoucat (Firefox 159)</strong> &amp; <strong>Chrome (Fury / fingerprint-chromium)</strong><br />
+    Kho Mật khẩu &amp; 2FA hợp nhất · Giao diện Obra Nova Sáng / Tối (EN / VI) · Desktop Native, VPS Panel, REST API &amp; 31 Tool MCP
   </p>
 
-  <p><a href="README.md">English</a> · Tiếng Việt</p>
   <p>
-    <a href="#bắt-đầu-nhanh">Bắt đầu nhanh</a> ·
+    <a href="https://github.com/chunganhhao/RonC-Profile/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/chunganhhao/RonC-Profile/ci.yml?branch=main&style=flat-square&label=CI" alt="CI" /></a>
+    <a href="https://github.com/chunganhhao/RonC-Profile/releases/latest"><img src="https://img.shields.io/github/v/release/chunganhhao/RonC-Profile?style=flat-square&label=release&color=2563eb" alt="Release" /></a>
+    <img src="https://img.shields.io/badge/python-3.10%2B-3776ab?style=flat-square&logo=python&logoColor=white" alt="Python 3.10+" />
+    <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Windows%20%7C%20Linux-475569?style=flat-square" alt="macOS | Windows | Linux" />
+    <a href="LICENSE"><img src="https://img.shields.io/github/license/chunganhhao/RonC-Profile?style=flat-square&color=059669" alt="MIT License" /></a>
+  </p>
+
+  <p><a href="README.md">English</a> · <strong>Tiếng Việt</strong></p>
+  <p>
+    <a href="#giao-diện-sáng--tối">Xem giao diện</a> ·
     <a href="#tính-năng">Tính năng</a> ·
-    <a href="#rest-api">REST API</a> ·
+    <a href="#bắt-đầu-nhanh">Bắt đầu nhanh</a> ·
+    <a href="#kho-hợp-nhất--2fa-authenticator">Kho &amp; 2FA</a> ·
     <a href="#mcp-cho-ai-điều-khiển-trình-duyệt">MCP</a> ·
+    <a href="#rest-api">REST API</a> ·
     <a href="#đóng-góp">Đóng góp</a>
   </p>
 </div>
 
-![RonC Profile](docs/images/main.png)
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/main.png" />
+    <source media="(prefers-color-scheme: light)" srcset="docs/images/main-light.png" />
+    <img src="docs/images/main.png" alt="Giao diện RonC Profile Obra Nova" width="100%" />
+  </picture>
+</p>
 
-RonC Profile quản lý các profile trình duyệt chống phát hiện: mỗi profile là một danh tính riêng với fingerprint thiết bị, cookie, proxy, timezone và locale của nó. Trình duyệt mặc định chạy trên **Camoufox / Camoucat** ([camoucat](https://github.com/daijro/camoucat) + [camoucore](https://github.com/CamouBrowser/camoucore), Firefox 159), bản Firefox được chỉnh sửa ở tầng mã nguồn để giả lập fingerprint; ngoài ra có engine Chrome dùng [Fury](https://github.com/furyteamtop/fury-antidetect-browser) (Chromium 158 mặc định trên macOS Apple Silicon, 159 đã staging) và [fingerprint-chromium](https://github.com/adryfish/fingerprint-chromium) (Chromium 148, Windows/Linux và legacy). RonC Profile là lựa chọn tự host, chạy trên máy bạn hoặc VPS, thay cho các antidetect browser trả phí như GoLogin, GPM hay MoreLogin.
+RonC Profile giúp quản lý các profile trình duyệt chống phát hiện ngay trên máy cá nhân hoặc VPS — giải pháp tự host thay thế các antidetect browser trả phí như GoLogin, GPM hay MoreLogin. Mỗi profile tách biệt hoàn toàn fingerprint thiết bị, cookie, proxy, timezone, locale và extension Chromium. Engine mặc định chạy trên **Camoufox / Camoucat** ([camoucat](https://github.com/daijro/camoucat) + [camoucore](https://github.com/CamouBrowser/camoucore), Firefox 159) giả lập ở tầng mã nguồn; đồng thời tích hợp sẵn engine **Chrome** dùng [Fury](https://github.com/furyteamtop/fury-antidetect-browser) (Chromium 158 mặc định trên macOS Apple Silicon, 159 đã staging cho macOS &amp; Windows) và [fingerprint-chromium](https://github.com/adryfish/fingerprint-chromium) (Chromium 148, mặc định trên Windows/Linux và legacy).
 
 > [!NOTE]
 > RonC Profile được fork từ [FoxProfile](https://github.com/chienbm98/foxprofile) của [chienbm98](https://github.com/chienbm98) (giấy phép MIT). Thông tin tác giả gốc, bản quyền và giấy phép MIT được giữ nguyên; xem [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) để biết đầy đủ các nguồn upstream và license bên thứ ba. Các biến cấu hình (`FOXPROFILE_*`), đường dẫn dữ liệu và remote `origin` vẫn giữ tương thích.
 
 ## Mục lục
 
+- [Giao diện Sáng & Tối](#giao-diện-sáng--tối)
 - [Tính năng](#tính-năng)
 - [Yêu cầu](#yêu-cầu)
 - [Bắt đầu nhanh](#bắt-đầu-nhanh)
-- [Kho hợp nhất](#kho-hợp-nhất)
+- [Kho hợp nhất & 2FA Authenticator](#kho-hợp-nhất--2fa-authenticator)
 - [Timezone, locale và Kiểm tra IP](#timezone-locale-và-kiểm-tra-ip)
-- [Chế độ server và web panel](#chế-độ-server-và-web-panel)
+- [Chế độ server, web panel và xem màn hình từ xa](#chế-độ-server-web-panel-và-xem-màn-hình-từ-xa)
 - [MCP: cho AI điều khiển trình duyệt](#mcp-cho-ai-điều-khiển-trình-duyệt)
 - [Engine Chrome](#engine-chrome)
 - [Quản lý core an toàn](#quản-lý-core-an-toàn)
@@ -49,28 +66,33 @@ RonC Profile quản lý các profile trình duyệt chống phát hiện: mỗi 
 - [Giấy phép](#giấy-phép)
 - [Ghi công](#ghi-công)
 
+## Giao diện Sáng & Tối
+
+Cả app desktop native (`pywebview`) lẫn web panel VPS đều dùng chung giao diện **Obra Nova** một tệp (`src/web/index.html`, đóng gói sẵn font, không gọi CDN lúc chạy). Đổi trực tiếp giữa giao diện **Tối** và **Sáng**, 4 màu nhấn (**Studio Slate**, **Cobalt Blue**, **Emerald Green**, **Fox Orange**) và **Tiếng Việt / English** — tự lưu vào `preferences.json`.
+
+| Giao diện Tối (Dark Mode) | Giao diện Sáng (Light Mode) |
+| --- | --- |
+| ![RonC Profile Dark Mode](docs/images/main.png) | ![RonC Profile Light Mode](docs/images/main-light.png) |
+
 ## Tính năng
 
-- **Fingerprint cố định cho từng profile.** Lần mở đầu tiên sinh ra một thiết bị (màn hình, GPU, số nhân CPU, font, nhiễu canvas/audio) và lưu lại; các lần sau mở lại đúng thiết bị đó. Có thể chủ động tạo fingerprint mới.
-- **Hai engine.** Camoufox/Camoucat (Firefox 159, mặc định) hoặc Chrome ([Fury](https://github.com/furyteamtop/fury-antidetect-browser) 158 mặc định trên macOS Apple Silicon / 159 đã staging; [fingerprint-chromium](https://github.com/adryfish/fingerprint-chromium) 148 trên Windows và Linux), chọn khi tạo profile. Bản Chrome được tự tải về khi cần.
-- **Giữ phiên làm việc.** Lịch sử, cookie và đăng nhập nằm trong thư mục của profile; các tab đang mở được mở lại ở lần khởi động sau.
-- **Mỗi profile một proxy riêng**, hỗ trợ HTTP/HTTPS/SOCKS4/SOCKS5 có hoặc không có mật khẩu, kể cả dạng `host:port:user:pass`, có nút kiểm tra proxy.
-- **Timezone và locale** tự khớp theo IP hoặc đặt cố định cho từng profile. Nút **Kiểm tra IP** đối chiếu IP ra với Cloudflare, ipinfo, ip-api và cảnh báo khi lệch quốc gia/timezone hoặc IP bị gắn datacenter.
-- **Xuất/nhập cookie** dạng JSON Cookie-Editor / EditThisCookie (GoLogin, GPM, Multilogin, extension Cookie-Editor) và `cookies.txt` Netscape (yt-dlp, curl, wget).
-- **Xuất/nhập cả profile** ra file ZIP để chuyển sang máy khác, có hoặc không kèm dữ liệu trình duyệt. Fingerprint luôn đi kèm.
-- **Bảng profile dễ quét**: mỗi dòng cho thấy engine, thiết bị đang giả lập, proxy (đã ẩn mật khẩu), timezone/locale và trạng thái. Trạng thái phân biệt rõ theo nhãn và màu: nhãn xanh Đang chạy kèm giờ mở là đang hoạt động, trạng thái chờ/đã dừng dùng chữ trung tính, và nhãn viền đỏ Lỗi báo mở thất bại.
-- **Lọc và tìm kiếm**: lọc theo đang chạy, có/không proxy, engine Chrome (kèm số đếm); tìm theo tên hoặc proxy.
-- **Thao tác hàng loạt**: chọn nhiều profile để mở, dừng hoặc xóa cùng lúc.
-- **MCP server**: Claude, Cursor... tự mở profile, lướt web, click, gõ, chụp màn hình.
-- **Chế độ server + web panel**: chạy trên VPS, quản lý và xem màn hình từ xa qua trình duyệt, có token bảo vệ.
-- **REST API** để điều khiển bằng script, có trang tài liệu Swagger.
-- Giao diện **tiếng Anh** (mặc định) và tiếng Việt, đổi ngay trong app. Font đóng gói sẵn, không cần mạng.
+| Nhóm | Khả năng chính |
+| --- | --- |
+| **Hai engine chống phát hiện** | **Camoufox / Camoucat** (Firefox 159, mặc định) hoặc **Chrome** ([Fury](https://github.com/furyteamtop/fury-antidetect-browser) 158 mặc định trên macOS Apple Silicon / 159 đã staging; [fingerprint-chromium](https://github.com/adryfish/fingerprint-chromium) 148 trên Windows &amp; Linux). Chọn khi tạo profile; tự tải kèm xác thực SHA-256. |
+| **Danh tính cố định** | Lần mở đầu lưu lại fingerprint nhất quán (màn hình, GPU, CPU, font, nhiễu canvas/audio) và giữ nguyên ở các lần sau. Chủ động đổi thiết bị bất kỳ lúc nào; lịch sử, cookie và tab đang mở được giữ lại. |
+| **Kho hợp nhất & 2FA** | Kho mã hóa cục bộ lưu tài khoản, API key, ghi chú bảo mật liên kết trực tiếp với mã **TOTP / HOTP**, có Watchtower, thư mục, thẻ, tự khóa khi rảnh và kéo thả / dán ảnh QR đa nền tảng (macOS Vision &amp; `zxing-cpp` trên Windows/Linux). |
+| **Kho Proxy & Kiểm tra IP** | Hỗ trợ HTTP/HTTPS/SOCKS4/SOCKS5 (kèm `host:port:user:pass`), nhập hàng loạt, kiểm tra sống/chết và nút **Kiểm tra IP** đối chiếu Cloudflare, ipinfo, ip-api để cảnh báo lệch quốc gia/timezone, lệch IPv4/IPv6 và IP datacenter. |
+| **Ngâm tài khoản (Warming)** | Bộ lập lịch ngâm profile theo preset độ tin cậy, URL tùy chỉnh hoặc kịch bản nhiều bước, chạy lặp hằng ngày và theo dõi tiến độ trực tiếp. |
+| **Quản lý tiện ích Chromium** | Tải lên extension `.zip` cục bộ, tùy chỉnh chế độ ghim toolbar và gán cho từng profile hoặc toàn bộ profile Chrome. |
+| **Quản lý core an toàn** | Kiểm kê chỉ đọc, tải staging theo allowlist có kiểm SHA-256, bắt buộc xác nhận riêng **backup** và **áp dụng**, fail-closed khi thiếu runtime — không bao giờ tự nâng ngầm. |
+| **Desktop & VPS Panel** | App desktop native đa nền tảng (`pywebview`, tự fallback sang Chromium `--app` / trình duyệt), **bộ cài shortcut &amp; icon 1 lệnh** (`python -m src.desktop_shortcut`), kèm web panel có token và màn hình điều khiển từ xa trực tiếp. |
+| **Tự động hóa & AI** | **REST API** đầy đủ kèm Swagger (`/docs`), **Cookie JSON / Netscape `cookies.txt`**, **xuất/nhập ZIP profile**, thao tác hàng loạt, lọc/tìm kiếm và **31 tool MCP** (kể cả liệt kê &amp; tự điền 2FA) cho Claude, Cursor, VS Code. |
 
 ## Yêu cầu
 
-- Python 3.10 trở lên
-- Windows, macOS hoặc Linux (CI chạy test trên cả ba)
-- Vài trăm MB dung lượng trống cho Camoufox và cơ sở dữ liệu GeoIP, thêm ~140-190 MB nếu dùng engine Chrome
+- **Python 3.10 trở lên**
+- **Windows, macOS hoặc Linux** (CI kiểm thử tự động cả ba hệ điều hành)
+- Dung lượng trống: vài trăm MB cho Camoufox/Camoucat + GeoIP, thêm ~110–190 MB nếu dùng engine Chrome
 
 ## Bắt đầu nhanh
 
@@ -80,88 +102,83 @@ cd RonC-Profile
 
 python -m venv .venv
 .venv\Scripts\activate          # Windows
-source .venv/bin/activate       # Linux/macOS
+source .venv/bin/activate       # Linux / macOS
 
 pip install -r requirements.txt
 python -m camoucat fetch
 ```
 
-`camoucat fetch` tải bản trình duyệt Camoucat (vài trăm MB) từ GitHub của dự án Camoucat. Lần mở profile đầu tiên sẽ tải thêm cơ sở dữ liệu GeoIP (~50 MB).
+`camoucat fetch` tải trình duyệt Camoucat từ GitHub releases. Lần mở profile đầu tiên sẽ tải thêm cơ sở dữ liệu GeoIP (~50 MB).
 
-Chạy ứng dụng:
+| Cách chạy | Lệnh / Thao tác |
+| --- | --- |
+| **App desktop (khuyên dùng)** | `python -m src.webview_app` — cửa sổ `pywebview` native (giao diện Obra Nova + live viewer) |
+| **App desktop (alias cũ)** | `python -m src.main` — `pywebview`, tự fallback sang Chromium `--app` hoặc trình duyệt mặc định |
+| **Mở 1 chạm (macOS)** | Bấm đúp `run_ronc_profile.command` (ưu tiên `.venv`, tự fallback nếu chưa cài `pywebview`) |
+| **Mở 1 chạm (Windows)** | Bấm đúp `run_ronc_profile.bat` (WebView2, tự fallback sang Chromium `--app` / trình duyệt; vẫn nhận cờ `--webview`) |
+| **Cài shortcut & icon 1 lệnh** | `python -m src.desktop_shortcut` — cài **RonC Profile** kèm logo RC vào Applications (launcher Mach-O native trên macOS), Start Menu/Desktop (Windows) hoặc app menu Linux (X11 &amp; Wayland) |
+| **Chế độ server (VPS / ẩn)** | `python -m src.server` — mặc định `http://127.0.0.1:8000` (tài liệu Swagger tại `/docs`) |
 
-```bash
-python -m src.webview_app   # Cửa sổ desktop WebView mới (giao diện Obra + xem màn hình live)
-python -m src.main          # Cửa sổ desktop (pywebview, tự fallback sang Chromium --app / trình duyệt)
-```
+App desktop mở API trên cổng loopback trống ngẫu nhiên (đổi bằng `--port`). Đặt `FOXPROFILE_LANG=vi` để mặc định dùng tiếng Việt.
 
-- **macOS bấm đúp:** mở `run_ronc_profile.command` (tự dùng `.venv` và mở thẳng `src.webview_app`, tự fallback sang cửa sổ Chromium `--app` hoặc trình duyệt mặc định nếu chưa cài `pywebview`).
-- **Windows bấm đúp:** mở `run_ronc_profile.bat` (mặc định mở `pywebview` WebView2; nếu máy thiếu WebView2 sẽ tự fallback sang cửa sổ Chromium `--app` hoặc trình duyệt mặc định; cờ `--webview` cũ vẫn tương thích).
-- **Cài shortcut & icon 1 lệnh (macOS / Windows / Linux):** chạy `python -m src.desktop_shortcut` một lần để tạo launcher **RonC Profile** kèm logo RC trong Applications, Start Menu/Desktop hoặc app menu Linux (hỗ trợ cả Wayland).
+## Kho hợp nhất & 2FA Authenticator
 
-Ứng dụng desktop (`src.webview_app` / `src.main`) chạy API trên cổng loopback trống tự động (đổi bằng `--port`), còn chế độ server (`src.server`) mặc định tại `http://127.0.0.1:8000`; tài liệu API ở `/docs`. Đặt `FOXPROFILE_LANG=vi` để dùng giao diện tiếng Việt.
+Mở **Kho Mật khẩu** ở thanh bên trái của app desktop hoặc web panel để quản lý đăng nhập, khóa API, ghi chú bảo mật và mã 2FA liên kết. Thêm `--browser` vào `src.webview_app` / `src.main` nếu muốn mở thẳng bằng cửa sổ Chromium `--app` hoặc trình duyệt mặc định.
 
-## Kho hợp nhất
+| Kho Mật khẩu & Bí mật hợp nhất | Kho 2FA Authenticator (TOTP / HOTP) |
+| --- | --- |
+| ![Kho Mật khẩu & Bí mật](docs/images/vault.png) | ![Kho 2FA Authenticator](docs/images/totp.png) |
 
-Chạy `python -m src.webview_app` (hoặc `python -m src.main`), chọn **Kho Mật khẩu** để quản lý thông tin đăng nhập, khóa API, ghi chú bảo mật và 2FA liên kết. Thêm `--browser` nếu muốn mở thẳng bằng cửa sổ Chromium `--app` hoặc trình duyệt mặc định.
-
-1. **Khởi tạo hoặc nâng cấp.** Trước khi nâng cấp, đóng mọi ứng dụng đang dùng kho và lưu một bản sao ngoại tuyến có bảo vệ của `totp_vault.json` cũ (có thể chứa bí mật chưa mã hóa). Nếu được hỏi, nhập mật khẩu 2FA hiện tại. Mật khẩu cũ dài 6–7 ký tự chỉ dùng để xác thực. Đặt và xác nhận Master Password mạnh, tối thiểu 8 ký tự, rồi chọn **Khởi tạo Kho**. Kiểm tra đúng tài khoản trước khi liên kết 2FA với mục đăng nhập. Sau khi ghép kho, giữ `secrets_vault.json`, `totp_vault.json` và tệp ẩn `.ronc_vault_paired.json` cùng nhau. Không trộn tệp từ các lần sao lưu khác nhau.
-2. **Khóa khi rời máy.** Bấm **Khóa**, đừng chỉ quay lại màn hình trước. Trong **Cài đặt**, chọn thời gian tự khóa khi không thao tác (mặc định 15 phút). Sau 30 giây, Kho sẽ thử xóa giá trị vừa sao chép nếu nội dung bảng tạm vẫn khớp. Thiếu quyền đọc bảng tạm hoặc đóng ứng dụng có thể khiến giá trị đó còn lại.
-3. **Sao lưu.** Vào **Sao lưu → Xuất**, giữ chọn **Bao gồm kho 2FA** để mang theo mã liên kết sang kho mới. Đặt mật khẩu sao lưu riêng, mạnh, tối thiểu 8 ký tự và cất riêng với tệp. Bấm **Xuất Backup**, hoàn tất hộp thoại lưu rồi xác nhận tệp `.roncvault.json` tồn tại và không rỗng. Tên tệp hiện trên giao diện chưa chứng minh đã lưu thành công.
-4. **Khôi phục.** Thao tác này nhập gộp dữ liệu, không đưa kho về trạng thái cũ. Nếu kho đích đã có dữ liệu, hãy sao lưu trước. Khởi tạo hoặc mở kho đích bằng Master Password của kho đó. Vào **Sao lưu → Khôi phục**, chọn tệp, nhập **mật khẩu sao lưu** rồi bấm **Xem trước khôi phục**. Kiểm tra `items_to_import` và `totp_to_import`. Dừng nếu `conflicts` hoặc `unresolved` khác dự kiến. Giữ `reject` trừ khi chủ động muốn giữ cả hai mục 2FA xung đột (`keep_both`). Xem trước lại sau mỗi thay đổi rồi bấm **Khôi phục Backup**. Khóa và mở lại để kiểm tra tài khoản cùng liên kết 2FA. Không bấm **Mã +1** để thử HOTP vì thao tác này tăng bộ đếm.
+1. **Khởi tạo hoặc nâng cấp.** Trước khi nâng cấp, đóng mọi client và sao lưu ngoại tuyến an toàn tệp `totp_vault.json` cũ (có thể chứa bí mật chưa mã hóa). Nếu được hỏi, nhập mật khẩu 2FA cũ (mật khẩu 6–7 ký tự đời cũ chỉ dùng để xác thực). Đặt và xác nhận Master Password mạnh (tối thiểu 8 ký tự), rồi bấm **Khởi tạo Kho**. Sau khi ghép kho, luôn giữ `secrets_vault.json`, `totp_vault.json` và tệp ẩn `.ronc_vault_paired.json` đi cùng nhau — không trộn tệp giữa các bản sao lưu.
+2. **Nhập mã QR 2FA đa nền tảng.** Kéo thả hoặc dán ảnh chụp QR trực tiếp vào hộp thoại **Kho 2FA Authenticator**. Giải mã chạy native qua **macOS Vision** trên macOS và **`zxing-cpp` + Pillow** trên Windows/Linux.
+3. **Khóa khi rời máy.** Bấm **Khóa**, đừng chỉ quay lại màn hình trước. Vào **Cài đặt** để đặt thời gian tự khóa (mặc định 15 phút). Sau 30 giây, panel sẽ thử xóa giá trị vừa sao chép khỏi bảng tạm nếu nội dung còn khớp (quyền hệ điều hành hoặc đóng app có thể ngăn bước dọn này).
+4. **Sao lưu.** Vào **Sao lưu → Xuất**, giữ chọn **Bao gồm kho 2FA** để mang mã liên kết sang kho mới. Đặt mật khẩu sao lưu riêng (tối thiểu 8 ký tự) và lưu tách biệt với tệp. Bấm **Xuất Backup**, hoàn tất hộp thoại lưu và kiểm tra tệp `.roncvault.json` tồn tại, không rỗng.
+5. **Khôi phục.** Khôi phục sẽ nhập gộp chứ không rollback. Hãy sao lưu kho đích trước, mở khóa bằng Master Password của kho đích, chọn tệp trong **Sao lưu → Khôi phục**, nhập **mật khẩu sao lưu** rồi bấm **Xem trước khôi phục**. Kiểm tra `items_to_import`, `totp_to_import`, `conflicts` và `unresolved`. Giữ `reject` trừ khi chủ động muốn giữ cả hai bản ghi xung đột (`keep_both`). Xem trước lại sau mỗi chỉnh sửa trước khi bấm **Khôi phục Backup**, sau đó khóa và mở lại để xác minh. **Không** bấm **Mã +1** để thử HOTP vì sẽ tăng bộ đếm.
 
 ## Timezone, locale và Kiểm tra IP
 
-Mặc định, mỗi lần mở profile, cả hai engine đều tra IP đi ra (qua proxy của profile) và đặt timezone, locale, toạ độ theo IP đó; Camoufox còn báo IP này qua WebRTC. Có ba điều nên biết:
+Mỗi lần mở profile, cả hai engine đều tra IP đi ra qua proxy rồi tự đặt timezone, locale và tọa độ địa lý; Camoufox còn báo IP này qua WebRTC.
 
-- **Locale tự động được chọn một lần cho mỗi quốc gia rồi giữ cố định.** Lần mở đầu tiên từ một quốc gia sẽ chọn theo tỷ lệ người nói từng ngôn ngữ ở đó (IP Pháp cho `fr-FR` khoảng 60% số lần, còn lại là `en-FR`, `es-FR`…), và profile giữ locale đó ở mọi lần mở sau, cho đến khi proxy chuyển sang quốc gia khác. Muốn một locale cụ thể thì đặt tay. "Fingerprint mới" cũng xoá locale đang giữ.
-- **Các cơ sở dữ liệu GeoIP không phải lúc nào cũng thống nhất.** Cùng một IP có thể được Cloudflare xếp vào nước này, Google vào nước khác; Camoufox cũng có thể chọn một timezone cùng giờ nhưng khác tên (ví dụ IP Việt Nam ra `Asia/Bangkok` thay vì `Asia/Ho_Chi_Minh`).
-- **IP datacenter dễ bị bắt captcha** bất kể cấu hình trình duyệt. Với các trang dùng Cloudflare, proxy residential hoặc 4G quan trọng hơn mọi tinh chỉnh khác.
+- **Locale tự động chọn một lần theo quốc gia rồi giữ cố định.** Lần đầu mở từ một nước sẽ chọn theo tỷ lệ ngôn ngữ phổ biến (vd. IP Pháp cho `fr-FR` ~60%, còn lại `en-FR`/`es-FR`) và giữ nguyên cho đến khi proxy đổi quốc gia. Có thể đặt tay nếu muốn cố định; **Fingerprint mới** cũng xoá locale đang giữ.
+- **Các cơ sở dữ liệu GeoIP có thể lệch nhau.** Cloudflare và ipinfo đôi khi xếp cùng một IP vào hai nước khác nhau, hoặc Camoufox chọn timezone cùng offset nhưng khác tên (vd. `Asia/Bangkok` thay vì `Asia/Ho_Chi_Minh`).
+- **IP datacenter dễ dính captcha.** Với các trang bảo vệ bởi Cloudflare, proxy residential hoặc 4G quan trọng hơn mọi tinh chỉnh trình duyệt khác.
 
-![Hộp thoại tạo profile](docs/images/profile-dialog.png)
+![Hộp thoại chỉnh sửa profile](docs/images/profile-dialog.png)
 
-Trong hộp thoại tạo/sửa profile có hai ô **Timezone** (tên IANA, ví dụ `Asia/Ho_Chi_Minh`) và **Locale** (dạng `vi-VN`); để trống là tự động theo IP. Nút **Kiểm tra IP** lấy IP đi ra qua proxy, đối chiếu với Cloudflare, ipinfo và ip-api, rồi cảnh báo khi lệch quốc gia hoặc timezone, khi IP bị gắn datacenter và khi proxy ra Internet bằng IPv4 và IPv6 khác nhau. Khi kiểm tra theo profile (API hoặc MCP `check_profile_ip`), kết quả còn hiện locale mà profile đang giữ.
+Để trống **Timezone** (tên IANA, vd. `Asia/Ho_Chi_Minh`) và **Locale** (vd. `vi-VN`) để tự động theo IP. Nút **Kiểm tra IP** đối chiếu Cloudflare, ipinfo và ip-api qua proxy, cảnh báo lệch quốc gia/timezone, IP datacenter và lệch IPv4/IPv6 dual-stack. Khi gọi theo profile (API hoặc MCP `check_profile_ip`), kết quả trả thêm locale mà profile đang giữ.
 
-## Chế độ server và web panel
+## Chế độ server, web panel và xem màn hình từ xa
 
-Không cần cửa sổ desktop: chỉ chạy API và web panel, trình duyệt chạy headless. Phù hợp để chạy trên VPS.
+Chạy headless trên VPS, không cần cửa sổ desktop:
 
 ```bash
 python -m src.server                     # http://127.0.0.1:8000
-python -m src.server --host 0.0.0.0      # mở ra mạng: BẮT BUỘC đặt token
+python -m src.server --host 0.0.0.0      # mở ra mạng: BẮT BUỘC đặt FOXPROFILE_API_TOKEN
 ```
 
-Mở `http://<địa-chỉ>:8000/` để vào **web panel**: cùng bảng profile, bộ lọc và thao tác hàng loạt như app desktop; tạo, sửa, mở/dừng profile, xuất/nhập cookie và **xem màn hình từ xa**. Bạn có thể bấm thẳng lên ảnh màn hình và gõ phím để tự đăng nhập hay giải captcha, kể cả khi trình duyệt đang chạy headless trên server.
+Truy cập `http://<địa-chỉ>:8000/` để dùng đầy đủ web panel Obra Nova — tạo, sửa, mở/dừng, quản lý cookie/kho mật khẩu/proxy và **điều khiển màn hình trình duyệt chạy ẩn từ xa** (click, gõ, cuộn trang, chuyển tab, giải captcha).
 
-| Web panel | Xem màn hình từ xa |
-| --- | --- |
-| ![Web panel](docs/images/panel.png) | ![Xem màn hình từ xa](docs/images/panel-viewer.png) |
+![Xem màn hình từ xa](docs/images/panel-viewer.png)
 
-**Bảo mật:** khi nghe ngoài `127.0.0.1`, server **từ chối khởi động** nếu chưa đặt `FOXPROFILE_API_TOKEN` (tối thiểu 24 ký tự). Web panel, REST API và MCP đều dùng chung token này.
+**Bảo mật:** khi lắng nghe ngoài `127.0.0.1`, server **từ chối khởi động** nếu thiếu `FOXPROFILE_API_TOKEN` (tối thiểu 24 ký tự). Web panel, REST API và MCP dùng chung token này:
 
 ```bash
-# Tạo token ngẫu nhiên
 python -c "import secrets; print(secrets.token_urlsafe(32))"
 ```
 
-Khi đưa lên VPS, nên đặt server sau reverse proxy có HTTPS (Caddy, Nginx) để token không bị gửi đi dưới dạng chữ thường. Trên Linux không có màn hình, đặt `FOXPROFILE_HEADLESS=virtual` (cần cài `xvfb`) để trình duyệt chạy trên màn hình ảo, khó bị phát hiện hơn chế độ headless thường.
-
-Hướng dẫn triển khai đầy đủ (Ubuntu, systemd, nginx, HTTPS): [docs/DEPLOY.vi.md](docs/DEPLOY.vi.md).
+Khi chạy VPS, hãy đặt sau reverse proxy HTTPS (Caddy, Nginx) để không gửi token dạng chữ thường. Trên Linux không màn hình, đặt `FOXPROFILE_HEADLESS=virtual` (cần `xvfb`) để chạy trên màn hình ảo thay cho headless thường. Hướng dẫn đầy đủ (Ubuntu, systemd, nginx, HTTPS, lưu ý GTK/token trên Linux): [docs/DEPLOY.vi.md](docs/DEPLOY.vi.md).
 
 ## MCP: cho AI điều khiển trình duyệt
 
-RonC Profile có sẵn MCP server, để Claude Code, Claude Desktop, Cursor, VS Code... tự quản lý profile và thao tác trên trang: mở URL, đọc trang, click, gõ, chụp màn hình.
-
-**Cách nhanh nhất:** bấm **Kết nối AI (MCP)** ở thanh bên trái của app desktop hoặc web panel. Hộp thoại sinh sẵn cấu hình cho từng ứng dụng AI, đúng địa chỉ và token của bạn, chỉ cần bấm Sao chép rồi dán.
+RonC Profile tích hợp sẵn MCP server qua HTTP tại `/mcp` cho Claude Code, Claude Desktop, Cursor và VS Code — dùng được cả local lẫn trên VPS. Bấm **Kết nối AI (MCP)** ở thanh bên trái để sao chép cấu hình có sẵn địa chỉ và token.
 
 ![Kết nối AI (MCP)](docs/images/mcp-guide.png)
 
-MCP được phục vụ qua HTTP tại `/mcp`, ngay trên cổng của RonC Profile, nên dùng được cả khi RonC Profile chạy trên VPS:
-
 ```bash
-# Claude Code
+# Claude Code (local)
 claude mcp add --transport http ronc-profile http://127.0.0.1:8000/mcp
-# Server có token:
+
+# Claude Code (VPS có token)
 claude mcp add --transport http ronc-profile https://vps.cua-ban.com/mcp --header "Authorization: Bearer <token>"
 ```
 
@@ -170,145 +187,142 @@ claude mcp add --transport http ronc-profile https://vps.cua-ban.com/mcp --heade
 { "mcpServers": { "ronc-profile": { "url": "http://127.0.0.1:8000/mcp" } } }
 ```
 
-Claude Desktop chỉ chạy được server MCP cục bộ: dùng `ronc_profile_mcp.py` (cùng máy) hoặc cầu nối `npx mcp-remote` (máy khác). Hộp thoại "Kết nối AI" sinh sẵn cả hai.
+Claude Desktop chỉ mở được MCP server cục bộ — dùng `ronc_profile_mcp.py` (cùng máy) hoặc cầu nối `npx mcp-remote` (từ xa). Hộp thoại Kết nối AI sinh sẵn cả hai.
 
-Sau đó chỉ cần nhắn AI, ví dụ: *"Mở profile tiktok-us-02, vào tiktok.com và chụp màn hình cho tôi"*.
+**31 tool MCP chia theo 5 nhóm:**
 
 | Nhóm | Tool |
 | --- | --- |
-| Profile | `list_profiles`, `get_profile`, `create_profile`, `update_profile`, `launch_profile`, `stop_profile`, `running_profiles` |
-| Cookie & fingerprint | `export_cookies`, `import_cookies`, `get_fingerprint`, `reset_fingerprint`, `check_proxy`, `check_profile_ip` |
-| Trang | `browser_navigate`, `browser_back`, `browser_snapshot`, `browser_get_text`, `browser_click`, `browser_click_at`, `browser_type`, `browser_press`, `browser_wait_for`, `browser_screenshot`, `browser_evaluate` |
-| Tab | `browser_tabs`, `browser_tab_new`, `browser_tab_select`, `browser_tab_close` |
+| **Profile** (7) | `list_profiles`, `get_profile`, `create_profile`, `update_profile`, `launch_profile`, `stop_profile`, `running_profiles` |
+| **Cookie, fingerprint & IP** (6) | `export_cookies`, `import_cookies`, `get_fingerprint`, `reset_fingerprint`, `check_proxy`, `check_profile_ip` |
+| **Tương tác trang** (12) | `browser_navigate`, `browser_back`, `browser_snapshot`, `browser_get_text`, `browser_click`, `browser_click_at`, `browser_type`, `browser_press`, `browser_scroll`, `browser_wait_for`, `browser_screenshot`, `browser_evaluate` |
+| **Tab** (4) | `browser_tabs`, `browser_tab_new`, `browser_tab_select`, `browser_tab_close` |
+| **2FA / TOTP** (2) | `list_totp_entries`, `autofill_totp` |
 
-MCP **không** có tool xóa profile, để AI không thể vô tình xóa cookie của tài khoản. Trang chỉ mở được `http`, `https` và `about:blank`; `file://` và `about:config` bị chặn.
+MCP chủ đích **không** có tool xóa profile để AI không vô tình xóa mất cookie tài khoản. Chỉ cho phép mở `http`, `https` và `about:blank`; `file://` và `about:config` bị chặn.
 
 ## Engine Chrome
 
-Ngoài Camoufox (Firefox), profile có thể chạy trên engine **Chrome**: bản Chromium đã vá fingerprint ở tầng C++ ([Fury](https://github.com/furyteamtop/fury-antidetect-browser) 158, giấy phép AGPL-3.0, mặc định trên macOS Apple Silicon; và [fingerprint-chromium](https://github.com/adryfish/fingerprint-chromium) 148, giấy phép BSD-3-Clause, cho Windows/Linux và legacy). Chọn ở ô **Engine** khi tạo profile; không đổi được sau khi tạo. Bản trình duyệt (~110-190 MB tuỳ hệ điều hành, tải từ GitHub release upstream và kiểm tra SHA-256) được tự tải ở nền ngay khi tạo profile Chrome đầu tiên, hoặc lúc mở profile nếu chưa có; tiến độ hiện trong log. Muốn tải trước bằng tay: `python -m chrome_engine fetch`.
+> [!IMPORTANT]
+> Persona khác hệ điều hành bị từ chối mặc định vì native worker WebGPU có thể lộ GPU thật. Tùy chọn Python `allow_unsupported` chỉ phục vụ chẩn đoán, không phải lớp bảo vệ. Dùng cùng hệ điều hành cũng chưa đảm bảo ẩn danh tuyệt đối: lõi native đang ghim vẫn còn lỗi đã biết về canvas-noise và worker-CSP. Không dùng cho tài khoản nhạy cảm chỉ dựa trên việc pass unit test.
 
-Nên chọn đúng hệ điều hành của máy đang chạy RonC Profile: persona khác hệ điều hành sẽ lộ font của máy, và persona Linux trên Windows/macOS bị từ chối vì WebGL lộ GPU thật. Hỗ trợ Windows x64, macOS Apple Silicon và Linux x64 (hiện ít kiểm thử trên máy thật hơn). Chi tiết và kết quả kiểm thử: [chrome_engine/README.vi.md](chrome_engine/README.vi.md).
+Profile Chrome mới khởi tạo tìm kiếm Google qua chính trình sửa cài đặt của Chromium và không ghi đè lựa chọn sẵn có (chỉnh tay tại `chrome://settings/searchEngines`); không bật dịch vụ gợi ý tìm kiếm.
+
+Ngoài Camoufox/Camoucat (Firefox), profile có thể chạy trên engine **Chrome** (Chromium vá fingerprint ở tầng C++):
+- **[Fury](https://github.com/furyteamtop/fury-antidetect-browser)** (AGPL-3.0) — Chromium `158.0.8127.89` mặc định trên macOS Apple Silicon; `159.0.8154.59` đã staging cho macOS arm64 &amp; Windows x64.
+- **[fingerprint-chromium](https://github.com/adryfish/fingerprint-chromium)** (BSD-3-Clause) — Chromium `148.0.7778.215` mặc định trên Windows x64, Linux x64 và các profile legacy.
+
+Bản build (~110–190 MB, xác thực SHA-256) tự tải nền khi tạo profile Chrome đầu tiên, hoặc tải trước bằng `python -m chrome_engine fetch`. Chi tiết và kết quả kiểm thử: [chrome_engine/README.vi.md](chrome_engine/README.vi.md).
 
 Giới hạn đã biết:
-
-- **Font lấy từ máy.** Persona khác hệ điều hành sẽ hiện font của máy, vì vậy persona nên dùng đúng hệ điều hành của máy. Trên máy macOS, persona Windows còn có scrollbar overlay 0px.
-- **Cửa sổ hiện trên màn hình báo kích thước màn hình thật.** fingerprint-chromium 148 bỏ qua các switch giả kích thước màn hình, nên các profile trên cùng một máy có chung kích thước màn hình; trình duyệt chạy ẩn (headless) báo 1920x1080.
-- **Không có Widevine.** Bản build dựa trên ungoogled-chromium nên video có DRM (các dịch vụ streaming) không phát được, và trang web kiểm tra được điều này.
-- **Chậm hơn Chrome hiện hành vài phiên bản.** RonC Profile ghim fingerprint-chromium 148 vì bản 150 bị crash khi trang vẽ emoji lên canvas.
-- **WebRTC khi có proxy không gửi UDP**, giống chính sách của extension WebRTC Leak Prevent: không lộ địa chỉ nào, nhưng cuộc gọi WebRTC chỉ chạy được qua TURN server dùng TCP.
+- **Font lấy từ máy.** Luôn chọn đúng hệ điều hành của máy host; trên macOS, persona Windows còn có scrollbar overlay 0px.
+- **Cửa sổ hiện trên màn hình báo kích thước thật.** `fingerprint-chromium` 148 bỏ qua switch giả kích thước khi mở có giao diện (chế độ headless báo `1920x1080`).
+- **Không có Widevine DRM.** Dựa trên ungoogled-chromium nên nội dung DRM không phát được và trang web có thể kiểm tra điều này.
+- **Ghim chậm hơn Chrome mới nhất.** `fingerprint-chromium` 148 được ghim vì bản 150 bị crash khi vẽ emoji lên canvas.
+- **WebRTC sau proxy chặn hoàn toàn UDP.** Chống lộ địa chỉ IP; cuộc gọi WebRTC chỉ chạy qua TURN server TCP.
 
 ## Quản lý core an toàn
 
-Mở **Quản lý core** ở thanh bên (desktop hoặc web):
+Mở **Quản lý core** ở thanh bên. Danh sách kiểm kê chỉ đọc. Tải staging chỉ dùng các bản nằm trong allowlist đã duyệt, kiểm SHA-256 và lưu tách biệt — không tự kích hoạt hay nhận URL/`latest` tùy ý.
 
-1. Xem phiên bản binary được cấu hình, thư viện đi kèm và core đã staging. Mở màn hình này không tải hay kích hoạt core.
-2. Chọn bản trong danh sách đã duyệt, xác nhận tải. App kiểm SHA-256 và lưu riêng vào `core-staging`; không ghi đè core đang dùng. Không nhận URL hoặc phiên bản `latest` tùy ý.
-3. Muốn áp dụng: chọn **profile đã dừng**, chọn core **cùng engine** đã staging, xác nhận **backup cục bộ** và **áp dụng** riêng. App kiểm backup trước, chỉ đổi `core_version` cho lần mở kế tiếp; không mở browser hay reset fingerprint.
+Muốn áp dụng cần **profile đã dừng**, core đã staging **cùng engine** và xác nhận riêng **backup cục bộ** lẫn **áp dụng**. App kiểm tra backup trước rồi chỉ đổi trường `core_version` cho lần mở sau; không khởi chạy browser hay reset fingerprint. Từ chối khi profile đang bận, có file khóa, dữ liệu đổi giữa chừng, thiếu runtime phục hồi hoặc hạ phiên bản.
 
-Backup chứa cookies, phiên đăng nhập và thông tin tài khoản: giữ cục bộ, không đưa vào Git/cloud. Trên macOS/Linux, thư mục backup riêng tư `0700`, ZIP/manifest `0600`. Có thể đổi vị trí bằng `FOXPROFILE_CORE_BACKUP_HOME`; vùng staging bằng `FOXPROFILE_CORE_HOME`. Không đặt chúng trong thư mục dữ liệu profile hay cache core đang dùng.
-
-App từ chối khi profile đang chạy/bận, có dấu khóa browser, dữ liệu thay đổi lúc backup, thiếu core cũ để phục hồi, hoặc thiếu dung lượng. Không tự xóa khóa. Chặn đổi Firefox ↔ Chromium và hạ phiên bản. Nếu cần phục hồi, phải dùng **snapshot dữ liệu trước cập nhật + runtime cũ tương ứng**; chưa có thao tác phục hồi tự động. Không mở dữ liệu đã nâng cấp bằng core cũ.
-
-Danh sách hiện tại chỉ gồm các bản đã duyệt trong source; không có nghĩa đó là phiên bản mới nhất upstream. Camoufox/Camoucat staging hiện được duyệt cho macOS arm64 với bộ thư viện đã pin. Runtime lệch bộ đã duyệt sẽ bị chặn thay vì tự nâng dependency. Profile chưa chọn core vẫn dùng cơ chế cũ; profile đã chọn sẽ fail-closed nếu thiếu core đã staging, không tự fallback/tải bản khác.
-
-Windows hiện chỉ hỗ trợ xem/tải staging; Apply bị chặn cho tới khi có kiểm tra ACL backup riêng tư. Không coi chmod POSIX là kiểm tra ACL Windows.
+Backup chứa cookie và dữ liệu đăng nhập — tuyệt đối không commit hay tải lên cloud (`core-backups` nằm cạnh cache engine với thư mục `0700` / tệp `0600` trên POSIX; đổi đường dẫn bằng `FOXPROFILE_CORE_HOME` và `FOXPROFILE_CORE_BACKUP_HOME`, ngoài thư mục dữ liệu profile/cache đang dùng). Phục hồi cần **snapshot cũ + runtime cũ tương ứng**; không có tự động rollback. Camoufox/Camoucat staging hiện hỗ trợ bộ macOS arm64 đã duyệt. Profile đã gắn `core_version` sẽ fail-closed nếu thiếu runtime. Windows hiện chỉ hỗ trợ xem/tải staging cho tới khi có kiểm tra ACL backup riêng tư.
 
 ## Cookie và fingerprint
 
 ![Cookie & fingerprint](docs/images/cookies.png)
 
-Bấm nút cookie trên dòng profile để mở hộp thoại **Cookie & fingerprint**. **Trình duyệt của profile phải đang tắt**, vì RonC Profile mở profile ở chế độ headless để đọc và ghi cookie.
+Bấm nút cookie trên profile đang dừng để mở **Cookie & fingerprint** (RonC Profile mở headless ngắn để đọc/ghi cookie).
 
-- Cookie phiên (session) khi nhập vào sẽ được đặt hạn 1 năm. Nếu không, trình duyệt sẽ xóa chúng ngay khi đóng.
-- "Tạo fingerprint mới" xóa fingerprint đã lưu; lần mở sau profile sẽ là một thiết bị khác. Đổi hệ điều hành của profile cũng tự sinh fingerprint mới.
+- Xuất/nhập **Cookie-Editor / EditThisCookie JSON** (GoLogin, GPM, Multilogin) hoặc **Netscape `cookies.txt`** (`yt-dlp`, `curl`, `wget`).
+- Cookie phiên (session) nhập vào được đặt hạn 1 năm để không bị xóa khi đóng trình duyệt.
+- **Tạo fingerprint mới** xoá danh tính đã lưu (`fingerprint.json` / `chrome_persona.json` và locale theo IP) để lần mở sau xuất hiện như thiết bị mới; đổi OS cũng tự sinh lại.
 
 ## Cấu hình
 
-Mọi cấu hình đều không bắt buộc. Muốn đổi thì sao chép `.env.example` thành `.env`.
+Mọi biến đều tùy chọn. Sao chép `.env.example` thành `.env` để ghi đè:
 
 | Biến | Mặc định | Ý nghĩa |
 | --- | --- | --- |
 | `FOXPROFILE_LANG` | `en` | Ngôn ngữ giao diện: `en` hoặc `vi` |
-| `FOXPROFILE_PROFILES_FILE` | `profiles.json` | File lưu danh sách profile |
-| `FOXPROFILE_PREFERENCES_FILE` | `preferences.json` | Lựa chọn của app desktop được giữ sau khi mở lại: ngôn ngữ, giao diện, màu nhấn, số dòng mỗi trang, kích thước và vị trí cửa sổ |
-| `FOXPROFILE_DATA_DIR` | `camoufox_data` | Thư mục dữ liệu, mỗi profile một thư mục con |
-| `FOXPROFILE_LOG_DIR` | `logs` | Thư mục log |
-| `FOXPROFILE_LOG_LEVEL` | `INFO` | Mức log |
-| `FOXPROFILE_PROXY_TIMEOUT` | `10` | Thời gian chờ khi kiểm tra proxy (giây) |
-| `FOXPROFILE_LAUNCH_TIMEOUT` | `90` | Thời gian API chờ trình duyệt mở xong (giây) |
-| `FOXPROFILE_HEADLESS` | `false` (`true` ở chế độ server) | Chạy trình duyệt ẩn: `true`, `false` hoặc `virtual` (Linux + Xvfb) |
-| `FOXPROFILE_RESTORE_TABS` | `true` | Mở lại các tab của lần chạy trước |
-| `FOXPROFILE_API_TOKEN` | *(trống)* | Token cho API, web panel và MCP. Bắt buộc khi API nghe ngoài `127.0.0.1` |
-| `FOXPROFILE_API_HOST` | `127.0.0.1` | Địa chỉ API |
-| `FOXPROFILE_API_PORT` | `8000` | Cổng API |
+| `FOXPROFILE_PROFILES_FILE` | `profiles.json` | Tệp danh sách profile |
+| `FOXPROFILE_PREFERENCES_FILE` | `preferences.json` | Tùy chọn giao diện lưu lại (ngôn ngữ, theme, màu nhấn, số dòng/trang, kích thước cửa sổ) |
+| `FOXPROFILE_DATA_DIR` | `camoufox_data` | Thư mục gốc chứa dữ liệu từng profile |
+| `FOXPROFILE_LOG_DIR` | `logs` | Thư mục log theo ngày |
+| `FOXPROFILE_LOG_LEVEL` | `INFO` | Mức log (`DEBUG`, `INFO`, `WARNING`, `ERROR`) |
+| `FOXPROFILE_PROXY_TIMEOUT` | `10` | Thời gian chờ kiểm tra proxy (giây) |
+| `FOXPROFILE_LAUNCH_TIMEOUT` | `90` | Thời gian chờ trình duyệt mở xong (giây) |
+| `FOXPROFILE_HEADLESS` | `false` (`true` ở chế độ server) | `true`, `false` hoặc `virtual` (Linux + Xvfb) |
+| `FOXPROFILE_WINDOW_SCALE` | `0.60` | Tỷ lệ thu phóng cửa sổ trình duyệt (`0.45`–`1.0`) |
+| `FOXPROFILE_RESTORE_TABS` | `true` | Mở lại các tab của phiên trước |
+| `FOXPROFILE_API_TOKEN` | *(trống)* | Token chung cho API, web panel và MCP (bắt buộc khi bind ngoài `127.0.0.1`) |
+| `FOXPROFILE_API_HOST` / `FOXPROFILE_API_PORT` | `127.0.0.1` / `8000` | Địa chỉ và cổng API |
+| `FOXPROFILE_CORE_HOME` / `FOXPROFILE_CORE_BACKUP_HOME` | *(cạnh cache engine)* | Đổi vị trí staging và backup riêng tư của core |
 
-### Định dạng proxy
-
-`host:port`, `http://host:port`, `https://...`, `socks4://...`, `socks5://...`, có thể kèm `user:pass@`. Dạng `host:port:user:pass` mà nhà cung cấp proxy hay đưa cũng dùng được. Để trống nghĩa là kết nối trực tiếp.
-
-### Dữ liệu được lưu ở đâu
+**Định dạng proxy:** `host:port`, `http://`, `https://`, `socks4://`, `socks5://` (kèm `user:pass@`), hoặc `host:port:user:pass`. Để trống là kết nối trực tiếp.
 
 ```text
-profiles.json                                     danh sách profile (tên, engine, proxy, hệ điều hành, timezone, locale)
-camoufox_data/<tên-profile>/                      dữ liệu trình duyệt: cookie, lịch sử, localStorage
-camoufox_data/<tên-profile>/fingerprint.json      fingerprint thiết bị (engine Camoufox)
-camoufox_data/<tên-profile>/chrome_persona.json   fingerprint thiết bị (engine Chrome)
-camoufox_data/<tên-profile>/tabs.json             các tab sẽ được mở lại
-logs/foxprofile_YYYYMMDD.log                      log theo ngày
+profiles.json                                  danh sách profile (tên, engine, proxy, OS, tag, timezone, locale)
+preferences.json                               tùy chọn giao diện (theme, màu nhấn, ngôn ngữ, vị trí cửa sổ)
+secrets_vault.json / totp_vault.json           kho mật khẩu & 2FA đã mã hóa (+ tệp ẩn .ronc_vault_paired.json)
+proxies.json / extensions.json                 kho proxy và danh sách extension Chromium
+camoufox_data/<profile>/                       dữ liệu trình duyệt riêng: cookie, lịch sử, localStorage
+camoufox_data/<profile>/fingerprint.json       fingerprint Camoufox/Camoucat
+camoufox_data/<profile>/chrome_persona.json    fingerprint Chrome
+camoufox_data/<profile>/tabs.json              tab lưu để mở lại lần sau
+logs/foxprofile_YYYYMMDD.log                   log theo ngày
 ```
 
 > [!WARNING]
-> `camoufox_data/` chứa cookie đăng nhập của mọi tài khoản. Không commit, không chia sẻ thư mục này.
+> `camoufox_data/`, `secrets_vault.json`, `totp_vault.json` và `core-backups/` chứa thông tin đăng nhập và cookie nhạy cảm. Không commit hoặc chia sẻ.
 
 ## REST API
 
-Tiền tố: `/api/v1`. Xem đầy đủ tại `/docs` khi ứng dụng đang chạy.
-
-| Method | Đường dẫn | Mô tả |
-| --- | --- | --- |
-| `GET` | `/health` | Kiểm tra API |
-| `GET` / `POST` | `/profiles` | Liệt kê / tạo profile |
-| `GET` / `PATCH` / `DELETE` | `/profiles/{name}` | Xem / sửa / xóa profile (không đổi được `engine`) |
-| `GET` | `/profiles/{name}/data-dir` | Đường dẫn thư mục dữ liệu của profile |
-| `POST` | `/profiles/{name}/export` | Xuất profile ra ZIP |
-| `POST` | `/profiles/import` | Nhập profile từ ZIP |
-| `GET` | `/profiles/{name}/cookies?format=json\|netscape` | Xuất cookie |
-| `POST` | `/profiles/{name}/cookies` | Nhập cookie (`{"content": "<JSON hoặc cookies.txt>"}`) |
-| `GET` / `DELETE` | `/profiles/{name}/fingerprint` | Xem / tạo fingerprint mới |
-| `GET` | `/profiles/{name}/ip-check` | Kiểm tra IP ra của profile: quốc gia, timezone theo Cloudflare/ipinfo/ip-api, cảnh báo lệch |
-| `GET` | `/browser` | Danh sách profile đang chạy |
-| `GET` | `/browser/{name}/status` | Profile có đang chạy không |
-| `POST` | `/browser/{name}/launch` | Mở trình duyệt, chờ đến khi mở xong hoặc lỗi (409 nếu đang chạy hoặc đang bận) |
-| `POST` | `/browser/{name}/stop` | Đóng trình duyệt |
-| `POST` | `/proxy/check` | Kiểm tra proxy |
-| `POST` | `/proxy/geo-check` | Như `ip-check` cho tổ hợp `{proxy, timezone, locale}` chưa lưu |
-| `POST` | `/browser/{name}/page/navigate` · `back` | Mở URL trong tab đang chọn, quay lại trang trước |
-| `GET` | `/browser/{name}/page/snapshot` · `text` | Cây accessibility của trang (để chọn selector), chữ trên trang |
-| `POST` | `/browser/{name}/page/click` · `type` · `press` · `wait` | Click, gõ, bấm phím, chờ phần tử (selector Playwright) |
-| `POST` | `/browser/{name}/page/click-at` · `keyboard` | Click theo tọa độ, gõ vào ô đang chọn |
-| `GET` | `/browser/{name}/page/screenshot` | Ảnh PNG của tab (`?format=json` để nhận base64) |
-| `POST` | `/browser/{name}/page/evaluate` | Chạy JavaScript |
-| `GET` / `POST` | `/browser/{name}/page/tabs` | Liệt kê / mở tab mới |
-| `POST` / `DELETE` | `/browser/{name}/page/tabs/{index}/select` · `/page/tabs/{index}` | Chọn / đóng tab |
-| `GET` | `/mcp/setup?base_url=...` | Cấu hình MCP cho từng ứng dụng AI (dùng bởi hộp thoại Kết nối AI) |
-
-Khi có `FOXPROFILE_API_TOKEN`, mọi request (trừ `/health` và `/info`) phải gửi header `Authorization: Bearer <token>`.
-
-Ví dụ:
+Tiền tố: `/api/v1` (tài liệu tương tác OpenAPI / Swagger tại `/docs`). Khi đặt `FOXPROFILE_API_TOKEN`, mọi endpoint trừ `/health` và `/info` cần header `Authorization: Bearer <token>`.
 
 ```bash
-# Tạo profile macOS có proxy. "engine": "chrome" để dùng engine Chrome (mặc định "camoufox").
+# Tạo profile macOS có proxy (thêm "engine": "chrome" để dùng Chromium; mặc định "camoufox").
 curl -X POST http://127.0.0.1:8000/api/v1/profiles \
   -H "Content-Type: application/json" \
   -d '{"name": "tiktok-us-02", "os_type": "macos", "proxy": "socks5://user:pass@203.0.113.10:1080"}'
 
-# Mở trình duyệt. Trả 200 khi đã mở, 502 kèm lý do nếu lỗi.
-# Thêm ?wait=false để trả về ngay (202).
+# Mở trình duyệt và chờ sẵn sàng (thêm ?wait=false để trả 202 ngay).
 curl -X POST http://127.0.0.1:8000/api/v1/browser/tiktok-us-02/launch
 
-# Xuất cookie dạng cookies.txt
+# Xuất cookie dạng Netscape cookies.txt.
 curl "http://127.0.0.1:8000/api/v1/profiles/tiktok-us-02/cookies?format=netscape" -o cookies.txt
 ```
+
+<details>
+<summary><strong>Danh sách đầy đủ endpoint <code>/api/v1</code></strong></summary>
+
+| Nhóm | Method &amp; Đường dẫn | Mô tả |
+| --- | --- | --- |
+| **Hệ thống** | `GET /health`, `GET /info` | Kiểm tra API và thông tin ứng dụng |
+| **Profile** | `GET` / `POST /profiles`, `POST /profiles/parse-account` | Liệt kê/tạo profile, tách chuỗi tài khoản dán nhanh |
+| | `GET` / `PATCH` / `DELETE /profiles/{name}` | Xem/sửa/xóa profile (không đổi được `engine`) |
+| | `GET /profiles/{name}/data-dir`, `POST /profiles/{name}/export`, `POST /profiles/import` | Đường dẫn dữ liệu và xuất/nhập ZIP |
+| | `GET` / `POST /profiles/{name}/cookies`, `GET` / `DELETE /profiles/{name}/fingerprint`, `GET /profiles/{name}/ip-check` | Cookie (`json\|netscape`), fingerprint, kiểm tra Geo/IP |
+| **Trình duyệt** | `GET /browser`, `GET /browser/{name}/status`, `POST /browser/{name}/launch`, `POST /browser/{name}/stop` | Danh sách đang chạy, trạng thái, mở, dừng |
+| **Trang &amp; Stream** | `POST /browser/{name}/page/{navigate,back,reload,click,click-at,type,keyboard,press,scroll,wait,evaluate}` | Điều khiển trang từ xa |
+| | `GET /browser/{name}/page/{snapshot,text,screenshot,stream}` | Cây accessibility, văn bản, PNG/base64, SSE live stream |
+| | `GET` / `POST /browser/{name}/page/tabs`, `POST .../tabs/{index}/select`, `DELETE .../tabs/{index}` | Quản lý tab |
+| **Kho Proxy** | `POST /proxy/check`, `POST /proxy/geo-check` | Kiểm tra proxy lẻ và Geo/IP chưa lưu |
+| | `GET /proxy/pool`, `POST /proxy/pool/{bulk,assign,check-all}`, `POST /proxy/pool/{id}/check`, `DELETE /proxy/pool/{dead,{id}}` | CRUD kho proxy, nhập hàng loạt, gán, kiểm tra |
+| **Kho Mật khẩu** | `GET /vault/status`, `POST /vault/{setup,unlock,lock,touch,password,resync-totp}`, `PATCH /vault/settings` | Vòng đời kho ghép đôi &amp; tự khóa |
+| | `GET` / `POST /vault/items`, `GET` / `PATCH` / `DELETE /vault/items/{id}`, `POST .../restore`, `POST /vault/trash/empty` | Mục lưu trữ &amp; thùng rác |
+| | `GET` / `POST /vault/vaults`, `PATCH` / `DELETE /vault/vaults/{id}` | Thư mục kho |
+| | `GET /vault/watchtower`, `POST /vault/{generate-password,repair-ids,import,backup/export,backup/import}` | Watchtower, sinh mật khẩu, nhập &amp; backup mã hóa |
+| **2FA / TOTP** | `GET /totp/status`, `GET` / `POST /totp/entries`, `PATCH` / `DELETE /totp/entries/{id}`, `GET .../secret` | CRUD mã 2FA |
+| | `POST /totp/entries/{id}/{hotp-next,autofill}`, `POST /totp/{import,import-profiles,decode-qr}` | Bước HOTP, tự điền trình duyệt, nhập &amp; giải mã QR |
+| | `POST /totp/{lock,unlock,password,password/cancel,backup/export,backup/import}` | Khóa/sao lưu kho 2FA độc lập |
+| **Tiện ích** | `GET /extensions`, `POST /extensions/upload`, `PATCH` / `DELETE /extensions/{id}` | Extension Chromium `.zip` cục bộ |
+| **Warming** | `GET` / `POST /warming/tasks`, `POST /warming/tasks/{id}/{run,stop}`, `DELETE /warming/tasks/{id}` | Lịch ngâm profile tự động |
+| **Core** | `GET /cores`, `POST /cores/{stage,activate,prune}` | Staging &amp; kích hoạt core an toàn |
+| **MCP** | `GET /mcp/setup?base_url=...` | Cấu hình MCP dán sẵn cho từng AI app |
+
+</details>
 
 ## Phát triển
 
@@ -316,38 +330,38 @@ curl "http://127.0.0.1:8000/api/v1/profiles/tiktok-us-02/cookies?format=netscape
 pip install -r requirements-dev.txt
 ruff check conftest.py src tests chrome_engine native
 ruff format --check conftest.py src tests chrome_engine native
-pytest                  # test cần trình duyệt thật sẽ tự bỏ qua nếu chưa tải
+pytest                  # test trình duyệt thật tự bỏ qua nếu chưa tải binary
 ```
 
-Cấu trúc thư mục, quy ước code và quy trình gửi PR nằm trong [CONTRIBUTING.md](CONTRIBUTING.md). Thay đổi giao diện theo [DESIGN.md](DESIGN.md) và sửa cả app desktop lẫn web panel. Lịch sử thay đổi: [CHANGELOG.vi.md](CHANGELOG.vi.md).
+Cả app desktop (`pywebview`) lẫn web panel đều hiển thị giao diện Obra Nova thống nhất trong `src/web/index.html` theo [DESIGN.md](DESIGN.md). Cấu trúc dự án và quy trình PR: [CONTRIBUTING.md](CONTRIBUTING.md). Nhật ký thay đổi: [CHANGELOG.vi.md](CHANGELOG.vi.md).
 
 ## Đóng góp
 
-Mọi đóng góp đều được chào đón: báo lỗi, đề xuất tính năng, sửa tài liệu, dịch thuật hay viết code.
+Mọi đóng góp đều được chào đón — báo lỗi, ý tưởng tính năng, tài liệu, dịch thuật và code.
 
-- Báo lỗi hoặc đề xuất: mở [issue](https://github.com/chunganhhao/RonC-Profile/issues/new/choose) theo mẫu.
+- Báo lỗi &amp; đề xuất: mở [issue](https://github.com/chunganhhao/RonC-Profile/issues/new/choose) theo mẫu.
 - Gửi code: đọc [CONTRIBUTING.md](CONTRIBUTING.md) trước khi mở Pull Request.
 - Lỗ hổng bảo mật: **không** mở issue công khai, xem [SECURITY.md](SECURITY.md).
-- Mọi người tham gia cần tuân theo [Quy tắc ứng xử](CODE_OF_CONDUCT.md).
+- Quy tắc ứng xử: [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md).
 
-Nếu RonC Profile có ích với bạn, hãy cho dự án một ⭐ trên GitHub.
+Nếu RonC Profile hữu ích với công việc của bạn, hãy tặng dự án một ⭐ trên GitHub.
 
 ## Lưu ý sử dụng
 
-Antidetect browser là công cụ hợp pháp, thường dùng để bảo vệ quyền riêng tư, kiểm thử web, hoặc để agency quản lý tài khoản của nhiều khách hàng. Tuy vậy, dùng nhiều tài khoản trên cùng một nền tảng có thể vi phạm điều khoản của Facebook, TikTok, Google, Shopee... Bạn tự chịu trách nhiệm về cách mình sử dụng.
+Antidetect browser là công cụ hợp pháp cho quyền riêng tư, kiểm thử web và agency quản lý tài khoản khách hàng. Tuy vậy, dùng nhiều tài khoản trên cùng nền tảng vẫn có thể vi phạm điều khoản của Facebook, TikTok, Google, Shopee... Bạn tự chịu trách nhiệm về cách mình sử dụng.
 
 ## Giấy phép
 
 Phát hành theo [giấy phép MIT](LICENSE): `Copyright (c) 2026 chienbm98`; phần chỉnh sửa của RonC Profile `Copyright (c) 2026 RonC (@chunganhhao)`.
 
-Mã nguồn, patch, font và browser engine bên thứ ba giữ nguyên license tương ứng của từng nguồn (bao gồm AGPL-3.0 cho lõi trình duyệt Fury tải lúc chạy, BSD-3-Clause trong [`native/chromium-148/LICENSE`](native/chromium-148/LICENSE), SIL Open Font License 1.1 trong `src/assets/fonts/`, MPL-2.0 cho binary trình duyệt Camoufox/Camoucat và BSD-3-Clause cho `fingerprint-chromium` / `ungoogled-chromium`). Xem [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) để đọc danh sách đầy đủ và toàn văn các thông báo license.
+Mã nguồn, patch, font và browser engine bên thứ ba giữ nguyên license tương ứng (bao gồm AGPL-3.0 cho lõi trình duyệt Fury tải lúc chạy, BSD-3-Clause trong [`native/chromium-148/LICENSE`](native/chromium-148/LICENSE), SIL Open Font License 1.1 trong `src/assets/fonts/`, MPL-2.0 cho binary Camoufox/Camoucat, Apache-2.0 cho `zxing-cpp`, và BSD-3-Clause cho `fingerprint-chromium` / `ungoogled-chromium`). Xem [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) để đọc toàn bộ danh sách và điều khoản.
 
 ## Ghi công
 
 - **[FoxProfile](https://github.com/chienbm98/foxprofile)** của **[chienbm98](https://github.com/chienbm98)** (MIT) — dự án gốc upstream mà RonC Profile được fork từ đó.
 - **[Fury](https://github.com/furyteamtop/fury-antidetect-browser)** của **furyteamtop** (AGPL-3.0, [furybrowser.dev](https://furybrowser.dev)) — lõi trình duyệt chống phát hiện Chromium 158 (mặc định trên macOS Apple Silicon) và 159 (đã staging; tải lúc chạy, ghim SHA-256).
-- **[Camoucat](https://github.com/daijro/camoucat)** & **[Camoufox](https://github.com/daijro/camoufox)** của **daijro**, đi kèm **[camoucore](https://github.com/CamouBrowser/camoucore)** của **JWriter20** và **daijro** (browser engine MPL-2.0; thư viện Python/launcher MIT; dữ liệu GeoIP tải lúc chạy qua [`daijro/geoip-all-in-one`](https://github.com/daijro/geoip-all-in-one)).
-- **[fingerprint-chromium](https://github.com/adryfish/fingerprint-chromium)** của **adryfish** (BSD-3-Clause) cho engine Chrome, bao gồm **[PR #109](https://github.com/adryfish/fingerprint-chromium/pull/109)** của **woolong900** (sửa tính địa chỉ pixel canvas trên patch nhiễu canvas của **[Bromite](https://github.com/bromite/bromite)** do **csagan5** / **Slaviro** viết).
-- **[ungoogled-chromium](https://github.com/ungoogled-software/ungoogled-chromium)** và **[ungoogled-chromium-macos](https://github.com/ungoogled-software/ungoogled-chromium-macos)** của The ungoogled-chromium Authors (BSD-3-Clause), cùng **[Chromium](https://chromium.googlesource.com/chromium/src)** và **[Google Dawn](https://dawn.googlesource.com/dawn)** (BSD-3-Clause).
+- **[Camoucat](https://github.com/daijro/camoucat)** &amp; **[Camoufox](https://github.com/daijro/camoufox)** của **daijro**, đi kèm **[camoucore](https://github.com/CamouBrowser/camoucore)** của **JWriter20** và **daijro** (browser engine MPL-2.0; thư viện Python/launcher MIT; dữ liệu GeoIP tải lúc chạy qua [`daijro/geoip-all-in-one`](https://github.com/daijro/geoip-all-in-one)).
+- **[fingerprint-chromium](https://github.com/adryfish/fingerprint-chromium)** của **adryfish** (BSD-3-Clause), bao gồm **[PR #109](https://github.com/adryfish/fingerprint-chromium/pull/109)** của **woolong900** (sửa tính địa chỉ pixel canvas trên patch nhiễu canvas của **[Bromite](https://github.com/bromite/bromite)** do **csagan5** / **Slaviro** viết).
+- **[ungoogled-chromium](https://github.com/ungoogled-software/ungoogled-chromium)** và **[ungoogled-chromium-macos](https://github.com/ungoogled-software/ungoogled-chromium-macos)** (BSD-3-Clause), cùng **[Chromium](https://chromium.googlesource.com/chromium/src)** và **[Google Dawn](https://dawn.googlesource.com/dawn)** (BSD-3-Clause).
 - Font **[Be Vietnam Pro](https://github.com/bettergui/BeVietnamPro)** và **[JetBrains Mono](https://github.com/JetBrains/JetBrainsMono)**, giấy phép SIL Open Font License 1.1 (`src/assets/fonts/`).
-- Hệ sinh thái thư viện Python và tự động hoá cốt lõi (**pywebview**, **Playwright**, **FastAPI**, **Uvicorn**, **aiohttp**, **MCP Python SDK**, v.v.) — danh sách đầy đủ và license xem tại [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+- Hệ sinh thái thư viện Python và tự động hoá cốt lõi (**pywebview**, **Playwright**, **FastAPI**, **Uvicorn**, **aiohttp**, **MCP Python SDK**, **zxing-cpp**, **Pillow**, v.v.) — danh sách đầy đủ trong [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
