@@ -22,7 +22,7 @@ def test_ronc_branding_and_public_logo():
     client = TestClient(create_app(SimpleNamespace()), base_url="http://127.0.0.1")
     info = client.get("/api/v1/info").json()
     assert info["name"] == "RonC Profile"
-    assert info["version"] == "2.5.0"
+    assert info["version"] == "2.6.0"
     assert client.get("/openapi.json").json()["info"]["title"] == "RonC Profile API"
     logo = client.get("/assets/icon.png")
     assert logo.status_code == 200
@@ -98,7 +98,7 @@ def test_docs_rebrand_and_fury_attribution():
         assert "RonC (@chunganhhao)" in text
         assert "chienbm98" in text
 
-    assert 'version = "2.5.0"' in (root / "pyproject.toml").read_text(encoding="utf-8")
+    assert 'version = "2.6.0"' in (root / "pyproject.toml").read_text(encoding="utf-8")
     assert not (root / "HANDOFF_CODEX_PONYTAIL_REVIEW.md").exists()
 
     readme_en = (root / "README.md").read_text(encoding="utf-8")

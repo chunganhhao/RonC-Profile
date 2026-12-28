@@ -6,6 +6,29 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); version
 
 ## Unreleased
 
+## 2.6.0 - 2026-12-28
+
+### Added
+
+- **Unified Secrets Vault V1** (`secrets_vault.json`): loopback-only `VaultSecurityMiddleware` with `Cache-Control: no-store`, encrypted login/secret management with folders, 2FA vault pairing and legacy upgrade flow, encrypted backup export/import with preview and merge, idle auto-lock, clipboard auto-clear (plus native macOS `NSPasteboard` bridge), and opt-in Playwright live E2E coverage (`RONC_LIVE_E2E=1`).
+- **2FA Authenticator Vault V1**: TOTP/HOTP vault integrated across the Web UI, REST API, MCP server, QR decoding, and browser autofill.
+- **Obra Nova UI & `pywebview` desktop shell**: unified single-panel web interface hosted inside a native `pywebview` window with live screencast viewer, `preferences.json` persistence (theme, accent, language, page size), 1-click launchers (`run_ronc_profile.command` / `run_ronc_profile.bat`), and Windows WebView2 availability guard with Chromium `--app`/default-browser fallback.
+- Cross-platform fingerprint audit script (`fp_audit.py`), bilingual community docs/guides/templates (EN/VI), Copilot instructions, and Codespaces devcontainer configuration.
+
+### Changed
+
+- Removed the legacy Flet desktop UI (`src/ui/` and `flet` dependency); desktop launches now run exclusively through `src.webview_app` (`pywebview` with browser fallback).
+- Bumped release version to `2.6.0` (`pyproject.toml`, `src/api/app.py`, `src/core/strings.py`, `tests/test_ronc_branding.py`).
+- Added `cryptography` license and attribution entry to `THIRD_PARTY_NOTICES.md`.
+- Refreshed architecture and contributor docs (`README.md`, `README.vi.md`, `CLAUDE.md`, `CONTRIBUTING.md`, `PRODUCT.md`, `DESIGN.md`) to reflect `pywebview` and `src/web/index.html`.
+
+### Fixed
+
+- Hardened desktop Save/export bridge with atomic `0o600` writes, GTK overwrite confirmation, non-empty error normalization, shutdown clipboard write barrier, and `_run_browser_server_loop` server-thread liveness guards (including early exit before opening the fallback browser when the server thread is already stopped).
+- Fixed JXA QR payload parsing when the JSON marker appears inside the decoded payload (`raw.split(_JXA_JSON_MARKER, 1)`).
+- Resolved Vault and standalone 2FA lock, tab-switch, input-freeze, and concurrent export/import race conditions.
+- Stabilized cross-platform CI and Web E2E viewer tests (`tests/viewer.e2e.ts`) and desktop launcher tests (`tests/test_vault_desktop.py`).
+
 ## 2.5.0 - 2026-12-22
 
 ### Added

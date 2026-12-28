@@ -6,6 +6,29 @@
 
 ## Unreleased
 
+## 2.6.0 - 2026-12-28
+
+### Thêm
+
+- **Unified Secrets Vault V1** (`secrets_vault.json`): middleware `VaultSecurityMiddleware` chỉ cho phép loopback kèm `Cache-Control: no-store`, quản lý tài khoản/bí mật mã hóa theo thư mục, ghép đôi và nâng cấp 2FA Vault cũ, xuất/nhập bản sao lưu mã hóa có xem trước và gộp, tự khóa khi rảnh, tự xóa bảng tạm (kèm cầu nối `NSPasteboard` riêng trên macOS), và bộ kiểm thử Live E2E bằng Playwright (`RONC_LIVE_E2E=1`).
+- **2FA Authenticator Vault V1**: kho mã TOTP/HOTP tích hợp xuyên suốt Web UI, REST API, MCP server, giải mã QR và tự động điền trên trình duyệt.
+- **Giao diện Obra Nova & shell desktop `pywebview`**: hợp nhất về một giao diện web chạy trong cửa sổ `pywebview` gốc kèm live screencast viewer, lưu tùy chọn giao diện vào `preferences.json` (theme, accent, ngôn ngữ, số dòng/trang), launcher 1-click (`run_ronc_profile.command` / `run_ronc_profile.bat`), và kiểm tra WebView2 trên Windows kèm fallback sang Chromium `--app` hoặc trình duyệt mặc định.
+- Script kiểm tra fingerprint đa nền tảng (`fp_audit.py`), tài liệu/hướng dẫn/mẫu cộng đồng song ngữ EN/VI, hướng dẫn Copilot và cấu hình Codespaces devcontainer.
+
+### Thay đổi
+
+- Gỡ bỏ hoàn toàn giao diện desktop Flet cũ (`src/ui/` và phụ thuộc `flet`); khởi chạy desktop nay đi thẳng qua `src.webview_app` (`pywebview` kèm fallback trình duyệt).
+- Nâng phiên bản phát hành lên `2.6.0` (`pyproject.toml`, `src/api/app.py`, `src/core/strings.py`, `tests/test_ronc_branding.py`).
+- Bổ sung ghi công và giấy phép cho `cryptography` trong `THIRD_PARTY_NOTICES.md`.
+- Cập nhật tài liệu kiến trúc và đóng góp (`README.md`, `README.vi.md`, `CLAUDE.md`, `CONTRIBUTING.md`, `PRODUCT.md`, `DESIGN.md`) theo kiến trúc `pywebview` và `src/web/index.html`.
+
+### Sửa
+
+- Gia cố cầu nối lưu/xuất tệp trên desktop với ghi nguyên tử `0o600`, hỏi xác nhận ghi đè trên GTK, chuẩn hóa thông báo lỗi không rỗng, hàng rào chặn ghi bảng tạm sau khi đóng cửa sổ, và kiểm tra sống của luồng server trong `_run_browser_server_loop` (kể cả thoát sớm trước khi mở trình duyệt fallback nếu server thread đã dừng).
+- Sửa tách JSON khi giải mã QR bằng JXA nếu marker xuất hiện bên trong dữ liệu payload (`raw.split(_JXA_JSON_MARKER, 1)`).
+- Xử lý triệt để các lỗi tranh chấp khóa phiên, chuyển tab, khóa ô nhập và xuất/nhập đồng thời trong Kho Vault và hộp thoại 2FA độc lập.
+- Ổn định CI đa nền tảng, kiểm thử Web E2E viewer (`tests/viewer.e2e.ts`) và kiểm thử launcher desktop (`tests/test_vault_desktop.py`).
+
 ## 2.5.0 - 2026-12-22
 
 ### Thêm
