@@ -602,3 +602,176 @@ def test_run_browser_server_loop_skips_open_if_server_already_stopped(monkeypatc
 
     webview_app._run_browser_server_loop("http://127.0.0.1:19999/", Mock(), _DeadThread())
     assert opened == []
+
+
+def test_native_signal_shutdown_linux_glib(monkeypatch):
+    import signal
+    import types
+
+    registered: dict[int, tuple[int, object, int]] = {}
+    removed: list[int] = []
+    destroyed: list[bool] = []
+    prev_term = object()
+    prev_int = object()
+    restored: dict[int, object] = {}
+
+    class _FakeGLib:
+        PRIORITY_DEFAULT = 7
+        SOURCE_REMOVE = False
+
+        @staticmethod
+        def unix_signal_add(priority, sig, callback):
+            sid = 100 + sig
+            registered[sig] = (priority, callback, sid)
+            return sid
+
+        @staticmethod
+        def source_remove(sid):
+            removed.append(sid)
+
+    fake_gi = types.ModuleType("gi")
+    fake_repo = types.ModuleType("gi.repository")
+    fake_repo.GLib = _FakeGLib
+    monkeypatch.setitem(sys.modules, "gi", fake_gi)
+    monkeypatch.setitem(sys.modules, "gi.repository", fake_repo)
+    monkeypatch.setattr(webview_app.sys, "platform", "linux")
+    monkeypatch.setattr(
+        webview_app.signal,
+        "getsignal",
+        lambda sig: prev_term if sig == signal.SIGTERM else prev_int,
+    )
+    monkeypatch.setattr(
+        webview_app.signal,
+        "signal",
+        lambda sig, handler: restored.__setitem__(sig, handler),
+    )
+
+    win = SimpleNamespace(destroy=lambda: destroyed.append(True))
+    with webview_app._native_signal_shutdown(win):
+        assert set(registered) == {signal.SIGTERM, signal.SIGINT}
+        priority, term_cb, term_sid = registered[signal.SIGTERM]
+        assert priority == _FakeGLib.PRIORITY_DEFAULT
+        assert term_cb() is False
+        assert destroyed == [True]
+
+    # Fired SIGTERM source must not be removed twice; unfired SIGINT source must be removed.
+    assert removed == [registered[signal.SIGINT][2]]
+    assert term_sid not in removed
+    assert restored == {signal.SIGTERM: prev_term, signal.SIGINT: prev_int}
+
+
+@pytest.mark.parametrize("has_prev_mach", [True, False])
+def test_native_signal_shutdown_macos_machsignals(monkeypatch, has_prev_mach):
+    import signal
+    import types
+
+    calls: list[tuple[int, object]] = []
+    destroyed: list[bool] = []
+    prev_mach = object() if has_prev_mach else None
+    prev_term = object()
+    restored_term: dict[int, object] = {}
+    signal_mapping = {} if has_prev_mach else {signal.SIGTERM: object()}
+
+    class _FakeMachSignals:
+        @staticmethod
+        def getsignal(sig):
+            assert sig == signal.SIGTERM
+            return prev_mach
+
+        @staticmethod
+        def signal(sig, handler):
+            calls.append((sig, handler))
+
+    fake_pyobjc = types.ModuleType("PyObjCTools")
+    fake_pyobjc.MachSignals = _FakeMachSignals
+    fake_objc = types.ModuleType("objc")
+    fake_objc._machsignals = SimpleNamespace(_signalmapping=signal_mapping)
+    monkeypatch.setitem(sys.modules, "PyObjCTools", fake_pyobjc)
+    monkeypatch.setitem(sys.modules, "objc", fake_objc)
+    monkeypatch.setattr(webview_app.sys, "platform", "darwin")
+    monkeypatch.setattr(webview_app.signal, "getsignal", lambda _sig: prev_term)
+    monkeypatch.setattr(
+        webview_app.signal,
+        "signal",
+        lambda sig, handler: restored_term.__setitem__(sig, handler),
+    )
+
+    win = SimpleNamespace(destroy=lambda: destroyed.append(True))
+    with webview_app._native_signal_shutdown(win):
+        assert len(calls) == 1 and calls[0][0] == signal.SIGTERM
+        calls[0][1](signal.SIGTERM)
+        assert destroyed == [True]
+
+    if has_prev_mach:
+        # Must restore prev_mach WITHOUT clobbering it via Python signal.signal(prev_term).
+        assert calls[-1] == (signal.SIGTERM, prev_mach)
+        assert restored_term == {}
+    else:
+        assert signal.SIGTERM not in signal_mapping
+        assert restored_term == {signal.SIGTERM: prev_term}
+
+
+@pytest.mark.parametrize("platform", ["win32", "linux"])
+def test_native_signal_shutdown_fallback_and_early_shown_guard(monkeypatch, platform):
+    import signal
+
+    if platform == "linux":
+        monkeypatch.setitem(sys.modules, "gi", None)
+        monkeypatch.setitem(sys.modules, "gi.repository", None)
+
+    installed: dict[int, object] = {}
+    restored: dict[int, object] = {}
+    prev_handlers = {signal.SIGTERM: object(), signal.SIGINT: object()}
+    destroyed = threading.Event()
+    shown_checked = threading.Event()
+    shown_flag = False
+    shown_handlers = []
+
+    class _ShownEvent:
+        def __iadd__(self, fn):
+            shown_handlers.append(fn)
+            return self
+
+        def __isub__(self, fn):
+            if fn in shown_handlers:
+                shown_handlers.remove(fn)
+            return self
+
+        def is_set(self):
+            shown_checked.set()
+            return shown_flag
+
+    destroy_calls: list[bool] = []
+
+    def _destroy():
+        destroy_calls.append(True)
+        destroyed.set()
+
+    def _fake_signal(sig, handler):
+        if handler in prev_handlers.values():
+            restored[sig] = handler
+        else:
+            installed[sig] = handler
+
+    monkeypatch.setattr(webview_app.sys, "platform", platform)
+    monkeypatch.setattr(webview_app.signal, "getsignal", lambda sig: prev_handlers[sig])
+    monkeypatch.setattr(webview_app.signal, "signal", _fake_signal)
+
+    win = SimpleNamespace(destroy=_destroy, events=SimpleNamespace(shown=_ShownEvent()))
+    with webview_app._native_signal_shutdown(win):
+        expected = {signal.SIGTERM} if platform == "win32" else {signal.SIGTERM, signal.SIGINT}
+        assert set(installed) == expected
+        # Signal arrives before window is shown: watcher checks shown.is_set() and must NOT call destroy yet.
+        installed[signal.SIGTERM](signal.SIGTERM, None)
+        assert shown_checked.wait(timeout=2.0)
+        assert destroy_calls == []
+        # Now simulate window becoming shown -> _on_shown triggers destroy exactly once.
+        shown_flag = True
+        assert len(shown_handlers) == 1
+        shown_handlers[0]()
+        assert destroyed.wait(timeout=2.0)
+        assert destroy_calls == [True]
+
+    # Listener unsubscribed cleanly and original handlers restored.
+    assert shown_handlers == []
+    assert restored == {sig: prev_handlers[sig] for sig in expected}

@@ -4,6 +4,7 @@ import pathlib
 import subprocess
 import sys
 import threading
+import time
 import uuid
 from collections.abc import Callable
 from contextlib import suppress
@@ -125,6 +126,77 @@ def spawn_browser(
     return proc
 
 
+def _open_win32_pipe_handle(fd: int):
+    """Duplicate stdin's OS pipe handle synchronously for non-blocking polling.
+
+    Blocking os.read(0) or ReadFile(dup) holds the Windows kernel synchronous
+    FILE_OBJECT lock indefinitely, deadlocking when numpy/OpenBLAS DllMain probes
+    fd 0 during runner import.
+    """
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+
+    raw_handle = msvcrt.get_osfhandle(fd)
+    if raw_handle in (-1, -2):
+        raise OSError("Invalid stdin OS handle")
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.GetCurrentProcess.argtypes = []
+    kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+    kernel32.DuplicateHandle.argtypes = [
+        wintypes.HANDLE,
+        wintypes.HANDLE,
+        wintypes.HANDLE,
+        ctypes.POINTER(wintypes.HANDLE),
+        wintypes.DWORD,
+        wintypes.BOOL,
+        wintypes.DWORD,
+    ]
+    kernel32.DuplicateHandle.restype = wintypes.BOOL
+    kernel32.GetFileType.argtypes = [wintypes.HANDLE]
+    kernel32.GetFileType.restype = wintypes.DWORD
+    kernel32.PeekNamedPipe.argtypes = [
+        wintypes.HANDLE,
+        wintypes.LPVOID,
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD),
+        ctypes.POINTER(wintypes.DWORD),
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    kernel32.PeekNamedPipe.restype = wintypes.BOOL
+    kernel32.ReadFile.argtypes = [
+        wintypes.HANDLE,
+        wintypes.LPVOID,
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD),
+        wintypes.LPVOID,
+    ]
+    kernel32.ReadFile.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+
+    cur_proc = kernel32.GetCurrentProcess()
+    dup_handle = wintypes.HANDLE()
+    duplicate_same_access = 0x00000002
+    ok = kernel32.DuplicateHandle(
+        cur_proc,
+        wintypes.HANDLE(raw_handle),
+        cur_proc,
+        ctypes.byref(dup_handle),
+        0,
+        False,
+        duplicate_same_access,
+    )
+    if not ok or not dup_handle.value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    file_type_pipe = 0x0003
+    if kernel32.GetFileType(dup_handle) != file_type_pipe:
+        kernel32.CloseHandle(dup_handle)
+        raise OSError("Launcher stdin is not a pipe")
+    return kernel32, dup_handle
+
+
 def watch_launcher(shutdown: asyncio.Event) -> bool:
     """Use the launcher-owned pipe's EOF to detect even an uncatchable exit."""
     if os.environ.pop(_LAUNCHER_PIPE, None) != "1":
@@ -132,12 +204,53 @@ def watch_launcher(shutdown: asyncio.Event) -> bool:
     loop = asyncio.get_running_loop()
     fd = sys.stdin.fileno()
 
+    def _signal_shutdown() -> None:
+        with suppress(RuntimeError):
+            loop.call_soon_threadsafe(shutdown.set)
+
+    if sys.platform == "win32":
+        import ctypes
+        from ctypes import wintypes
+
+        try:
+            kernel32, dup_handle = _open_win32_pipe_handle(fd)
+        except OSError:
+            _signal_shutdown()
+            return True
+
+        def wait_for_eof_win32() -> None:
+            buf = ctypes.create_string_buffer(4096)
+            avail = wintypes.DWORD(0)
+            nread = wintypes.DWORD(0)
+            try:
+                while kernel32.PeekNamedPipe(dup_handle, None, 0, None, ctypes.byref(avail), None):
+                    if avail.value > 0:
+                        to_read = min(4096, avail.value)
+                        if (
+                            not kernel32.ReadFile(
+                                dup_handle, buf, to_read, ctypes.byref(nread), None
+                            )
+                            or nread.value == 0
+                        ):
+                            break
+                        continue
+                    time.sleep(0.05)
+            finally:
+                kernel32.CloseHandle(dup_handle)
+                _signal_shutdown()
+
+        try:
+            threading.Thread(target=wait_for_eof_win32, daemon=True).start()
+        except BaseException:
+            kernel32.CloseHandle(dup_handle)
+            raise
+        return True
+
     def wait_for_eof() -> None:
         with suppress(OSError):
             while os.read(fd, 4096):
                 pass
-        with suppress(RuntimeError):
-            loop.call_soon_threadsafe(shutdown.set)
+        _signal_shutdown()
 
     threading.Thread(target=wait_for_eof, daemon=True).start()
     return True

@@ -321,8 +321,9 @@ test('Account Warming studio: redacts malformed URLs, gates delayed catalog, gua
       { id: 'custom', recommended_minutes: 3, default_urls: [], sample_steps: [] },
       { id: 'script', recommended_minutes: 3, default_urls: [], sample_steps: [{ action: 'navigate', url: 'https://news.google.com' }] },
     ];
-    let phase = 0; // 0: fail GET, 1: idle, 2: running, 3+: completed
+    let phase = 0; // 0: fail GET, 1: idle, 2: running, 3+: completed (gated by __warmAllowComplete)
     w.__warmGetCount = 0;
+    w.__warmAllowComplete = false;
     window.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = typeof input === 'string' ? input : input instanceof Request ? input.url : String(input);
       if (url.endsWith('/api/v1/warming/tasks')) {
@@ -334,7 +335,7 @@ test('Account Warming studio: redacts malformed URLs, gates delayed catalog, gua
             headers: { 'content-type': 'application/json' },
           });
         }
-        const status = phase === 2 ? 'idle' : phase === 3 ? 'running' : 'completed';
+        const status = phase === 2 ? 'idle' : phase === 3 || !w.__warmAllowComplete ? 'running' : 'completed';
         const lastResult = status === 'completed' ? 'OK (1/1 profiles)' : '';
         return new Response(JSON.stringify({
           scenarios: catalogPayload,
@@ -402,6 +403,7 @@ test('Account Warming studio: redacts malformed URLs, gates delayed catalog, gua
 
   // #4 Live queue polling transitions idle -> running (Stop) -> completed (Launch) while modal stays open
   await expect(browser.locator('#warm-tasks button:has-text("Stop")')).toBeVisible({ timeout: 5000 });
+  await browser.evaluate(() => { (window as unknown as Record<string, unknown>).__warmAllowComplete = true; });
   await expect(browser.locator('#warm-tasks button:has-text("Launch")')).toBeVisible({ timeout: 5000 });
   await expect(browser.locator('#warm-tasks')).toContainText('OK (1/1 profiles)');
 
