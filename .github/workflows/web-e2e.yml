@@ -38,7 +38,7 @@ jobs:
       # The Warming tests expect a host that can show browser windows, which on Linux needs a display.
       - run: xvfb-run -a npm run test:e2e
       - name: Upload traces
-        if: failure()
+        if: failure() || cancelled()
         uses: actions/upload-artifact@v7
         with:
           name: web-e2e-traces

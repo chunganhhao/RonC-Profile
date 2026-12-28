@@ -1355,10 +1355,15 @@ class TotpVaultService:
             "entries": [e.to_public_dict() for e in imported_entries],
         }
 
-    def _count_unsynced_profiles_locked(self, pm: IProfileManager) -> int:
+    def _snapshot_existing_secrets_locked(self) -> set[str] | None:
         if self._corrupt_error or self._locked:
-            return 0
-        existing_secrets = {e.secret for e in self._entries.values()}
+            return None
+        return {e.secret for e in self._entries.values()}
+
+    @staticmethod
+    def _count_unsynced_profiles_for_secrets(
+        pm: IProfileManager, existing_secrets: set[str]
+    ) -> int:
         count = 0
         for p in pm.list_profiles():
             raw = getattr(p, "two_fa_secret", None)
@@ -1369,13 +1374,28 @@ class TotpVaultService:
                 count += 1
         return count
 
+    def _count_unsynced_profiles_locked(self, pm: IProfileManager) -> int:
+        existing_secrets = self._snapshot_existing_secrets_locked()
+        if existing_secrets is None:
+            return 0
+        return self._count_unsynced_profiles_for_secrets(pm, existing_secrets)
+
     def count_unsynced_profiles(self, pm: IProfileManager) -> int:
         self.reload()
         with self._lock:
-            return self._count_unsynced_profiles_locked(pm)
+            existing_secrets = self._snapshot_existing_secrets_locked()
+        if existing_secrets is None:
+            return 0
+        return self._count_unsynced_profiles_for_secrets(pm, existing_secrets)
 
-    def import_from_profiles(self, pm: IProfileManager) -> dict[str, int]:
-        profiles = pm.list_profiles()
+    def import_from_profiles(
+        self,
+        pm: IProfileManager,
+        *,
+        profiles: list[Any] | None = None,
+    ) -> dict[str, int]:
+        if profiles is None:
+            profiles = pm.list_profiles()
         imported = 0
         skipped = 0
         now = time.time()

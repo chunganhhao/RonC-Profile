@@ -1147,6 +1147,8 @@ class VaultCoordinator:
         password_op_id: str | None = None,
     ) -> dict[str, Any]:
         """Caller-authorized AND store-unlocked paired /totp/status (§14.2, §16.1, §20.1)."""
+        existing_secrets: set[str] | None = None
+        result: dict[str, Any]
         try:
             with self.paired_gate() as state:
                 paired_on_disk = self.is_paired_on_disk()
@@ -1156,100 +1158,95 @@ class VaultCoordinator:
                     if corrupted and not paired_on_disk:
                         # Standalone unpaired corrupt 2FA vault: preserve legacy status shape.
                         st = self.totp_vault.status()
-                        unsynced = (
-                            self.totp_vault._count_unsynced_profiles_locked(pm)
-                            if pm is not None
-                            else 0
-                        )
-                        return {**st, "paired": False, "unsynced_profiles": unsynced}
-                    return {
-                        "encrypted": True,
-                        "paired": True,
-                        "locked": True,
-                        "unlocked_for_client": False,
-                        "entry_count": entry_count,
-                        "groups": [],
-                        "unsynced_profiles": 0,
-                        "corrupted": corrupted,
-                    }
-                if state in ("fresh_install", "plaintext_totp_only", "encrypted_totp_only"):
+                        existing_secrets = self.totp_vault._snapshot_existing_secrets_locked()
+                        result = {**st, "paired": False, "unsynced_profiles": 0}
+                    else:
+                        return {
+                            "encrypted": True,
+                            "paired": True,
+                            "locked": True,
+                            "unlocked_for_client": False,
+                            "entry_count": entry_count,
+                            "groups": [],
+                            "unsynced_profiles": 0,
+                            "corrupted": corrupted,
+                        }
+                elif state in ("fresh_install", "plaintext_totp_only", "encrypted_totp_only"):
                     # Standalone unpaired behavior preserved verbatim.
                     st = self.totp_vault.status()
-                    unsynced = (
-                        self.totp_vault._count_unsynced_profiles_locked(pm) if pm is not None else 0
-                    )
-                    return {
+                    existing_secrets = self.totp_vault._snapshot_existing_secrets_locked()
+                    result = {
                         **st,
                         "paired": False,
-                        "unsynced_profiles": unsynced,
+                        "unsynced_profiles": 0,
                         **self._standalone_pw_op_fields(password_op_id),
                     }
-
-                active_tok, has_vault = self._resolve_totp_caller_locked(
-                    session_token, totp_session_token
-                )
-                if active_tok is None:
-                    return {
-                        "encrypted": True,
-                        "paired": True,
-                        "locked": True,
-                        "unlocked_for_client": False,
-                        "entry_count": entry_count,
-                        "groups": [],
-                        "unsynced_profiles": 0,
-                        "corrupted": False,
-                    }
-
-                totp_usable = (
-                    state == "paired_encrypted"
-                    and not self.totp_vault._locked
-                    and not self._totp_password_mismatch
-                    and self.totp_vault._corrupt_error is None
-                )
-                if totp_usable:
-                    groups = sorted({e.group for e in self.totp_vault._entries.values() if e.group})
-                    unsynced = (
-                        self.totp_vault._count_unsynced_profiles_locked(pm) if pm is not None else 0
+                else:
+                    active_tok, has_vault = self._resolve_totp_caller_locked(
+                        session_token, totp_session_token
                     )
-                    return {
-                        "encrypted": True,
-                        "paired": True,
-                        "locked": False,
-                        "unlocked_for_client": True,
-                        "entry_count": len(self.totp_vault._entries),
-                        "groups": groups,
-                        "unsynced_profiles": unsynced,
-                        "totp_password_mismatch": False,
-                        "totp_missing": False,
-                        "corrupted": False,
-                    }
+                    if active_tok is None:
+                        return {
+                            "encrypted": True,
+                            "paired": True,
+                            "locked": True,
+                            "unlocked_for_client": False,
+                            "entry_count": entry_count,
+                            "groups": [],
+                            "unsynced_profiles": 0,
+                            "corrupted": False,
+                        }
 
-                # Authenticated X-Vault-Session while 2FA store is locked/degraded
-                if has_vault:
-                    return {
-                        "encrypted": True,
-                        "paired": True,
-                        "locked": True,
-                        "unlocked_for_client": False,
-                        "entry_count": entry_count,
-                        "groups": [],
-                        "unsynced_profiles": 0,
-                        "totp_password_mismatch": bool(
-                            state == "paired_encrypted" and self._totp_password_mismatch
-                        ),
-                        "totp_missing": bool(state == "missing_totp_partner"),
-                        "corrupted": False,
-                    }
-                return {
-                    "encrypted": True,
-                    "paired": True,
-                    "locked": True,
-                    "unlocked_for_client": False,
-                    "entry_count": entry_count,
-                    "groups": [],
-                    "unsynced_profiles": 0,
-                    "corrupted": False,
-                }
+                    totp_usable = (
+                        state == "paired_encrypted"
+                        and not self.totp_vault._locked
+                        and not self._totp_password_mismatch
+                        and self.totp_vault._corrupt_error is None
+                    )
+                    if totp_usable:
+                        groups = sorted(
+                            {e.group for e in self.totp_vault._entries.values() if e.group}
+                        )
+                        existing_secrets = self.totp_vault._snapshot_existing_secrets_locked()
+                        result = {
+                            "encrypted": True,
+                            "paired": True,
+                            "locked": False,
+                            "unlocked_for_client": True,
+                            "entry_count": len(self.totp_vault._entries),
+                            "groups": groups,
+                            "unsynced_profiles": 0,
+                            "totp_password_mismatch": False,
+                            "totp_missing": False,
+                            "corrupted": False,
+                        }
+                    elif has_vault:
+                        # Authenticated X-Vault-Session while 2FA store is locked/degraded
+                        return {
+                            "encrypted": True,
+                            "paired": True,
+                            "locked": True,
+                            "unlocked_for_client": False,
+                            "entry_count": entry_count,
+                            "groups": [],
+                            "unsynced_profiles": 0,
+                            "totp_password_mismatch": bool(
+                                state == "paired_encrypted" and self._totp_password_mismatch
+                            ),
+                            "totp_missing": bool(state == "missing_totp_partner"),
+                            "corrupted": False,
+                        }
+                    else:
+                        return {
+                            "encrypted": True,
+                            "paired": True,
+                            "locked": True,
+                            "unlocked_for_client": False,
+                            "entry_count": entry_count,
+                            "groups": [],
+                            "unsynced_profiles": 0,
+                            "corrupted": False,
+                        }
         except VaultCorruptionError:
             return {
                 "encrypted": True,
@@ -1261,6 +1258,12 @@ class VaultCoordinator:
                 "unsynced_profiles": 0,
                 "corrupted": True,
             }
+        # Query ProfileManager only after releasing paired_gate() / store locks to prevent AB-BA deadlocks.
+        if pm is not None and existing_secrets is not None:
+            result["unsynced_profiles"] = self.totp_vault._count_unsynced_profiles_for_secrets(
+                pm, existing_secrets
+            )
+        return result
 
     # --- Setup / Unlock / Lock / Rotate / Resync --------------------------
 

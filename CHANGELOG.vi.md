@@ -6,6 +6,17 @@
 
 ## Unreleased
 
+## 2.6.1 - 2026-12-28
+
+### Thay đổi
+
+- Nâng phiên bản phát hành lên `2.6.1` (`pyproject.toml`, `src/api/app.py`, `src/core/strings.py`, `tests/test_ronc_branding.py`).
+
+### Sửa
+
+- Sửa deadlock máy chủ AB-BA mức P0 giữa `GET /api/v1/totp/status` (giữ `multi_store_lease` qua `paired_gate()`) và các thao tác ghi hồ sơ đồng thời (`POST`/`PATCH`/`DELETE /api/v1/profiles` giữ `ProfileManager._lock -> store_lease(PROFILES_FILE)`) bằng cách thay `_STORE_MUTEX` toàn cục trong `src/services/browser/lease.py` bằng `RLock` có đếm tham chiếu theo từng khóa store được lấy theo thứ tự sắp xếp cố định, đồng thời đưa lời gọi `ProfileManager.list_profiles()` ra ngoài `paired_gate()` / `TotpVaultService._lock` trong `VaultCoordinator.get_totp_status`, `TotpVaultService` và các route `/api/v1/totp/*`.
+- Cập nhật `.github/workflows/web-e2e.yml` để tải lên trace E2E cả khi lượt chạy bị `cancelled()` bên cạnh `failure()`.
+
 ## 2.6.0 - 2026-12-28
 
 ### Thêm

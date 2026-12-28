@@ -185,7 +185,8 @@ def native_profile_guard(source: Path, engine: str):
 
 # A store transaction calls save_profiles inside itself. Re-enter only that
 # metadata lease, never a profile's runner lease (which must remain exclusive).
-_STORE_MUTEX = threading.RLock()
+_STORE_MUTEX_MAP_LOCK = threading.Lock()
+_STORE_MUTEXES: dict[str, list] = {}  # lease_key -> [RLock, refcount]
 _STORE_OWNER = threading.local()
 
 
@@ -309,13 +310,37 @@ def _thread_held_keys() -> set[str]:
 
 
 @contextmanager
+def _acquire_store_mutex(key: str, deadline: float | None = None):
+    with _STORE_MUTEX_MAP_LOCK:
+        entry = _STORE_MUTEXES.get(key)
+        if entry is None:
+            entry = [threading.RLock(), 0]
+            _STORE_MUTEXES[key] = entry
+        entry[1] += 1
+        mutex = entry[0]
+    acquired = False
+    try:
+        if deadline is None:
+            mutex.acquire()
+            acquired = True
+        else:
+            acquired = mutex.acquire(timeout=max(0.0, deadline - time.monotonic()))
+            if not acquired:
+                raise StoreLeaseTimeout()
+        yield
+    finally:
+        if acquired:
+            mutex.release()
+        with _STORE_MUTEX_MAP_LOCK:
+            entry[1] -= 1
+            if entry[1] == 0 and _STORE_MUTEXES.get(key) is entry:
+                del _STORE_MUTEXES[key]
+
+
+@contextmanager
 def _store_lease_once(path, deadline: float | None = None):
     key = _lease_key(path)
-    if deadline is None:
-        _STORE_MUTEX.acquire()
-    elif not _STORE_MUTEX.acquire(timeout=max(0, deadline - time.monotonic())):
-        raise StoreLeaseTimeout()
-    try:
+    with _acquire_store_mutex(key, deadline):
         held = _thread_held_keys()
         if key in held:
             yield
@@ -326,8 +351,6 @@ def _store_lease_once(path, deadline: float | None = None):
                     yield
                 finally:
                     held.discard(key)
-    finally:
-        _STORE_MUTEX.release()
 
 
 @contextmanager
@@ -342,23 +365,18 @@ def store_lease(path, *, timeout: float = 0):
 
 @contextmanager
 def _multi_store_lease_once(sorted_paths: list[str], deadline: float | None = None):
-    if deadline is None:
-        _STORE_MUTEX.acquire()
-    elif not _STORE_MUTEX.acquire(timeout=max(0, deadline - time.monotonic())):
-        raise StoreLeaseTimeout()
-    try:
+    keys = [_lease_key(p) for p in sorted_paths]
+    with ExitStack() as stack:
+        for key in keys:
+            stack.enter_context(_acquire_store_mutex(key, deadline))
         held = _thread_held_keys()
-        with ExitStack() as stack:
-            for p in sorted_paths:
-                key = _lease_key(p)
-                if key in held:
-                    continue
-                stack.enter_context(profile_lease(p))
-                held.add(key)
-                stack.callback(held.discard, key)
-            yield
-    finally:
-        _STORE_MUTEX.release()
+        for p, key in zip(sorted_paths, keys, strict=True):
+            if key in held:
+                continue
+            stack.enter_context(profile_lease(p))
+            held.add(key)
+            stack.callback(held.discard, key)
+        yield
 
 
 @contextmanager
