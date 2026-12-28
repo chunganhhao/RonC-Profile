@@ -521,8 +521,39 @@ def test_webview_windows_with_webview2_forces_edgechromium(monkeypatch):
     )
     monkeypatch.setattr(webview_app, "_has_windows_webview2", lambda: True)
     calls = _run_webview_main(monkeypatch, platform="win32", args=[], fake_webview=fake_wv)
-    assert calls["started"] == [{"private_mode": False, "gui": "edgechromium"}]
+    expected_icon = webview_app._desktop_icon_path("win32")
+    assert expected_icon and expected_icon.endswith("icon.ico")
+    assert calls["started"] == [
+        {"private_mode": False, "gui": "edgechromium", "icon": expected_icon}
+    ]
     assert calls["fallback"] == []
+
+
+def test_desktop_icon_path_and_macos_bundle_name(monkeypatch):
+    from pathlib import Path
+
+    win_icon = webview_app._desktop_icon_path("win32")
+    mac_icon = webview_app._desktop_icon_path("darwin")
+    lin_icon = webview_app._desktop_icon_path("linux")
+    assert win_icon and win_icon.endswith("icon.ico") and Path(win_icon).is_file()
+    assert mac_icon and mac_icon.endswith("icon.png") and Path(mac_icon).is_file()
+    assert lin_icon and lin_icon.endswith("icon.png") and Path(lin_icon).is_file()
+
+    info: dict[str, str] = {}
+
+    class FakeBundle:
+        def localizedInfoDictionary(self):
+            return None
+
+        def infoDictionary(self):
+            return info
+
+    fake_appkit = SimpleNamespace(NSBundle=SimpleNamespace(mainBundle=lambda: FakeBundle()))
+    assert webview_app._apply_macos_bundle_name("RonC Profile", _appkit=fake_appkit) is True
+    assert info == {"CFBundleName": "RonC Profile", "CFBundleDisplayName": "RonC Profile"}
+
+    monkeypatch.setattr(webview_app, "sys", SimpleNamespace(platform="linux"))
+    assert webview_app._apply_macos_bundle_name() is False
 
 
 def test_webview_windows_without_webview2_opens_chrome_app(monkeypatch):
