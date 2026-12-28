@@ -192,9 +192,15 @@ def list_totp_entries(
                 linked_only=(scope == "linked"),
                 standalone_only=(scope == "standalone"),
             )
-            st = vc.get_totp_status(tokens[0], pm=pm, totp_session_token=tokens[1])
+            st = vc.get_totp_status(tokens[0], pm=None, totp_session_token=tokens[1])
+            existing_secrets = vault._snapshot_existing_secrets_locked()
     except Exception as exc:
         raise _handle_vault_error(exc) from exc
+    unsynced_profiles = (
+        vault._count_unsynced_profiles_for_secrets(pm, existing_secrets)
+        if existing_secrets is not None
+        else 0
+    )
     running = sorted(bl.running_profile_names())
     return {
         "entries": items,
@@ -202,7 +208,7 @@ def list_totp_entries(
         "locked": False,
         "encrypted": st["encrypted"],
         "groups": st["groups"],
-        "unsynced_profiles": st["unsynced_profiles"],
+        "unsynced_profiles": unsynced_profiles,
         "running_profiles": running,
     }
 
@@ -387,9 +393,11 @@ def import_totp_from_profiles(
     pm: IProfileManager = Depends(get_profile_manager),
     eb: EventBus = Depends(get_event_bus),
 ) -> dict:
+    # Snapshot profiles before acquiring authorized_totp_op() / store locks.
+    profiles = pm.list_profiles()
     try:
         with vc.authorized_totp_op(tokens[0], tokens[1], touch=True):
-            res = vault.import_from_profiles(pm)
+            res = vault.import_from_profiles(pm, profiles=profiles)
     except Exception as exc:
         raise _handle_vault_error(exc) from exc
     if res["imported"] > 0:

@@ -143,6 +143,136 @@ def test_multi_store_lease_contends_with_subprocess(tmp_path: Path):
         pass
 
 
+def test_store_lease_unrelated_paths_do_not_block_each_other(tmp_path: Path):
+    import threading
+
+    from src.services.browser import lease
+
+    a = tmp_path / "profiles.json"
+    b = tmp_path / "totp_vault.json"
+    locked = threading.Event()
+    release = threading.Event()
+    errors: list[BaseException] = []
+
+    def hold_a() -> None:
+        try:
+            with store_lease(a, timeout=1.0):
+                locked.set()
+                assert release.wait(timeout=5.0)
+        except BaseException as exc:  # pragma: no cover - surfaced by assert below
+            errors.append(exc)
+
+    thread_a = threading.Thread(target=hold_a, daemon=True)
+    thread_a.start()
+    try:
+        assert locked.wait(timeout=5.0)
+        with store_lease(b, timeout=0.5):
+            pass
+    finally:
+        release.set()
+        thread_a.join(timeout=5.0)
+
+    assert not thread_a.is_alive()
+    assert not errors
+    assert lease._lease_key(a) not in lease._STORE_MUTEXES
+    assert lease._lease_key(b) not in lease._STORE_MUTEXES
+
+
+def test_multi_store_lease_opposite_order_concurrent_no_deadlock(tmp_path: Path):
+    import threading
+
+    from src.services.browser import lease
+
+    a = tmp_path / "secrets_vault.json"
+    b = tmp_path / "totp_vault.json"
+    errors: list[BaseException] = []
+
+    def worker(paths: list[Path]) -> None:
+        try:
+            for _ in range(40):
+                with multi_store_lease(paths, timeout=2.0):
+                    pass
+        except BaseException as exc:  # pragma: no cover - surfaced by assert below
+            errors.append(exc)
+
+    t1 = threading.Thread(target=worker, args=([a, b],), daemon=True)
+    t2 = threading.Thread(target=worker, args=([b, a],), daemon=True)
+    t1.start()
+    t2.start()
+    t1.join(timeout=5.0)
+    t2.join(timeout=5.0)
+
+    assert not t1.is_alive() and not t2.is_alive()
+    assert not errors
+    assert lease._lease_key(a) not in lease._STORE_MUTEXES
+    assert lease._lease_key(b) not in lease._STORE_MUTEXES
+
+
+def test_get_totp_status_and_profile_mutation_concurrent_no_deadlock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import threading
+
+    import src.core.config as app_config
+    import src.services.profile.manager as pm_mod
+
+    profiles_file = tmp_path / "profiles.json"
+    data_dir = tmp_path / "data"
+    totp_file = tmp_path / "totp_vault.json"
+    secrets_file = tmp_path / "secrets_vault.json"
+    monkeypatch.setattr(app_config, "PROFILES_FILE", str(profiles_file))
+    monkeypatch.setattr(app_config, "DATA_DIR", str(data_dir))
+    monkeypatch.setattr(app_config, "TOTP_VAULT_FILE", str(totp_file))
+    monkeypatch.setattr(app_config, "SECRETS_VAULT_FILE", str(secrets_file))
+    monkeypatch.setattr(pm_mod, "PROFILES_FILE", str(profiles_file))
+    monkeypatch.setattr(pm_mod, "DATA_DIR", str(data_dir))
+
+    container = Container()
+    pm = container.profile_manager
+    vc = container.vault_coordinator
+    assert pm.add_profile("P1", "", "macos", engine="chrome")
+
+    def run_pair(session_token: str | None) -> None:
+        errors: list[BaseException] = []
+        counts = [0, 0]
+        barrier = threading.Barrier(2)
+
+        def reader() -> None:
+            try:
+                barrier.wait(timeout=5.0)
+                for _ in range(40):
+                    st = vc.get_totp_status(session_token, pm=pm)
+                    assert "unsynced_profiles" in st
+                    counts[0] += 1
+            except BaseException as exc:  # pragma: no cover - surfaced by assert below
+                errors.append(exc)
+
+        def writer() -> None:
+            try:
+                barrier.wait(timeout=5.0)
+                for i in range(40):
+                    assert pm.patch_profile("P1", notes=f"n{i}")
+                    counts[1] += 1
+            except BaseException as exc:  # pragma: no cover - surfaced by assert below
+                errors.append(exc)
+
+        t1 = threading.Thread(target=reader, daemon=True)
+        t2 = threading.Thread(target=writer, daemon=True)
+        t1.start()
+        t2.start()
+        t1.join(timeout=10.0)
+        t2.join(timeout=10.0)
+        assert not t1.is_alive() and not t2.is_alive()
+        assert not errors
+        assert counts == [40, 40]
+
+    # Mode 1: Unpaired fresh install (same state as Web E2E fixture server).
+    run_pair(None)
+    # Mode 2: Paired unlocked vault.
+    setup = vc.setup("StrongPassphrase!123")
+    run_pair(setup["session_token"])
+
+
 # ---------------------------------------------------------------------------
 # 2. 3-Target VaultTxJournal Crash Recovery (§14.1)
 # ---------------------------------------------------------------------------

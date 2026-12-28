@@ -6,6 +6,17 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); version
 
 ## Unreleased
 
+## 2.6.1 - 2026-12-28
+
+### Changed
+
+- Bumped release version to `2.6.1` (`pyproject.toml`, `src/api/app.py`, `src/core/strings.py`, `tests/test_ronc_branding.py`).
+
+### Fixed
+
+- Fixed a P0 AB-BA server deadlock between `GET /api/v1/totp/status` (holding `multi_store_lease` via `paired_gate()`) and concurrent profile writes (`POST`/`PATCH`/`DELETE /api/v1/profiles` holding `ProfileManager._lock -> store_lease(PROFILES_FILE)`) by replacing the global `_STORE_MUTEX` in `src/services/browser/lease.py` with ref-counted per-store-key `RLock`s acquired in deterministic sorted order, and moving `ProfileManager.list_profiles()` calls outside `paired_gate()` / `TotpVaultService._lock` in `VaultCoordinator.get_totp_status`, `TotpVaultService`, and `/api/v1/totp/*` routes.
+- Updated `.github/workflows/web-e2e.yml` to upload E2E traces on `cancelled()` runs in addition to `failure()`.
+
 ## 2.6.0 - 2026-12-28
 
 ### Added
