@@ -45,7 +45,7 @@ Open source (MIT), runs on the user's own machine or VPS, no account and no per-
 
 ## Evidence on Hand
 
-- Screenshots of the current UI: `docs/images/main.png` (desktop), `panel.png`, `panel-viewer.png`, `cookies.png`, `mcp-guide.png` (web panel), `profile-dialog.png` (desktop).
+- Screenshots of the current Obra Nova UI (synthetic demo data, Dark & Light): `docs/images/en/` (English) and `docs/images/` (Vietnamese) — `main.png`, `main-light.png`, `vault.png`, `totp.png`, `profile-dialog.png`, `panel-viewer.png`, `mcp-guide.png`, `cookies.png`.
 - README (vi/en) describing every feature. No user testimonials, usage numbers or customer names exist; do not invent them.
 
 ## Product Principles
