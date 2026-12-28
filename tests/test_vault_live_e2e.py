@@ -2748,3 +2748,60 @@ function run(argv) {
                 assert page.url == start_url
 
     loop.run_until_complete(_run())
+
+
+def test_live_core_manager_redesign_and_onboarding(tmp_path, monkeypatch, live_browser):
+    from src.services.browser import cores as cores_mod
+
+    _forbid_real_pm(monkeypatch)
+    monkeypatch.setattr(
+        cores_mod,
+        "_camoufox_inventory",
+        lambda: {
+            "engine": "camoufox",
+            "selected_version": "159.0-beta.48",
+            "installed": False,
+            "override": False,
+            "source": "fixture",
+            "executable": None,
+        },
+    )
+    loop, browser = live_browser
+
+    async def _run():
+        with LiveVaultServer(tmp_path) as env:
+            async with _open_app_page(browser, env) as page:
+                # 1. Onboarding in New Profile modal warns when Camoufox is missing
+                await page.click("#new-btn")
+                await page.wait_for_selector("#f-core-hint[data-core-missing='camoufox']")
+                hint_txt = await page.locator("#f-core-hint").inner_text()
+                assert "python -m camoucat fetch" in hint_txt
+                await page.keyboard.press("Escape")
+                await page.wait_for_selector("#f-core-hint", state="detached")
+
+                # 2. Browser Cores modal renders clean Obra Nova cards, short options, visible prune
+                await page.click("#cores-btn")
+                dialog = page.get_by_role("dialog")
+                await dialog.wait_for(state="visible")
+                assert await dialog.get_by_role("heading").count() == 1
+                assert await dialog.locator('[data-core="camoufox"]').count() == 1
+                assert await dialog.locator('[data-core="chrome"]').count() == 1
+                assert await dialog.locator("#core-prune-ack").is_visible()
+                opt_texts = await dialog.locator("#core-choice option").all_inner_texts()
+                assert all("Wave 3" not in txt and "signoff" not in txt for txt in opt_texts)
+                # Select preview core if present and confirm call-out shown while #core-result stays empty
+                preview_vals = await dialog.locator("#core-choice option").evaluate_all(
+                    "opts => opts.filter(o => o.value && o.textContent.includes('159.0.8154.59')).map(o => o.value)"
+                )
+                if preview_vals:
+                    await dialog.locator("#core-choice").select_option(preview_vals[0])
+                    assert await dialog.locator("#core-candidate-note").is_visible()
+                    assert (await dialog.locator("#core-result").inner_text()).strip() == ""
+                # Ensure dialog does not overflow viewport horizontally
+                fits = await dialog.evaluate(
+                    "el => el.getBoundingClientRect().width <= window.innerWidth"
+                )
+                assert fits is True
+                await dialog.locator(".modal-foot").get_by_role("button", name="Close").click()
+
+    loop.run_until_complete(_run())

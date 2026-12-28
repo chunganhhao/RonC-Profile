@@ -418,6 +418,34 @@ main { min-width: 0; padding: 22px 26px 36px; }
 .pool-acts { display: flex; align-items: center; gap: 6px; flex: none; }
 .viewer-badge { display: inline-flex; align-items: center; gap: 5px; height: 22px; padding: 0 8px; border-radius: 999px; border: 1px solid var(--green-bdr); background: var(--green-bg); color: var(--green-ink); font-family: var(--data); font-size: 10.5px; font-weight: 600; white-space: nowrap; }
 .viewer-badge.poll { border-color: var(--rule); background: var(--paper-sunk); color: var(--ink-2); }
+.core-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; margin-bottom: 10px; }
+@media (max-width: 600px) { .core-grid { grid-template-columns: minmax(0, 1fr); } }
+.core-stat-card { padding: 12px 14px; border-radius: 10px; border: 1px solid var(--rule); background: var(--paper-sunk); display: flex; flex-direction: column; gap: 6px; min-width: 0; box-shadow: var(--shadow-2xs); }
+.core-stat-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-width: 0; }
+.core-stat-name { font-size: 13px; font-weight: 600; color: var(--ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.core-pill { display: inline-flex; align-items: center; gap: 4px; padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 600; white-space: nowrap; flex: none; border: 1px solid var(--rule); background: var(--paper-raised); color: var(--ink-2); }
+.core-pill.ok { border-color: var(--green-bdr); background: var(--green-bg); color: var(--green-ink); }
+.core-pill.missing { border-color: var(--warn); background: var(--warn-tint); color: var(--warn-ink); }
+.core-stat-ver { font-family: var(--data); font-size: 12px; color: var(--ink-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.core-stat-err { font-size: 11.5px; color: var(--err-ink); overflow-wrap: anywhere; }
+.core-meta-bar { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; padding: 8px 12px; border-radius: 8px; border: 1px solid var(--rule); background: var(--paper-raised); font-size: 11.5px; color: var(--ink-3); margin-bottom: 12px; }
+.core-path { flex: 1 1 200px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--data); color: var(--ink-2); }
+.core-free { flex: none; font-family: var(--data); color: var(--ink-2); white-space: nowrap; }
+.core-section { padding: 14px 16px; border-radius: 12px; border: 1px solid var(--rule); background: var(--paper-raised); margin-top: 10px; display: flex; flex-direction: column; gap: 10px; box-shadow: var(--shadow-2xs); }
+.core-section.muted { background: var(--paper-sunk); }
+.core-sec-head { display: flex; align-items: center; gap: 8px; }
+.core-step-badge { width: 20px; height: 20px; border-radius: 999px; background: var(--paper-sunk); border: 1px solid var(--rule-strong); font: 600 11px/1 var(--data); display: inline-grid; place-items: center; color: var(--ink); flex: none; }
+.core-sec-title { font-size: 13.5px; font-weight: 600; color: var(--ink); }
+.core-sec-sub { font-size: 12px; color: var(--ink-3); margin: -4px 0 0; line-height: 1.45; }
+.core-section .check { margin-top: 2px; }
+.core-section .note { margin-top: 2px; }
+.core-act-row { display: flex; align-items: center; justify-content: flex-end; gap: 8px; flex-wrap: wrap; margin-top: 2px; }
+.core-result-box { margin: 12px 0 0; padding: 10px 12px; border-radius: 8px; border: 1px solid var(--rule); background: var(--paper-sunk); font-size: 12.5px; color: var(--ink); overflow-wrap: anywhere; }
+.core-result-box:empty { display: none; }
+.core-onboard-acts { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 6px; }
+.core-cli-code { font-family: var(--data); font-size: 11.5px; padding: 2px 7px; border-radius: 5px; background: var(--paper-raised); border: 1px solid var(--rule); color: var(--ink); }
+.core-onboard-btn { height: 28px; padding: 0 10px; font-size: 12px; }
+.core-footer-acts { display: flex; align-items: center; justify-content: space-between; width: 100%; gap: 8px; flex-wrap: wrap; }
 @media (max-width: 820px) { .editor-grid { grid-template-columns: 1fr; } }
 .modal-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; padding: 20px 24px 0; }
 .modal-head h2 { margin: 0; font-size: 18px; font-weight: 600; letter-spacing: -.02em; }
@@ -1029,6 +1057,28 @@ const I18N = {
     "core_prune_btn": "Dọn bản backup / core cũ không dùng",
     "core_pruning": "Đang quét và dọn dẹp core/backup cũ không dùng…",
     "core_pruned": "Đã dọn {cores} core cũ và {backups} bản backup cũ.",
+    "core_engine_camoufox": "Camoufox (Firefox)",
+    "core_engine_chrome": "Chrome (Fury / Chromium)",
+    "core_free_space": "Còn trống {size}",
+    "core_tag_default": "Mặc định",
+    "core_tag_preview": "Thử nghiệm",
+    "core_tag_legacy": "Bản cũ",
+    "core_active_not_staged": "Đang dùng · Chưa staging",
+    "core_step_stage_title": "Tải core vào vùng staging",
+    "core_step_stage_sub": "Tải có kiểm checksum. Core đang dùng và các profile hiện tại giữ nguyên.",
+    "core_step_apply_title": "Áp dụng core đã tải cho 1 profile",
+    "core_step_apply_sub": "Tạo bản backup cục bộ cho profile đã dừng rồi mới gán core cho lần mở sau.",
+    "core_step_prune_title": "Dọn dẹp dung lượng",
+    "core_engine_mismatch": "Profile đang chọn dùng engine {pEngine}, không khớp với {cEngine}.",
+    "core_preview_friendly": "Bản thử nghiệm: chỉ cho tải trước vào staging, chưa mở kích hoạt cho profile.",
+    "core_no_stopped_profiles": "Không có profile nào đang dừng",
+    "onboard_camoufox_missing": "Chưa cài core Camoufox — profile Camoufox sẽ chưa thể mở cho đến khi cài core.",
+    "onboard_camoufox_ready": "Core Camoufox {ver} đã cài và sẵn sàng.",
+    "onboard_chrome_ready": "Core Chrome {ver} đã cài và sẵn sàng. Nên chọn đúng OS của máy để tránh lộ font.",
+    "onboard_chrome_missing": "Chưa cài core Chrome — app sẽ tự động tải (~150 MB) ngay sau khi tạo profile. Nên chọn đúng OS của máy để tránh lộ font.",
+    "onboard_open_cores": "Mở Quản lý core",
+    "onboard_cli_hint": "Hoặc cài qua terminal:",
+    "onboard_cli_copied": "Đã sao chép lệnh",
     "theme_dark": "Tối", "theme_light": "Sáng",
 
 
@@ -1114,6 +1164,28 @@ const I18N = {
     "core_prune_btn": "Prune unused cores & old backups",
     "core_pruning": "Scanning and pruning unused staged cores and older backups…",
     "core_pruned": "Pruned {cores} unused core(s) and {backups} old backup(s).",
+    "core_engine_camoufox": "Camoufox (Firefox)",
+    "core_engine_chrome": "Chrome (Fury / Chromium)",
+    "core_free_space": "{size} free",
+    "core_tag_default": "Default",
+    "core_tag_preview": "Preview",
+    "core_tag_legacy": "Legacy",
+    "core_active_not_staged": "Active · Not staged",
+    "core_step_stage_title": "Download core to staging",
+    "core_step_stage_sub": "Checksum-verified download. Active cores and existing profiles stay unchanged.",
+    "core_step_apply_title": "Apply staged core to a profile",
+    "core_step_apply_sub": "Backs up the selected stopped profile locally before binding the new core for its next launch.",
+    "core_step_prune_title": "Disk cleanup",
+    "core_engine_mismatch": "Selected profile uses {pEngine}, which does not match {cEngine}.",
+    "core_preview_friendly": "Preview build: available for staging download, per-profile activation is not unlocked yet.",
+    "core_no_stopped_profiles": "No stopped profiles available",
+    "onboard_camoufox_missing": "Camoufox core is not installed yet — profiles using Camoufox cannot launch until it is installed.",
+    "onboard_camoufox_ready": "Camoufox {ver} is installed and ready.",
+    "onboard_chrome_ready": "Chrome {ver} is installed and ready. Match OS to this machine to avoid font leaks.",
+    "onboard_chrome_missing": "Chrome core is not installed yet — it will auto-download (~150 MB) right after creating this profile. Match OS to this machine to avoid font leaks.",
+    "onboard_open_cores": "Open Browser cores",
+    "onboard_cli_hint": "Or install via terminal:",
+    "onboard_cli_copied": "Copied command",
     "theme_dark": "Dark", "theme_light": "Light",
 
 
@@ -3301,7 +3373,23 @@ function openEditor(p) {
     const engine = h("select", { id: "f-engine", disabled: !!p },
       [["camoufox", t("engine_camoufox")], ["chrome", t("engine_chrome")]].map(([v, label]) =>
         h("option", { value: v, selected: (p ? p.engine : "camoufox") === v }, label)));
-    const engineNote = h("div", { class: "note" }, icon("alert", true), h("span", {}, t("engine_note")));
+    const engineNote = h("div", { class: "note hidden", id: "f-core-hint", role: "status" });
+    let coreStatusState = null; // null = loading/unavailable, else { cores: Map, camoufoxCanStage: bool }
+    const reloadCoreStatus = () => {
+      if (p) return;
+      const reqEpoch = authEpoch;
+      api("GET", "/cores").then((res) => {
+        if (!editorAlive || reqEpoch !== authEpoch || !engineNote.isConnected) return;
+        const map = new Map((res?.cores || []).map((row) => [row.engine, row]));
+        const camoufoxCanStage = (res?.candidates || []).some((c) => c.engine === "camoufox" && c.can_stage);
+        coreStatusState = { cores: map, camoufoxCanStage };
+        renderHwNote();
+      }).catch(() => {
+        if (!editorAlive || reqEpoch !== authEpoch || !engineNote.isConnected) return;
+        coreStatusState = null;
+        renderHwNote();
+      });
+    };
 
     const existingFp = p?.fingerprint;
     const needsDraftSeed = p && engine.value === "chrome" && (os.value === "macos" || os.value === "windows") && !existingFp?.seed;
@@ -3378,7 +3466,79 @@ function openEditor(p) {
 
     const fpSummaryBox = h("div", { class: "fp-summary-card", id: "f-fp-summary" });
     const renderHwNote = () => {
-      engineNote.style.display = !p && engine.value === "chrome" ? "" : "none";
+      if (p) {
+        engineNote.className = "note hidden";
+        engineNote.removeAttribute("data-core-missing");
+        engineNote.replaceChildren();
+      } else if (engine.value === "camoufox") {
+        const info = coreStatusState?.cores?.get("camoufox");
+        if (!info) {
+          engineNote.className = "note hidden";
+          engineNote.removeAttribute("data-core-missing");
+          engineNote.replaceChildren();
+        } else if (info.installed) {
+          engineNote.className = "note calm";
+          engineNote.removeAttribute("data-core-missing");
+          engineNote.replaceChildren(
+            icon("check-circle", true),
+            h("span", {}, t("onboard_camoufox_ready", { ver: info.selected_version || "" }).replace(/\s+/g, " ").trim()),
+          );
+        } else {
+          const cliCmd = "python -m camoucat fetch";
+          const copyBtn = h("button", {
+            type: "button",
+            class: "btn btn-line core-onboard-btn",
+            id: "f-copy-camoucat-cmd",
+            onclick: async () => {
+              try {
+                await navigator.clipboard.writeText(cliCmd);
+                toast(t("onboard_cli_copied"));
+              } catch {
+                toast(cliCmd);
+              }
+            },
+          }, icon("copy", true), t("mcp_copy"));
+          const acts = h("div", { class: "core-onboard-acts" },
+            coreStatusState?.camoufoxCanStage
+              ? h("button", {
+                  type: "button",
+                  class: "btn btn-act core-onboard-btn",
+                  id: "f-open-cores-btn",
+                  onclick: () => openCoresWithCallback(reloadCoreStatus),
+                }, icon("download", true), t("onboard_open_cores"))
+              : null,
+            h("span", { style: "font-size:11.5px;color:var(--warn-ink)" }, t("onboard_cli_hint")),
+            h("code", { class: "core-cli-code" }, cliCmd),
+            copyBtn,
+          );
+          engineNote.className = "note";
+          engineNote.setAttribute("data-core-missing", "camoufox");
+          engineNote.replaceChildren(
+            icon("alert", true),
+            h("div", { style: "min-width:0;flex:1" },
+              h("div", {}, t("onboard_camoufox_missing")),
+              acts,
+            ),
+          );
+        }
+      } else {
+        const info = coreStatusState?.cores?.get("chrome");
+        if (info?.installed) {
+          engineNote.className = "note calm";
+          engineNote.removeAttribute("data-core-missing");
+          engineNote.replaceChildren(
+            icon("check-circle", true),
+            h("span", {}, t("onboard_chrome_ready", { ver: info.selected_version || chromeDefaultMajor })),
+          );
+        } else {
+          engineNote.className = "note";
+          engineNote.setAttribute("data-core-missing", "chrome");
+          engineNote.replaceChildren(
+            icon("alert", true),
+            h("span", {}, info ? t("onboard_chrome_missing") : t("engine_note")),
+          );
+        }
+      }
       const isChrome = engine.value === "chrome";
       const seedTag = currentSeed != null
         ? `#SEED-${Number(currentSeed >>> 0).toString(16).toUpperCase().padStart(8, "0")}`
@@ -3784,8 +3944,9 @@ function openEditor(p) {
       check.disabled = false;
     } }, icon("plug", true), t("check_proxy"));
 
-    // Hydrate Pool, Fingerprint Options, and full Fingerprint summary asynchronously
+    // Hydrate Pool, Fingerprint Options, core status, and full Fingerprint summary asynchronously
     loadPoolSelect();
+    reloadCoreStatus();
     api("GET", "/fingerprint-options").then((res) => {
       if (!editorAlive) return;
       fpOptionsByOs = res.os_options || {};
@@ -5195,8 +5356,22 @@ $("login-form").onsubmit = async (e) => {
   }
 };
 $("logout-btn").onclick = () => { loginSeq += 1; token = ""; store.set("foxprofile.token", null); showLogin(); };
+let _openCoresOnClose = null;
+function openCoresWithCallback(onClose) {
+  _openCoresOnClose = typeof onClose === "function" ? onClose : null;
+  return openCores();
+}
+function formatDiskBytes(bytes) {
+  if (typeof bytes !== "number" || !Number.isFinite(bytes) || bytes < 0) return "";
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  let val = bytes, idx = 0;
+  while (val >= 1024 && idx < units.length - 1) { val /= 1024; idx += 1; }
+  return `${val >= 10 || idx === 0 ? val.toFixed(0) : val.toFixed(1)} ${units[idx]}`;
+}
 async function openCores() {
-  if (pendingModals.has("cores")) return;
+  if (pendingModals.has("cores")) { _openCoresOnClose = null; return; }
+  const onCloseCb = _openCoresOnClose;
+  _openCoresOnClose = null;
   const opener = document.activeElement;
   const parent = $("modal-root").lastElementChild;
   const epoch = authEpoch;
@@ -5208,59 +5383,187 @@ async function openCores() {
   finally { pendingModals.delete("cores"); }
   if (epoch !== authEpoch || parent !== $("modal-root").lastElementChild) return;
   modal((close) => {
-      const result = h("p", {role: "status", id: "core-result"});
-      const candidates = new Map(data.candidates.map(c => [c.engine + ":" + c.version, c]));
-      const optionLabel = (c) => {
-        const note = c.blocked_reason || c.activation_blocked_reason;
-        return `${c.engine} ${c.version} · ${t(c.staged ? "core_staged" : "core_not_staged")}${note ? " · " + note : ""}`;
+      const result = h("p", { role: "status", "aria-live": "polite", class: "core-result-box", id: "core-result" });
+      const cardsGrid = h("div", { class: "core-grid" });
+      const metaBar = h("div", { class: "core-meta-bar hidden" });
+      const candidateNote = h("div", { class: "note hidden", id: "core-candidate-note" });
+      const mismatchNote = h("div", { class: "note calm hidden", id: "core-mismatch-note" });
+      const policyNote = h("div", { class: "note calm", id: "core-policy-note" }, icon("shield", true), h("span", {}));
+      let candidates = new Map();
+      let installedByEngine = new Map();
+      const friendlyReason = (text) => {
+        if (!text) return "";
+        if (/wave\s*3|signoff/i.test(text)) return t("core_preview_friendly");
+        return text;
       };
-      const select = h("select", {id: "core-choice", "aria-label": t("core_candidate")},
-        h("option", {value: ""}, t("core_candidate")),
-        ...[...candidates].map(([key,c]) => h("option", {value: key, disabled: !c.can_stage}, optionLabel(c))));
+      const optionLabel = (c) => {
+        const engLabel = c.engine === "chrome" ? "Chrome" : "Camoufox";
+        const activeInfo = installedByEngine.get(c.engine);
+        const roleTag = activeInfo?.selected_version === c.version
+          ? t("core_tag_default")
+          : ((c.activation_blocked_reason || (c.can_stage && c.can_activate === false))
+            ? t("core_tag_preview")
+            : ((c.engine === "chrome" && /^148\./.test(c.version)) ? t("core_tag_legacy") : ""));
+        const stateText = c.staged
+          ? t("core_staged")
+          : ((activeInfo?.installed && activeInfo?.selected_version === c.version)
+            ? t("core_active_not_staged")
+            : t("core_not_staged"));
+        return `${engLabel} ${c.version}${roleTag ? ` (${roleTag})` : ""} · ${stateText}`;
+      };
+      const select = h("select", { id: "core-choice", "aria-label": t("core_candidate") });
+      const profileSelect = h("select", { id: "core-profile", "aria-label": t("core_profile") });
+      const confirm = h("input", { type: "checkbox", id: "core-confirm" });
+      const backup = h("input", { type: "checkbox", id: "core-backup" });
+      const applyAck = h("input", { type: "checkbox", id: "core-apply-ack" });
+      const pruneAck = h("input", { type: "checkbox", id: "core-prune-ack" });
+      const download = h("button", { type: "button", class: "btn btn-act", id: "core-stage", disabled: true }, icon("download", true), t("core_stage"));
+      const apply = h("button", { type: "button", class: "btn btn-line", id: "core-apply", disabled: true }, t("core_apply"));
+      const pruneBtn = h("button", { type: "button", class: "btn btn-line", id: "core-prune", disabled: true }, t("core_prune_btn"));
+      const refreshBtn = h("button", { type: "button", class: "btn btn-ghost", id: "core-refresh" }, icon("reload", true), t("core_refresh"));
+      let working = false;
       const syncOptions = () => {
         for (const opt of select.options) {
           if (opt.value && candidates.has(opt.value)) opt.textContent = optionLabel(candidates.get(opt.value));
         }
       };
-      const profileSelect = h("select", {id: "core-profile", "aria-label": t("core_profile")},
-        h("option", {value: ""}, t("core_profile")),
-        ...list.profiles.filter(p => !p.is_running).map(p => h("option", {value:p.name}, p.name)));
-      const confirm = h("input", {type: "checkbox", id: "core-confirm"});
-      const backup = h("input", {type: "checkbox", id: "core-backup"});
-      const applyAck = h("input", {type: "checkbox", id: "core-apply-ack"});
-      const pruneAck = h("input", {type: "checkbox", id: "core-prune-ack"});
-      const download = h("button", {class: "btn btn-act", id: "core-stage", disabled: true}, t("core_stage"));
-      const apply = h("button", {class: "btn btn-line", id: "core-apply", disabled: true}, t("core_apply"));
-      const pruneBtn = h("button", {class: "btn btn-line", id: "core-prune", disabled: true}, t("core_prune_btn"));
-      let working = false;
+      const renderCandidateNote = () => {
+        const c = candidates.get(select.value);
+        const noteText = c ? (c.blocked_reason || friendlyReason(c.activation_blocked_reason)) : "";
+        if (!noteText) {
+          candidateNote.className = "note hidden";
+          candidateNote.replaceChildren();
+          return;
+        }
+        candidateNote.className = "note";
+        candidateNote.replaceChildren(icon("alert", true), h("span", {}, noteText));
+      };
+      const renderMismatchNote = () => {
+        const c = candidates.get(select.value);
+        const p = (list.profiles || []).find((row) => row.name === profileSelect.value);
+        if (c && p && p.engine !== c.engine) {
+          mismatchNote.className = "note";
+          mismatchNote.replaceChildren(
+            icon("alert", true),
+            h("span", {}, t("core_engine_mismatch", { pEngine: p.engine, cEngine: c.engine })),
+          );
+          return;
+        }
+        mismatchNote.className = "note calm hidden";
+        mismatchNote.replaceChildren();
+      };
+      const renderMeta = () => {
+        cardsGrid.replaceChildren(...(data.cores || []).map((c) => {
+          const engTitle = c.engine === "chrome" ? t("core_engine_chrome") : t("core_engine_camoufox");
+          return h("div", { class: "core-stat-card", "data-core": c.engine },
+            h("div", { class: "core-stat-top" },
+              h("span", { class: "core-stat-name" }, engTitle),
+              h("span", { class: "core-pill " + (c.installed ? "ok" : "missing") },
+                c.installed ? icon("check-circle", true) : icon("alert-circle", true),
+                t(c.installed ? "core_installed" : "core_missing"),
+              ),
+            ),
+            h("div", { class: "core-stat-ver", title: c.selected_version || "—" }, c.selected_version || "—"),
+            c.error ? h("div", { class: "core-stat-err" }, c.error) : null,
+          );
+        }));
+        const parts = [];
+        if (data.storage_home) {
+          parts.push(h("span", { class: "core-path", title: data.storage_home }, t("core_storage_info", { path: data.storage_home })));
+        }
+        const freeLabel = formatDiskBytes(data.free_bytes);
+        if (freeLabel) {
+          parts.push(h("span", { class: "core-free" }, t("core_free_space", { size: freeLabel })));
+        }
+        if (parts.length) {
+          metaBar.className = "core-meta-bar";
+          metaBar.replaceChildren(...parts);
+        } else {
+          metaBar.className = "core-meta-bar hidden";
+          metaBar.replaceChildren();
+        }
+        policyNote.replaceChildren(
+          icon("shield", true),
+          h("span", {}, data.activation_blocked_reason || t("core_apply_blocked")),
+        );
+      };
+      const hydrate = (nextData, nextList) => {
+        data = nextData;
+        list = nextList;
+        installedByEngine = new Map((data.cores || []).map((c) => [c.engine, c]));
+        candidates = new Map((data.candidates || []).map((c) => [c.engine + ":" + c.version, c]));
+        const prevCore = select.value;
+        const prevProf = profileSelect.value;
+        select.replaceChildren(
+          h("option", { value: "" }, t("core_candidate")),
+          ...[...candidates].map(([key, c]) => h("option", { value: key, disabled: !c.can_stage }, optionLabel(c))),
+        );
+        if (prevCore && candidates.has(prevCore)) select.value = prevCore;
+        const stopped = (list.profiles || []).filter((p) => !p.is_running);
+        profileSelect.replaceChildren(
+          h("option", { value: "" }, stopped.length ? t("core_profile") : t("core_no_stopped_profiles")),
+          ...stopped.map((p) => h("option", { value: p.name }, `${p.name} · ${p.engine}`)),
+        );
+        if (prevProf && stopped.some((p) => p.name === prevProf)) profileSelect.value = prevProf;
+        renderMeta();
+        renderCandidateNote();
+        renderMismatchNote();
+      };
       const changed = () => {
         download.disabled = working || !select.value || !confirm.checked;
-        const c = candidates.get(select.value), p = list.profiles.find(p => p.name === profileSelect.value);
+        const c = candidates.get(select.value);
+        const p = (list.profiles || []).find((row) => row.name === profileSelect.value);
         apply.disabled = working || !data.activation_allowed || !c?.staged || !c?.can_stage || c?.can_activate === false || !p || p.is_running || p.engine !== c.engine || !backup.checked || !applyAck.checked;
         pruneBtn.disabled = working || !data.activation_allowed || !pruneAck.checked;
+        renderCandidateNote();
+        renderMismatchNote();
       };
-      select.onchange = profileSelect.onchange = () => { confirm.checked = backup.checked = applyAck.checked = pruneAck.checked = false; result.textContent = candidates.get(select.value)?.activation_blocked_reason || ""; changed(); };
+      select.onchange = profileSelect.onchange = () => {
+        confirm.checked = backup.checked = applyAck.checked = pruneAck.checked = false;
+        result.textContent = "";
+        changed();
+      };
       confirm.onchange = backup.onchange = applyAck.onchange = pruneAck.onchange = changed;
+      const setControlsDisabled = (flag) => {
+        for (const el of [select, profileSelect, confirm, backup, applyAck, pruneAck, refreshBtn]) el.disabled = flag;
+      };
+      refreshBtn.onclick = async () => {
+        if (working) return;
+        working = true;
+        setControlsDisabled(true);
+        changed();
+        try {
+          const [nextData, nextList] = await Promise.all([api("GET", "/cores"), api("GET", "/profiles")]);
+          hydrate(nextData, nextList);
+        } catch (e) {
+          result.textContent = e.message;
+        } finally {
+          working = false;
+          setControlsDisabled(false);
+          changed();
+        }
+      };
       const perform = async (mode) => {
         if (mode === "apply" ? apply.disabled : (mode === "prune" ? pruneBtn.disabled : download.disabled)) return;
-        working = true; changed();
-        for (const el of [select,profileSelect,confirm,backup,applyAck,pruneAck]) el.disabled = true;
+        working = true;
+        changed();
+        setControlsDisabled(true);
         result.textContent = t(mode === "prune" ? "core_pruning" : (mode === "apply" ? "core_applying" : "core_downloading"));
         try {
           if (mode === "prune") {
-            const response = await api("POST", "/cores/prune", {confirm_prune: pruneAck.checked});
+            const response = await api("POST", "/cores/prune", { confirm_prune: pruneAck.checked });
             for (const key of (response.removed_cores || [])) {
               if (candidates.has(key)) candidates.get(key).staged = false;
             }
             syncOptions();
-            result.textContent = t("core_pruned", {cores: (response.removed_cores || []).length, backups: response.removed_backups || 0});
+            result.textContent = t("core_pruned", { cores: (response.removed_cores || []).length, backups: response.removed_backups || 0 });
           } else {
             const [engine, version] = select.value.split(":");
             if (mode === "apply") {
-              const response = await api("POST", "/cores/activate", {name:profileSelect.value,engine,version,confirm_backup:backup.checked,confirm_apply:applyAck.checked});
-              result.textContent = t("core_applied",{path:response.backup_path || response.reason || ""});
+              const response = await api("POST", "/cores/activate", { name: profileSelect.value, engine, version, confirm_backup: backup.checked, confirm_apply: applyAck.checked });
+              result.textContent = t("core_applied", { path: response.backup_path || response.reason || "" });
             } else {
-              await api("POST", "/cores/stage", {engine,version,confirm_download:confirm.checked});
+              await api("POST", "/cores/stage", { engine, version, confirm_download: confirm.checked });
               candidates.get(select.value).staged = true;
               syncOptions();
               result.textContent = t("core_stage_done");
@@ -5268,23 +5571,63 @@ async function openCores() {
           }
         } catch (e) { result.textContent = e.message; }
         finally {
-          working = false; confirm.checked = backup.checked = applyAck.checked = pruneAck.checked = false;
-          for (const el of [select,profileSelect,confirm,backup,applyAck,pruneAck]) el.disabled = false;
+          working = false;
+          confirm.checked = backup.checked = applyAck.checked = pruneAck.checked = false;
+          setControlsDisabled(false);
           changed();
         }
       };
-      download.onclick = () => perform("stage"); apply.onclick = () => perform("apply"); pruneBtn.onclick = () => perform("prune");
-      return h("div", {}, modalHead(t("core_manager"), t("core_safety"), close),
-        h("div", {class: "modal-body"},
-          ...data.cores.map(c => h("p", {"data-core": c.engine}, `${c.engine}: ${c.selected_version || "—"} · ${t(c.installed ? "core_installed" : "core_missing")}${c.error ? " · " + c.error : ""}`)),
-          data.storage_home ? h("p", {class: "muted data"}, t("core_storage_info", {path: data.storage_home})) : null,
-          select, h("label", {class: "check"}, confirm, t("core_confirm")), download,
-          profileSelect, h("label", {class:"check"}, backup, t("core_backup_confirm")),
-          h("label", {class:"check"}, applyAck, t("core_apply_confirm")), apply,
-          h("label", {class:"check"}, pruneAck, t("core_prune_confirm")), pruneBtn,
-          h("p", {}, data.activation_blocked_reason || t("core_apply_blocked")),result),
-        h("div", {class: "modal-foot"}, h("button", {class: "btn btn-line", onclick: close}, t("close"))));
-  }, { opener });
+      download.onclick = () => perform("stage");
+      apply.onclick = () => perform("apply");
+      pruneBtn.onclick = () => perform("prune");
+      hydrate(data, list);
+      changed();
+      return h("div", {},
+        modalHead(t("core_manager"), t("core_safety"), close),
+        h("div", { class: "modal-body" },
+          cardsGrid,
+          metaBar,
+          h("div", { class: "core-section" },
+            h("div", { class: "core-sec-head" },
+              h("span", { class: "core-step-badge" }, "1"),
+              h("div", { class: "core-sec-title" }, t("core_step_stage_title")),
+            ),
+            h("p", { class: "core-sec-sub" }, t("core_step_stage_sub")),
+            select,
+            candidateNote,
+            h("label", { class: "check" }, confirm, h("span", {}, t("core_confirm"))),
+            h("div", { class: "core-act-row" }, download),
+          ),
+          h("div", { class: "core-section" },
+            h("div", { class: "core-sec-head" },
+              h("span", { class: "core-step-badge" }, "2"),
+              h("div", { class: "core-sec-title" }, t("core_step_apply_title")),
+            ),
+            h("p", { class: "core-sec-sub" }, t("core_step_apply_sub")),
+            profileSelect,
+            mismatchNote,
+            h("label", { class: "check" }, backup, h("span", {}, t("core_backup_confirm"))),
+            h("label", { class: "check" }, applyAck, h("span", {}, t("core_apply_confirm"))),
+            policyNote,
+            h("div", { class: "core-act-row" }, apply),
+          ),
+          h("div", { class: "core-section muted" },
+            h("div", { class: "core-sec-head" },
+              h("div", { class: "core-sec-title" }, t("core_step_prune_title")),
+            ),
+            h("label", { class: "check" }, pruneAck, h("span", {}, t("core_prune_confirm"))),
+            h("div", { class: "core-act-row" }, pruneBtn),
+          ),
+          result,
+        ),
+        h("div", { class: "modal-foot" },
+          h("div", { class: "core-footer-acts" },
+            refreshBtn,
+            h("button", { type: "button", class: "btn btn-line", onclick: close }, t("close")),
+          ),
+        ),
+      );
+  }, { opener, wide: true, onClose: onCloseCb });
 }
 function openExtensionSettingsModal(extEntry, onSaved) {
   modal((close) => {

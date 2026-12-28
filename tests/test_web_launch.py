@@ -9950,3 +9950,250 @@ def test_totp_qr_drop_and_paste_auth_and_guards():
         "importCount": 1,
         "pastePrevented": False,
     }
+
+
+def test_core_manager_obra_nova_and_onboarding():
+    cores_js = PANEL[
+        PANEL.index("let _openCoresOnClose = null;") : PANEL.index(
+            "function openExtensionSettingsModal"
+        )
+    ]
+    editor_start = PANEL.index("function openEditor(p)")
+    editor_end = PANEL.index("function geoLines(")
+    editor_js = PANEL[editor_start:editor_end]
+    i18n_js = PANEL[PANEL.index("const I18N = {") : PANEL.index("let lang =")]
+    result = run_js(
+        f"""
+        {i18n_js}
+        let lang = 'en';
+        const t = (k, vars = {{}}) => {{
+          let s = (I18N[lang] && I18N[lang][k]) ?? (I18N.en && I18N.en[k]) ?? k;
+          for (const [vk, vv] of Object.entries(vars)) s = s.replaceAll('{{' + vk + '}}', String(vv));
+          return s;
+        }};
+        function makeEl(tag, attrs = {{}}, ...children) {{
+          const el = {{
+            tag,
+            className: attrs.class || '',
+            attrs: {{}},
+            dataset: {{}},
+            children: [],
+            isConnected: true,
+            disabled: Boolean(attrs.disabled),
+            checked: Boolean(attrs.checked),
+            value: attrs.value ?? '',
+            textContent: '',
+            options: [],
+            style: {{}},
+            addEventListener(ev, fn) {{ this['on' + ev] = fn; }},
+            setAttribute(k, v) {{ this.attrs[k] = String(v); }},
+            removeAttribute(k) {{ delete this.attrs[k]; }},
+            replaceChildren(...next) {{
+              this.children = [];
+              this.options = [];
+              for (const c of next.flat()) {{
+                if (c === null || c === undefined || c === false) continue;
+                if (typeof c === 'string' || typeof c === 'number') this.children.push({{ tag: '#text', textContent: String(c), children: [] }});
+                else {{
+                  this.children.push(c);
+                  if (c.tag === 'option') this.options.push(c);
+                }}
+              }}
+              this.textContent = this.children.map((c) => c.textContent || '').join('');
+              if (this.tag === 'select' && !this.options.some((o) => o.value === this.value) && this.options.length) {{
+                this.value = this.options[0].value;
+              }}
+            }},
+            focus() {{}},
+            querySelector() {{ return null; }},
+          }};
+          for (const [k, v] of Object.entries(attrs)) {{
+            if (k === 'class') el.className = v;
+            else if (k === 'onclick' || k === 'onchange' || k === 'oninput' || k === 'onsubmit') el[k] = v;
+            else if (k.startsWith('data-')) el.attrs[k] = String(v);
+            else if (k !== 'disabled' && k !== 'checked' && k !== 'value' && k !== 'selected') el.attrs[k] = String(v);
+          }}
+          if (attrs.id) byId[attrs.id] = el;
+          if (attrs.value !== undefined) el.value = String(attrs.value);
+          el.replaceChildren(...children);
+          return el;
+        }}
+        function findAll(root, pred, out = []) {{
+          if (!root || typeof root !== 'object') return out;
+          if (pred(root)) out.push(root);
+          for (const c of (root.children || [])) findAll(c, pred, out);
+          return out;
+        }}
+        let byId = {{}};
+        let modalRoot = {{ lastElementChild: null, children: [] }};
+        const $ = (id) => (id === 'modal-root' ? modalRoot : byId[id] || null);
+        const h = makeEl;
+        const icon = (name) => makeEl('svg', {{ 'data-icon': name }});
+        const modalHead = (title, sub, close) => makeEl('div', {{ class: 'modal-head' }}, makeEl('h2', {{}}, title), makeEl('p', {{}}, sub));
+        const field = (label, input, hint) => makeEl('div', {{ class: 'field' }}, makeEl('label', {{}}, label), input, hint ? makeEl('div', {{ class: 'hint' }}, hint) : null);
+        const enc = encodeURIComponent;
+        const toast = () => {{}};
+        const pendingModals = new Set();
+        let authEpoch = 1;
+        let hostOS = 'macos';
+        let chromeDefaultMajor = '158';
+        let profiles = [];
+        let extensions = [];
+        const panelHardware = {{}};
+        const document = {{ activeElement: null }};
+        let modalTree = null;
+        let lastModalOpts = null;
+        const modal = (build, opts = {{}}) => {{
+          lastModalOpts = opts;
+          const close = () => {{
+            modalRoot.lastElementChild = null;
+            if (typeof opts.onClose === 'function') opts.onClose();
+          }};
+          modalTree = build(close);
+          modalRoot.lastElementChild = modalTree;
+        }};
+        let coresResponse = {{
+          cores: [
+            {{ engine: 'camoufox', selected_version: '159.0-beta.48', installed: true }},
+            {{ engine: 'chrome', selected_version: '158.0.8127.89', installed: true }},
+          ],
+          candidates: [
+            {{ engine: 'camoufox', version: '159.0-beta.48', staged: false, can_stage: true, can_activate: true, blocked_reason: null, activation_blocked_reason: null }},
+            {{ engine: 'chrome', version: '148.0.7778.215', staged: false, can_stage: true, can_activate: true, blocked_reason: null, activation_blocked_reason: null }},
+            {{ engine: 'chrome', version: '158.0.8127.89', staged: true, can_stage: true, can_activate: true, blocked_reason: null, activation_blocked_reason: null }},
+            {{ engine: 'chrome', version: '159.0.8154.59', staged: false, can_stage: true, can_activate: false, blocked_reason: null, activation_blocked_reason: 'Fury 159 is staged for live Windows/macOS audit; Core Manager activation unlocks after Wave 3 signoff' }},
+          ],
+          storage_home: '/tmp/ronc-core-staging',
+          free_bytes: 53687091200,
+          activation_allowed: true,
+          activation_blocked_reason: null,
+        }};
+        let failCores = false;
+        const api = async (method, path) => {{
+          if (path === '/cores') {{
+            if (failCores) throw new Error('offline');
+            return JSON.parse(JSON.stringify(coresResponse));
+          }}
+          if (path === '/profiles') {{
+            return {{ profiles: [{{ name: 'shop-1', engine: 'camoufox', is_running: false }}, {{ name: 'ads-1', engine: 'chrome', is_running: false }}] }};
+          }}
+          return {{ os_options: {{}}, proxies: [] }};
+        }};
+        const openExtensionsModal = () => {{}};
+        const openProxyPoolModal = () => {{}};
+        const normalizeBackupText = (x) => x;
+        const computeClientTotp = async () => null;
+        const clearInterval = () => {{}};
+        const setInterval = () => 1;
+        const flush = async (n = 8) => {{ for (let i = 0; i < n; i++) await Promise.resolve(); }};
+
+        {cores_js}
+        {editor_js}
+
+        (async () => {{
+          // 1. Browser Cores modal layout, short labels, friendly preview call-out, engine mismatch, prune visible
+          await openCores();
+          const headings = findAll(modalTree, (n) => ['h1', 'h2', 'h3', 'h4'].includes(n.tag)).map((n) => n.textContent);
+          const optTexts = byId['core-choice'].options.map((o) => o.textContent);
+          const hasFreeSpace = findAll(modalTree, (n) => n.className === 'core-free').map((n) => n.textContent);
+          byId['core-choice'].value = 'chrome:159.0.8154.59';
+          byId['core-choice'].onchange();
+          const previewNote = byId['core-candidate-note'].textContent;
+          const previewNoteHidden = byId['core-candidate-note'].className.includes('hidden');
+          const resultOnSelect = byId['core-result'].textContent;
+          const stageDisabledBeforeAck = byId['core-stage'].disabled;
+          byId['core-confirm'].checked = true;
+          byId['core-confirm'].onchange();
+          const stageEnabledAfterAck = !byId['core-stage'].disabled;
+          byId['core-profile'].value = 'shop-1';
+          byId['core-profile'].onchange();
+          const mismatchText = byId['core-mismatch-note'].textContent;
+          const mismatchHidden = byId['core-mismatch-note'].className.includes('hidden');
+          const pruneVisible = Boolean(byId['core-prune-ack'] && byId['core-prune']);
+          const wideModal = Boolean(lastModalOpts && lastModalOpts.wide);
+          modalRoot.lastElementChild = null;
+
+          // 2. Onboarding in openEditor(null): Camoufox missing -> warning + Open Browser cores + CLI command
+          byId = {{}};
+          coresResponse.cores[0].installed = false;
+          coresResponse.cores[1].installed = false;
+          openEditor(null);
+          await flush(12);
+          const camMissingAttr = byId['f-core-hint'].attrs['data-core-missing'] || '';
+          const camMissingHasOpenBtn = Boolean(byId['f-open-cores-btn']);
+          const camMissingHasCopyBtn = Boolean(byId['f-copy-camoucat-cmd']);
+          const camMissingText = byId['f-core-hint'].textContent;
+
+          // Switch to Chrome while missing -> chrome onboarding note
+          byId['f-engine'].value = 'chrome';
+          byId['f-engine'].onchange();
+          const chrMissingAttr = byId['f-core-hint'].attrs['data-core-missing'] || '';
+          const chrMissingText = byId['f-core-hint'].textContent;
+
+          // Camoufox installed -> calm ready note
+          byId = {{}};
+          coresResponse.cores[0].installed = true;
+          openEditor(null);
+          await flush(12);
+          const camReadyClass = byId['f-core-hint'].className;
+          const camReadyText = byId['f-core-hint'].textContent;
+
+          // /cores fails -> no false alarm on Camoufox
+          byId = {{}};
+          failCores = true;
+          openEditor(null);
+          await flush(12);
+          const failHidden = byId['f-core-hint'].className.includes('hidden');
+
+          console.log(JSON.stringify({{
+            headings,
+            optTexts,
+            hasFreeSpace,
+            previewNote,
+            previewNoteHidden,
+            resultOnSelect,
+            stageDisabledBeforeAck,
+            stageEnabledAfterAck,
+            mismatchText,
+            mismatchHidden,
+            pruneVisible,
+            wideModal,
+            camMissingAttr,
+            camMissingHasOpenBtn,
+            camMissingHasCopyBtn,
+            camMissingText,
+            chrMissingAttr,
+            chrMissingText,
+            camReadyClass,
+            camReadyText,
+            failHidden,
+          }}));
+        }})();
+        """
+    )
+    assert result["headings"] == ["Browser cores"]
+    assert result["wideModal"] is True
+    assert result["pruneVisible"] is True
+    assert result["hasFreeSpace"] == ["50 GB free"]
+    assert all("Wave 3" not in o and "signoff" not in o for o in result["optTexts"])
+    assert any("Active · Not staged" in o for o in result["optTexts"])
+    assert any("(Preview)" in o for o in result["optTexts"])
+    assert any("(Legacy)" in o for o in result["optTexts"])
+    assert any("(Default)" in o for o in result["optTexts"])
+    assert result["previewNoteHidden"] is False
+    assert "Preview build" in result["previewNote"]
+    assert "Wave 3" not in result["previewNote"]
+    assert result["resultOnSelect"] == ""
+    assert result["stageDisabledBeforeAck"] is True
+    assert result["stageEnabledAfterAck"] is True
+    assert result["mismatchHidden"] is False
+    assert "camoufox" in result["mismatchText"] and "chrome" in result["mismatchText"]
+    assert result["camMissingAttr"] == "camoufox"
+    assert result["camMissingHasOpenBtn"] is True
+    assert result["camMissingHasCopyBtn"] is True
+    assert "python -m camoucat fetch" in result["camMissingText"]
+    assert result["chrMissingAttr"] == "chrome"
+    assert "auto-download" in result["chrMissingText"]
+    assert "calm" in result["camReadyClass"]
+    assert "159.0-beta.48" in result["camReadyText"]
+    assert result["failHidden"] is True
