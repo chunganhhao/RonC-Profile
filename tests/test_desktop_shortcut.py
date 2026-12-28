@@ -8,7 +8,7 @@ import shutil
 import stat
 import subprocess
 import sys
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from unittest.mock import Mock
 
 import pytest
@@ -17,27 +17,29 @@ from src import desktop_shortcut
 
 
 def test_linux_desktop_entry_and_install(tmp_path):
-    root = tmp_path / "My Repo (Test)"
-    py = root / ".venv" / "bin" / "python"
-    entry = desktop_shortcut.render_linux_desktop_entry(root, py, port=8000)
+    posix_root = PurePosixPath("/tmp/My Repo (Test)")
+    posix_py = posix_root / ".venv" / "bin" / "python"
+    entry = desktop_shortcut.render_linux_desktop_entry(posix_root, posix_py, port=8000)
     assert "Name=RonC Profile\n" in entry
     assert "StartupWMClass=ronc-profile\n" in entry
     assert "Terminal=false\n" in entry
-    assert f"Icon={root / 'src' / 'assets' / 'icon.png'}\n" in entry
-    assert f'Exec="{py}" -B -m src.webview_app --port 8000\n' in entry
+    assert f"Icon={posix_root / 'src' / 'assets' / 'icon.png'}\n" in entry
+    assert f'Exec="{posix_py}" -B -m src.webview_app --port 8000\n' in entry
 
     for bad in ("bad\npath", "bad\rpath", "bad\x00path"):
         with pytest.raises(ValueError):
-            desktop_shortcut.render_linux_desktop_entry(tmp_path / bad, py)
+            desktop_shortcut.render_linux_desktop_entry(PurePosixPath("/tmp") / bad, posix_py)
         with pytest.raises(ValueError):
-            desktop_shortcut.render_linux_desktop_entry(root, tmp_path / bad)
+            desktop_shortcut.render_linux_desktop_entry(posix_root, PurePosixPath("/tmp") / bad)
 
     # FreeDesktop spec: string-level unescaping precedes Exec quote parsing (\\ -> \\\\).
-    bs_entry = desktop_shortcut.render_linux_desktop_entry(tmp_path / "a\\b", tmp_path / "c\\py")
+    bs_entry = desktop_shortcut.render_linux_desktop_entry(
+        PurePosixPath("/tmp/a\\b"), PurePosixPath("/tmp/c\\py")
+    )
     assert "c\\\\\\\\py" in bs_entry
 
     out_dir = tmp_path / "apps"
-    created = desktop_shortcut.install_linux_shortcut(root, py, app_dir=out_dir, port=0)
+    created = desktop_shortcut.install_linux_shortcut(posix_root, posix_py, app_dir=out_dir, port=0)
     assert created == [out_dir / "ronc-profile.desktop"]
     content = created[0].read_text(encoding="utf-8")
     assert "--port" not in content
@@ -106,8 +108,8 @@ def test_macos_plist_and_c_source_generation():
     assert parsed["NSHighResolutionCapable"] is True
 
     c_src = desktop_shortcut.render_macos_launcher_c(
-        Path('/tmp/RonC "Quoted" Repo'),
-        Path('/tmp/RonC "Quoted" Repo/.venv/bin/python'),
+        PurePosixPath('/tmp/RonC "Quoted" Repo'),
+        PurePosixPath('/tmp/RonC "Quoted" Repo/.venv/bin/python'),
         port=8000,
     )
     assert 'REPO_DIR = "/tmp/RonC \\"Quoted\\" Repo";' in c_src
@@ -115,7 +117,9 @@ def test_macos_plist_and_c_source_generation():
     assert "is_port_listening(8000)" in c_src
     assert "Py_InitializeFromConfig(&config)" in c_src
 
-    c_auto = desktop_shortcut.render_macos_launcher_c(Path("/tmp/r"), Path("/tmp/py"), port=0)
+    c_auto = desktop_shortcut.render_macos_launcher_c(
+        PurePosixPath("/tmp/r"), PurePosixPath("/tmp/py"), port=0
+    )
     assert '"--port"' not in c_auto
 
 
@@ -155,7 +159,7 @@ def test_macos_app_replace_rolls_back_on_rename_failure(tmp_path, monkeypatch):
     monkeypatch.setattr(
         desktop_shortcut,
         "_find_macos_python_build_flags",
-        lambda: (tmp_path, tmp_path, "python3.12"),
+        lambda: (tmp_path, [f"-L{tmp_path}", "-lpython3.12"]),
     )
     monkeypatch.setattr(
         desktop_shortcut, "_build_macos_icns", lambda _src, dst: dst.write_bytes(b"icns")
@@ -187,6 +191,47 @@ def test_macos_app_replace_rolls_back_on_rename_failure(tmp_path, monkeypatch):
             port=8000,
         )
     assert sentinel.read_text(encoding="utf-8") == "KEEP_ME"
+
+
+def test_find_macos_python_build_flags_framework_and_relocated(tmp_path, monkeypatch):
+    inc_dir = tmp_path / "Headers"
+    inc_dir.mkdir()
+    (inc_dir / "Python.h").write_text("", encoding="utf-8")
+
+    fw_prefix = tmp_path / "Frameworks"
+    fw_ver = fw_prefix / "Python.framework" / "Versions" / "3.12"
+    fw_bin = fw_ver / "Python"
+    fw_bin.parent.mkdir(parents=True)
+    fw_bin.write_bytes(b"")
+    fw_lib = fw_ver / "lib"
+    fw_lib.mkdir()
+
+    monkeypatch.setattr(desktop_shortcut.shutil, "which", lambda _name: "/usr/bin/clang")
+
+    # Standard framework build via PYTHONFRAMEWORKPREFIX / LDLIBRARY.
+    cfg = {
+        "INCLUDEPY": str(inc_dir),
+        "LIBDIR": str(fw_lib),
+        "LDLIBRARY": "Python.framework/Versions/3.12/Python",
+        "PYTHONFRAMEWORKPREFIX": str(fw_prefix),
+    }
+    monkeypatch.setattr(desktop_shortcut.sysconfig, "get_config_var", lambda k: cfg.get(k))
+    got_inc, got_args = desktop_shortcut._find_macos_python_build_flags()
+    assert got_inc == inc_dir
+    assert got_args == [str(fw_bin), f"-Wl,-rpath,{fw_bin.parent}"]
+
+    # Relocated framework fallback via LIBDIR.parent / Path(LDLIBRARY).name.
+    cfg["PYTHONFRAMEWORKPREFIX"] = str(tmp_path / "missing")
+    got_inc, got_args = desktop_shortcut._find_macos_python_build_flags()
+    assert got_inc == inc_dir
+    assert got_args == [str(fw_bin), f"-Wl,-rpath,{fw_bin.parent}"]
+
+    # Static archive only must fail loudly.
+    static_lib = fw_lib / "libpython3.12.a"
+    static_lib.write_bytes(b"")
+    cfg["LDLIBRARY"] = "libpython3.12.a"
+    with pytest.raises(RuntimeError, match="does not expose a shared libpython"):
+        desktop_shortcut._find_macos_python_build_flags()
 
 
 def test_cli_dry_run(tmp_path, capsys):

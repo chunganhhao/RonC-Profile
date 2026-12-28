@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING, Any
 
 from ...core import config as app_config
 from ...core.logging import get_logger
-from .lease import waiting_lease
+from .lease import replace_file, waiting_lease
 
 if TYPE_CHECKING:
     from ...interfaces.protocols import IProfileManager
@@ -317,7 +317,7 @@ class ExtensionService:
                 f.write(payload)
                 f.flush()
                 os.fsync(f.fileno())
-            os.replace(tmp, path)
+            replace_file(tmp, path)
         except Exception:
             with contextlib.suppress(OSError):
                 os.unlink(tmp)

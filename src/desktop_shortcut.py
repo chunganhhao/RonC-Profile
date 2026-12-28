@@ -20,7 +20,7 @@ import subprocess
 import sys
 import sysconfig
 import tempfile
-from pathlib import Path
+from pathlib import Path, PurePath
 
 APP_NAME = "RonC Profile"
 APP_COMMENT = "Dual-engine anti-detect browser profile manager"
@@ -124,7 +124,7 @@ def _resolve_windows_python(python_exe: Path) -> Path:
     return python_exe
 
 
-def render_linux_desktop_entry(root: Path, python_exe: Path, *, port: int = 0) -> str:
+def render_linux_desktop_entry(root: PurePath, python_exe: PurePath, *, port: int = 0) -> str:
     """Render FreeDesktop .desktop entry matching GLib prgname `ronc-profile`."""
     icon_path = root / "src" / "assets" / "icon.png"
     cmd_parts = [str(python_exe), "-B", "-m", "src.webview_app"]
@@ -206,7 +206,7 @@ def render_macos_info_plist(version: str) -> bytes:
     return plistlib.dumps(data, fmt=plistlib.FMT_XML, sort_keys=True)
 
 
-def render_macos_launcher_c(root: Path, python_exe: Path, *, port: int = 8000) -> str:
+def render_macos_launcher_c(root: PurePath, python_exe: PurePath, *, port: int = 8000) -> str:
     """Render a minimal CPython-embedding Mach-O launcher so macOS binds the app identity."""
     c_repo = _c_escape(str(root))
     c_python = _c_escape(str(python_exe))
@@ -413,40 +413,62 @@ def _build_macos_icns(png_path: Path, out_icns: Path) -> None:
         )
 
 
-def _find_macos_python_build_flags() -> tuple[Path, Path, str]:
+def _find_macos_python_build_flags() -> tuple[Path, list[str]]:
     clang = shutil.which("clang")
     if not clang:
         raise RuntimeError("clang is required to build RonC Profile.app (xcode-select --install).")
     inc_raw = sysconfig.get_config_var("INCLUDEPY")
     lib_raw = sysconfig.get_config_var("LIBDIR")
     ldlib = sysconfig.get_config_var("LDLIBRARY") or ""
-    if not inc_raw or not lib_raw or not ldlib.endswith(".dylib"):
+    if not inc_raw or not (Path(inc_raw) / "Python.h").is_file():
         raise RuntimeError(
-            "Current Python does not expose a shared libpython*.dylib + headers for embedding."
+            f"Missing Python embedding headers: {Path(inc_raw) / 'Python.h' if inc_raw else 'INCLUDEPY'}"
         )
     inc_dir = Path(inc_raw)
-    lib_dir = Path(lib_raw)
-    if not (inc_dir / "Python.h").is_file() or not (lib_dir / ldlib).is_file():
-        raise RuntimeError(
-            f"Missing Python embedding files: {inc_dir / 'Python.h'} or {lib_dir / ldlib}"
+
+    # Case A: shared libpython*.dylib in LIBDIR (uv, conda, pyenv, etc.)
+    if lib_raw and ldlib.endswith(".dylib") and (Path(lib_raw) / ldlib).is_file():
+        lib_dir = Path(lib_raw)
+        # Prefer a minor-version symlink sibling (e.g. uv's cpython-3.12-macos-*) over a patch path.
+        py_base = lib_dir.parent
+        minor_tag = f"cpython-{sys.version_info.major}.{sys.version_info.minor}-"
+        if py_base.parent.is_dir():
+            for sibling in py_base.parent.iterdir():
+                if sibling.is_symlink() and sibling.name.startswith(minor_tag):
+                    with contextlib.suppress(OSError, ValueError):
+                        if sibling.resolve() == py_base.resolve():
+                            cand_inc = sibling / inc_dir.relative_to(py_base)
+                            cand_lib = sibling / lib_dir.relative_to(py_base)
+                            if (cand_inc / "Python.h").is_file() and (cand_lib / ldlib).is_file():
+                                inc_dir, lib_dir = cand_inc, cand_lib
+                            break
+        link_name = ldlib.removeprefix("lib").removesuffix(".dylib")
+        return inc_dir, [f"-L{lib_dir}", f"-l{link_name}", f"-Wl,-rpath,{lib_dir}"]
+
+    # Case B: macOS Python.framework build (python.org, GitHub Actions, Homebrew, Xcode)
+    candidates: list[Path] = []
+    fw_prefix = sysconfig.get_config_var("PYTHONFRAMEWORKPREFIX")
+    if fw_prefix and ldlib:
+        candidates.append(Path(fw_prefix) / ldlib)
+    if lib_raw and ldlib:
+        lib_dir = Path(lib_raw)
+        candidates.append(lib_dir / ldlib)
+        candidates.append(lib_dir.parent / Path(ldlib).name)
+    if lib_raw:
+        candidates.append(
+            Path(lib_raw) / f"libpython{sys.version_info.major}.{sys.version_info.minor}.dylib"
         )
+    seen: set[Path] = set()
+    for cand in candidates:
+        if cand in seen or cand.suffix == ".a":
+            continue
+        seen.add(cand)
+        if cand.is_file():
+            return inc_dir, [str(cand), f"-Wl,-rpath,{cand.parent}"]
 
-    # Prefer a minor-version symlink sibling (e.g. uv's cpython-3.12-macos-*) over a patch path.
-    py_base = lib_dir.parent
-    minor_tag = f"cpython-{sys.version_info.major}.{sys.version_info.minor}-"
-    if py_base.parent.is_dir():
-        for sibling in py_base.parent.iterdir():
-            if sibling.is_symlink() and sibling.name.startswith(minor_tag):
-                with contextlib.suppress(OSError, ValueError):
-                    if sibling.resolve() == py_base.resolve():
-                        cand_inc = sibling / inc_dir.relative_to(py_base)
-                        cand_lib = sibling / lib_dir.relative_to(py_base)
-                        if (cand_inc / "Python.h").is_file() and (cand_lib / ldlib).is_file():
-                            inc_dir, lib_dir = cand_inc, cand_lib
-                        break
-
-    link_name = ldlib.removeprefix("lib").removesuffix(".dylib")
-    return inc_dir, lib_dir, link_name
+    raise RuntimeError(
+        "Current Python does not expose a shared libpython or Python.framework + headers for embedding."
+    )
 
 
 def install_macos_app(
@@ -471,7 +493,7 @@ def install_macos_app(
     if not icon_png.is_file():
         raise RuntimeError(f"Missing app icon: {icon_png}")
 
-    inc_dir, lib_dir, link_name = _find_macos_python_build_flags()
+    inc_dir, link_args = _find_macos_python_build_flags()
     contents = app_path / "Contents"
     macos_dir = contents / "MacOS"
     res_dir = contents / "Resources"
@@ -494,9 +516,7 @@ def install_macos_app(
                 "-Wall",
                 "-Wextra",
                 f"-I{inc_dir}",
-                f"-L{lib_dir}",
-                f"-l{link_name}",
-                f"-Wl,-rpath,{lib_dir}",
+                *link_args,
                 str(c_file),
                 "-o",
                 str(stage_contents / "MacOS" / MACOS_EXEC_NAME),
