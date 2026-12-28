@@ -578,7 +578,7 @@ def test_desktop_bridge_toggle_zoom(monkeypatch):
         native = FakeNative()
 
     monkeypatch.setattr(sys, "platform", "darwin")
-    bridge.bind(FakeWin())
+    bridge._bind(FakeWin())
 
     scheduled = []
     fake_app_helper = types.SimpleNamespace(

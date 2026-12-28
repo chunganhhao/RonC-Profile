@@ -154,7 +154,7 @@ class _DesktopBridge:
         self._appkit = _appkit
         self._pasteboard_factory = _pasteboard_factory
 
-    def bind(self, window: Any) -> None:
+    def _bind(self, window: Any) -> None:
         with self._lock:
             self._window = window
 
@@ -740,7 +740,7 @@ def main() -> None:
                     min_size=(960, 620),
                     background_color=bg,
                 )
-                bridge.bind(win)
+                bridge._bind(win)
                 if win is not None and hasattr(getattr(win, "events", None), "closed"):
                     win.events.closed += lambda *_: bridge._cleanup_clipboard()
                 if win is not None and sys.platform == "darwin":

@@ -1158,7 +1158,7 @@ class VaultCoordinator:
                     if corrupted and not paired_on_disk:
                         # Standalone unpaired corrupt 2FA vault: preserve legacy status shape.
                         st = self.totp_vault.status()
-                        existing_secrets = self.totp_vault._snapshot_existing_secrets_locked()
+                        existing_secrets = self.totp_vault.snapshot_existing_secrets()
                         result = {**st, "paired": False, "unsynced_profiles": 0}
                     else:
                         return {
@@ -1174,7 +1174,7 @@ class VaultCoordinator:
                 elif state in ("fresh_install", "plaintext_totp_only", "encrypted_totp_only"):
                     # Standalone unpaired behavior preserved verbatim.
                     st = self.totp_vault.status()
-                    existing_secrets = self.totp_vault._snapshot_existing_secrets_locked()
+                    existing_secrets = self.totp_vault.snapshot_existing_secrets()
                     result = {
                         **st,
                         "paired": False,
@@ -1207,7 +1207,7 @@ class VaultCoordinator:
                         groups = sorted(
                             {e.group for e in self.totp_vault._entries.values() if e.group}
                         )
-                        existing_secrets = self.totp_vault._snapshot_existing_secrets_locked()
+                        existing_secrets = self.totp_vault.snapshot_existing_secrets()
                         result = {
                             "encrypted": True,
                             "paired": True,
@@ -1260,7 +1260,7 @@ class VaultCoordinator:
             }
         # Query ProfileManager only after releasing paired_gate() / store locks to prevent AB-BA deadlocks.
         if pm is not None and existing_secrets is not None:
-            result["unsynced_profiles"] = self.totp_vault._count_unsynced_profiles_for_secrets(
+            result["unsynced_profiles"] = self.totp_vault.count_unsynced_profiles_for_secrets(
                 pm, existing_secrets
             )
         return result

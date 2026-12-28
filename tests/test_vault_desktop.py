@@ -72,7 +72,7 @@ def test_desktop_bridge_save_file_overwrite_cancel_error_and_busy(tmp_path):
             return next(responses)
 
     bridge = webview_app._DesktopBridge()
-    bridge.bind(FakeWin())
+    bridge._bind(FakeWin())
 
     # 1. Fresh file (str return) -> created with 0o600 on POSIX
     r_new = bridge.save_file("fresh.roncvault.json", '{"encrypted": true, "v": 1}')
@@ -292,7 +292,7 @@ def test_desktop_bridge_save_file_gtk_overwrite_and_empty_error(tmp_path, monkey
     # GTK + existing file + decline -> unchanged bytes, cancelled
     win, prompts = _make_win("gtkwebkit2", existing, confirm_result=False)
     bridge = webview_app._DesktopBridge()
-    bridge.bind(win)
+    bridge._bind(win)
     assert bridge.save_file(existing.name, '{"new": true}') == {
         "saved": False,
         "cancelled": True,
@@ -302,7 +302,7 @@ def test_desktop_bridge_save_file_gtk_overwrite_and_empty_error(tmp_path, monkey
 
     # GTK + existing file + accept -> replaced with 0o600
     win, prompts = _make_win("gtkwebkit2", existing, confirm_result=True)
-    bridge.bind(win)
+    bridge._bind(win)
     assert bridge.save_file(existing.name, '{"new": true}') == {
         "saved": True,
         "cancelled": False,
@@ -316,7 +316,7 @@ def test_desktop_bridge_save_file_gtk_overwrite_and_empty_error(tmp_path, monkey
     # GTK + missing-window / unknown confirmation return (-1, None, 1) -> never overwrite
     for bad_confirm in (-1, None, 1):
         win, prompts = _make_win("gtkwebkit2", existing, confirm_result=bad_confirm)
-        bridge.bind(win)
+        bridge._bind(win)
         res = bridge.save_file(existing.name, '{"should_not": "overwrite"}')
         assert res["saved"] is False and res["cancelled"] is False and res["error"]
         assert len(prompts) == 1
@@ -325,7 +325,7 @@ def test_desktop_bridge_save_file_gtk_overwrite_and_empty_error(tmp_path, monkey
 
     # GTK + fresh path -> no confirmation prompt
     win, prompts = _make_win("gtkwebkit2", fresh, confirm_result=False)
-    bridge.bind(win)
+    bridge._bind(win)
     assert bridge.save_file(fresh.name, '{"fresh": true}')["saved"] is True
     assert prompts == []
 
@@ -336,14 +336,14 @@ def test_desktop_bridge_save_file_gtk_overwrite_and_empty_error(tmp_path, monkey
 
     win, prompts = _make_win("gtkwebkit2", existing, confirm_result=False)
     win.gui.BrowserView = PatchedGtkBrowserView
-    bridge.bind(win)
+    bridge._bind(win)
     assert bridge.save_file(existing.name, '{"from_1912": true}')["saved"] is True
     assert prompts == []
 
     # Non-GTK backends already prompt natively -> no double prompt on existing file
     for renderer in ("wkwebview", "edgechromium", "qtwebengine"):
         win, prompts = _make_win(renderer, existing, confirm_result=False)
-        bridge.bind(win)
+        bridge._bind(win)
         assert bridge.save_file(existing.name, f'{{"r": "{renderer}"}}')["saved"] is True
         assert prompts == []
 
@@ -352,11 +352,24 @@ def test_desktop_bridge_save_file_gtk_overwrite_and_empty_error(tmp_path, monkey
 
     # Empty OSError() at os.replace returns non-empty error and removes temp file
     win, _ = _make_win("wkwebview", existing, confirm_result=True)
-    bridge.bind(win)
+    bridge._bind(win)
     monkeypatch.setattr(webview_app.os, "replace", Mock(side_effect=OSError()))
     err_res = bridge.save_file(existing.name, '{"fail": true}')
     assert err_res == {"saved": False, "cancelled": False, "error": "OSError"}
     assert not list(tmp_path.glob("*.tmp"))
+
+
+def test_desktop_bridge_exposes_only_expected_js_api_methods():
+    bridge = webview_app._DesktopBridge()
+    public_attrs = sorted(name for name in dir(bridge) if not name.startswith("_"))
+    assert public_attrs == [
+        "clipboard_clear_if_matches",
+        "clipboard_write",
+        "save_file",
+        "set_theme",
+        "toggle_zoom",
+    ]
+    assert "bind" not in public_attrs
 
 
 def test_legacy_upgrade_and_restore_to_fresh_store(tmp_path, monkeypatch):

@@ -28,6 +28,12 @@ python3 -m venv .venv
 '
 ```
 
+On shared VPS/cloud IPs, anonymous GitHub API requests can hit `HTTP 403 rate limit exceeded` during `camoucat fetch`. Pass a personal access token (no repository scopes required) to avoid rate limits:
+
+```bash
+GITHUB_TOKEN=<token> .venv/bin/python -m camoucat fetch
+```
+
 ## 3. Configuration
 
 ```bash
@@ -61,6 +67,22 @@ Verify:
 curl -s -o /dev/null -w "%{http_code}\n" https://<domain>/                  # 200
 curl -s -o /dev/null -w "%{http_code}\n" https://<domain>/api/v1/profiles   # 401
 curl -s -m 5 http://<ip>:8000/ || echo "Port 8000 closed to the internet (expected)"
+```
+
+## Running the Native Desktop Window on Linux (Optional)
+
+If you want the native `pywebview` desktop window (`python -m src.webview_app`) instead of headless server mode, install GTK 3 and WebKitGTK bindings and create the virtualenv with system site packages:
+
+```bash
+apt-get install -y python3-gi gir1.2-gtk-3.0 gir1.2-webkit2-4.1 dbus-x11
+python3 -m venv --system-site-packages .venv
+```
+
+If `.venv` uses a different Python minor version than the system `python3` (for example, Python 3.12 on Ubuntu 22.04 where system `python3-gi` targets 3.10), install the GI/Cairo build headers and build `PyGObject` + `pycairo` inside `.venv`:
+
+```bash
+apt-get install -y libgirepository1.0-dev libcairo2-dev python3-gi-cairo
+.venv/bin/pip install PyGObject pycairo
 ```
 
 ## Updating

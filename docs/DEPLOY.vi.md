@@ -28,6 +28,12 @@ python3 -m venv .venv
 '
 ```
 
+Trên IP VPS/cloud dùng chung, lệnh `camoucat fetch` có thể bị giới hạn quota GitHub API ẩn danh (`HTTP 403 rate limit exceeded`). Truyền thêm một personal access token (không cần cấp scope repo nào) để tránh rate limit:
+
+```bash
+GITHUB_TOKEN=<token> .venv/bin/python -m camoucat fetch
+```
+
 ## 3. Cấu hình
 
 ```bash
@@ -61,6 +67,22 @@ Kiểm tra:
 curl -s -o /dev/null -w "%{http_code}\n" https://<domain>/                  # 200
 curl -s -o /dev/null -w "%{http_code}\n" https://<domain>/api/v1/profiles   # 401
 curl -s -m 5 http://<ip>:8000/ || echo "8000 đóng với Internet (đúng)"
+```
+
+## Chạy cửa sổ desktop native trên Linux (Tùy chọn)
+
+Nếu muốn chạy cửa sổ desktop `pywebview` native (`python -m src.webview_app`) thay vì chế độ server headless, cài thêm gói GTK 3 + WebKitGTK và tạo `.venv` với `--system-site-packages`:
+
+```bash
+apt-get install -y python3-gi gir1.2-gtk-3.0 gir1.2-webkit2-4.1 dbus-x11
+python3 -m venv --system-site-packages .venv
+```
+
+Nếu `.venv` dùng phiên bản Python khác với `python3` hệ thống (ví dụ Python 3.12 trên Ubuntu 22.04 khi `python3-gi` mặc định đi với 3.10), cài thêm build headers và build `PyGObject` + `pycairo` trong `.venv`:
+
+```bash
+apt-get install -y libgirepository1.0-dev libcairo2-dev python3-gi-cairo
+.venv/bin/pip install PyGObject pycairo
 ```
 
 ## Cập nhật
