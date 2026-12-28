@@ -33,6 +33,9 @@ from .crypto import (
     encrypt_blob,
     is_valid_route_segment_id,
     parse_kdf_block,
+    unseal_vault_key_with_recovery,
+    validate_recovery_block,
+    verify_recovery_block_mac,
 )
 
 logger = get_logger("vault.secrets")
@@ -880,6 +883,7 @@ class SecretsVaultService:
         self._disk_vault_count = 0
         self._master_key: bytes | None = None
         self._master_kdf: tuple[str, int, int, int] | None = None
+        self._recovery_block: dict[str, str] | None = None
         self._last_store_key: tuple[str, bytes | None] | None = None
         # RAM cache: item_id -> (fingerprint_tuple, strength_status, strength_score)
         self._score_cache: dict[str, tuple[tuple[Any, ...], str, int | None]] = {}
@@ -905,6 +909,7 @@ class SecretsVaultService:
     def _clear_key_locked(self) -> None:
         self._master_key = None
         self._master_kdf = None
+        self._recovery_block = None
         self._items = {}
         self._vaults = {}
         self._score_cache.clear()
@@ -1042,6 +1047,7 @@ class SecretsVaultService:
         *,
         auto_lock_minutes: int = DEFAULT_AUTO_LOCK_MINUTES,
         now: float | None = None,
+        recovery_block: dict[str, str] | None = None,
     ) -> bytes:
         salt_b64, n, r, p = kdf_tuple
         plaintext = SecretsVaultService._serialize_payload_bytes(vaults, items, auto_lock_minutes)
@@ -1059,7 +1065,19 @@ class SecretsVaultService:
             "auto_lock_minutes": auto_lock_minutes,
             "updated_at": time.time() if now is None else now,
         }
+        if recovery_block is not None:
+            envelope["recovery"] = dict(recovery_block)
         return json.dumps(envelope, indent=2, ensure_ascii=False).encode("utf-8")
+
+    @staticmethod
+    def _extract_recovery_block_from_raw(raw: bytes) -> dict[str, str] | None:
+        try:
+            envelope = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError) as exc:
+            raise VaultCorruptionError(f"Invalid secrets vault JSON: {exc}") from exc
+        if not isinstance(envelope, dict):
+            raise VaultCorruptionError("Invalid secrets vault format header")
+        return validate_recovery_block(envelope.get("recovery"))
 
     def _decrypt_bytes_with_password(
         self, raw: bytes, password: str
@@ -1081,8 +1099,58 @@ class SecretsVaultService:
             raise VaultCorruptionError("Unsupported secrets vault format version")
         if envelope.get("encrypted") is not True:
             raise VaultCorruptionError("Secrets vault must be encrypted")
+        rec_block = validate_recovery_block(envelope.get("recovery"))
         salt, n, r, p, salt_b64 = parse_kdf_block(envelope)
         key = derive_key(password, salt, n=n, r=r, p=p)
+        nonce_b64 = str(envelope.get("nonce") or "")
+        ct_b64 = str(envelope.get("ciphertext") or "")
+        plaintext = decrypt_blob(nonce_b64, ct_b64, key, SECRETS_VAULT_AAD)
+        if rec_block is not None:
+            verify_recovery_block_mac(key, rec_block, aad=SECRETS_VAULT_AAD)
+        try:
+            payload = json.loads(plaintext.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError) as exc:
+            raise VaultCorruptionError(f"Corrupted decrypted secrets vault: {exc}") from exc
+        vaults, items, auto_lock = self._parse_payload(payload)
+        if "item_count" in envelope:
+            raw_ic = envelope["item_count"]
+            if type(raw_ic) is not int or raw_ic != len(items):
+                raise VaultCorruptionError("Secrets vault item_count mismatch")
+        if "vault_count" in envelope:
+            raw_vc = envelope["vault_count"]
+            if type(raw_vc) is not int or raw_vc != len(vaults):
+                raise VaultCorruptionError("Secrets vault vault_count mismatch")
+        return vaults, items, auto_lock, key, (salt_b64, n, r, p)
+
+    def _decrypt_bytes_with_recovery_key(
+        self, raw: bytes, recovery_key: str
+    ) -> tuple[
+        dict[str, VaultFolder],
+        dict[str, SecretItem],
+        int,
+        bytes,
+        tuple[str, int, int, int],
+        bytes,
+    ]:
+        try:
+            envelope = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError) as exc:
+            raise VaultCorruptionError(f"Invalid secrets vault JSON: {exc}") from exc
+        if not isinstance(envelope, dict) or envelope.get("format") != VAULT_FORMAT:
+            raise VaultCorruptionError("Invalid secrets vault format header")
+        ver = envelope.get("version")
+        if type(ver) is not int or ver != FORMAT_VERSION:
+            raise VaultCorruptionError("Unsupported secrets vault format version")
+        if envelope.get("encrypted") is not True:
+            raise VaultCorruptionError("Secrets vault must be encrypted")
+        rec_block = validate_recovery_block(envelope.get("recovery"))
+        if rec_block is None:
+            raise VaultPassphraseError("No recovery key configured for this vault")
+        salt_b64_raw, n, r, p, salt_b64 = parse_kdf_block(envelope)
+        _ = salt_b64_raw
+        key, rec_pub_bytes = unseal_vault_key_with_recovery(
+            rec_block, recovery_key, aad=SECRETS_VAULT_AAD
+        )
         nonce_b64 = str(envelope.get("nonce") or "")
         ct_b64 = str(envelope.get("ciphertext") or "")
         plaintext = decrypt_blob(nonce_b64, ct_b64, key, SECRETS_VAULT_AAD)
@@ -1099,7 +1167,7 @@ class SecretsVaultService:
             raw_vc = envelope["vault_count"]
             if type(raw_vc) is not int or raw_vc != len(vaults):
                 raise VaultCorruptionError("Secrets vault vault_count mismatch")
-        return vaults, items, auto_lock, key, (salt_b64, n, r, p)
+        return vaults, items, auto_lock, key, (salt_b64, n, r, p), rec_pub_bytes
 
     def _apply_committed_encrypted_locked(
         self,
@@ -1110,6 +1178,7 @@ class SecretsVaultService:
         auto_lock_minutes: int,
         key: bytes,
         kdf_tuple: tuple[str, int, int, int],
+        recovery_block: dict[str, str] | None = None,
     ) -> None:
         self._vaults = dict(vaults)
         self._items = dict(items)
@@ -1118,6 +1187,7 @@ class SecretsVaultService:
         self._corrupt_error = None
         self._master_key = key
         self._master_kdf = kdf_tuple
+        self._recovery_block = dict(recovery_block) if recovery_block is not None else None
         self._disk_item_count = len(items)
         self._disk_vault_count = len(vaults)
         self._score_cache.clear()
@@ -1160,6 +1230,7 @@ class SecretsVaultService:
             return _fail("Secrets vault plaintext file is forbidden")
         try:
             _salt, n, r, p, salt_b64 = parse_kdf_block(envelope)
+            disk_recovery = validate_recovery_block(envelope.get("recovery"))
         except VaultCorruptionError as exc:
             return _fail(str(exc), exc)
         raw_ic = envelope.get("item_count", 0)
@@ -1169,12 +1240,20 @@ class SecretsVaultService:
         self._disk_item_count = raw_ic
         self._disk_vault_count = raw_vc
         disk_kdf = (salt_b64, n, r, p)
-        if self._master_key is not None and self._master_kdf == disk_kdf:
+        if (
+            self._master_key is not None
+            and self._master_kdf == disk_kdf
+            and self._recovery_block == disk_recovery
+        ):
             # Verify raw bytes still decrypt with cached key when file changed externally.
             try:
                 nonce_b64 = str(envelope.get("nonce") or "")
                 ct_b64 = str(envelope.get("ciphertext") or "")
                 plaintext = decrypt_blob(nonce_b64, ct_b64, self._master_key, SECRETS_VAULT_AAD)
+                if disk_recovery is not None:
+                    verify_recovery_block_mac(
+                        self._master_key, disk_recovery, aad=SECRETS_VAULT_AAD
+                    )
                 payload = json.loads(plaintext.decode("utf-8"))
                 vaults, items, auto_lock = self._parse_payload(payload)
                 if "item_count" in envelope and raw_ic != len(items):
@@ -1191,6 +1270,7 @@ class SecretsVaultService:
             self._vaults = vaults
             self._items = items
             self._auto_lock_minutes = auto_lock
+            self._recovery_block = dict(disk_recovery) if disk_recovery is not None else None
             self._disk_item_count = len(items)
             self._disk_vault_count = len(vaults)
             self._locked = False
@@ -1228,6 +1308,7 @@ class SecretsVaultService:
             self._master_kdf,
             auto_lock_minutes=cand_auto_lock,
             now=now,
+            recovery_block=self._recovery_block,
         )
         path = self.file_path
         atomic_write_bytes(path, raw_bytes, prefix=".secrets_vault_")

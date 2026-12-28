@@ -740,10 +740,17 @@ input.ext-switch:checked::after { transform: translateX(16px); background: var(-
 .vault-pill.warn { border-color: var(--warn); background: var(--warn-tint); color: var(--warn-ink); }
 .vault-pill.err { border-color: var(--err); background: var(--err-tint); color: var(--err-ink); }
 .vault-pill.accent { border-color: var(--chrome-border); background: var(--chrome-bg); color: var(--chrome-ink); }
-.vault-banner { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 9px 16px; font-size: 12.5px; border-bottom: 1px solid var(--rule); flex: none; }
+.vault-banner { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 9px 16px; font-size: 12.5px; border-bottom: 1px solid var(--rule); flex: none; flex-wrap: wrap; }
 .vault-banner.warn { background: var(--warn-tint); color: var(--warn-ink); border-color: var(--warn); }
 .vault-banner.err { background: var(--err-tint); color: var(--err-ink); border-color: var(--err); }
+.vault-banner.ok { background: var(--green-bg); color: var(--green-ink); border-color: var(--green-bdr); }
 .vault-banner-msg { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.vault-banner-acts { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.vault-rec-key-box { font-family: var(--data); font-size: 12.5px; font-weight: 600; letter-spacing: .04em; padding: 7px 11px; border-radius: 8px; border: 1px solid var(--green-bdr); background: var(--paper-raised); color: var(--ink); word-break: break-all; user-select: all; }
+.vault-rec-card { margin-top: 10px; padding: 12px; border-radius: 10px; border: 1px solid var(--green-bdr); background: var(--green-bg); color: var(--green-ink); display: flex; flex-direction: column; gap: 8px; }
+.vault-rec-pill { display: inline-flex; align-items: center; gap: 4px; padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 600; border: 1px solid var(--rule); background: var(--paper-sunk); color: var(--ink-2); }
+.vault-rec-pill.ok { border-color: var(--green-bdr); background: var(--green-bg); color: var(--green-ink); }
+.vault-rec-pill.warn { border-color: var(--warn); background: var(--warn-tint); color: var(--warn-ink); }
 .vault-panes { display: grid; grid-template-columns: 224px 310px minmax(0, 1fr); flex: 1 1 auto; min-height: 0; min-width: 0; overflow: hidden; }
 .vault-rail { display: flex; flex-direction: column; gap: 2px; padding: 12px 10px; background: var(--cover); border-right: 1px solid var(--cover-line); overflow-y: auto; min-height: 0; }
 .vault-rail-sec { font-size: 11px; font-weight: 600; letter-spacing: .04em; text-transform: uppercase; color: var(--cover-muted); padding: 10px 10px 4px; display: flex; align-items: center; justify-content: space-between; }
@@ -1464,6 +1471,40 @@ Object.assign(I18N.en, {
   vlt_unlock_title: "Vault Locked",
   vlt_unlock_hint: "Enter your Master Password to unlock passwords, API keys, notes, and 2FA codes.",
   vlt_unlock_err: "Incorrect Master Password.",
+  vlt_forgot_btn: "Forgot Master Password?",
+  vlt_rec_banner_title: "Save your Emergency Recovery Key now (shown once):",
+  vlt_rec_banner_hint: "Store it offline. It is the only way to recover your Vault if you forget your Master Password.",
+  vlt_rec_download_kit: "Download Emergency Kit (.txt)",
+  vlt_rec_saved_btn: "I saved it",
+  vlt_rec_missing_banner: "No Recovery Key configured for this Vault. Create one in Settings so you never lose access.",
+  vlt_rec_setup_cta: "Create Recovery Key",
+  vlt_rec_title: "Recover or Reset Vault",
+  vlt_rec_tab_recover: "Recovery Key",
+  vlt_rec_tab_reset: "Reset Vault",
+  vlt_rec_hint: "Enter your Emergency Recovery Key (RONC-XXXX-...) and choose a new Master Password. All vault items and 2FA codes stay intact.",
+  vlt_rec_key_lbl: "Recovery Key",
+  vlt_rec_key_ph: "RONC-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX",
+  vlt_rec_new_pw: "New Master Password (min 8 characters)",
+  vlt_rec_conf_pw: "Confirm New Master Password",
+  vlt_rec_submit: "Reset Master Password",
+  vlt_rec_ok: "Master Password reset. Unlock with your new password.",
+  vlt_rec_ok_partial: "Secrets Vault recovered. 2FA vault needs resync after unlock.",
+  vlt_rec_bad_key: "Invalid Recovery Key format or checksum.",
+  vlt_rec_wrong_key: "Recovery Key does not match this Vault.",
+  vlt_reset_safe_note: "Your browser profiles, cookies, proxies, and extensions are NOT affected by resetting the Vault.",
+  vlt_reset_backup_hint: "If you have an encrypted backup (.roncvault.json), reset the Vault first, create a new Master Password, then restore via Backup → Restore.",
+  vlt_reset_archive_hint: "Existing Vault files will be moved to a local vault-archived-* folder (never permanently deleted). Type RESET below to confirm.",
+  vlt_reset_confirm_lbl: "Type RESET to confirm",
+  vlt_reset_btn: "Archive & Reset Vault",
+  vlt_reset_done: "Vault reset complete. Old files archived to {dir}. Set a new Master Password to continue.",
+  vlt_set_rec_title: "Recovery Key & Emergency Kit",
+  vlt_set_rec_hint: "Create or rotate your offline Recovery Key. Rotating invalidates any previous Recovery Key and locks other tabs.",
+  vlt_set_rec_active: "Active",
+  vlt_set_rec_missing: "Not configured",
+  vlt_set_rec_cur_pw: "Current Master Password",
+  vlt_set_rec_gen_btn: "Generate new Recovery Key",
+  vlt_set_rec_created: "New Recovery Key generated (shown once while this dialog is open).",
+  vlt_kit_downloaded: "Emergency Kit saved: {name}",
   vlt_throttle_err: "Too many attempts. Retry in {s}s.",
   vlt_corrupt_title: "Vault File Error",
   vlt_corrupt_hint: "On-disk files were left untouched. Repair or restore before modifying data.",
@@ -1901,6 +1942,40 @@ Object.assign(I18N.vi, {
   vlt_unlock_title: "Kho đang khóa",
   vlt_unlock_hint: "Nhập Master Password để mở khóa mật khẩu, API key, ghi chú và mã 2FA.",
   vlt_unlock_err: "Master Password không đúng.",
+  vlt_forgot_btn: "Quên Master Password?",
+  vlt_rec_banner_title: "Lưu ngay Recovery Key khẩn cấp (chỉ hiện 1 lần):",
+  vlt_rec_banner_hint: "Cất ở nơi an toàn ngoài máy. Đây là cách duy nhất để khôi phục Kho nếu bạn quên Master Password.",
+  vlt_rec_download_kit: "Tải Emergency Kit (.txt)",
+  vlt_rec_saved_btn: "Tôi đã lưu",
+  vlt_rec_missing_banner: "Kho này chưa có Recovery Key. Hãy tạo ngay trong Cài đặt để tránh mất quyền truy cập.",
+  vlt_rec_setup_cta: "Tạo Recovery Key",
+  vlt_rec_title: "Khôi phục hoặc Đặt lại Kho",
+  vlt_rec_tab_recover: "Recovery Key",
+  vlt_rec_tab_reset: "Đặt lại Kho",
+  vlt_rec_hint: "Nhập Recovery Key (RONC-XXXX-...) và đặt Master Password mới. Toàn bộ mật khẩu và mã 2FA được giữ nguyên.",
+  vlt_rec_key_lbl: "Recovery Key",
+  vlt_rec_key_ph: "RONC-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX",
+  vlt_rec_new_pw: "Master Password mới (tối thiểu 8 ký tự)",
+  vlt_rec_conf_pw: "Xác nhận Master Password mới",
+  vlt_rec_submit: "Đặt lại Master Password",
+  vlt_rec_ok: "Đã đặt lại Master Password. Hãy mở khóa bằng mật khẩu mới.",
+  vlt_rec_ok_partial: "Đã khôi phục Kho Mật khẩu. Kho 2FA cần đồng bộ lại sau khi mở khóa.",
+  vlt_rec_bad_key: "Recovery Key sai định dạng hoặc sai checksum.",
+  vlt_rec_wrong_key: "Recovery Key không khớp với Kho này.",
+  vlt_reset_safe_note: "Các Browser Profile, cookies, proxy và extensions KHÔNG bị ảnh hưởng khi đặt lại Kho.",
+  vlt_reset_backup_hint: "Nếu bạn còn file sao lưu (.roncvault.json), hãy đặt lại Kho trước, tạo Master Password mới rồi vào Sao lưu → Khôi phục.",
+  vlt_reset_archive_hint: "File Kho cũ sẽ được dời vào thư mục cục bộ vault-archived-* (không xóa vĩnh viễn). Gõ RESET để xác nhận.",
+  vlt_reset_confirm_lbl: "Gõ RESET để xác nhận",
+  vlt_reset_btn: "Lưu trữ & Đặt lại Kho",
+  vlt_reset_done: "Đã đặt lại Kho. File cũ được giữ trong {dir}. Hãy tạo Master Password mới.",
+  vlt_set_rec_title: "Recovery Key & Emergency Kit",
+  vlt_set_rec_hint: "Tạo hoặc xoay Recovery Key ngoại tuyến. Khóa cũ sẽ hết hiệu lực và các tab khác sẽ bị khóa.",
+  vlt_set_rec_active: "Đang bật",
+  vlt_set_rec_missing: "Chưa tạo",
+  vlt_set_rec_cur_pw: "Master Password hiện tại",
+  vlt_set_rec_gen_btn: "Tạo Recovery Key mới",
+  vlt_set_rec_created: "Đã tạo Recovery Key mới (chỉ hiện 1 lần khi hộp thoại này còn mở).",
+  vlt_kit_downloaded: "Đã lưu Emergency Kit: {name}",
   vlt_throttle_err: "Thử sai quá nhiều lần. Thử lại sau {s} giây.",
   vlt_corrupt_title: "Lỗi file Kho",
   vlt_corrupt_hint: "File trên đĩa được giữ nguyên. Hãy sửa hoặc khôi phục trước khi chỉnh sửa.",
@@ -5534,13 +5609,16 @@ async function openCores() {
         changed();
         try {
           const [nextData, nextList] = await Promise.all([api("GET", "/cores"), api("GET", "/profiles")]);
+          if (!select.isConnected || epoch !== authEpoch) return;
           hydrate(nextData, nextList);
         } catch (e) {
-          result.textContent = e.message;
+          if (select.isConnected && epoch === authEpoch) result.textContent = e.message;
         } finally {
           working = false;
-          setControlsDisabled(false);
-          changed();
+          if (select.isConnected && epoch === authEpoch) {
+            setControlsDisabled(false);
+            changed();
+          }
         }
       };
       const perform = async (mode) => {
@@ -5552,6 +5630,7 @@ async function openCores() {
         try {
           if (mode === "prune") {
             const response = await api("POST", "/cores/prune", { confirm_prune: pruneAck.checked });
+            if (!select.isConnected || epoch !== authEpoch) return;
             for (const key of (response.removed_cores || [])) {
               if (candidates.has(key)) candidates.get(key).staged = false;
             }
@@ -5561,20 +5640,26 @@ async function openCores() {
             const [engine, version] = select.value.split(":");
             if (mode === "apply") {
               const response = await api("POST", "/cores/activate", { name: profileSelect.value, engine, version, confirm_backup: backup.checked, confirm_apply: applyAck.checked });
+              if (!select.isConnected || epoch !== authEpoch) return;
               result.textContent = t("core_applied", { path: response.backup_path || response.reason || "" });
             } else {
               await api("POST", "/cores/stage", { engine, version, confirm_download: confirm.checked });
+              if (!select.isConnected || epoch !== authEpoch) return;
               candidates.get(select.value).staged = true;
               syncOptions();
               result.textContent = t("core_stage_done");
             }
           }
-        } catch (e) { result.textContent = e.message; }
+        } catch (e) {
+          if (select.isConnected && epoch === authEpoch) result.textContent = e.message;
+        }
         finally {
           working = false;
-          confirm.checked = backup.checked = applyAck.checked = pruneAck.checked = false;
-          setControlsDisabled(false);
-          changed();
+          if (select.isConnected && epoch === authEpoch) {
+            confirm.checked = backup.checked = applyAck.checked = pruneAck.checked = false;
+            setControlsDisabled(false);
+            changed();
+          }
         }
       };
       download.onclick = () => perform("stage");
@@ -8673,8 +8758,56 @@ let vaultTotpEntries = [];
 let vaultRunningProfs = [];
 let vaultEditing = null; // null | { mode: "create"|"edit", type, item }
 let vaultNeedsRepairBanner = false;
+let vaultPendingRecoveryKey = null;
+let vaultNoRecoveryDismissed = false;
 let vaultPermDelConfirmId = null;
 let vaultRevealedFields = new Set();
+
+function pwFieldWithEye(inputEl, idPrefix = "") {
+  let shown = false;
+  const eyeBtn = h("button", {
+    type: "button",
+    class: "pw-eye",
+    id: idPrefix ? `${idPrefix}-eye` : undefined,
+    title: t("acct_pw_show"),
+    "aria-label": t("acct_pw_show"),
+    onclick: () => {
+      shown = !shown;
+      inputEl.type = shown ? "text" : "password";
+      eyeBtn.title = t(shown ? "acct_pw_hide" : "acct_pw_show");
+      eyeBtn.setAttribute("aria-label", t(shown ? "acct_pw_hide" : "acct_pw_show"));
+      eyeBtn.replaceChildren(icon(shown ? "eye-off" : "eye", true));
+    },
+  }, icon("eye", true));
+  return h("div", { class: "pw-wrap" }, inputEl, eyeBtn);
+}
+
+function buildEmergencyKitText(recoveryKey) {
+  const created = new Date().toISOString();
+  return [
+    "================================================================",
+    "  RONC PROFILE — VAULT EMERGENCY RECOVERY KIT",
+    "================================================================",
+    `Created: ${created}`,
+    "",
+    "YOUR RECOVERY KEY (KEEP PRIVATE & OFFLINE):",
+    "",
+    `    ${recoveryKey}`,
+    "",
+    "HOW TO RECOVER IF YOU FORGET YOUR MASTER PASSWORD:",
+    "1. Open RonC Profile -> Secrets Vault.",
+    "2. Click 'Forgot Master Password?' on the Vault Locked screen.",
+    "3. Paste the Recovery Key above and set a new Master Password.",
+    "4. All saved logins, API keys, notes, and 2FA codes stay intact.",
+    "",
+    "WARNING:",
+    "- Never upload this file to public cloud storage or share it.",
+    "- Generating a new Recovery Key in Vault Settings invalidates",
+    "  this key immediately.",
+    "================================================================",
+    "",
+  ].join("\n");
+}
 
 function isSafeHttpUrl(raw) {
   if (typeof raw !== "string" || !raw.trim()) return false;
@@ -8860,6 +8993,8 @@ function wipeVaultDomAndDrafts() {
   vaultPermDelConfirmId = null;
   vaultRevealedFields.clear();
   vaultNeedsRepairBanner = false;
+  vaultPendingRecoveryKey = null;
+  vaultNoRecoveryDismissed = false;
 }
 function resetVaultSessionState({ closeOverlay = false } = {}) {
   vaultSessionToken = null;
@@ -9059,7 +9194,13 @@ function renderVaultGate({ msg = "", isErr = false } = {}) {
     card = h("div", { class: "vault-gate-card", id: "vlt-corrupt-card" },
       h("div", { style: "color:var(--err-ink);display:flex;align-items:center;gap:8px" }, icon("alert"), h("h2", {}, t("vlt_corrupt_title"))),
       h("p", {}, t("vlt_corrupt_hint")),
-      msgEl
+      msgEl,
+      h("button", {
+        type: "button",
+        class: "btn btn-line",
+        id: "vlt-corrupt-reset-btn",
+        onclick: () => openVaultRecoveryModal({ defaultTab: "reset" }),
+      }, icon("archive", true), t("vlt_rec_tab_reset")),
     );
   } else if (s.needs_setup) {
     const gateGen = vaultUiGeneration;
@@ -9069,13 +9210,13 @@ function renderVaultGate({ msg = "", isErr = false } = {}) {
     let editedDuringOp = null;
     curTotpIn.oninput = () => { editedDuringOp = totpPendingOp?.opId; };
     const reuseCb = h("input", { id: "vlt-setup-reuse", type: "checkbox" });
-    const curTotpWrap = field(t("vlt_setup_cur_totp"), curTotpIn);
+    const curTotpWrap = field(t("vlt_setup_cur_totp"), pwFieldWithEye(curTotpIn, "vlt-setup-cur-totp"));
     const reuseWrap = h("label", { class: "check", style: "font-size:12.5px" }, reuseCb, h("span", {}, t("vlt_setup_reuse_totp")));
     const stateBSlot = h("div", { style: "display:contents" });
     const pwIn = h("input", { id: "vlt-setup-pw", type: "password", autocomplete: "new-password", placeholder: t("vlt_setup_pw") });
     const confIn = h("input", { id: "vlt-setup-conf", type: "password", autocomplete: "new-password", placeholder: t("vlt_setup_conf") });
-    const pwWrap = field(t("vlt_setup_pw"), pwIn);
-    const confWrap = field(t("vlt_setup_conf"), confIn);
+    const pwWrap = field(t("vlt_setup_pw"), pwFieldWithEye(pwIn, "vlt-setup-pw"));
+    const confWrap = field(t("vlt_setup_conf"), pwFieldWithEye(confIn, "vlt-setup-conf"));
     const syncReuse = () => {
       const use = isStateB && reuseCb.checked;
       pwWrap.classList.toggle("hidden", use);
@@ -9506,6 +9647,10 @@ function renderVaultGate({ msg = "", isErr = false } = {}) {
           _clearTotpPendingOp?.();
           stopSetupAutoRetry();
           vaultStatusState = res;
+          if (typeof res?.recovery_key === "string" && res.recovery_key) {
+            vaultPendingRecoveryKey = res.recovery_key;
+            vaultNoRecoveryDismissed = false;
+          }
           curTotpIn.value = pwIn.value = confIn.value = "";
           await loadVaultData();
         } catch (err) {
@@ -9588,9 +9733,15 @@ function renderVaultGate({ msg = "", isErr = false } = {}) {
     },
       h("div", { style: "display:flex;align-items:center;gap:8px" }, icon("lock"), h("h2", {}, t("vlt_unlock_title"))),
       h("p", {}, t("vlt_unlock_hint")),
-      pwIn,
+      pwFieldWithEye(pwIn, "vlt-unlock-pw"),
       msgEl,
       unlockSubmitBtn,
+      h("button", {
+        type: "button",
+        class: "btn btn-ghost",
+        id: "vlt-forgot-btn",
+        onclick: () => openVaultRecoveryModal(),
+      }, icon("key", true), t("vlt_forgot_btn")),
     );
   }
   ov.replaceChildren(vaultTopBar({ unlocked: false }), h("div", { class: "vault-gate-wrap" }, card));
@@ -9600,6 +9751,47 @@ function renderVaultGate({ msg = "", isErr = false } = {}) {
 
 function renderVaultBanners() {
   const out = [];
+  if (vaultPendingRecoveryKey) {
+    const recKey = vaultPendingRecoveryKey;
+    out.push(h("div", { class: "vault-banner ok", id: "vlt-recovery-banner" },
+      h("div", { class: "vault-banner-msg", style: "flex-wrap:wrap" },
+        icon("key", true),
+        h("strong", {}, t("vlt_rec_banner_title")),
+        h("code", { class: "vault-rec-key-box", id: "vlt-rec-banner-key" }, recKey),
+        h("span", { style: "font-size:11.5px;opacity:.9" }, t("vlt_rec_banner_hint")),
+      ),
+      h("div", { class: "vault-banner-acts" },
+        h("button", {
+          type: "button", class: "btn btn-line", id: "vlt-rec-copy-btn",
+          onclick: () => copyVaultSecret(recKey, t("vlt_rec_key_lbl")),
+        }, icon("copy", true), t("vlt_copy")),
+        h("button", {
+          type: "button", class: "btn btn-line", id: "vlt-rec-dl-btn",
+          onclick: async () => {
+            const stamp = new Date().toISOString().slice(0, 10);
+            const saved = await download(`ronc-vault-emergency-kit-${stamp}.txt`, buildEmergencyKitText(recKey), "text/plain");
+            if (saved?.saved) toast(t("vlt_kit_downloaded", { name: saved.filename || "Emergency Kit" }));
+            else if (saved && !saved.cancelled) toast(saved.error || "Save failed", true);
+          },
+        }, icon("download", true), t("vlt_rec_download_kit")),
+        h("button", {
+          type: "button", class: "btn btn-act", id: "vlt-rec-dismiss-btn",
+          onclick: () => { vaultPendingRecoveryKey = null; renderVaultWorkspace(); },
+        }, icon("check", true), t("vlt_rec_saved_btn")),
+      ),
+    ));
+  } else if (vaultStatusState.has_recovery_key === false && !vaultNoRecoveryDismissed) {
+    out.push(h("div", { class: "vault-banner warn", id: "vlt-no-recovery-banner" },
+      h("div", { class: "vault-banner-msg" }, icon("alert", true), h("span", {}, t("vlt_rec_missing_banner"))),
+      h("div", { class: "vault-banner-acts" },
+        h("button", { type: "button", class: "btn btn-line", id: "vlt-setup-rec-btn", onclick: openVaultSettingsModal }, icon("key", true), t("vlt_rec_setup_cta")),
+        h("button", {
+          type: "button", class: "icon-btn", "aria-label": t("close"),
+          onclick: () => { vaultNoRecoveryDismissed = true; renderVaultWorkspace(); },
+        }, icon("x", true)),
+      ),
+    ));
+  }
   if (vaultStatusState.totp_password_mismatch) {
     out.push(h("div", { class: "vault-banner warn", id: "vlt-mismatch-banner" },
       h("div", { class: "vault-banner-msg" }, icon("alert", true), h("span", {}, t("vlt_mismatch_banner"))),
@@ -11193,6 +11385,112 @@ async function recheckVaultSettingsPolicy(startToken, expectedSeq) {
   }
 }
 
+function openVaultRecoveryModal({ defaultTab = "recover" } = {}) {
+  let clearRefs = null;
+  modal((close) => {
+    let tab = defaultTab === "reset" ? "reset" : "recover";
+    const keyIn = h("input", { id: "vr-key", type: "text", class: "data", autocomplete: "off", spellcheck: "false", placeholder: t("vlt_rec_key_ph") });
+    const newPw = h("input", { id: "vr-new-pw", type: "password", autocomplete: "new-password", placeholder: t("vlt_rec_new_pw") });
+    const confPw = h("input", { id: "vr-conf-pw", type: "password", autocomplete: "new-password", placeholder: t("vlt_rec_conf_pw") });
+    const resetIn = h("input", { id: "vr-reset-confirm", type: "text", class: "data", autocomplete: "off", spellcheck: "false", placeholder: "RESET" });
+    const msgEl = h("div", { class: "msg", id: "vr-msg", role: "alert", style: "display:none" });
+    const say = (cls, txt) => { msgEl.className = "msg " + cls; msgEl.textContent = txt; msgEl.style.display = txt ? "block" : "none"; };
+    clearRefs = () => { keyIn.value = ""; newPw.value = ""; confPw.value = ""; resetIn.value = ""; };
+    const body = h("div", { class: "modal-body" });
+    let busy = false;
+    const recoverBtn = h("button", {
+      type: "button", class: "btn btn-act", id: "vr-recover-btn",
+      onclick: async () => {
+        if (busy) return;
+        const rk = keyIn.value.trim();
+        if (!rk) return say("err", t("vlt_rec_bad_key"));
+        if (newPw.value.length < 8) return say("err", t("vlt_setup_short"));
+        if (newPw.value !== confPw.value) return say("err", t("vlt_setup_mismatch"));
+        const startEpoch = typeof authEpoch !== "undefined" ? authEpoch : 0;
+        const startGen = vaultUiGeneration;
+        busy = true;
+        recoverBtn.disabled = true;
+        say("info", t("working"));
+        try {
+          const res = await api("POST", "/vault/recover", { recovery_key: rk, new_password: newPw.value });
+          if ((typeof authEpoch !== "undefined" ? authEpoch : 0) !== startEpoch || startGen !== vaultUiGeneration || !recoverBtn.isConnected) return;
+          clearRefs();
+          close();
+          enterVaultLockedState(res, { msg: res?.totp_recovered === false ? t("vlt_rec_ok_partial") : t("vlt_rec_ok"), isErr: false });
+        } catch (err) {
+          if ((typeof authEpoch !== "undefined" ? authEpoch : 0) !== startEpoch || startGen !== vaultUiGeneration || !recoverBtn.isConnected) return;
+          if (err?.status === 422) say("err", t("vlt_rec_bad_key"));
+          else if (err?.status === 403) say("err", t("vlt_rec_wrong_key"));
+          else if (err?.status === 429 && err.retryAfter) say("err", t("vlt_throttle_err", { s: err.retryAfter }));
+          else say("err", err?.message || "Error");
+        } finally {
+          busy = false;
+          if (recoverBtn.isConnected) recoverBtn.disabled = false;
+        }
+      },
+    }, icon("key", true), t("vlt_rec_submit"));
+    const resetBtn = h("button", {
+      type: "button", class: "btn btn-danger", id: "vr-reset-btn", disabled: true,
+      onclick: async () => {
+        if (busy || resetIn.value !== "RESET") return;
+        const startEpoch = typeof authEpoch !== "undefined" ? authEpoch : 0;
+        const startGen = vaultUiGeneration;
+        busy = true;
+        resetBtn.disabled = true;
+        say("info", t("working"));
+        try {
+          const res = await api("POST", "/vault/reset", { confirm_text: "RESET" });
+          if ((typeof authEpoch !== "undefined" ? authEpoch : 0) !== startEpoch || startGen !== vaultUiGeneration || !resetBtn.isConnected) return;
+          clearRefs();
+          close();
+          enterVaultLockedState(res, { msg: t("vlt_reset_done", { dir: res?.archive_name || "vault-archived" }), isErr: false });
+        } catch (err) {
+          if ((typeof authEpoch !== "undefined" ? authEpoch : 0) !== startEpoch || startGen !== vaultUiGeneration || !resetBtn.isConnected) return;
+          say("err", err?.message || "Error");
+        } finally {
+          busy = false;
+          if (resetBtn.isConnected) resetBtn.disabled = resetIn.value !== "RESET";
+        }
+      },
+    }, icon("archive", true), t("vlt_reset_btn"));
+    resetIn.oninput = () => { resetBtn.disabled = busy || resetIn.value !== "RESET"; };
+    const draw = () => {
+      say("", "");
+      if (tab === "recover") {
+        body.replaceChildren(
+          h("p", { style: "margin:0 0 10px;font-size:12.5px;color:var(--ink-2)" }, t("vlt_rec_hint")),
+          field(t("vlt_rec_key_lbl"), keyIn),
+          field(t("vlt_rec_new_pw"), pwFieldWithEye(newPw, "vr-new-pw")),
+          field(t("vlt_rec_conf_pw"), pwFieldWithEye(confPw, "vr-conf-pw")),
+          msgEl,
+          h("div", { class: "core-act-row", style: "margin-top:12px" }, recoverBtn),
+        );
+      } else {
+        body.replaceChildren(
+          h("div", { class: "note calm" }, icon("shield", true), h("span", {}, t("vlt_reset_safe_note"))),
+          h("p", { style: "margin:10px 0 0;font-size:12.5px;color:var(--ink-2)" }, t("vlt_reset_backup_hint")),
+          h("div", { class: "note", style: "margin-top:10px" }, icon("alert", true), h("span", {}, t("vlt_reset_archive_hint"))),
+          field(t("vlt_reset_confirm_lbl"), resetIn),
+          msgEl,
+          h("div", { class: "core-act-row", style: "margin-top:12px" }, resetBtn),
+        );
+      }
+    };
+    const recTabBtn = h("button", { type: "button", class: "totp-tab" + (tab === "recover" ? " active" : ""), id: "vr-tab-recover" }, t("vlt_rec_tab_recover"));
+    const rstTabBtn = h("button", { type: "button", class: "totp-tab" + (tab === "reset" ? " active" : ""), id: "vr-tab-reset" }, t("vlt_rec_tab_reset"));
+    recTabBtn.onclick = () => { tab = "recover"; recTabBtn.classList.add("active"); rstTabBtn.classList.remove("active"); draw(); };
+    rstTabBtn.onclick = () => { tab = "reset"; rstTabBtn.classList.add("active"); recTabBtn.classList.remove("active"); draw(); };
+    const tabs = h("div", { class: "totp-tabs", style: "margin:0 22px 10px" }, recTabBtn, rstTabBtn);
+    draw();
+    return h("div", {},
+      modalHead(t("vlt_rec_title"), "", close),
+      tabs,
+      body,
+      h("div", { class: "modal-foot" }, h("button", { type: "button", class: "btn btn-line", onclick: close }, t("close"))),
+    );
+  }, { onClose: () => { if (clearRefs) clearRefs(); } });
+}
+
 function openVaultSettingsModal() {
   let clearPwRef = null;
   let myHook = null;
@@ -11218,19 +11516,38 @@ function openVaultSettingsModal() {
     );
     const curPw = h("input", { id: "vs-rot-cur", type: "password", autocomplete: "current-password" });
     const newPw = h("input", { id: "vs-rot-new", type: "password", autocomplete: "new-password" });
-    clearPwRef = () => { curPw.value = ""; newPw.value = ""; };
+    const recCurPw = h("input", { id: "vs-rec-cur-pw", type: "password", autocomplete: "current-password" });
+    let generatedRecKey = null;
+    const recCardSlot = h("div", {});
+    const recMsg = h("div", { id: "vs-rec-msg", role: "status", class: "msg", style: "display:none" });
+    const sayRec = (cls, txt) => { recMsg.className = "msg " + cls; recMsg.textContent = txt; recMsg.style.display = txt ? "block" : "none"; };
+    const recStatusPill = h("span", {
+      class: "vault-rec-pill " + (vaultStatusState.has_recovery_key ? "ok" : "warn"),
+      id: "vs-rec-status-pill",
+    }, vaultStatusState.has_recovery_key ? t("vlt_set_rec_active") : t("vlt_set_rec_missing"));
+    clearPwRef = () => {
+      curPw.value = "";
+      newPw.value = "";
+      recCurPw.value = "";
+      generatedRecKey = null;
+      recCardSlot.replaceChildren();
+    };
     const msgEl = h("div", { id: "vs-rotation-msg", role: "status", class: "msg", style: "display:none" });
     const say = (cls, txt) => { msgEl.className = "msg " + cls; msgEl.textContent = txt; msgEl.style.display = "block"; };
     let saveBtn;
     let recheckBtn;
     let rotBtn;
+    let recGenBtn;
+    let recGenInFlight = false;
     const syncBusy = () => {
-      const busy = vaultSettingsSaveInFlight || vaultRotationInFlight;
+      const busy = vaultSettingsSaveInFlight || vaultRotationInFlight || recGenInFlight;
       if (saveBtn) saveBtn.disabled = busy;
       if (alSel) alSel.disabled = busy;
       if (rotBtn) rotBtn.disabled = busy;
       if (curPw) curPw.disabled = busy;
       if (newPw) newPw.disabled = busy;
+      if (recGenBtn) recGenBtn.disabled = busy;
+      if (recCurPw) recCurPw.disabled = busy;
       if (recheckBtn) {
         recheckBtn.style.display = (!busy && vaultSettingsSaveUnconfirmed) ? "" : "none";
         recheckBtn.disabled = busy || vaultSettingsRecheckInFlight;
@@ -11259,7 +11576,7 @@ function openVaultSettingsModal() {
     saveBtn = h("button", {
       type: "button", class: "btn btn-line", id: "vs-save-btn", style: "margin-top:8px",
       onclick: async () => {
-        if (vaultSettingsSaveInFlight || vaultRotationInFlight || !vaultSessionToken) return;
+        if (vaultSettingsSaveInFlight || vaultRotationInFlight || recGenInFlight || !vaultSessionToken) return;
         const startToken = vaultSessionToken;
         const mySeq = ++vaultSettingsSaveSeq;
         const targetVal = Number(alSel.value);
@@ -11324,7 +11641,7 @@ function openVaultSettingsModal() {
     rotBtn = h("button", {
       type: "button", class: "btn btn-act", id: "vs-rot-btn", style: "margin-top:10px",
       onclick: async () => {
-        if (vaultRotationInFlight || vaultSettingsSaveInFlight) return;
+        if (vaultRotationInFlight || vaultSettingsSaveInFlight || recGenInFlight) return;
         if (newPw.value.length < 8) return say("err", t("vlt_setup_short"));
         const startToken = vaultSessionToken;
         const myRotId = ++vaultRotationId;
@@ -11407,6 +11724,58 @@ function openVaultSettingsModal() {
         }
       }
     }, t("vlt_rot_btn"));
+    recGenBtn = h("button", {
+      type: "button", class: "btn btn-line", id: "vs-rec-gen-btn", style: "margin-top:8px",
+      onclick: async () => {
+        if (vaultRotationInFlight || vaultSettingsSaveInFlight || recGenInFlight || !vaultSessionToken) return;
+        if (!recCurPw.value) return sayRec("err", t("vlt_unlock_err"));
+        const startToken = vaultSessionToken;
+        const startGen = vaultUiGeneration;
+        recGenInFlight = true;
+        syncBusy();
+        sayRec("info", t("working"));
+        try {
+          const res = await vaultApi("POST", "/vault/recovery-key", { current_password: recCurPw.value }, { signal: null });
+          if (!recCardSlot.isConnected || startGen !== vaultUiGeneration || !vaultSessionToken || vaultSessionToken !== startToken) return;
+          recCurPw.value = "";
+          generatedRecKey = res?.recovery_key || null;
+          vaultStatusState.has_recovery_key = Boolean(res?.has_recovery_key);
+          vaultNoRecoveryDismissed = false;
+          if (vaultOverlayOpen && !vaultStatusState.locked) renderVaultWorkspace();
+          recStatusPill.className = "vault-rec-pill ok";
+          recStatusPill.textContent = t("vlt_set_rec_active");
+          if (generatedRecKey) {
+            const k = generatedRecKey;
+            recCardSlot.replaceChildren(h("div", { class: "vault-rec-card", id: "vs-rec-key-card" },
+              h("div", { style: "font-size:12px;font-weight:600" }, t("vlt_set_rec_created")),
+              h("code", { class: "vault-rec-key-box", id: "vs-rec-key-val" }, k),
+              h("div", { class: "vault-banner-acts" },
+                h("button", { type: "button", class: "btn btn-line", id: "vs-rec-copy-btn", onclick: () => copyVaultSecret(k, t("vlt_rec_key_lbl")) }, icon("copy", true), t("vlt_copy")),
+                h("button", {
+                  type: "button", class: "btn btn-line", id: "vs-rec-dl-btn",
+                  onclick: async () => {
+                    const stamp = new Date().toISOString().slice(0, 10);
+                    const saved = await download(`ronc-vault-emergency-kit-${stamp}.txt`, buildEmergencyKitText(k), "text/plain");
+                    if (saved?.saved) toast(t("vlt_kit_downloaded", { name: saved.filename || "Emergency Kit" }));
+                    else if (saved && !saved.cancelled) toast(saved.error || "Save failed", true);
+                  },
+                }, icon("download", true), t("vlt_rec_download_kit")),
+              ),
+            ));
+          }
+          sayRec("ok", t("vlt_set_rec_active"));
+        } catch (err) {
+          if (recCardSlot.isConnected && startGen === vaultUiGeneration && vaultSessionToken === startToken) {
+            handleVaultError(err, (m) => sayRec("err", m));
+          }
+        } finally {
+          recGenInFlight = false;
+          if (recCardSlot.isConnected && startGen === vaultUiGeneration && vaultSessionToken === startToken) {
+            syncBusy();
+          }
+        }
+      },
+    }, icon("key", true), t("vlt_set_rec_gen_btn"));
     const box = h("div", {},
       h("div", { class: "modal-head" }, h("div", {}, h("h2", {}, t("vlt_set_title")))),
       h("div", { class: "modal-body" },
@@ -11417,10 +11786,20 @@ function openVaultSettingsModal() {
         h("hr", { style: "border:0;border-top:1px solid var(--rule);margin:16px 0" }),
         h("h3", { style: "margin:0 0 6px;font-size:15px" }, t("vlt_rot_title")),
         h("p", { style: "margin:0 0 10px;font-size:12.5px;color:var(--ink-2)" }, t("vlt_rot_hint")),
-        field(t("vlt_rot_cur"), curPw),
-        field(t("vlt_rot_new"), newPw),
+        field(t("vlt_rot_cur"), pwFieldWithEye(curPw, "vs-rot-cur")),
+        field(t("vlt_rot_new"), pwFieldWithEye(newPw, "vs-rot-new")),
         rotBtn,
-        msgEl
+        msgEl,
+        h("hr", { style: "border:0;border-top:1px solid var(--rule);margin:16px 0" }),
+        h("div", { style: "display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px" },
+          h("h3", { style: "margin:0;font-size:15px" }, t("vlt_set_rec_title")),
+          recStatusPill,
+        ),
+        h("p", { style: "margin:0 0 10px;font-size:12.5px;color:var(--ink-2)" }, t("vlt_set_rec_hint")),
+        field(t("vlt_set_rec_cur_pw"), pwFieldWithEye(recCurPw, "vs-rec-cur-pw")),
+        recGenBtn,
+        recMsg,
+        recCardSlot,
       ),
       h("div", { class: "modal-foot" }, h("button", { type: "button", class: "btn btn-line", onclick: close }, t("close")))
     );

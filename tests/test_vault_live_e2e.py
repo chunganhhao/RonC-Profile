@@ -2769,7 +2769,7 @@ def test_live_core_manager_redesign_and_onboarding(tmp_path, monkeypatch, live_b
     loop, browser = live_browser
 
     async def _run():
-        with LiveVaultServer(tmp_path) as env:
+        with LiveVaultServer(tmp_path, encrypted_pw=None) as env:
             async with _open_app_page(browser, env) as page:
                 # 1. Onboarding in New Profile modal warns when Camoufox is missing
                 await page.click("#new-btn")
@@ -2803,5 +2803,79 @@ def test_live_core_manager_redesign_and_onboarding(tmp_path, monkeypatch, live_b
                 )
                 assert fits is True
                 await dialog.locator(".modal-foot").get_by_role("button", name="Close").click()
+
+    loop.run_until_complete(_run())
+
+
+def test_live_vault_recovery_key_eye_toggle_and_safe_reset(tmp_path, monkeypatch, live_browser):
+    _forbid_real_pm(monkeypatch)
+    loop, browser = live_browser
+
+    async def _run():
+        with LiveVaultServer(tmp_path, encrypted_pw=None) as env:
+            async with _open_app_page(browser, env) as page:
+                # 1. Open Vault and initialize with new Master Password
+                await page.click("#vault-btn")
+                await page.wait_for_selector("#vlt-setup-pw")
+                await page.fill("#vlt-setup-pw", "FirstVault!99")
+                await page.fill("#vlt-setup-conf", "FirstVault!99")
+                await page.click("#vlt-setup-submit")
+
+                # 2. Non-blocking Recovery Key banner appears while #vlt-new-btn remains usable
+                await page.wait_for_selector("#vlt-recovery-banner")
+                rk = (await page.locator("#vlt-rec-banner-key").inner_text()).strip()
+                assert rk.startswith("RONC-")
+                await page.click("#vlt-new-btn")
+                await page.fill("#ve-title", "Cloud Account")
+                await page.fill("#ve-user", "owner@example.test")
+                await page.fill("#ve-pass", "KeepSecret!42")
+                await page.click("#ve-save-btn")
+                await page.wait_for_function(
+                    "() => document.querySelector('#vlt-list-pane')?.innerText.includes('Cloud Account')"
+                )
+                # Dismiss one-time banner
+                await page.click("#vlt-rec-dismiss-btn")
+                assert await page.locator("#vlt-recovery-banner").count() == 0
+
+                # 3. Lock Vault -> test password visibility eye toggle
+                await page.click("#vlt-lock-btn")
+                await page.wait_for_selector("#vlt-unlock-pw")
+                assert await page.locator("#vlt-unlock-pw").get_attribute("type") == "password"
+                await page.click("#vlt-unlock-pw-eye")
+                assert await page.locator("#vlt-unlock-pw").get_attribute("type") == "text"
+                await page.click("#vlt-unlock-pw-eye")
+                assert await page.locator("#vlt-unlock-pw").get_attribute("type") == "password"
+
+                # 4. Recover Master Password via Forgot Master Password? modal
+                await page.click("#vlt-forgot-btn")
+                await page.wait_for_selector("#vr-key")
+                await page.fill("#vr-key", rk)
+                await page.fill("#vr-new-pw", "SecondVault!88")
+                await page.fill("#vr-conf-pw", "SecondVault!88")
+                await page.click("#vr-recover-btn")
+                await page.wait_for_selector("#vr-recover-btn", state="detached")
+                await page.wait_for_selector("#vlt-unlock-pw")
+
+                # 5. Unlock with recovered password and verify item survived
+                await page.fill("#vlt-unlock-pw", "SecondVault!88")
+                await page.click("#vlt-unlock-submit")
+                await page.wait_for_function(
+                    "() => document.querySelector('#vlt-list-pane')?.innerText.includes('Cloud Account')"
+                )
+
+                # 6. Lock -> Forgot Password -> Reset Vault tab -> RESET archives files & returns to setup
+                await page.click("#vlt-lock-btn")
+                await page.wait_for_selector("#vlt-forgot-btn")
+                await page.click("#vlt-forgot-btn")
+                await page.click("#vr-tab-reset")
+                await page.wait_for_selector("#vr-reset-confirm")
+                assert await page.is_disabled("#vr-reset-btn") is True
+                await page.fill("#vr-reset-confirm", "RESET")
+                assert await page.is_disabled("#vr-reset-btn") is False
+                await page.click("#vr-reset-btn")
+                await page.wait_for_selector("#vlt-setup-pw")
+                archives = list(tmp_path.glob("vault-archived-*"))
+                assert len(archives) == 1
+                assert (archives[0] / "secrets_vault.json").is_file()
 
     loop.run_until_complete(_run())

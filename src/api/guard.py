@@ -49,6 +49,8 @@ SENSITIVE_422_ALLOWED_FIELDS: frozenset[str] = frozenset(
         "current_password",
         "new_password",
         "old_totp_password",
+        "recovery_key",
+        "confirm_text",
         "password",
         "passphrase",
         "remove",

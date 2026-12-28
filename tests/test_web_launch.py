@@ -10194,6 +10194,212 @@ def test_core_manager_obra_nova_and_onboarding():
     assert "python -m camoucat fetch" in result["camMissingText"]
     assert result["chrMissingAttr"] == "chrome"
     assert "auto-download" in result["chrMissingText"]
-    assert "calm" in result["camReadyClass"]
+    assert result["camReadyClass"] and "calm" in result["camReadyClass"]
     assert "159.0-beta.48" in result["camReadyText"]
     assert result["failHidden"] is True
+
+
+def test_vault_recovery_key_and_reset_ui():
+    block = _extract_vault_block()
+    i18n_js = PANEL[PANEL.index("const I18N = {") : PANEL.index("let lang =")]
+    result = run_js(
+        f"""
+        {i18n_js}
+        let lang = 'en';
+        const t = (k, vars = {{}}) => {{
+          let s = (I18N[lang] && I18N[lang][k]) ?? (I18N.en && I18N.en[k]) ?? k;
+          for (const [vk, vv] of Object.entries(vars)) s = s.replaceAll('{{' + vk + '}}', String(vv));
+          return s;
+        }};
+        let byId = {{}};
+        const makeClassList = () => {{
+          const s = new Set();
+          return {{
+            add: (...xs) => xs.forEach((x) => s.add(x)),
+            remove: (...xs) => xs.forEach((x) => s.delete(x)),
+            toggle: (x, f) => (f === undefined ? (s.has(x) ? s.delete(x) : s.add(x)) : (f ? s.add(x) : s.delete(x))),
+            contains: (x) => s.has(x),
+          }};
+        }};
+        const makeEl = (tag, attrs = {{}}, ...children) => {{
+          const el = {{
+            tag,
+            id: attrs.id || '',
+            type: attrs.type || '',
+            value: attrs.value ?? '',
+            className: attrs.class || '',
+            classList: makeClassList(),
+            style: {{ display: '' }},
+            attrs: {{}},
+            children: [],
+            isConnected: true,
+            disabled: Boolean(attrs.disabled),
+            checked: Boolean(attrs.checked),
+            textContent: '',
+            addEventListener(k, fn) {{ this['on' + k] = fn; }},
+            removeEventListener() {{}},
+            setAttribute(k, v) {{ this.attrs[k] = String(v); }},
+            removeAttribute(k) {{ delete this.attrs[k]; }},
+            focus() {{}},
+            querySelector() {{ return null; }},
+            querySelectorAll() {{ return []; }},
+            replaceChildren(...next) {{
+              this.children = [];
+              for (const c of next.flat()) {{
+                if (c === null || c === undefined || c === false) continue;
+                if (typeof c === 'string' || typeof c === 'number') this.children.push({{ tag: '#text', textContent: String(c), children: [] }});
+                else this.children.push(c);
+              }}
+              this.textContent = this.children.map((c) => c.textContent || '').join('');
+            }},
+          }};
+          for (const [k, v] of Object.entries(attrs)) {{
+            if (['onclick', 'onchange', 'oninput', 'onsubmit'].includes(k)) el[k] = v;
+            else if (k !== 'class' && k !== 'id' && k !== 'type' && k !== 'value' && k !== 'disabled' && k !== 'checked') el.attrs[k] = String(v);
+          }}
+          if (el.id) byId[el.id] = el;
+          el.replaceChildren(...children);
+          return el;
+        }};
+        const overlay = makeEl('div', {{ id: 'vault-overlay' }});
+        const modalRoot = makeEl('div', {{ id: 'modal-root' }});
+        modalRoot.lastElementChild = null;
+        const $ = (id) => (id === 'vault-overlay' ? overlay : id === 'modal-root' ? modalRoot : byId[id] || null);
+        const h = makeEl;
+        const icon = (n) => makeEl('svg', {{ 'data-icon': n }});
+        const field = (lbl, el) => makeEl('div', {{ class: 'field' }}, makeEl('label', {{}}, lbl), el);
+        const modalHead = (title) => makeEl('div', {{ class: 'modal-head' }}, makeEl('h2', {{}}, title));
+        const enc = encodeURIComponent;
+        const toast = () => {{}};
+        const window = {{ addEventListener() {{}}, pywebview: null }};
+        const document = {{ addEventListener() {{}}, querySelector: () => null, getElementById: $ }};
+        const navigator = {{ clipboard: {{ writeText: async () => {{}}, readText: async () => '' }} }};
+        let lastDownload = null;
+        const download = async (name, text, type) => {{ lastDownload = {{ name, text, type }}; return {{ saved: true, filename: name }}; }};
+        let lastModalClose = null;
+        const closeAllModals = () => {{ if (lastModalClose) {{ const fn = lastModalClose; lastModalClose = null; fn(); }} modalRoot.lastElementChild = null; }};
+        const modal = (build, opts = {{}}) => {{
+          const close = () => {{
+            modalRoot.lastElementChild = null;
+            if (typeof opts.onClose === 'function') opts.onClose();
+          }};
+          lastModalClose = close;
+          const dom = build(close);
+          modalRoot.lastElementChild = dom;
+        }};
+        const calls = [];
+        let holdRecGen = null;
+        const api = async (method, path, body) => {{
+          calls.push({{ method, path, body }});
+          if (path === '/vault/recover') return {{ needs_setup: false, locked: true, encrypted: true, paired: true, recovered: true, totp_recovered: true }};
+          if (path === '/vault/reset') return {{ needs_setup: true, setup_state: 'fresh', locked: true, reset: true, archive_name: 'vault-archived-20261229-test' }};
+          if (path === '/vault/recovery-key') {{
+            if (holdRecGen) await holdRecGen();
+            return {{ recovery_key: 'RONC-AAAA-BBBB-CCCC-DDDD-EEEE-FFFF-2222', has_recovery_key: true }};
+          }}
+          return {{}};
+        }};
+        const setInterval = () => 1;
+        const clearInterval = () => {{}};
+        const setTimeout = () => 1;
+        const clearTimeout = () => {{}};
+        const flush = async (n = 8) => {{ for (let i = 0; i < n; i++) await Promise.resolve(); }};
+
+        {block}
+
+        (async () => {{
+          // 1. Recovery banner renders key, downloads kit, clears RAM on lock
+          vaultOverlayOpen = true;
+          vaultSessionToken = 'vtok';
+          vaultStatusState = {{ locked: false, needs_setup: false, corrupted: false, has_recovery_key: true, auto_lock_minutes: 15 }};
+          vaultPendingRecoveryKey = 'RONC-1111-2222-3333-4444-5555-6666-7777';
+          const banners = renderVaultBanners();
+          const hasBanner = banners.some((b) => b.id === 'vlt-recovery-banner');
+          await byId['vlt-rec-dl-btn'].onclick();
+          const kitOk = Boolean(lastDownload && lastDownload.text.includes('RONC-1111-2222-3333-4444-5555-6666-7777'));
+          enterVaultLockedState(null);
+          const wipedOnLock = vaultPendingRecoveryKey === null;
+
+          // 2. Locked gate has eye toggle and Forgot Master Password button
+          const eyeExists = Boolean(byId['vlt-unlock-pw'] && byId['vlt-unlock-pw-eye'] && byId['vlt-forgot-btn']);
+          byId['vlt-unlock-pw-eye'].onclick();
+          const eyeShown = byId['vlt-unlock-pw'].type === 'text';
+          byId['vlt-unlock-pw-eye'].onclick();
+          const eyeHidden = byId['vlt-unlock-pw'].type === 'password';
+
+          // 3. Recovery modal recovers and clears inputs
+          byId['vlt-forgot-btn'].onclick();
+          byId['vr-key'].value = 'RONC-1111-2222-3333-4444-5555-6666-7777';
+          byId['vr-new-pw'].value = 'NewPass!123';
+          byId['vr-conf-pw'].value = 'NewPass!123';
+          await byId['vr-recover-btn'].onclick();
+          await flush();
+          const recoverCalled = calls.some((c) => c.path === '/vault/recover');
+
+          // 4. Reset tab requires exact RESET and navigates to setup
+          byId['vlt-forgot-btn'].onclick();
+          byId['vr-tab-reset'].onclick();
+          const resetDisabledBefore = byId['vr-reset-btn'].disabled;
+          byId['vr-reset-confirm'].value = 'RESET';
+          byId['vr-reset-confirm'].oninput();
+          const resetEnabledAfter = !byId['vr-reset-btn'].disabled;
+          await byId['vr-reset-btn'].onclick();
+          await flush();
+          const resetCalled = calls.some((c) => c.path === '/vault/reset' && c.body.confirm_text === 'RESET');
+          const backToSetup = Boolean(byId['vlt-setup-pw']);
+
+          // 5. Vault Settings generates Recovery Key, disables rot/save while in-flight, and wipes DOM + password on close
+          vaultSessionToken = 'vtok2';
+          vaultStatusState = {{ locked: false, needs_setup: false, corrupted: false, has_recovery_key: false, auto_lock_minutes: 15 }};
+          openVaultSettingsModal();
+          let releaseRecGen = null;
+          holdRecGen = () => new Promise((r) => {{ releaseRecGen = r; }});
+          byId['vs-rec-cur-pw'].value = 'CurrentPass!1';
+          const genPromise = byId['vs-rec-gen-btn'].onclick();
+          const mutexLocksRotAndSave = Boolean(byId['vs-rot-btn'].disabled && byId['vs-save-btn'].disabled && byId['vs-rec-gen-btn'].disabled);
+          releaseRecGen();
+          await genPromise;
+          holdRecGen = null;
+          await flush();
+          const settingsKeyShown = byId['vs-rec-key-val']?.textContent === 'RONC-AAAA-BBBB-CCCC-DDDD-EEEE-FFFF-2222';
+          const mutexReleased = Boolean(!byId['vs-rot-btn'].disabled && !byId['vs-save-btn'].disabled && !byId['vs-rec-gen-btn'].disabled);
+          closeAllModals();
+          const settingsPwWiped = byId['vs-rec-cur-pw'].value === '';
+
+          console.log(JSON.stringify({{
+            hasBanner,
+            kitOk,
+            wipedOnLock,
+            eyeExists,
+            eyeShown,
+            eyeHidden,
+            recoverCalled,
+            resetDisabledBefore,
+            resetEnabledAfter,
+            resetCalled,
+            backToSetup,
+            mutexLocksRotAndSave,
+            mutexReleased,
+            settingsKeyShown,
+            settingsPwWiped,
+          }}));
+        }})();
+        """
+    )
+    assert result == {
+        "hasBanner": True,
+        "kitOk": True,
+        "wipedOnLock": True,
+        "eyeExists": True,
+        "eyeShown": True,
+        "eyeHidden": True,
+        "recoverCalled": True,
+        "resetDisabledBefore": True,
+        "resetEnabledAfter": True,
+        "resetCalled": True,
+        "backToSetup": True,
+        "mutexLocksRotAndSave": True,
+        "mutexReleased": True,
+        "settingsKeyShown": True,
+        "settingsPwWiped": True,
+    }

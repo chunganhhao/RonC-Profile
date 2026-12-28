@@ -96,6 +96,15 @@ from ..vault.crypto import (
 from ..vault.crypto import (
     parse_kdf_block as _parse_kdf_block,
 )
+from ..vault.crypto import (
+    unseal_vault_key_with_recovery as _unseal_vault_key_with_recovery,
+)
+from ..vault.crypto import (
+    validate_recovery_block as _validate_recovery_block,
+)
+from ..vault.crypto import (
+    verify_recovery_block_mac as _verify_recovery_block_mac,
+)
 
 if TYPE_CHECKING:
     from ...interfaces.protocols import IProfileManager
@@ -413,6 +422,7 @@ class TotpVaultService:
         self._disk_entry_count = 0
         self._master_key: bytes | None = None
         self._master_kdf: tuple[str, int, int, int] | None = None
+        self._recovery_block: dict[str, str] | None = None
         self._last_store_key: tuple[str, bytes | None] | None = None
         if auto_load:
             self.reload()
@@ -508,6 +518,7 @@ class TotpVaultService:
         kdf_tuple: tuple[str, int, int, int],
         *,
         now: float | None = None,
+        recovery_block: dict[str, str] | None = None,
     ) -> bytes:
         salt_b64, n, r, p = kdf_tuple
         entry_dicts = [e.to_dict() for e in entries.values()]
@@ -525,7 +536,19 @@ class TotpVaultService:
             "entry_count": len(entry_dicts),
             "updated_at": time.time() if now is None else now,
         }
+        if recovery_block is not None:
+            envelope["recovery"] = dict(recovery_block)
         return json.dumps(envelope, indent=2, ensure_ascii=False).encode("utf-8")
+
+    @staticmethod
+    def _extract_recovery_block_from_raw(raw: bytes) -> dict[str, str] | None:
+        try:
+            envelope = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError) as exc:
+            raise VaultCorruptionError(f"Invalid 2FA vault JSON: {exc}") from exc
+        if not isinstance(envelope, dict):
+            raise VaultCorruptionError("Invalid 2FA vault format header")
+        return _validate_recovery_block(envelope.get("recovery"))
 
     def _decrypt_bytes_with_password(
         self, raw: bytes, password: str
@@ -541,8 +564,48 @@ class TotpVaultService:
             raise VaultCorruptionError("Unsupported 2FA vault format version")
         if envelope.get("encrypted") is not True:
             raise VaultCorruptionError("2FA vault is not encrypted")
+        rec_block = _validate_recovery_block(envelope.get("recovery"))
         salt, n, r, p, salt_b64 = _parse_kdf_block(envelope)
         key = _derive_key(password, salt, n=n, r=r, p=p)
+        nonce_b64 = str(envelope.get("nonce") or "")
+        ct_b64 = str(envelope.get("ciphertext") or "")
+        plaintext = _decrypt_blob(nonce_b64, ct_b64, key, _VAULT_AAD)
+        if rec_block is not None:
+            _verify_recovery_block_mac(key, rec_block, aad=_VAULT_AAD)
+        try:
+            payload = json.loads(plaintext.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError) as exc:
+            raise VaultCorruptionError(f"Corrupted decrypted vault payload: {exc}") from exc
+        if not isinstance(payload, dict) or "entries" not in payload:
+            raise VaultCorruptionError("Corrupted decrypted vault payload")
+        parsed_entries = _parse_entry_list(payload["entries"])
+        if "entry_count" in envelope:
+            raw_count = envelope["entry_count"]
+            if type(raw_count) is not int or raw_count != len(parsed_entries):
+                raise VaultCorruptionError("2FA vault entry_count does not match entries")
+        return parsed_entries, key, (salt_b64, n, r, p)
+
+    def _decrypt_bytes_with_recovery_key(
+        self, raw: bytes, recovery_key: str
+    ) -> tuple[dict[str, TotpEntry], bytes, tuple[str, int, int, int], bytes]:
+        try:
+            envelope = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError) as exc:
+            raise VaultCorruptionError(f"Invalid 2FA vault JSON: {exc}") from exc
+        if not isinstance(envelope, dict) or envelope.get("format") != _VAULT_FORMAT:
+            raise VaultCorruptionError("Invalid 2FA vault format header")
+        ver = envelope.get("version")
+        if type(ver) is not int or ver != _FORMAT_VERSION:
+            raise VaultCorruptionError("Unsupported 2FA vault format version")
+        if envelope.get("encrypted") is not True:
+            raise VaultCorruptionError("2FA vault is not encrypted")
+        rec_block = _validate_recovery_block(envelope.get("recovery"))
+        if rec_block is None:
+            raise VaultPassphraseError("No recovery key configured for 2FA vault")
+        _salt, n, r, p, salt_b64 = _parse_kdf_block(envelope)
+        key, rec_pub_bytes = _unseal_vault_key_with_recovery(
+            rec_block, recovery_key, aad=_VAULT_AAD
+        )
         nonce_b64 = str(envelope.get("nonce") or "")
         ct_b64 = str(envelope.get("ciphertext") or "")
         plaintext = _decrypt_blob(nonce_b64, ct_b64, key, _VAULT_AAD)
@@ -557,7 +620,7 @@ class TotpVaultService:
             raw_count = envelope["entry_count"]
             if type(raw_count) is not int or raw_count != len(parsed_entries):
                 raise VaultCorruptionError("2FA vault entry_count does not match entries")
-        return parsed_entries, key, (salt_b64, n, r, p)
+        return parsed_entries, key, (salt_b64, n, r, p), rec_pub_bytes
 
     def _apply_committed_encrypted_locked(
         self,
@@ -566,6 +629,7 @@ class TotpVaultService:
         entries: dict[str, TotpEntry],
         key: bytes,
         kdf_tuple: tuple[str, int, int, int],
+        recovery_block: dict[str, str] | None = None,
     ) -> None:
         self._entries = dict(entries)
         self._encrypted = True
@@ -573,6 +637,7 @@ class TotpVaultService:
         self._corrupt_error = None
         self._master_key = key
         self._master_kdf = kdf_tuple
+        self._recovery_block = dict(recovery_block) if recovery_block is not None else None
         self._disk_entry_count = len(entries)
         self._last_store_key = (path, raw_bytes)
 
@@ -593,6 +658,7 @@ class TotpVaultService:
     def _clear_key_locked(self) -> None:
         self._master_key = None
         self._master_kdf = None
+        self._recovery_block = None
         self._entries = {}
 
     def _apply_raw_locked(self, path: str, raw: bytes | None, *, strict: bool = False) -> None:
@@ -642,6 +708,7 @@ class TotpVaultService:
         if is_enc:
             try:
                 _salt, n, r, p, salt_b64 = _parse_kdf_block(envelope)
+                disk_recovery = _validate_recovery_block(envelope.get("recovery"))
             except VaultCorruptionError as exc:
                 _fail(str(exc), exc)
                 return
@@ -653,11 +720,17 @@ class TotpVaultService:
 
             disk_kdf = (salt_b64, n, r, p)
             self._disk_entry_count = raw_count
-            if self._master_key is not None and self._master_kdf == disk_kdf:
+            if (
+                self._master_key is not None
+                and self._master_kdf == disk_kdf
+                and self._recovery_block == disk_recovery
+            ):
                 try:
                     nonce_b64 = str(envelope.get("nonce") or "")
                     ct_b64 = str(envelope.get("ciphertext") or "")
                     plaintext = _decrypt_blob(nonce_b64, ct_b64, self._master_key, _VAULT_AAD)
+                    if disk_recovery is not None:
+                        _verify_recovery_block_mac(self._master_key, disk_recovery, aad=_VAULT_AAD)
                 except VaultPassphraseError:
                     self._locked = True
                     self._corrupt_error = None
@@ -678,6 +751,7 @@ class TotpVaultService:
                     _fail(str(exc), exc)
                     return
                 self._entries = parsed_entries
+                self._recovery_block = dict(disk_recovery) if disk_recovery is not None else None
                 self._disk_entry_count = len(parsed_entries)
                 self._locked = False
                 self._corrupt_error = None
@@ -816,6 +890,7 @@ class TotpVaultService:
         prev_count = self._disk_entry_count
         prev_key = self._master_key
         prev_kdf = self._master_kdf
+        prev_recovery = self._recovery_block
         prev_corrupt = self._corrupt_error
         prev_store_key = self._last_store_key
         path = self.file_path
@@ -838,6 +913,7 @@ class TotpVaultService:
             self._disk_entry_count = prev_count
             self._master_key = prev_key
             self._master_kdf = prev_kdf
+            self._recovery_block = prev_recovery
             self._corrupt_error = prev_corrupt
             self._last_store_key = prev_store_key
             raise
@@ -873,6 +949,8 @@ class TotpVaultService:
                 "entry_count": len(entry_dicts),
                 "updated_at": now,
             }
+            if self._recovery_block is not None:
+                envelope["recovery"] = dict(self._recovery_block)
         else:
             envelope = {
                 "format": _VAULT_FORMAT,
@@ -1495,6 +1573,7 @@ class TotpVaultService:
         self._locked = False
         self._master_key = key
         self._master_kdf = (salt_b64, _DEFAULT_SCRYPT_N, _DEFAULT_SCRYPT_R, _DEFAULT_SCRYPT_P)
+        self._recovery_block = None
         self._save_locked()
 
     def remove_master_password(self, current_password: str) -> None:
@@ -1508,6 +1587,7 @@ class TotpVaultService:
             self._locked = False
             self._master_key = None
             self._master_kdf = None
+            self._recovery_block = None
             self._save_locked()
 
     def _verify_and_decrypt_locked(self, password: str) -> int:
@@ -1529,11 +1609,14 @@ class TotpVaultService:
         ver = envelope.get("version")
         if type(ver) is not int or ver != _FORMAT_VERSION:
             raise VaultCorruptionError("Unsupported 2FA vault format version")
+        rec_block = _validate_recovery_block(envelope.get("recovery"))
         salt, n, r, p, salt_b64 = _parse_kdf_block(envelope)
         key = _derive_key(password, salt, n=n, r=r, p=p)
         nonce_b64 = str(envelope.get("nonce") or "")
         ct_b64 = str(envelope.get("ciphertext") or "")
         plaintext = _decrypt_blob(nonce_b64, ct_b64, key, _VAULT_AAD)
+        if rec_block is not None:
+            _verify_recovery_block_mac(key, rec_block, aad=_VAULT_AAD)
         try:
             payload = json.loads(plaintext.decode("utf-8"))
         except (UnicodeDecodeError, ValueError) as exc:
@@ -1551,6 +1634,7 @@ class TotpVaultService:
         self._corrupt_error = None
         self._master_key = key
         self._master_kdf = (salt_b64, n, r, p)
+        self._recovery_block = dict(rec_block) if rec_block is not None else None
         self._disk_entry_count = len(self._entries)
         self._last_store_key = (self.file_path, raw)
         return len(self._entries)

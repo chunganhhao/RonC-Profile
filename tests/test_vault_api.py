@@ -9165,3 +9165,107 @@ def test_r21_settings_order_precedes_sync_dependencies(tmp_path, monkeypatch, ve
     unlocked = client.post(root + "/unlock", json={"password": MASTER_PW}).json()
     status = client.get(root + "/status", headers={"X-Vault-Session": unlocked["session_token"]})
     assert status.json()["auto_lock_minutes"] == 5
+
+
+def test_vault_recovery_key_and_reset_api(tmp_path, monkeypatch):
+    _container, _vc, client, sf, tf = _make_env(tmp_path, monkeypatch)
+    setup_resp = client.post("/api/v1/vault/setup", json={"master_password": MASTER_PW})
+    assert setup_resp.status_code == 200
+    _assert_no_store(setup_resp)
+    sdata = setup_resp.json()
+    tok = sdata["session_token"]
+    rk = sdata["recovery_key"]
+    assert sdata["has_recovery_key"] is True
+    hdr = {"X-Vault-Session": tok}
+
+    # Unauthenticated /vault/recovery-key fails 423 session_required
+    r_unauth = client.post("/api/v1/vault/recovery-key", json={"current_password": MASTER_PW})
+    assert r_unauth.status_code == 423
+    _assert_no_store(r_unauth)
+
+    # Wrong password returns 403
+    r_bad_pw = client.post(
+        "/api/v1/vault/recovery-key", headers=hdr, json={"current_password": "wrong"}
+    )
+    assert r_bad_pw.status_code == 403
+    _assert_no_store(r_bad_pw)
+
+    # Create item then lock
+    created = client.post(
+        "/api/v1/vault/items",
+        headers=hdr,
+        json={"type": "note", "title": "SecretNote", "content": "keep-me"},
+    )
+    assert created.status_code == 201
+    item_id = created.json()["id"]
+    assert client.post("/api/v1/vault/lock").status_code == 200
+
+    # Unauthenticated locked status MUST remain exact 5-key dict (no has_recovery_key leak)
+    locked_status = client.get("/api/v1/vault/status")
+    _assert_no_store(locked_status)
+    assert locked_status.json() == {
+        "encrypted": True,
+        "paired": True,
+        "locked": True,
+        "unlocked_for_client": False,
+        "corrupted": False,
+    }
+
+    # Malformed recovery key returns redacted 422 with zero echo of input
+    bad_rk = "RONC-AAAA-BBBB-CCCC-DDDD-EEEE-FFFF-GGGG-HHHH"
+    r_422 = client.post(
+        "/api/v1/vault/recover",
+        json={"recovery_key": bad_rk, "new_password": "NewRecovered!1"},
+    )
+    assert r_422.status_code == 422
+    _assert_no_store(r_422)
+    assert bad_rk not in r_422.text
+    assert r_422.json()["detail"] == [{"code": "invalid_recovery_key", "field": "recovery_key"}]
+
+    # Valid recovery key resets password and keeps item intact
+    r_rec = client.post(
+        "/api/v1/vault/recover",
+        json={"recovery_key": rk, "new_password": "NewRecovered!1"},
+    )
+    assert r_rec.status_code == 200
+    _assert_no_store(r_rec)
+    assert r_rec.json()["recovered"] is True and r_rec.json()["totp_recovered"] is True
+    assert r_rec.json()["locked"] is True
+
+    # Old session rejected; new password unlocks and sees SecretNote
+    assert client.get(f"/api/v1/vault/items/{item_id}", headers=hdr).status_code == 423
+    u2 = client.post("/api/v1/vault/unlock", json={"password": "NewRecovered!1"})
+    assert u2.status_code == 200
+    tok2 = u2.json()["session_token"]
+    got = client.get(f"/api/v1/vault/items/{item_id}", headers={"X-Vault-Session": tok2})
+    assert got.status_code == 200 and got.json()["content"] == "keep-me"
+
+    # Rotate recovery key keeps caller session alive and invalidates previous key
+    r_rot = client.post(
+        "/api/v1/vault/recovery-key",
+        headers={"X-Vault-Session": tok2},
+        json={"current_password": "NewRecovered!1"},
+    )
+    assert r_rot.status_code == 200
+    _assert_no_store(r_rot)
+    assert r_rot.json()["recovery_key"] != rk
+    assert (
+        client.get("/api/v1/vault/status", headers={"X-Vault-Session": tok2}).json()["locked"]
+        is False
+    )
+
+    # Reset rejects wrong confirm text without echoing input
+    r_rst_bad = client.post("/api/v1/vault/reset", json={"confirm_text": "SECRET_TYPO"})
+    assert r_rst_bad.status_code == 422
+    assert "SECRET_TYPO" not in r_rst_bad.text
+    assert r_rst_bad.json()["detail"] == [{"code": "invalid_confirmation", "field": "confirm_text"}]
+
+    # Safe Archive Reset archives old files and returns to needs_setup
+    r_rst = client.post("/api/v1/vault/reset", json={"confirm_text": "RESET"})
+    assert r_rst.status_code == 200
+    _assert_no_store(r_rst)
+    body = r_rst.json()
+    assert body["reset"] is True and body["needs_setup"] is True
+    assert not sf.exists() and not tf.exists()
+    arch = tmp_path / body["archive_name"]
+    assert arch.is_dir() and (arch / sf.name).is_file() and (arch / tf.name).is_file()

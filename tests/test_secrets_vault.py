@@ -1728,3 +1728,187 @@ def test_codex_r3_7_and_8_stable_timestamp_width_and_single_commit_encode(
     )
     assert res["imported"] == 1
     assert payload_encodes[0] == 1
+
+
+# ---------------------------------------------------------------------------
+# Gói B: X25519 Recovery Key, Emergency Kit, Safe Archive Reset
+# ---------------------------------------------------------------------------
+
+
+def test_recovery_key_crypto_roundtrip_and_tamper_guards():
+    import base64
+    import os
+
+    from src.services.vault.crypto import (
+        SECRETS_VAULT_AAD,
+        VaultCorruptionError,
+        VaultPassphraseError,
+        VaultValidationError,
+        generate_recovery_key,
+        normalize_recovery_key,
+        seal_vault_key_for_recovery,
+        unseal_vault_key_with_recovery,
+        validate_recovery_block,
+    )
+
+    rk, pub = generate_recovery_key()
+    assert rk.startswith("RONC-")
+    parts = rk.split("-")
+    assert len(parts) == 9 and all(len(p) == 4 for p in parts[1:])
+
+    # Accepts lowercase, spaces, missing RONC prefix
+    seed1, priv1, pub1 = normalize_recovery_key(rk)
+    seed2, priv2, pub2 = normalize_recovery_key(rk.lower().replace("-", " "))
+    seed3, priv3, pub3 = normalize_recovery_key(rk.removeprefix("RONC-"))
+    assert seed1 == seed2 == seed3 and priv1 == priv2 == priv3 and pub1 == pub2 == pub3 == pub
+
+    # Single-char typo rejected by 16-bit checksum
+    bad_char = "A" if rk[-1] != "A" else "B"
+    with pytest.raises(VaultValidationError) as exc_info:
+        normalize_recovery_key(rk[:-1] + bad_char)
+    assert exc_info.value.code == "invalid_recovery_key"
+    assert exc_info.value.field == "recovery_key"
+
+    # Seal & unseal round-trip
+    vault_key = os.urandom(32)
+    block = seal_vault_key_for_recovery(vault_key, pub, aad=SECRETS_VAULT_AAD)
+    assert validate_recovery_block(block) == block
+    unsealed_key, unsealed_pub = unseal_vault_key_with_recovery(block, rk, aad=SECRETS_VAULT_AAD)
+    assert unsealed_key == vault_key and unsealed_pub == pub
+
+    # Wrong recovery key raises VaultPassphraseError
+    other_rk, _other_pub = generate_recovery_key()
+    with pytest.raises(VaultPassphraseError):
+        unseal_vault_key_with_recovery(block, other_rk, aad=SECRETS_VAULT_AAD)
+
+    # Tampering any field fails closed with VaultCorruptionError
+    for field in ("pub", "eph_pub", "nonce", "wrapped_key", "mac"):
+        tampered = dict(block)
+        raw = bytearray(base64.b64decode(tampered[field]))
+        raw[0] ^= 0xFF
+        tampered[field] = base64.b64encode(bytes(raw)).decode("ascii")
+        with pytest.raises((VaultCorruptionError, VaultPassphraseError)):
+            unseal_vault_key_with_recovery(tampered, rk, aad=SECRETS_VAULT_AAD)
+
+    bad_scheme = dict(block, scheme="unknown")
+    with pytest.raises(VaultCorruptionError):
+        validate_recovery_block(bad_scheme)
+
+
+def test_recovery_key_lifecycle_legacy_upgrade_and_reset_archive(tmp_path: Path):
+    import json
+
+    from src.services.vault.crypto import (
+        DEFAULT_SCRYPT_N,
+        DEFAULT_SCRYPT_P,
+        DEFAULT_SCRYPT_R,
+        VaultCorruptionError,
+        VaultPassphraseError,
+        VaultValidationError,
+        derive_key,
+        generate_recovery_key,
+    )
+
+    coord, sv, tv = _make_pair(tmp_path)
+    setup_res = coord.setup("InitPass!123")
+    tok = setup_res["session_token"]
+    rk = setup_res["recovery_key"]
+    assert setup_res["has_recovery_key"] is True
+    assert coord.get_vault_status(tok)["has_recovery_key"] is True
+
+    # Add login + 2FA entry and verify normal writes keep recovery header intact
+    tv.add_entry(secret="JBSWY3DPEHPK3PXP", issuer="GitHub", account="dev@example.test")
+    entry_id = next(iter(tv._entries))
+    item = coord.create_item(
+        tok,
+        {
+            "type": "login",
+            "title": "GitHub",
+            "username": "dev@example.test",
+            "password": "StrongPassword!42",
+            "totp_entry_id": entry_id,
+        },
+    )
+    assert "recovery" in json.loads(Path(sv.file_path).read_text("utf-8"))
+    assert "recovery" in json.loads(Path(tv.file_path).read_text("utf-8"))
+
+    # Rotate Master Password preserves existing Recovery Key validity
+    coord.rotate_master_password(tok, "InitPass!123", "RotatedPass!456")
+    assert coord.get_vault_status(tok)["locked"] is True
+
+    # Recover with Recovery Key resets Master Password, preserves 100% items + 2FA
+    rec_res = coord.recover_with_recovery_key(rk, "RecoveredPass!789")
+    assert rec_res == {"recovered": True, "totp_recovered": True}
+    with pytest.raises(VaultPassphraseError):
+        coord.unlock("RotatedPass!456")
+    tok2 = coord.unlock("RecoveredPass!789")["session_token"]
+    detail = coord.get_item(tok2, item["id"])
+    assert detail is not None and detail["password"] == "StrongPassword!42"
+    assert detail["linked_totp"] is not None and detail["linked_totp_locked"] is False
+
+    # Rotating Recovery Key invalidates old Recovery Key & keeps caller session alive
+    tok_other = coord.unlock("RecoveredPass!789")["session_token"]
+    rot_rec = coord.generate_recovery_key_for_vault(tok2, "RecoveredPass!789")
+    rk2 = rot_rec["recovery_key"]
+    assert rk2 != rk
+    assert coord.get_vault_status(tok2)["locked"] is False
+    assert coord.get_vault_status(tok_other)["locked"] is True
+    with pytest.raises(VaultPassphraseError):
+        coord.recover_with_recovery_key(rk, "ShouldFail!123")
+
+    # Tampering recovery.pub on disk fails closed when unlocking with Master Password
+    sv_doc = json.loads(Path(sv.file_path).read_text("utf-8"))
+    _fake_rk, fake_pub = generate_recovery_key()
+    import base64
+
+    sv_doc["recovery"]["pub"] = base64.b64encode(fake_pub).decode("ascii")
+    Path(sv.file_path).write_text(json.dumps(sv_doc), encoding="utf-8")
+    coord.lock_all()
+    with pytest.raises(VaultConflictError) as exc_info:
+        coord.unlock("RecoveredPass!789")
+    assert exc_info.value.code == "vault_corrupted"
+
+    # Safe Archive Reset works even from corrupted_or_unreadable state and preserves files
+    with pytest.raises(VaultValidationError):
+        coord.reset_archive("NOPE")
+    sentinel_profile = tmp_path / "profiles.json"
+    sentinel_profile.write_text('{"p1": {}}', encoding="utf-8")
+    rst = coord.reset_archive("RESET")
+    assert rst["reset"] is True and rst["archive_name"].startswith("vault-archived-")
+    archive_dir = tmp_path / rst["archive_name"]
+    assert archive_dir.is_dir()
+    assert (archive_dir / Path(sv.file_path).name).is_file()
+    assert (archive_dir / Path(tv.file_path).name).is_file()
+    assert sentinel_profile.read_text("utf-8") == '{"p1": {}}'
+    st_after = coord.get_vault_status(None)
+    assert st_after["needs_setup"] is True and st_after["corrupted"] is False
+
+    # Legacy v1 vault without `recovery` block still unlocks cleanly and upgrades in place
+    coord2, sv2, tv2 = _make_pair(tmp_path / "legacy")
+    s_salt = b"S" * 16
+    t_salt = b"T" * 16
+    s_kdf = (
+        base64.b64encode(s_salt).decode("ascii"),
+        DEFAULT_SCRYPT_N,
+        DEFAULT_SCRYPT_R,
+        DEFAULT_SCRYPT_P,
+    )
+    t_kdf = (
+        base64.b64encode(t_salt).decode("ascii"),
+        DEFAULT_SCRYPT_N,
+        DEFAULT_SCRYPT_R,
+        DEFAULT_SCRYPT_P,
+    )
+    s_bytes = sv2._build_encrypted_bytes(
+        {}, {}, derive_key("LegacyPass!1", s_salt), s_kdf, auto_lock_minutes=15
+    )
+    t_bytes = tv2._build_encrypted_bytes({}, derive_key("LegacyPass!1", t_salt), t_kdf)
+    Path(sv2.file_path).parent.mkdir(parents=True, exist_ok=True)
+    Path(sv2.file_path).write_bytes(s_bytes)
+    Path(tv2.file_path).write_bytes(t_bytes)
+    tok_leg = coord2.unlock("LegacyPass!1")["session_token"]
+    assert coord2.get_vault_status(tok_leg)["has_recovery_key"] is False
+    up = coord2.generate_recovery_key_for_vault(tok_leg, "LegacyPass!1")
+    assert coord2.get_vault_status(tok_leg)["has_recovery_key"] is True
+    assert coord2.recover_with_recovery_key(up["recovery_key"], "UpgradedPass!9")["recovered"]
+    assert not isinstance(up["recovery_key"], VaultCorruptionError)
