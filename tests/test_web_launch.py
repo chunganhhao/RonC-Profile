@@ -14,7 +14,8 @@ def run_js(script):
     if not node:
         pytest.skip("Node.js is needed for panel JavaScript tests")
     result = subprocess.run(
-        [node, "--input-type=module", "-e", script],
+        [node, "--input-type=module"],
+        input=script,
         capture_output=True,
         text=True,
         encoding="utf-8",

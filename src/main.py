@@ -1,36 +1,11 @@
+"""Default desktop entry point — delegates to `src.webview_app` (pywebview + browser fallback)."""
+
 import os
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from src.api.app import create_app
-from src.api.auth import check_bind_safety
-from src.api.server import APIServer
-from src.core.config import API_HOST, API_PORT, API_TOKEN
-from src.core.container import Container
-from src.core.logging import get_logger
-from src.services.browser.process import raise_open_file_limit
-from src.ui.app import App
-
-logger = get_logger("main")
-
-
-def main() -> None:
-    raise_open_file_limit()
-    check_bind_safety(API_HOST, API_TOKEN)
-    container = Container()
-
-    fastapi_app = create_app(container)
-    api_server = APIServer(fastapi_app)
-    api_server.start()
-    logger.info("API available at http://%s:%s/api/v1", API_HOST, API_PORT)
-
-    try:
-        gui = App(container)
-        gui.run()
-    finally:
-        api_server.stop()
-
+from src.webview_app import main
 
 if __name__ == "__main__":
     main()

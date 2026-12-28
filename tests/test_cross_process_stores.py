@@ -432,3 +432,25 @@ def test_named_lookup_sees_a_profile_another_process_created(tmp_path, monkeypat
     assert response.status_code == 200
     assert response.json()["name"] == "NewOnOther"
     assert peer.get_profile("Missing") is None
+
+
+def test_warming_scheduler_never_rewinds_last_triggered_slot(tmp_path):
+    path = str(tmp_path / "warming.json")
+    peer_a = WarmingSchedulerService(file_path=path)
+    peer_b = WarmingSchedulerService(file_path=path)
+    task = peer_a.add_task(
+        "Daily",
+        ["warm"],
+        preset="custom",
+        custom_urls=["https://example.com/"],
+        schedule_time="09:30",
+    )
+    later = datetime.datetime(2030, 1, 2, 9, 30)
+    earlier = datetime.datetime(2030, 1, 1, 9, 30)
+    launcher = _Launcher()
+
+    assert peer_a.check_due_tasks(_Profiles(), launcher, now=later) == [task.id]
+    assert peer_a.stop_task(task.id)
+    assert peer_b.check_due_tasks(_Profiles(), launcher, now=earlier) == []
+    assert _shared(path, task.id)["last_triggered_slot"] == "2030-01-02 09:30"
+    assert peer_b.check_due_tasks(_Profiles(), launcher, now=later) == []

@@ -453,106 +453,6 @@ def test_p1_run19_post_and_legacy_auto_reset_stay_launchable(client, workdir, mo
         )
 
 
-def test_p2_seedless_cpu_edit_and_flet_metadata_edit_preserve_identity(
-    client, workdir, monkeypatch
-):
-    import flet as ft
-
-    from chrome_engine import persona as chrome_persona
-    from src.ui.dialogs.profile import open_profile_dialog
-
-    monkeypatch.setattr(fingerprint, "_selected_chrome_supports_026", lambda **_: False)
-
-    assert (
-        client.post(
-            "/api/v1/profiles",
-            json={"name": "p2-mac", "os_type": "macos", "engine": "chrome"},
-        ).status_code
-        == 201
-    )
-    p2_dir = workdir / "camoufox_data/p2-mac"
-    p026 = fingerprint.generate_chrome_persona("macos", seed=3, coherence_026=True)
-    p026["brand"] = "Edge"
-    fingerprint.save_chrome_persona(str(p2_dir), p026, coherence_026=True)
-    expected_model = p026["device_model"]
-    expected_width = p026["screen_width"]
-
-    # Simulate Web UI after failed GET /fingerprint submitting seedless CPU-only PATCH.
-    patch_cpu = client.patch(
-        "/api/v1/profiles/p2-mac",
-        json={"initial_fingerprint": {"platform": "macos", "hardware_concurrency": 12}},
-    )
-    assert patch_cpu.status_code == 200
-    saved = fingerprint.load_saved_chrome_persona(str(p2_dir))
-    assert saved["seed"] == 3
-    assert saved["device_model"] == expected_model
-    assert saved["screen_width"] == expected_width
-    assert saved["brand"] == "Edge"
-    assert saved["hardware_concurrency"] == 12
-
-    # Seedless Auto reset also preserves identity.
-    assert (
-        client.patch(
-            "/api/v1/profiles/p2-mac",
-            json={"initial_fingerprint": {"platform": "macos", "hardware_concurrency": None}},
-        ).status_code
-        == 200
-    )
-    saved_auto = fingerprint.load_saved_chrome_persona(str(p2_dir))
-    assert saved_auto["seed"] == 3
-    assert saved_auto["device_model"] == expected_model
-    assert saved_auto["brand"] == "Edge"
-    assert saved_auto["hardware_concurrency"] == chrome_persona.default_cpu_for_persona(
-        "macos", 3, device_model=expected_model
-    )
-
-    # Flet edit dialog metadata-only submit omits initial_fingerprint and keeps chrome_persona.json byte-identical.
-    class DummyPage:
-        dialog = None
-
-        def update(self):
-            pass
-
-        def show_dialog(self, dlg):
-            self.dialog = dlg
-
-        def pop_dialog(self):
-            pass
-
-    def walk(ctrl):
-        yield ctrl
-        for attr in ("content", "controls", "actions", "title"):
-            children = getattr(ctrl, attr, None)
-            for child in children if isinstance(children, list) else [children]:
-                if isinstance(child, ft.Control):
-                    yield from walk(child)
-
-    page = DummyPage()
-    captured = {}
-
-    def on_save(name, proxy, os_type, timezone, locale, engine, **kwargs):
-        captured.update(kwargs)
-        return None
-
-    open_profile_dialog(
-        page,
-        None,
-        on_save,
-        Profile(name="p2-mac", os_type="macos", engine="chrome"),
-    )
-    controls = list(walk(page.dialog))
-    save_btn = page.dialog.actions[-1].content
-    save_btn.on_click(None)
-    assert captured.get("initial_fingerprint") is None
-
-    # Explicit Roll inside Flet edit dialog marks hw_changed and submits updated persona.
-    roll_btn = next(c for c in controls if getattr(c, "icon", None) == ft.Icons.CASINO_OUTLINED)
-    roll_btn.on_click(None)
-    captured.clear()
-    save_btn.on_click(None)
-    assert isinstance(captured.get("initial_fingerprint"), dict)
-
-
 def test_generate_chrome_persona_capability_gating(monkeypatch):
     monkeypatch.setattr(fingerprint, "_selected_chrome_supports_026", lambda **_: False)
     legacy = {
@@ -612,186 +512,6 @@ def _make_temp_bundle(root, name, *, verify_026=False, monkeypatch=None):
                 engine_mod.APPLE_SILICON_COHERENCE_BUNDLES | {b_sha},
             )
     return exe
-
-
-def test_mixed_core_flet_roll_respects_bound_core_both_directions(client, workdir, monkeypatch):
-    import asyncio
-
-    import flet as ft
-    import playwright.async_api as pw
-
-    from chrome_engine import engine as engine_mod
-    from chrome_engine import fetch
-    from chrome_engine import persona as chrome_persona
-    from chrome_engine.engine import ChromeEngine, EngineError
-    from src.services.browser import cores
-    from src.ui.dialogs.profile import open_profile_dialog
-
-    monkeypatch.setattr(engine_mod, "host_os", lambda: "macos")
-    monkeypatch.setattr(engine_mod, "NATIVE_REALM_BUNDLES", frozenset())
-    monkeypatch.setattr(engine_mod, "APPLE_SILICON_COHERENCE_BUNDLES", frozenset())
-    monkeypatch.delenv("FOXPROFILE_CHROME_EXECUTABLE", raising=False)
-
-    run19_exe = _make_temp_bundle(workdir, "run19", verify_026=False, monkeypatch=monkeypatch)
-    c026_exe = _make_temp_bundle(workdir, "cand026", verify_026=True, monkeypatch=monkeypatch)
-
-    class StopAtBrowser:
-        async def start(self):
-            raise RuntimeError("stop-before-browser")
-
-    monkeypatch.setattr(pw, "async_playwright", lambda: StopAtBrowser())
-
-    def walk(ctrl):
-        yield ctrl
-        for attr in ("content", "controls", "actions", "title"):
-            children = getattr(ctrl, attr, None)
-            for child in children if isinstance(children, list) else [children]:
-                if isinstance(child, ft.Control):
-                    yield from walk(child)
-
-    class DummyPage:
-        dialog = None
-
-        def update(self):
-            pass
-
-        def show_dialog(self, dlg):
-            self.dialog = dlg
-
-        def pop_dialog(self):
-            pass
-
-    pm = ProfileManager()
-
-    # Direction 1: default core is 026, profile is bound to Run #19.
-    monkeypatch.setattr(fetch, "installed_executable", lambda *_: c026_exe)
-    monkeypatch.setattr(
-        cores,
-        "bound_executable",
-        lambda engine_name, ver: run19_exe if ver == "148.0.7778.215" else c026_exe,
-    )
-    assert pm.add_profile("bound-run19", "", "macos", engine="chrome")
-    pdir1 = workdir / "camoufox_data/bound-run19"
-    chrome_persona.save(
-        pdir1,
-        chrome_persona.Persona(
-            seed=39,
-            platform="macos",
-            platform_version="14.6.1",
-            brand="Chrome",
-            hardware_concurrency=16,
-        ),
-    )
-    pm.profiles["bound-run19"].core_version = "148.0.7778.215"
-    pm.save_profiles()
-
-    page = DummyPage()
-    captured = {}
-
-    def on_save1(name, proxy, os_type, timezone, locale, engine, **kwargs):
-        captured.update(kwargs)
-        pm.update_profile(
-            "bound-run19",
-            name,
-            proxy,
-            os_type,
-            timezone,
-            locale,
-            **{
-                k: kwargs[k]
-                for k in (
-                    "webrtc_mode",
-                    "canvas_mode",
-                    "initial_fingerprint",
-                    "extension_ids",
-                )
-            },
-        )
-        return None
-
-    open_profile_dialog(page, None, on_save1, pm.profiles["bound-run19"], profile_manager=pm)
-    controls = list(walk(page.dialog))
-    next(c for c in controls if getattr(c, "icon", None) == ft.Icons.CASINO_OUTLINED).on_click(None)
-    page.dialog.actions[-1].content.on_click(None)
-
-    assert isinstance(captured["initial_fingerprint"], dict)
-    saved1 = chrome_persona.load(pdir1)
-    assert saved1 is not None
-    assert saved1.device_model is None
-    assert not saved1.requires_apple_silicon_026
-    with pytest.raises(RuntimeError, match="stop-before-browser"):
-        asyncio.run(
-            ChromeEngine(
-                pdir1, platform="macos", executable=run19_exe, version="148.0.7778.215"
-            ).start()
-        )
-
-    # Existing explicit 026 persona bytes still refuse cleanly on Run #19 without downgrade.
-    assert pm.add_profile("explicit-026-bound", "", "macos", engine="chrome")
-    pdir_exp = workdir / "camoufox_data/explicit-026-bound"
-    p_exp = chrome_persona.generate("macos", seed=3, coherence_026=True)
-    chrome_persona.save(pdir_exp, p_exp)
-    exp_bytes = chrome_persona.persona_path(pdir_exp).read_bytes()
-    with pytest.raises(EngineError, match="requires a verified 026\\+"):
-        asyncio.run(
-            ChromeEngine(
-                pdir_exp, platform="macos", executable=run19_exe, version="148.0.7778.215"
-            ).start()
-        )
-    assert chrome_persona.persona_path(pdir_exp).read_bytes() == exp_bytes
-
-    # Direction 2 (inverse): default core is Run #19, profile is bound to 026.
-    monkeypatch.setattr(fetch, "installed_executable", lambda *_: run19_exe)
-    assert pm.add_profile("bound-026", "", "macos", engine="chrome")
-    pdir2 = workdir / "camoufox_data/bound-026"
-    chrome_persona.save(
-        pdir2,
-        chrome_persona.Persona(
-            seed=45,
-            platform="macos",
-            platform_version="14.6.1",
-            brand="Chrome",
-            hardware_concurrency=8,
-        ),
-    )
-    pm.profiles["bound-026"].core_version = "148.0.7778.215-026"
-    pm.save_profiles()
-
-    page2 = DummyPage()
-    open_profile_dialog(
-        page2,
-        None,
-        lambda name, proxy, os_type, timezone, locale, engine, **kw: (
-            pm.update_profile(
-                "bound-026",
-                name,
-                proxy,
-                os_type,
-                timezone,
-                locale,
-                initial_fingerprint=kw["initial_fingerprint"],
-            )
-            and None
-        ),
-        pm.profiles["bound-026"],
-        profile_manager=pm,
-    )
-    controls2 = list(walk(page2.dialog))
-    next(c for c in controls2 if getattr(c, "icon", None) == ft.Icons.CASINO_OUTLINED).on_click(
-        None
-    )
-    page2.dialog.actions[-1].content.on_click(None)
-
-    saved2 = chrome_persona.load(pdir2)
-    assert saved2 is not None
-    assert saved2.device_model is not None
-    assert saved2.requires_apple_silicon_026
-    with pytest.raises(RuntimeError, match="stop-before-browser"):
-        asyncio.run(
-            ChromeEngine(
-                pdir2, platform="macos", executable=c026_exe, version="148.0.7778.215"
-            ).start()
-        )
 
 
 def test_legacy_auto_cpu_preserves_identity_and_stale_web_seed(client, workdir, monkeypatch):
@@ -964,398 +684,6 @@ def test_legacy_auto_cpu_preserves_identity_and_stale_web_seed(client, workdir, 
     assert migrated_full is not None
     assert migrated_full.requires_apple_silicon_026
     assert migrated_full.device_model == m026_full["device_model"]
-
-
-def test_save_contract_flet_cpu_patch_api_no_platform_and_atomic_refusal(
-    client, workdir, monkeypatch
-):
-    import flet as ft
-
-    from chrome_engine import engine as engine_mod
-    from chrome_engine import persona as chrome_persona
-    from src.services.browser import cores
-    from src.ui.dialogs.profile import open_profile_dialog
-
-    monkeypatch.setattr(engine_mod, "host_os", lambda: "macos")
-    monkeypatch.setattr(engine_mod, "NATIVE_REALM_BUNDLES", frozenset())
-    monkeypatch.setattr(engine_mod, "APPLE_SILICON_COHERENCE_BUNDLES", frozenset())
-    run19_exe = _make_temp_bundle(workdir, "run19_sc", verify_026=False, monkeypatch=monkeypatch)
-    monkeypatch.setenv("FOXPROFILE_CHROME_EXECUTABLE", str(run19_exe))
-    monkeypatch.setattr(cores, "bound_executable", lambda *_: run19_exe)
-
-    # 1. [P2] Desktop Flet CPU-only edit sends partial CPU edit and preserves newer Roll B.
-    assert (
-        client.post(
-            "/api/v1/profiles",
-            json={"name": "flet-cpu-race", "os_type": "macos", "engine": "chrome"},
-        ).status_code
-        == 201
-    )
-    race_dir = workdir / "camoufox_data/flet-cpu-race"
-    chrome_persona.save(
-        race_dir,
-        chrome_persona.Persona(
-            seed=6,
-            platform="macos",
-            platform_version="14.6.1",
-            brand="Edge",
-            hardware_concurrency=11,
-        ),
-    )
-
-    class DummyPage:
-        dialog = None
-
-        def update(self):
-            pass
-
-        def show_dialog(self, dlg):
-            self.dialog = dlg
-
-        def pop_dialog(self):
-            pass
-
-    def walk(ctrl):
-        yield ctrl
-        for attr in ("content", "controls", "actions", "title"):
-            children = getattr(ctrl, attr, None)
-            for child in children if isinstance(children, list) else [children]:
-                if isinstance(child, ft.Control):
-                    yield from walk(child)
-
-    pm = client.app.state.container.profile_manager
-    page = DummyPage()
-    captured = {}
-
-    def on_save(name, proxy, os_type, timezone, locale, engine, **kwargs):
-        captured.update(kwargs)
-        pm.update_profile(
-            "flet-cpu-race",
-            name,
-            proxy,
-            os_type,
-            timezone,
-            locale,
-            initial_fingerprint=kwargs["initial_fingerprint"],
-        )
-        return None
-
-    open_profile_dialog(page, None, on_save, pm.profiles["flet-cpu-race"], profile_manager=pm)
-
-    # While Flet Editor A is open, Editor B rolls to seed 45 on disk via PATCH.
-    assert (
-        client.patch(
-            "/api/v1/profiles/flet-cpu-race",
-            json={"initial_fingerprint": {"seed": 45, "platform": "macos"}},
-        ).status_code
-        == 200
-    )
-    rolled_b = chrome_persona.load(race_dir)
-    assert rolled_b is not None and rolled_b.seed == 45
-
-    # In Flet Editor A, select 12 Cores and Save without clicking Roll or changing OS.
-    ctrls = list(walk(page.dialog))
-    cores_dd = next(
-        c
-        for c in ctrls
-        if isinstance(c, ft.Dropdown)
-        and any(o.key == "12" for o in (c.options or []))
-        and any(o.key == "11" for o in (c.options or []))
-    )
-    cores_dd.value = "12"
-    cores_dd.on_select(None)
-    page.dialog.actions[-1].content.on_click(None)
-
-    assert captured["initial_fingerprint"] == {"platform": "macos", "hardware_concurrency": 12}
-    after_flet = chrome_persona.load(race_dir)
-    assert after_flet is not None
-    assert after_flet.seed == 45
-    assert after_flet.brand == rolled_b.brand
-    assert after_flet.platform_version == rolled_b.platform_version
-    assert after_flet.hardware_concurrency == 12
-
-    # 1b. [P2] Two-editor race WITHOUT persona present at open + uninitialized save & Roll.
-    assert (
-        client.post(
-            "/api/v1/profiles",
-            json={"name": "flet-uninit-race", "os_type": "macos", "engine": "chrome"},
-        ).status_code
-        == 201
-    )
-    uninit_dir = workdir / "camoufox_data/flet-uninit-race"
-    assert not chrome_persona.persona_path(uninit_dir).exists()
-
-    uninit_captured: dict = {}
-
-    def on_save_uninit(name, proxy, os_type, timezone, locale, engine, **kwargs):
-        uninit_captured.update(kwargs)
-        if kwargs["initial_fingerprint"] is not None:
-            pm.update_profile(
-                "flet-uninit-race",
-                name,
-                proxy,
-                os_type,
-                timezone,
-                locale,
-                initial_fingerprint=kwargs["initial_fingerprint"],
-            )
-        return None
-
-    with monkeypatch.context() as mc:
-        mc.setattr(chrome_persona.secrets, "randbelow", lambda _: 5)
-        page_meta = DummyPage()
-        open_profile_dialog(
-            page_meta, None, on_save_uninit, pm.profiles["flet-uninit-race"], profile_manager=pm
-        )
-        page_a = DummyPage()
-        open_profile_dialog(
-            page_a, None, on_save_uninit, pm.profiles["flet-uninit-race"], profile_manager=pm
-        )
-
-    assert (
-        client.patch(
-            "/api/v1/profiles/flet-uninit-race",
-            json={
-                "initial_fingerprint": {
-                    "seed": 45,
-                    "platform": "macos",
-                    "brand": "Edge",
-                    "hardware_concurrency": 16,
-                }
-            },
-        ).status_code
-        == 200
-    )
-    rolled_b_uninit = chrome_persona.load(uninit_dir)
-    assert rolled_b_uninit is not None and rolled_b_uninit.seed == 45
-    assert rolled_b_uninit.brand == "Edge" and rolled_b_uninit.hardware_concurrency == 16
-
-    # Metadata-only save in uninitialized Editor A_meta must not emit preview or clobber disk.
-    uninit_captured.clear()
-    page_meta.dialog.actions[-1].content.on_click(None)
-    assert uninit_captured["initial_fingerprint"] is None
-    after_meta = chrome_persona.load(uninit_dir)
-    assert after_meta == rolled_b_uninit
-
-    # CPU-only save in uninitialized Editor A must emit seedless patch and preserve 45 / Edge.
-    uninit_captured.clear()
-    ctrls_a = list(walk(page_a.dialog))
-    cores_a = next(
-        c
-        for c in ctrls_a
-        if isinstance(c, ft.Dropdown)
-        and any(o.key == "12" for o in (c.options or []))
-        and any(o.key == "11" for o in (c.options or []))
-    )
-    cores_a.value = "12"
-    cores_a.on_select(None)
-    page_a.dialog.actions[-1].content.on_click(None)
-    assert uninit_captured["initial_fingerprint"] == {
-        "platform": "macos",
-        "hardware_concurrency": 12,
-    }
-    after_uninit_cpu = chrome_persona.load(uninit_dir)
-    assert after_uninit_cpu is not None
-    assert after_uninit_cpu.seed == 45
-    assert after_uninit_cpu.brand == "Edge"
-    assert after_uninit_cpu.hardware_concurrency == 12
-
-    # Uninitialized CPU-only save when disk is still empty initializes with requested CPU.
-    assert (
-        client.post(
-            "/api/v1/profiles",
-            json={"name": "flet-uninit-empty", "os_type": "macos", "engine": "chrome"},
-        ).status_code
-        == 201
-    )
-    empty_captured: dict = {}
-    page_empty = DummyPage()
-    with monkeypatch.context() as mc:
-        mc.setattr(chrome_persona.secrets, "randbelow", lambda _: 5)
-        open_profile_dialog(
-            page_empty,
-            None,
-            lambda name, proxy, os_type, tz, loc, eng, **kw: (
-                empty_captured.update(kw),
-                pm.update_profile(
-                    "flet-uninit-empty",
-                    name,
-                    proxy,
-                    os_type,
-                    tz,
-                    loc,
-                    initial_fingerprint=kw["initial_fingerprint"],
-                ),
-                None,
-            )[2],
-            pm.profiles["flet-uninit-empty"],
-            profile_manager=pm,
-        )
-    cores_empty = next(
-        c
-        for c in walk(page_empty.dialog)
-        if isinstance(c, ft.Dropdown)
-        and any(o.key == "12" for o in (c.options or []))
-        and any(o.key == "11" for o in (c.options or []))
-    )
-    cores_empty.value = "12"
-    cores_empty.on_select(None)
-    page_empty.dialog.actions[-1].content.on_click(None)
-    assert empty_captured["initial_fingerprint"] == {
-        "platform": "macos",
-        "seed": 6,
-        "hardware_concurrency": 12,
-    }
-    empty_saved = chrome_persona.load(workdir / "camoufox_data/flet-uninit-empty")
-    assert (
-        empty_saved is not None
-        and empty_saved.platform == "macos"
-        and empty_saved.seed == 6
-        and empty_saved.hardware_concurrency == 12
-    )
-
-    # Explicit Roll on uninitialized profile still emits full persona payload with integer seed.
-    assert (
-        client.post(
-            "/api/v1/profiles",
-            json={"name": "flet-uninit-roll", "os_type": "macos", "engine": "chrome"},
-        ).status_code
-        == 201
-    )
-    roll_captured: dict = {}
-    page_roll = DummyPage()
-    open_profile_dialog(
-        page_roll,
-        None,
-        lambda name, proxy, os_type, tz, loc, eng, **kw: (
-            roll_captured.update(kw),
-            pm.update_profile(
-                "flet-uninit-roll",
-                name,
-                proxy,
-                os_type,
-                tz,
-                loc,
-                initial_fingerprint=kw["initial_fingerprint"],
-            ),
-            None,
-        )[2],
-        pm.profiles["flet-uninit-roll"],
-        profile_manager=pm,
-    )
-    ctrls_roll = list(walk(page_roll.dialog))
-    next(c for c in ctrls_roll if getattr(c, "icon", None) == ft.Icons.CASINO_OUTLINED).on_click(
-        None
-    )
-    page_roll.dialog.actions[-1].content.on_click(None)
-    assert isinstance(roll_captured["initial_fingerprint"].get("seed"), int)
-    roll_saved = chrome_persona.load(workdir / "camoufox_data/flet-uninit-roll")
-    assert (
-        roll_saved is not None and roll_saved.seed == roll_captured["initial_fingerprint"]["seed"]
-    )
-
-    # 2. [P2] API PATCH without inner `platform` works for saved & first-launch macOS + rejects invalid writer payloads.
-    chrome_persona.save(
-        race_dir,
-        chrome_persona.Persona(
-            seed=39,
-            platform="macos",
-            platform_version="14.6.1",
-            brand="Edge",
-            hardware_concurrency=16,
-        ),
-    )
-    assert (
-        client.patch(
-            "/api/v1/profiles/flet-cpu-race",
-            json={"initial_fingerprint": {"hardware_concurrency": 12}},
-        ).status_code
-        == 200
-    )
-    saved_12 = chrome_persona.load(race_dir)
-    assert saved_12 is not None
-    assert (
-        saved_12.seed == 39 and saved_12.platform == "macos" and saved_12.hardware_concurrency == 12
-    )
-
-    assert (
-        client.patch(
-            "/api/v1/profiles/flet-cpu-race",
-            json={"initial_fingerprint": {"hardware_concurrency": None}},
-        ).status_code
-        == 200
-    )
-    saved_auto = chrome_persona.load(race_dir)
-    assert saved_auto is not None
-    assert (
-        saved_auto.seed == 39
-        and saved_auto.platform == "macos"
-        and saved_auto.hardware_concurrency
-        == chrome_persona.default_cpu_for_persona("macos", 39, coherence_026=False)
-    )
-
-    for pname, cpu_val in (("fresh-mac-12", 12), ("fresh-mac-auto", None)):
-        assert (
-            client.post(
-                "/api/v1/profiles",
-                json={"name": pname, "os_type": "macos", "engine": "chrome"},
-            ).status_code
-            == 201
-        )
-        assert (
-            client.patch(
-                f"/api/v1/profiles/{pname}",
-                json={"initial_fingerprint": {"hardware_concurrency": cpu_val}},
-            ).status_code
-            == 200
-        )
-        created_p = chrome_persona.load(workdir / "camoufox_data" / pname)
-        assert created_p is not None and created_p.platform == "macos"
-        if cpu_val is not None:
-            assert created_p.hardware_concurrency == cpu_val
-
-    # Invalid writer requests surface HTTP 400 and leave chrome_persona.json bytes untouched.
-    snap_invalid = chrome_persona.persona_path(race_dir).read_bytes()
-    for bad_fp in (
-        {"hardware_concurrency": 999},
-        {"platform": "windows", "hardware_concurrency": 12},
-    ):
-        bad_res = client.patch(
-            "/api/v1/profiles/flet-cpu-race",
-            json={"initial_fingerprint": bad_fp},
-        )
-        assert bad_res.status_code == 400
-        assert chrome_persona.persona_path(race_dir).read_bytes() == snap_invalid
-
-    # 3. [P2] Blocked 026 migration against bound Run #19 surfaces HTTP 400 & leaves file bytes identical.
-    assert (
-        client.post(
-            "/api/v1/profiles",
-            json={"name": "bound-run19-api", "os_type": "macos", "engine": "chrome"},
-        ).status_code
-        == 201
-    )
-    pm.profiles["bound-run19-api"].core_version = "148.0.7778.215"
-    pm.save_profiles()
-    b_dir = workdir / "camoufox_data/bound-run19-api"
-    chrome_persona.save(
-        b_dir,
-        chrome_persona.Persona(
-            seed=39,
-            platform="macos",
-            platform_version="14.6.1",
-            brand="Edge",
-            hardware_concurrency=16,
-        ),
-    )
-    snap_before = chrome_persona.persona_path(b_dir).read_bytes()
-    mig_payload = chrome_persona.generate("macos", seed=39, coherence_026=True).to_json()
-    ref_res = client.patch(
-        "/api/v1/profiles/bound-run19-api",
-        json={"initial_fingerprint": mig_payload},
-    )
-    assert ref_res.status_code == 400
-    assert chrome_persona.persona_path(b_dir).read_bytes() == snap_before
 
 
 def test_persistence_rollback_unbound_026_and_malformed_field_validation(workdir, monkeypatch):
@@ -1866,127 +1194,127 @@ def test_windows_display_presets_and_gpu_preview_follow_effective_core(monkeypat
     assert "NVIDIA GeForce RTX 4060" in fury_details["gpu_renderer"]
 
 
-def test_unbound_windows_fury_reroll_and_save_resolve_profile_executable(tmp_path, monkeypatch):
-    from pathlib import Path
-
-    import flet as ft
-
+def test_save_contract_api_no_platform_and_atomic_refusal(client, workdir, monkeypatch):
     from chrome_engine import engine as engine_mod
-    from chrome_engine import fetch
-    from chrome_engine import release as release_mod
-    from src.models.profile import Profile
+    from chrome_engine import persona as chrome_persona
     from src.services.browser import cores
-    from src.ui.dialogs import profile as profile_dialog_mod
 
-    legacy_148_exe = tmp_path / "chrome-148.exe"
-    fury_159_exe = tmp_path / "chrome-159.exe"
-    legacy_148_exe.write_bytes(b"148")
-    fury_159_exe.write_bytes(b"159")
+    monkeypatch.setattr(engine_mod, "host_os", lambda: "macos")
+    monkeypatch.setattr(engine_mod, "NATIVE_REALM_BUNDLES", frozenset())
+    monkeypatch.setattr(engine_mod, "APPLE_SILICON_COHERENCE_BUNDLES", frozenset())
+    run19_exe = _make_temp_bundle(workdir, "run19_sc", verify_026=False, monkeypatch=monkeypatch)
+    monkeypatch.setenv("FOXPROFILE_CHROME_EXECUTABLE", str(run19_exe))
+    monkeypatch.setattr(cores, "bound_executable", lambda *_: run19_exe)
 
-    monkeypatch.delenv("FOXPROFILE_CHROME_EXECUTABLE", raising=False)
-    monkeypatch.setattr(release_mod, "default_version", lambda: release_mod.LEGACY_148_VERSION)
-    monkeypatch.setattr(
-        fetch,
-        "installed_executable",
-        lambda version=None: (
-            fury_159_exe if version == release_mod.FURY_159_VERSION else legacy_148_exe
+    pm = client.app.state.container.profile_manager
+    assert (
+        client.post(
+            "/api/v1/profiles",
+            json={"name": "api-cpu-no-platform", "os_type": "macos", "engine": "chrome"},
+        ).status_code
+        == 201
+    )
+    race_dir = workdir / "camoufox_data/api-cpu-no-platform"
+
+    # API PATCH without inner `platform` works for saved & first-launch macOS + rejects invalid writer payloads.
+    chrome_persona.save(
+        race_dir,
+        chrome_persona.Persona(
+            seed=39,
+            platform="macos",
+            platform_version="14.6.1",
+            brand="Edge",
+            hardware_concurrency=16,
         ),
     )
-    monkeypatch.setattr(
-        cores,
-        "resolve_legacy_unbound_chrome_executable",
-        lambda ver: fury_159_exe if ver == release_mod.FURY_159_VERSION else legacy_148_exe,
-    )
-    monkeypatch.setattr(
-        engine_mod, "is_verified_fury_bundle", lambda exe: Path(exe) == fury_159_exe
-    )
-
-    prof_dir = tmp_path / "unbound-fury-win"
-    prof_dir.mkdir()
-    (prof_dir / "Last Version").write_text(release_mod.FURY_159_VERSION, encoding="utf-8")
-
-    # Default host core is 148, but the unbound profile's browser data identifies Fury 159.
-    assert fingerprint._selected_chrome_supports_026(target_os="windows") is False
     assert (
-        fingerprint._selected_chrome_supports_026(target_os="windows", profile_dir=prof_dir) is True
+        client.patch(
+            "/api/v1/profiles/api-cpu-no-platform",
+            json={"initial_fingerprint": {"hardware_concurrency": 12}},
+        ).status_code
+        == 200
+    )
+    saved_12 = chrome_persona.load(race_dir)
+    assert saved_12 is not None
+    assert (
+        saved_12.seed == 39 and saved_12.platform == "macos" and saved_12.hardware_concurrency == 12
     )
 
-    rolled = fingerprint.generate_chrome_persona("windows", roll_new=True, profile_dir=prof_dir)
-    for key in ("device_model", "screen_width", "screen_height", "device_scale_factor"):
-        assert rolled.get(key) is not None
-
-    fingerprint.save_chrome_persona(str(prof_dir), rolled)
-    saved = fingerprint.load_saved_chrome_persona(str(prof_dir))
-    assert saved is not None
-    assert saved["device_model"] == rolled["device_model"]
-    assert saved["screen_width"] == rolled["screen_width"]
-
-    # Desktop dialog reroll & save on the same unbound profile forwards profile_dir.
-    monkeypatch.setattr(profile_dialog_mod, "DATA_DIR", str(tmp_path))
-
-    class DummyPage:
-        dialog = None
-
-        def update(self):
-            pass
-
-        def show_dialog(self, dlg):
-            self.dialog = dlg
-
-        def pop_dialog(self):
-            pass
-
-    def walk(ctrl):
-        yield ctrl
-        for attr in ("content", "controls", "actions", "title"):
-            children = getattr(ctrl, attr, None)
-            for child in children if isinstance(children, list) else [children]:
-                if isinstance(child, ft.Control):
-                    yield from walk(child)
-
-    captured: dict[str, object] = {}
-
-    def on_save(*args, **kwargs):
-        captured["args"] = args
-        captured["kwargs"] = kwargs
-        return None
-
-    page = DummyPage()
-    profile_dialog_mod.open_profile_dialog(
-        page,
-        None,
-        on_save,
-        Profile("unbound-fury-win", engine="chrome", os_type="windows"),
+    assert (
+        client.patch(
+            "/api/v1/profiles/api-cpu-no-platform",
+            json={"initial_fingerprint": {"hardware_concurrency": None}},
+        ).status_code
+        == 200
     )
-    dialog = page.dialog
-    try:
-        roll_btn = next(
-            c
-            for c in walk(dialog.content)
-            if isinstance(c, ft.OutlinedButton) and c.icon == ft.Icons.CASINO_OUTLINED
+    saved_auto = chrome_persona.load(race_dir)
+    assert saved_auto is not None
+    assert (
+        saved_auto.seed == 39
+        and saved_auto.platform == "macos"
+        and saved_auto.hardware_concurrency
+        == chrome_persona.default_cpu_for_persona("macos", 39, coherence_026=False)
+    )
+
+    for pname, cpu_val in (("fresh-mac-12", 12), ("fresh-mac-auto", None)):
+        assert (
+            client.post(
+                "/api/v1/profiles",
+                json={"name": pname, "os_type": "macos", "engine": "chrome"},
+            ).status_code
+            == 201
         )
-        roll_btn.on_click(None)
-        dialog.actions[-1].content.on_click(None)
-    finally:
-        dialog.on_dismiss(None)
+        assert (
+            client.patch(
+                f"/api/v1/profiles/{pname}",
+                json={"initial_fingerprint": {"hardware_concurrency": cpu_val}},
+            ).status_code
+            == 200
+        )
+        created_p = chrome_persona.load(workdir / "camoufox_data" / pname)
+        assert created_p is not None and created_p.platform == "macos"
+        if cpu_val is not None:
+            assert created_p.hardware_concurrency == cpu_val
 
-    saved_payload = captured["kwargs"].get("initial_fingerprint")
-    assert isinstance(saved_payload, dict)
-    assert saved_payload.get("device_model") is not None
-    assert saved_payload.get("screen_width") is not None
+    # Invalid writer requests surface HTTP 400 and leave chrome_persona.json bytes untouched.
+    snap_invalid = chrome_persona.persona_path(race_dir).read_bytes()
+    for bad_fp in (
+        {"hardware_concurrency": 999},
+        {"platform": "windows", "hardware_concurrency": 12},
+    ):
+        bad_res = client.patch(
+            "/api/v1/profiles/api-cpu-no-platform",
+            json={"initial_fingerprint": bad_fp},
+        )
+        assert bad_res.status_code == 400
+        assert chrome_persona.persona_path(race_dir).read_bytes() == snap_invalid
 
-    # Fail closed: missing inferred executable must not fall back to the default binary.
-    monkeypatch.setattr(cores, "resolve_legacy_unbound_chrome_executable", lambda _ver: None)
+    # Blocked 026 migration against bound Run #19 surfaces HTTP 400 & leaves file bytes identical.
     assert (
-        fingerprint._selected_chrome_supports_026(target_os="windows", profile_dir=prof_dir)
-        is False
+        client.post(
+            "/api/v1/profiles",
+            json={"name": "bound-run19-api", "os_type": "macos", "engine": "chrome"},
+        ).status_code
+        == 201
     )
-
-    # Fail closed: corrupt profile data must not advertise Fury 026 support.
-    corrupt_dir = tmp_path / "corrupt-win"
-    (corrupt_dir / "Default").mkdir(parents=True)
-    (corrupt_dir / "Default" / "Preferences").write_text("{corrupt", encoding="utf-8")
-    assert (
-        fingerprint._selected_chrome_supports_026(target_os="windows", profile_dir=corrupt_dir)
-        is False
+    pm.profiles["bound-run19-api"].core_version = "148.0.7778.215"
+    pm.save_profiles()
+    b_dir = workdir / "camoufox_data/bound-run19-api"
+    chrome_persona.save(
+        b_dir,
+        chrome_persona.Persona(
+            seed=39,
+            platform="macos",
+            platform_version="14.6.1",
+            brand="Edge",
+            hardware_concurrency=16,
+        ),
     )
+    snap_before = chrome_persona.persona_path(b_dir).read_bytes()
+    mig_payload = chrome_persona.generate("macos", seed=39, coherence_026=True).to_json()
+    ref_res = client.patch(
+        "/api/v1/profiles/bound-run19-api",
+        json={"initial_fingerprint": mig_payload},
+    )
+    assert ref_res.status_code == 400
+    assert chrome_persona.persona_path(b_dir).read_bytes() == snap_before

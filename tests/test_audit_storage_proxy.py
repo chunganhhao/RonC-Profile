@@ -749,7 +749,6 @@ def test_mid_operation_disconnect_hooks_delete_export_and_core_backup(tmp_path, 
 def test_offline_reads_return_503_and_distinct_panel_and_desktop_status(tmp_path, monkeypatch):
     import errno
     from pathlib import Path
-    from unittest.mock import Mock
 
     from fastapi.testclient import TestClient
 
@@ -757,18 +756,13 @@ def test_offline_reads_return_503_and_distinct_panel_and_desktop_status(tmp_path
     from src.api.routes import profiles as profiles_route
     from src.core import config
     from src.core.container import Container
-    from src.core.strings import get_string
     from src.services.browser import fingerprint as fp_mod
-    from src.ui import app as ui_app
-    from src.ui.actions import cookies as cookie_actions
 
     profiles_file = tmp_path / "profiles.json"
     data_dir = tmp_path / "data"
     monkeypatch.setattr(manager_module, "PROFILES_FILE", str(profiles_file))
     monkeypatch.setattr(manager_module, "DATA_DIR", str(data_dir))
     monkeypatch.setattr(profiles_route, "DATA_DIR", str(data_dir))
-    monkeypatch.setattr(ui_app, "DATA_DIR", str(data_dir))
-    monkeypatch.setattr(cookie_actions, "DATA_DIR", str(data_dir))
 
     pm = manager_module.ProfileManager()
     assert pm.add_profile("WithFp", "", "macos", engine="chrome")
@@ -789,8 +783,6 @@ def test_offline_reads_return_503_and_distinct_panel_and_desktop_status(tmp_path
         return Path(path)
 
     monkeypatch.setattr(profiles_route, "require_data_dir_mounted", dynamic_mount)
-    monkeypatch.setattr(ui_app, "require_data_dir_mounted", dynamic_mount)
-    monkeypatch.setattr(cookie_actions, "require_data_dir_mounted", dynamic_mount)
 
     container = Container()
     container._instances["pm"] = pm
@@ -820,18 +812,6 @@ def test_offline_reads_return_503_and_distinct_panel_and_desktop_status(tmp_path
     r_note = client.patch("/api/v1/profiles/WithFp", json={"notes": "saved-offline"})
     assert r_note.status_code == 200 and r_note.json()["notes"] == "saved-offline"
 
-    # Desktop UI callers surface distinct storage-offline status instead of "no fingerprint".
-    assert ui_app.App._device_label("WithFp") == get_string("storage_offline_short")
-    captured_lines: list[str] = []
-    monkeypatch.setattr(
-        cookie_actions,
-        "open_cookie_dialog",
-        lambda _page, _name, fp_line, *_args: captured_lines.append(fp_line),
-    )
-    bl = Mock(is_running=Mock(return_value=False))
-    cookie_actions.manage_cookies(None, "WithFp", None, pm, bl, lambda _m: None)
-    assert captured_lines == [get_string("storage_offline")]
-
     # Remounted: original fingerprint summary restores and Fresh still shows fingerprint_none.
     offline["value"] = False
     assert client.get("/api/v1/profiles/WithFp/fingerprint").json()["exists"] is True
@@ -840,10 +820,6 @@ def test_offline_reads_return_503_and_distinct_panel_and_desktop_status(tmp_path
     by_name = {p["name"]: p for p in panel_back["profiles"]}
     assert by_name["WithFp"]["fingerprint"]["exists"] is True
     assert by_name["Fresh"]["fingerprint"] is None
-
-    captured_lines.clear()
-    cookie_actions.manage_cookies(None, "Fresh", None, pm, bl, lambda _m: None)
-    assert captured_lines == [get_string("fingerprint_none")]
 
 
 def test_root_conftest_overrides_ignore_dotenv_zero_and_scrubs_inherited_storage_env(tmp_path):
@@ -986,7 +962,6 @@ def test_r2_1_pending_staged_delete_fences_ops_and_cleans_on_retry(tmp_path, mon
     from src.services.browser import fingerprint as fp_mod
     from src.services.browser import runner as camoufox_runner
     from src.services.browser.launcher import BrowserLauncher
-    from src.ui.actions import cookies as cookie_actions
 
     profiles_file = tmp_path / "profiles.json"
     data_root = tmp_path / "data"
@@ -996,7 +971,6 @@ def test_r2_1_pending_staged_delete_fences_ops_and_cleans_on_retry(tmp_path, mon
     monkeypatch.setattr(camoufox_runner, "DATA_DIR", str(data_root))
     monkeypatch.setattr(chrome_runner, "DATA_DIR", str(data_root))
     monkeypatch.setattr(cookie_tool, "DATA_DIR", str(data_root))
-    monkeypatch.setattr(cookie_actions, "DATA_DIR", str(data_root))
     monkeypatch.setattr(camoufox_runner, "PROFILES_FILE", str(profiles_file))
 
     pm = manager_module.ProfileManager()
@@ -1097,18 +1071,6 @@ def test_r2_1_pending_staged_delete_fences_ops_and_cleans_on_retry(tmp_path, mon
     # Metadata-only PATCH (notes) still works while fenced.
     r_note = client.patch("/api/v1/profiles/StagedProf", json={"notes": "note-while-fenced"})
     assert r_note.status_code == 200 and r_note.json()["notes"] == "note-while-fenced"
-
-    # Desktop cookie dialog surfaces pending-delete message instead of fingerprint_none.
-    captured_lines: list[str] = []
-    monkeypatch.setattr(
-        cookie_actions,
-        "open_cookie_dialog",
-        lambda _page, _name, fp_line, *_args: captured_lines.append(fp_line),
-    )
-    cookie_actions.manage_cookies(
-        None, "StagedProf", None, pm, Mock(is_running=Mock(return_value=False)), lambda _m: None
-    )
-    assert len(captured_lines) == 1 and ".deleting_" in captured_lines[0]
 
     # Core backup_and_apply fails with CoreError and publishes 0 ZIPs.
     backup_root = tmp_path / "core_backups"
@@ -1583,9 +1545,7 @@ def test_r3_3_panel_and_desktop_distinguish_pending_delete_from_fresh(tmp_path, 
     from src.api.routes import profiles as profiles_route
     from src.core import config
     from src.core.container import Container
-    from src.core.strings import get_string
     from src.services.browser import fingerprint as fp_mod
-    from src.ui import app as ui_app
 
     profiles_file = tmp_path / "profiles.json"
     data_root = tmp_path / "data"
@@ -1593,7 +1553,6 @@ def test_r3_3_panel_and_desktop_distinguish_pending_delete_from_fresh(tmp_path, 
     monkeypatch.setattr(manager_module, "DATA_DIR", str(data_root))
     monkeypatch.setattr(config, "PROFILES_FILE", str(profiles_file))
     monkeypatch.setattr(profiles_route, "DATA_DIR", str(data_root))
-    monkeypatch.setattr(ui_app, "DATA_DIR", str(data_root))
 
     pm = manager_module.ProfileManager()
     assert pm.add_profile("PendingProf", "", "macos", engine="chrome")
@@ -1628,10 +1587,6 @@ def test_r3_3_panel_and_desktop_distinguish_pending_delete_from_fresh(tmp_path, 
     # Notes PATCH still succeeds while pending recovery.
     r_note = client.patch("/api/v1/profiles/PendingProf", json={"notes": "note-ok"})
     assert r_note.status_code == 200 and r_note.json()["notes"] == "note-ok"
-
-    # Desktop row label distinguishes pending_delete_short from fresh "".
-    assert ui_app.App._device_label("PendingProf") == get_string("pending_delete_short")
-    assert ui_app.App._device_label("FreshProf") == ""
 
     # Restoring staged payload transitions panel back to healthy fingerprint state.
     with config.PinnedStorageRoot(data_root) as pinned:
@@ -2835,3 +2790,38 @@ def test_r7_1_pre_commit_recovery_requires_original_inode_and_retires_journal(
     r_nd_after_cookie = client.get("/api/v1/profiles/NoDirProf/data-dir")
     assert r_nd_after_cookie.status_code == 200 and r_nd_after_cookie.json()["exists"] is True
     assert client.delete("/api/v1/profiles/NoDirProf").status_code == 200
+
+
+def test_proxy_pool_reload_caches_unchanged_bytes(tmp_path, monkeypatch):
+    import os
+
+    from src.services.proxy import pool as pool_mod
+    from src.services.proxy.pool import ProxyPoolService
+
+    path = tmp_path / "proxies.json"
+    pool = ProxyPoolService(file_path=str(path))
+    pool.add_proxy("198.51.100.10:8080", label="A")
+
+    real_loads = pool_mod.json.loads
+    loads_calls = 0
+
+    def counting_loads(*args, **kwargs):
+        nonlocal loads_calls
+        loads_calls += 1
+        return real_loads(*args, **kwargs)
+
+    monkeypatch.setattr(pool_mod.json, "loads", counting_loads)
+    pool.reload()
+    pool.reload()
+    assert loads_calls == 0
+
+    # Same-length, same-mtime overwrite still triggers a reload
+    stat = path.stat()
+    updated = path.read_text(encoding="utf-8").replace("198.51.100.10", "198.51.100.20")
+    assert len(updated.encode("utf-8")) == stat.st_size
+    path.write_text(updated, encoding="utf-8")
+    os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+
+    pool.reload()
+    assert loads_calls == 1
+    assert [e.proxy for e in pool.list_entries()] == ["198.51.100.20:8080"]

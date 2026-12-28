@@ -92,17 +92,17 @@ Chạy ứng dụng:
 
 ```bash
 python -m src.webview_app   # Cửa sổ desktop WebView mới (giao diện Obra + xem màn hình live)
-python -m src.main          # Cửa sổ desktop Flet cổ điển
+python -m src.main          # Cửa sổ desktop (pywebview, tự fallback sang Chromium --app / trình duyệt)
 ```
 
 - **macOS bấm đúp:** mở `run_ronc_profile.command` (tự dùng `.venv`, mở `src.webview_app`, tự lùi về `src.main` nếu chưa cài `pywebview`).
-- **Windows bấm đúp:** mở `run_ronc_profile.bat` (mặc định mở Flet `src.main`; thêm `--webview` để thử `src.webview_app`).
+- **Windows bấm đúp:** mở `run_ronc_profile.bat` (mặc định mở `pywebview` WebView2; nếu máy thiếu WebView2 sẽ tự fallback sang cửa sổ Chromium `--app` hoặc trình duyệt mặc định; cờ `--webview` cũ vẫn tương thích).
 
 Ứng dụng mở cửa sổ quản lý và chạy API tại `http://127.0.0.1:8000` (cổng loopback trống tự động với `src.webview_app`); tài liệu API ở `/docs`. Đặt `FOXPROFILE_LANG=vi` để dùng giao diện tiếng Việt.
 
 ## Kho hợp nhất
 
-Chạy `python -m src.webview_app`, chọn **Kho Mật khẩu** để quản lý thông tin đăng nhập, khóa API, ghi chú bảo mật và 2FA liên kết. Bản Flet cổ điển chỉ có hộp thoại 2FA, không có toàn bộ giao diện Kho.
+Chạy `python -m src.webview_app` (hoặc `python -m src.main`), chọn **Kho Mật khẩu** để quản lý thông tin đăng nhập, khóa API, ghi chú bảo mật và 2FA liên kết. Thêm `--browser` nếu muốn mở thẳng bằng cửa sổ Chromium `--app` hoặc trình duyệt mặc định.
 
 1. **Khởi tạo hoặc nâng cấp.** Trước khi nâng cấp, đóng mọi ứng dụng đang dùng kho và lưu một bản sao ngoại tuyến có bảo vệ của `totp_vault.json` cũ (có thể chứa bí mật chưa mã hóa). Nếu được hỏi, nhập mật khẩu 2FA hiện tại. Mật khẩu cũ dài 6–7 ký tự chỉ dùng để xác thực. Đặt và xác nhận Master Password mạnh, tối thiểu 8 ký tự, rồi chọn **Khởi tạo Kho**. Kiểm tra đúng tài khoản trước khi liên kết 2FA với mục đăng nhập. Sau khi ghép kho, giữ `secrets_vault.json`, `totp_vault.json` và tệp ẩn `.ronc_vault_paired.json` cùng nhau. Không trộn tệp từ các lần sao lưu khác nhau.
 2. **Khóa khi rời máy.** Bấm **Khóa**, đừng chỉ quay lại màn hình trước. Trong **Cài đặt**, chọn thời gian tự khóa khi không thao tác (mặc định 15 phút). Sau 30 giây, Kho sẽ thử xóa giá trị vừa sao chép nếu nội dung bảng tạm vẫn khớp. Thiếu quyền đọc bảng tạm hoặc đóng ứng dụng có thể khiến giá trị đó còn lại.
@@ -349,4 +349,4 @@ Mã nguồn, patch, font và browser engine bên thứ ba giữ nguyên license 
 - **[fingerprint-chromium](https://github.com/adryfish/fingerprint-chromium)** của **adryfish** (BSD-3-Clause) cho engine Chrome, bao gồm **[PR #109](https://github.com/adryfish/fingerprint-chromium/pull/109)** của **woolong900** (sửa tính địa chỉ pixel canvas trên patch nhiễu canvas của **[Bromite](https://github.com/bromite/bromite)** do **csagan5** / **Slaviro** viết).
 - **[ungoogled-chromium](https://github.com/ungoogled-software/ungoogled-chromium)** và **[ungoogled-chromium-macos](https://github.com/ungoogled-software/ungoogled-chromium-macos)** của The ungoogled-chromium Authors (BSD-3-Clause), cùng **[Chromium](https://chromium.googlesource.com/chromium/src)** và **[Google Dawn](https://dawn.googlesource.com/dawn)** (BSD-3-Clause).
 - Font **[Be Vietnam Pro](https://github.com/bettergui/BeVietnamPro)** và **[JetBrains Mono](https://github.com/JetBrains/JetBrainsMono)**, giấy phép SIL Open Font License 1.1 (`src/assets/fonts/`).
-- Hệ sinh thái thư viện Python và tự động hoá cốt lõi (**Flet**, **Playwright**, **FastAPI**, **Uvicorn**, **aiohttp**, **MCP Python SDK**, v.v.) — danh sách đầy đủ và license xem tại [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+- Hệ sinh thái thư viện Python và tự động hoá cốt lõi (**pywebview**, **Playwright**, **FastAPI**, **Uvicorn**, **aiohttp**, **MCP Python SDK**, v.v.) — danh sách đầy đủ và license xem tại [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

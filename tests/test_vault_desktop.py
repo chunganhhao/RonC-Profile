@@ -34,6 +34,7 @@ def test_desktop_download_policy(monkeypatch, platform):
     monkeypatch.setattr("uvicorn.Server", Mock())
     monkeypatch.setattr(webview_app, "_wait_for_server", Mock())
     monkeypatch.setattr(webview_app, "_initial_theme", lambda _: "light")
+    monkeypatch.setattr(webview_app, "_has_windows_webview2", lambda: True)
     cleanup_calls = []
     orig_cleanup = webview_app._DesktopBridge._cleanup_clipboard
     monkeypatch.setattr(
@@ -418,3 +419,130 @@ def test_legacy_upgrade_and_restore_to_fresh_store(tmp_path, monkeypatch):
     assert otp["id"] == detail["totp_entry_id"]
     assert (otp["issuer"], otp["digits"], otp["counter"]) == ("Demo", 8, 5)
     restarted.lock_all()
+
+
+def _run_webview_main(monkeypatch, *, platform: str, args: list[str], fake_webview):
+    import builtins
+    import sys
+    from types import SimpleNamespace
+
+    from src import webview_app
+
+    calls = {"started": [], "fallback": []}
+    fake_server = SimpleNamespace(
+        should_exit=False,
+        run=lambda: None,
+    )
+    fake_launcher = SimpleNamespace(shutdown_all=lambda: None)
+    fake_container = SimpleNamespace(browser_launcher=fake_launcher)
+
+    class _FakeThread:
+        def __init__(self, target=None, daemon=None, name=None):
+            self._alive = True
+
+        def start(self):
+            pass
+
+        def is_alive(self):
+            return self._alive
+
+        def join(self, timeout=None):
+            self._alive = False
+
+    monkeypatch.setattr(webview_app.sys, "platform", platform)
+    monkeypatch.setattr(sys, "argv", ["webview_app", *args])
+    monkeypatch.setenv("FOXPROFILE_IGNORE_DOTENV", "1")
+    monkeypatch.setattr(webview_app.threading, "Thread", _FakeThread)
+    monkeypatch.setattr(webview_app, "_wait_for_server", lambda *_a, **_kw: None)
+    monkeypatch.setattr(webview_app, "_pick_free_port", lambda: 19999)
+    monkeypatch.setattr(webview_app, "_initial_theme", lambda _p: "light")
+    monkeypatch.setattr(
+        webview_app,
+        "_run_browser_server_loop",
+        lambda url, _logger: calls["fallback"].append(url),
+    )
+
+    real_import = builtins.__import__
+
+    def _fake_import(name, globals=None, locals=None, fromlist=(), level=0):
+        if name == "webview":
+            if isinstance(fake_webview, BaseException):
+                raise fake_webview
+            return fake_webview
+        if name == "uvicorn":
+            return SimpleNamespace(Config=lambda **_kw: None, Server=lambda _cfg: fake_server)
+        return real_import(name, globals, locals, fromlist, level)
+
+    monkeypatch.setattr(builtins, "__import__", _fake_import)
+    monkeypatch.setattr("src.core.container.Container", lambda: fake_container)
+    monkeypatch.setattr("src.api.app.create_app", lambda *_a, **_kw: object())
+    monkeypatch.setattr("src.services.browser.process.raise_open_file_limit", lambda: None)
+
+    if fake_webview is not None and not isinstance(fake_webview, BaseException):
+        fake_webview.start = lambda **kw: calls["started"].append(kw)
+
+    webview_app.main()
+    return calls
+
+
+def test_webview_windows_with_webview2_forces_edgechromium(monkeypatch):
+    from types import SimpleNamespace
+
+    from src import webview_app
+
+    class _FakeEvent:
+        def __init__(self):
+            self.handlers = []
+
+        def __iadd__(self, fn):
+            self.handlers.append(fn)
+            return self
+
+    win = SimpleNamespace(events=SimpleNamespace(closed=_FakeEvent()))
+    fake_wv = SimpleNamespace(
+        settings={},
+        create_window=lambda *_a, **_kw: win,
+    )
+    monkeypatch.setattr(webview_app, "_has_windows_webview2", lambda: True)
+    calls = _run_webview_main(monkeypatch, platform="win32", args=[], fake_webview=fake_wv)
+    assert calls["started"] == [{"private_mode": False, "gui": "edgechromium"}]
+    assert calls["fallback"] == []
+
+
+def test_webview_windows_without_webview2_opens_chrome_app(monkeypatch):
+    from types import SimpleNamespace
+
+    from src import webview_app
+
+    fake_wv = SimpleNamespace(settings={}, create_window=lambda *_a, **_kw: None)
+    monkeypatch.setattr(webview_app, "_has_windows_webview2", lambda: False)
+    calls = _run_webview_main(monkeypatch, platform="win32", args=[], fake_webview=fake_wv)
+    assert calls["started"] == []
+    assert calls["fallback"] == ["http://127.0.0.1:19999/"]
+
+    popen_calls = []
+    monkeypatch.setattr(webview_app, "_find_app_mode_browser", lambda: "C:/Chrome/chrome.exe")
+    monkeypatch.setattr(webview_app.subprocess, "Popen", lambda cmd, **_kw: popen_calls.append(cmd))
+    assert webview_app._open_browser_fallback("http://127.0.0.1:19999/") == "chrome-app"
+    assert popen_calls == [["C:/Chrome/chrome.exe", "--app=http://127.0.0.1:19999/"]]
+
+
+def test_webview_windows_without_webview2_or_chromium_uses_default_browser(monkeypatch):
+    from src import webview_app
+
+    opened = []
+    monkeypatch.setattr(webview_app, "_find_app_mode_browser", lambda: None)
+    monkeypatch.setattr(webview_app.webbrowser, "open", lambda url: opened.append(url) or True)
+    assert webview_app._open_browser_fallback("http://127.0.0.1:19999/") == "default-browser"
+    assert opened == ["http://127.0.0.1:19999/"]
+
+
+def test_webview_import_error_falls_back_to_browser_without_exit(monkeypatch):
+    calls = _run_webview_main(
+        monkeypatch,
+        platform="win32",
+        args=[],
+        fake_webview=ImportError("no pywebview"),
+    )
+    assert calls["started"] == []
+    assert calls["fallback"] == ["http://127.0.0.1:19999/"]

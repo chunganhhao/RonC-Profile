@@ -359,8 +359,6 @@ def test_geoip_draw_cannot_change_the_kept_locale(monkeypatch):
 
 
 def test_geo_source_parsers_ignore_non_string_fields_and_non_dict_json(monkeypatch):
-    from src.ui.dialogs.profile import _resolve_ip_timezone
-
     payloads = [
         {"ip": "198.51.100.10", "country": "FR", "city": ["Paris"], "timezone": ["Europe/Paris"]},
         {
@@ -389,20 +387,6 @@ def test_geo_source_parsers_ignore_non_string_fields_and_non_dict_json(monkeypat
     assert ipapi_res.country == "JP"
     assert ipapi_res.city is None
     assert ipapi_res.timezone is None
-
-    geo_res = geo_check.GeoCheckResult(
-        exit_ip="198.51.100.10",
-        country="FR",
-        auto_timezone="Europe/Paris",
-        suggested_locale="fr-FR",
-        timezone="Europe/Paris",
-        timezone_pinned=False,
-        locale="fr-FR",
-        locale_pinned=False,
-        sources=[ipinfo_res, ipapi_res],
-        warnings=[],
-    )
-    assert _resolve_ip_timezone(geo_res) == "Europe/Paris"
 
     assert geo_check._ipinfo(None).error == "unexpected response"
     assert geo_check._ipapi(None).error == "unexpected response"

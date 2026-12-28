@@ -1,14 +1,266 @@
+import inspect
 import sys
 import threading
 
+# Minimal in-test state + launcher harness (retained after removing Flet src/ui).
+import time
+from collections.abc import Callable
+
 import pytest
 
-from src.core.strings import get_string
-from src.models.profile import Profile
+from src.core.logging import get_logger
+from src.core.strings import ProfileStoreBusyMessage, get_string, localize_launch_error
+from src.interfaces.protocols import IBrowserLauncher, IProfileManager
+from src.models.profile import Profile, valid_timestamp
 from src.services.browser import launcher as launcher_mod
-from src.services.browser.launcher import BrowserLauncher, ProfileBusyError
-from src.ui.actions.browser import launch_or_stop
-from src.ui.state import AppState
+from src.services.browser.launcher import (
+    BrowserLauncher,
+    ProfileBusyError,
+    create_session_timestamp_hooks,
+)
+
+PAGE_SIZE_OPTIONS: tuple[int, ...] = (5, 10, 20, 50, 100, 200)
+ITEMS_PER_PAGE = 20
+_LOG_FLUSH_INTERVAL = 0.15
+
+
+def _display_log_line(message: str) -> str:
+    if "LAUNCH_FAILED:" in message:
+        message = localize_launch_error(message)
+    return f"> {message}"
+
+
+class AppState:
+    def __init__(self) -> None:
+        self.current_page: int = 1
+        self.items_per_page: int = ITEMS_PER_PAGE
+        self.search_query: str = ""
+        self.include_recovery_search: bool = False
+        self.log_collapsed: bool = False
+
+        self._log_lines: list[str] = []
+        self._loading_profiles: set[str] = set()
+        self._stopping_profiles: set[str] = set()
+        # Profiles whose last launch exited before it was ready.
+        self.failed: dict[str, str] = {}
+        self._loading_lock = threading.Lock()
+        self._log_lock = threading.Lock()
+        self._last_log_ui_update: float = 0.0
+        self._log_flush_at: float | None = None
+        self._refresh_requested = threading.Event()
+        self._last_running_snapshot: set[str] = set()
+        self._ui_update_lock = threading.Lock()
+        self._selected_profiles: set[str] = set()
+        self._selection_lock = threading.Lock()
+
+    def is_loading(self, name: str) -> bool:
+        with self._loading_lock:
+            return name in self._loading_profiles
+
+    def set_loading(self, name: str, value: bool) -> None:
+        with self._loading_lock:
+            if value:
+                self._loading_profiles.add(name)
+            else:
+                self._loading_profiles.discard(name)
+
+    def is_stopping(self, name: str) -> bool:
+        with self._loading_lock:
+            return name in self._stopping_profiles
+
+    def set_stopping(self, name: str, value: bool) -> None:
+        with self._loading_lock:
+            if value:
+                self._stopping_profiles.add(name)
+            else:
+                self._stopping_profiles.discard(name)
+
+    def schedule_refresh(self) -> None:
+        self._refresh_requested.set()
+
+    def consume_refresh(self) -> bool:
+        if self._refresh_requested.is_set():
+            self._refresh_requested.clear()
+            return True
+        return False
+
+    def add_log(self, message: str) -> bool:
+        force = (
+            message == get_string("browser_started")
+            or message.startswith(get_string("session_ended", name=""))
+            or "LAUNCH_FAILED:" in message
+            or "Error" in message
+        )
+        now = time.monotonic()
+        with self._log_lock:
+            self._log_lines.append(message)
+            if force or now - self._last_log_ui_update >= _LOG_FLUSH_INTERVAL:
+                self._log_flush_at = now
+                return True
+            if self._log_flush_at is None:
+                self._log_flush_at = self._last_log_ui_update + _LOG_FLUSH_INTERVAL
+        return False
+
+    def flush_log(self) -> str | None:
+        with self._log_lock:
+            now = time.monotonic()
+            if self._log_flush_at is None or now < self._log_flush_at:
+                return None
+            self._log_flush_at = None
+            self._last_log_ui_update = now
+            return "\n".join(_display_log_line(message) for message in self._log_lines[-50:])
+
+    def get_all_log_lines(self) -> list[str]:
+        with self._log_lock:
+            return [_display_log_line(message) for message in self._log_lines]
+
+    def toggle_selection(self, name: str) -> None:
+        with self._selection_lock:
+            if name in self._selected_profiles:
+                self._selected_profiles.discard(name)
+            else:
+                self._selected_profiles.add(name)
+
+    def is_selected(self, name: str) -> bool:
+        with self._selection_lock:
+            return name in self._selected_profiles
+
+    def selected_names(self) -> set[str]:
+        with self._selection_lock:
+            return set(self._selected_profiles)
+
+    def clear_selection(self) -> None:
+        with self._selection_lock:
+            self._selected_profiles.clear()
+
+    def select_all(self, names: list[str]) -> None:
+        with self._selection_lock:
+            self._selected_profiles.update(names)
+
+
+logger = get_logger("test.launcher.harness")
+
+
+def effective_idle_timestamp(profile: Profile) -> tuple[float | None, str]:
+    """Return (timestamp, tooltip_key) preferring the latest stop time over launch time."""
+    stopped_ts = valid_timestamp(getattr(profile, "last_stopped_at", None))
+    launched_ts = valid_timestamp(getattr(profile, "last_launched_at", None))
+    if stopped_ts is not None and (launched_ts is None or stopped_ts >= launched_ts):
+        return stopped_ts, "last_stopped_tooltip"
+    return launched_ts, "last_launched_tooltip"
+
+
+def _supports_control_param(bl: IBrowserLauncher) -> bool:
+    start_fn = getattr(bl, "start_thread", None)
+    if not callable(start_fn):
+        return False
+    try:
+        sig = inspect.signature(start_fn)
+    except (TypeError, ValueError):
+        return False
+    return "control" in sig.parameters or any(
+        p.kind is inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+    )
+
+
+def launch_or_stop(
+    name: str,
+    pm: IProfileManager,
+    bl: IBrowserLauncher,
+    state: AppState,
+    log: Callable[[str], None],
+) -> None:
+    profile = pm.profiles.get(name)
+    if not profile or state.is_stopping(name):
+        return
+
+    if bl.is_running(name):
+        state.set_stopping(name, True)
+
+        def do_stop() -> None:
+            try:
+                bl.stop_profile(name)
+            finally:
+                state.failed.pop(name, None)
+                state.set_loading(name, False)
+                state.set_stopping(name, False)
+                state.schedule_refresh()
+
+        try:
+            log(get_string("stopping_profile", name=name))
+            state.schedule_refresh()
+            threading.Thread(target=do_stop, daemon=True).start()
+        except Exception:
+            state.set_stopping(name, False)
+            state.schedule_refresh()
+            raise
+        return
+
+    try:
+        on_session_ready, record_launch_ready, record_session_stop = create_session_timestamp_hooks(
+            pm, bl, name, log=logger
+        )
+    except Exception as exc:
+        logger.warning("Failed to prepare launch hooks for %s: %s", name, exc)
+        state.failed[name] = str(exc) or get_string("stamp_failed")
+        log(get_string("error_starting", error=exc))
+        state.schedule_refresh()
+        return
+
+    state.set_loading(name, True)
+    state.failed.pop(name, None)
+    log(get_string("launching_profile", name=name))
+    state.schedule_refresh()
+    ready = threading.Event()
+
+    def _on_ready() -> None:
+        ready.set()
+        state.failed.pop(name, None)
+        state.set_loading(name, False)
+        record_launch_ready()
+        state.schedule_refresh()
+
+    def _on_stop() -> None:
+        if not ready.is_set() and not state.is_stopping(name):
+            state.failed.setdefault(name, get_string("stamp_failed"))
+        state.set_loading(name, False)
+        state.schedule_refresh()
+
+    def _launch_log(message: str) -> None:
+        if "LAUNCH_FAILED:" in message and not state.is_stopping(name):
+            reason = (
+                ProfileStoreBusyMessage()
+                if isinstance(message, ProfileStoreBusyMessage)
+                else message.split("LAUNCH_FAILED:", 1)[1].strip()
+            )
+            state.failed[name] = reason or get_string("stamp_failed")
+        log(message)
+
+    try:
+        start_kwargs: dict[str, object] = {
+            "on_ready": _on_ready,
+            "on_stop": _on_stop,
+            "on_session_ready": on_session_ready,
+            "on_session_stop": record_session_stop,
+        }
+        if _supports_control_param(bl):
+            start_kwargs["control"] = False
+        started = bl.start_thread(
+            profile,
+            _launch_log,
+            None,
+            **start_kwargs,
+        )
+    except ProfileBusyError:
+        state.set_loading(name, False)
+        log(get_string("profile_busy", name=name))
+        state.schedule_refresh()
+        return
+    if not started:
+        # Launched elsewhere (API, MCP) since the check above; none of the
+        # callbacks will fire for this click.
+        state.set_loading(name, False)
+        state.schedule_refresh()
 
 
 class FakeProc:
@@ -444,7 +696,6 @@ def test_session_scoped_stop_handles_shutdown_all_pre_ready_and_stale_stop_race(
     from src.api.routes import browser as browser_routes
     from src.services.browser import process
     from src.services.profile import manager as pm_mod
-    from src.ui.components.profile_card import effective_idle_timestamp
 
     monkeypatch.setattr(pm_mod, "PROFILES_FILE", str(tmp_path / "profiles.json"))
     monkeypatch.setattr(pm_mod, "DATA_DIR", str(tmp_path / "data"))
@@ -589,7 +840,6 @@ def test_exit_during_on_ready_keeps_http_200_and_persists_stop_timestamp(tmp_pat
     from src.core.container import Container
     from src.services.browser import process
     from src.services.profile import manager as pm_mod
-    from src.ui.components.profile_card import effective_idle_timestamp
 
     monkeypatch.setattr(pm_mod, "PROFILES_FILE", str(tmp_path / "profiles.json"))
     monkeypatch.setattr(pm_mod, "DATA_DIR", str(tmp_path / "data"))
@@ -689,7 +939,6 @@ def test_failed_relaunch_does_not_cancel_valid_stop_of_previous_session(tmp_path
     from src.core.container import Container
     from src.services.browser import process
     from src.services.profile import manager as pm_mod
-    from src.ui.components.profile_card import effective_idle_timestamp
 
     monkeypatch.setattr(pm_mod, "PROFILES_FILE", str(tmp_path / "profiles.json"))
     monkeypatch.setattr(pm_mod, "DATA_DIR", str(tmp_path / "data"))
@@ -863,7 +1112,6 @@ def test_late_ready_from_dead_session_cannot_reclaim_ownership_from_newer_sessio
     from src.core.container import Container
     from src.services.browser import process
     from src.services.profile import manager as pm_mod
-    from src.ui.components.profile_card import effective_idle_timestamp
 
     monkeypatch.setattr(pm_mod, "PROFILES_FILE", str(tmp_path / "profiles.json"))
     monkeypatch.setattr(pm_mod, "DATA_DIR", str(tmp_path / "data"))
@@ -975,7 +1223,6 @@ def test_clean_process_exit_atexit_persists_stop_when_on_ready_is_slow(tmp_path)
     import subprocess
 
     from src.services.profile import manager as pm_mod
-    from src.ui.components.profile_card import effective_idle_timestamp
 
     profiles_file = tmp_path / "profiles.json"
     data_dir = tmp_path / "data"
@@ -1070,7 +1317,6 @@ def test_ready_publish_and_exit_race_never_returns_502_after_owner_bound(tmp_pat
     from src.services.browser import launcher as launcher_mod
     from src.services.browser import process
     from src.services.profile import manager as pm_mod
-    from src.ui.components.profile_card import effective_idle_timestamp
 
     monkeypatch.setattr(pm_mod, "PROFILES_FILE", str(tmp_path / "profiles.json"))
     monkeypatch.setattr(pm_mod, "DATA_DIR", str(tmp_path / "data"))
@@ -1246,7 +1492,6 @@ def test_clock_rollback_and_future_zip_timestamps_update_on_new_session(tmp_path
     from src.core.container import Container
     from src.services.browser import process
     from src.services.profile import manager as pm_mod
-    from src.ui.components.profile_card import effective_idle_timestamp
 
     monkeypatch.setattr(pm_mod, "PROFILES_FILE", str(tmp_path / "profiles.json"))
     monkeypatch.setattr(pm_mod, "DATA_DIR", str(tmp_path / "data"))
@@ -1468,7 +1713,6 @@ def test_same_launcher_session_order_never_inverts_when_claim_gated(tmp_path, mo
     from src.core.container import Container
     from src.services.browser import process
     from src.services.profile import manager as pm_mod
-    from src.ui.components.profile_card import effective_idle_timestamp
 
     profiles_file = tmp_path / "profiles.json"
     data_dir = tmp_path / "data"
@@ -1624,7 +1868,6 @@ def test_cross_process_delayed_stop_never_overwrites_newer_session_and_zip_canno
     from src.services.browser import process
     from src.services.browser.lease import profile_lease
     from src.services.profile import manager as pm_mod
-    from src.ui.components.profile_card import effective_idle_timestamp
 
     profiles_file = tmp_path / "profiles.json"
     data_dir = tmp_path / "data"
@@ -1875,7 +2118,6 @@ def test_cross_process_delayed_claim_never_overwrites_newer_session_after_lease_
 
     from src.services.browser.lease import profile_lease, read_lease_owner
     from src.services.profile import manager as pm_mod
-    from src.ui.components.profile_card import effective_idle_timestamp
 
     profiles_file = tmp_path / "profiles.json"
     data_dir = tmp_path / "data"
@@ -2420,7 +2662,6 @@ def test_readonly_cookie_export_between_child_exit_and_stop_preserves_stop_times
     from src.services.browser import cookies, process
     from src.services.browser.lease import read_lease_owner
     from src.services.profile import manager as pm_mod
-    from src.ui.components.profile_card import effective_idle_timestamp
 
     profiles_file = tmp_path / "profiles.json"
     data_dir = tmp_path / "data"
@@ -2564,7 +2805,6 @@ def test_transient_claim_timeout_on_launch_recovers_on_stop_after_seq_lease_rele
     from src.services.browser import process
     from src.services.browser.lease import _lease_file, profile_lease
     from src.services.profile import manager as pm_mod
-    from src.ui.components.profile_card import effective_idle_timestamp
 
     profiles_file = tmp_path / "profiles.json"
     data_dir = tmp_path / "data"
@@ -2700,7 +2940,6 @@ def test_rename_or_delete_and_name_reuse_blocks_stale_unclaimed_and_claimed_call
     from src.services.browser import process
     from src.services.browser.lease import profile_lease
     from src.services.profile import manager as pm_mod
-    from src.ui.components.profile_card import effective_idle_timestamp
 
     monkeypatch.setattr("src.api.routes.profiles.chrome_prefetch.start", lambda: None)
 

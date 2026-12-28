@@ -426,7 +426,6 @@ def test_p1_1_activation_and_runner_gate_block_unreleased_fury(tmp_path, monkeyp
     from src.models.profile import Profile
     from src.services.browser.launcher import BrowserLauncher
     from src.services.profile import manager
-    from src.ui.dialogs import cores as cores_dialog
 
     exe, digest = _make_fake_fury_app(tmp_path)
     fury_rel = Release(
@@ -543,39 +542,6 @@ def test_p1_1_activation_and_runner_gate_block_unreleased_fury(tmp_path, monkeyp
     )
     rc = asyncio.run(chrome_runner.run_browser("p-mac", "None", "macos"))
     assert rc == 1
-
-    # Desktop Core Manager dialog keeps Apply disabled even when both confirmations are checked.
-    captured = {}
-
-    class FakePage:
-        def update(self):
-            return None
-
-    monkeypatch.setattr(
-        cores_dialog, "show_modal_dialog", lambda _p, dlg, **_kw: captured.setdefault("dlg", dlg)
-    )
-    monkeypatch.setattr(cores_dialog, "bind_responsive_dialog", lambda *_a, **_kw: None)
-    cores_dialog.open_core_manager(FakePage(), pm=pm, bl=bl)
-    controls = captured["dlg"].content.content.controls
-    choices, _confirm, profiles, backup_cb, apply_cb, apply_btn, result_txt = (
-        controls[3],
-        controls[4],
-        controls[6],
-        controls[7],
-        controls[8],
-        controls[9],
-        controls[13],
-    )
-    choices.value = f"chrome:{FURY_158_VERSION}"
-    choices.on_select(None)
-    profiles.value = "p-mac"
-    profiles.on_select(None)
-    backup_cb.value = True
-    backup_cb.on_change(None)
-    apply_cb.value = True
-    apply_cb.on_change(None)
-    assert apply_btn.disabled is True
-    assert "WAN/DNS signoff" in result_txt.value
 
 
 def test_p1_2_pinned_release_rejects_wrong_layout_and_unverified_executable(tmp_path, monkeypatch):

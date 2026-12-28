@@ -1120,6 +1120,6 @@ globalThis.Navigator = Navigator;
   console.log('NODE_ANTI_CDP_OK');
 }})().catch((e) => {{ console.error(e); process.exit(1); }});
 """
-    proc = subprocess.run([node_bin, "-e", probe_js], capture_output=True, text=True, timeout=15)
+    proc = subprocess.run([node_bin], input=probe_js, capture_output=True, text=True, timeout=15)
     assert proc.returncode == 0, f"stderr={proc.stderr}\nstdout={proc.stdout}"
     assert "NODE_ANTI_CDP_OK" in proc.stdout

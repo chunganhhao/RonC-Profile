@@ -78,7 +78,7 @@ Declared in [`requirements.txt`](requirements.txt), [`requirements-dev.txt`](req
 
 | Component | Upstream URL | Author / Organization | License | Role |
 | --- | --- | --- | --- | --- |
-| `flet` | https://github.com/flet-dev/flet | Appveyor Systems Inc. | Apache-2.0 | Desktop UI (Flutter renderer) |
+| `pywebview` | https://github.com/r0x0r/pywebview | Roman Sirokov | BSD-3-Clause | Native desktop WebView wrapper (WKWebView / WebView2 / WebKitGTK) |
 | `camoucat` | https://github.com/daijro/camoucat | daijro | MIT (browser MPL-2.0) | Firefox anti-detect engine client |
 | `camoucore` | https://github.com/CamouBrowser/camoucore | JWriter20 / daijro | MIT | Browser launcher paired with `camoucat` |
 | `playwright` | https://github.com/microsoft/playwright-python | Microsoft Corporation | Apache-2.0 | Browser automation driver |

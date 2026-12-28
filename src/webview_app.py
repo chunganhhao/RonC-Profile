@@ -4,7 +4,9 @@
 
 Runs the exact same web UI (`src/web/index.html`) inside the OS WebView
 (WKWebView on macOS, WebView2 on Windows, WebKitGTK on Linux) in a single
-Python process. Flet desktop (`src/main.py`) remains untouched.
+Python process. When pywebview or Windows Edge WebView2 is unavailable (or
+`--browser` is passed), falls back cleanly to a Chromium `--app` window or
+the default system browser.
 """
 
 from __future__ import annotations
@@ -13,12 +15,16 @@ import argparse
 import contextlib
 import inspect
 import os
+import shutil
+import signal
 import socket
+import subprocess
 import sys
 import tempfile
 import threading
 import time
 import urllib.request
+import webbrowser
 from pathlib import Path
 from typing import Any
 
@@ -402,24 +408,112 @@ def _wait_for_server(url: str, thread: threading.Thread, timeout: float = 10.0) 
     raise RuntimeError(f"Timed out waiting for local panel at {url}")
 
 
+def _has_windows_webview2() -> bool:
+    """Return False when Windows lacks Edge WebView2 so pywebview never falls back to IE11 MSHTML."""
+    if sys.platform != "win32":
+        return True
+    try:
+        from webview.platforms import winforms
+
+        return bool(winforms._is_chromium())
+    except Exception:
+        return False
+
+
+def _find_app_mode_browser() -> str | None:
+    """Locate a Chromium-family binary that supports standalone `--app=<url>` windows."""
+    for name in ("google-chrome", "chrome", "chromium", "msedge", "brave"):
+        found = shutil.which(name)
+        if found:
+            return found
+    candidates: list[Path] = []
+    if sys.platform == "win32":
+        for env_key in ("PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA"):
+            base = os.getenv(env_key)
+            if not base:
+                continue
+            root = Path(base)
+            candidates.extend(
+                [
+                    root / "Google" / "Chrome" / "Application" / "chrome.exe",
+                    root / "Microsoft" / "Edge" / "Application" / "msedge.exe",
+                    root / "BraveSoftware" / "Brave-Browser" / "Application" / "brave.exe",
+                ]
+            )
+    elif sys.platform == "darwin":
+        candidates.extend(
+            [
+                Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
+                Path("/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"),
+                Path("/Applications/Brave Browser.app/Contents/MacOS/Brave Browser"),
+                Path("/Applications/Chromium.app/Contents/MacOS/Chromium"),
+            ]
+        )
+    for path in candidates:
+        if path.is_file():
+            return str(path)
+    return None
+
+
+def _open_browser_fallback(url: str) -> str:
+    """Open the local panel in a Chromium `--app` window, or the OS default browser."""
+    exe = _find_app_mode_browser()
+    if exe:
+        try:
+            subprocess.Popen(
+                [exe, f"--app={url}"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            return "chrome-app"
+        except OSError:
+            pass
+    webbrowser.open(url)
+    return "default-browser"
+
+
+def _run_browser_server_loop(url: str, logger: Any) -> None:
+    """Keep the loopback panel server alive until interrupted when running in browser mode."""
+    stop_event = threading.Event()
+    prev_handlers: dict[int, Any] = {}
+    is_main = threading.current_thread() is threading.main_thread()
+    if is_main:
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            try:
+                prev_handlers[sig] = signal.getsignal(sig)
+                signal.signal(sig, lambda *_args: stop_event.set())
+            except (OSError, ValueError):
+                pass
+    try:
+        mode = _open_browser_fallback(url)
+        logger.info("RonC Profile browser fallback (%s) on %s — press Ctrl+C to stop", mode, url)
+        while not stop_event.wait(0.5):
+            pass
+    except KeyboardInterrupt:
+        pass
+    finally:
+        for sig, handler in prev_handlers.items():
+            with contextlib.suppress(OSError, ValueError):
+                signal.signal(sig, handler)
+
+
 def main() -> None:
-    parser = argparse.ArgumentParser(description="RonC Profile native window (pywebview)")
+    parser = argparse.ArgumentParser(description="RonC Profile desktop window (pywebview)")
     parser.add_argument(
         "--port",
         type=int,
         default=0,
         help="Loopback port (default: 0 for an automatic free port)",
     )
+    parser.add_argument(
+        "--browser",
+        action="store_true",
+        help="Open in a Chromium --app window or default browser instead of pywebview",
+    )
+    # Accept legacy --webview flag so existing Windows shortcuts keep working.
+    parser.add_argument("--webview", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
-
-    try:
-        import webview
-    except ImportError as exc:
-        print(
-            "pywebview is not installed. Install it with: uv pip install pywebview",
-            file=sys.stderr,
-        )
-        raise SystemExit(1) from exc
 
     # Respect an explicit FOXPROFILE_HEADLESS in .env; otherwise show browser windows.
     if os.getenv("FOXPROFILE_IGNORE_DOTENV") != "1":
@@ -461,29 +555,59 @@ def main() -> None:
     bridge = _DesktopBridge()
     try:
         _wait_for_server(f"{base_url}/", server_thread)
-        logger.info("RonC Profile pywebview window on %s", base_url)
-        initial_theme = _initial_theme(PREFERENCES_FILE)
-        bg = _DARK_BG if initial_theme == "dark" else _LIGHT_BG
-        win = webview.create_window(
-            "RonC Profile",
-            url=panel_url,
-            js_api=bridge,
-            width=1360,
-            height=860,
-            min_size=(960, 620),
-            background_color=bg,
-        )
-        bridge.bind(win)
-        if win is not None and hasattr(getattr(win, "events", None), "closed"):
-            win.events.closed += lambda *_: bridge._cleanup_clipboard()
-        if win is not None and sys.platform == "darwin":
-            if hasattr(win.events, "before_show"):
-                win.events.before_show += lambda: bridge.set_theme(initial_theme)
-            win.events.shown += lambda: bridge.set_theme(initial_theme)
-        # Enable native Save dialogs for fallback <a download> links on all desktop OSes.
-        webview.settings["ALLOW_DOWNLOADS"] = True
-        # macOS requires webview.start() on the main thread.
-        webview.start(private_mode=False)
+        webview = None
+        use_webview = not args.browser
+        if use_webview:
+            try:
+                import webview as _webview
+            except ImportError:
+                logger.warning("pywebview is not installed; falling back to browser window.")
+                use_webview = False
+            else:
+                if sys.platform == "win32" and not _has_windows_webview2():
+                    logger.warning(
+                        "Microsoft Edge WebView2 is unavailable; falling back to browser window "
+                        "(avoiding legacy IE11 MSHTML)."
+                    )
+                    use_webview = False
+                else:
+                    webview = _webview
+
+        if use_webview and webview is not None:
+            logger.info("RonC Profile pywebview window on %s", base_url)
+            initial_theme = _initial_theme(PREFERENCES_FILE)
+            bg = _DARK_BG if initial_theme == "dark" else _LIGHT_BG
+            try:
+                win = webview.create_window(
+                    "RonC Profile",
+                    url=panel_url,
+                    js_api=bridge,
+                    width=1360,
+                    height=860,
+                    min_size=(960, 620),
+                    background_color=bg,
+                )
+                bridge.bind(win)
+                if win is not None and hasattr(getattr(win, "events", None), "closed"):
+                    win.events.closed += lambda *_: bridge._cleanup_clipboard()
+                if win is not None and sys.platform == "darwin":
+                    if hasattr(win.events, "before_show"):
+                        win.events.before_show += lambda: bridge.set_theme(initial_theme)
+                    win.events.shown += lambda: bridge.set_theme(initial_theme)
+                # Enable native Save dialogs for fallback <a download> links on all desktop OSes.
+                webview.settings["ALLOW_DOWNLOADS"] = True
+                start_kwargs: dict[str, Any] = {"private_mode": False}
+                if sys.platform == "win32":
+                    start_kwargs["gui"] = "edgechromium"
+                # macOS requires webview.start() on the main thread.
+                webview.start(**start_kwargs)
+            except Exception as exc:
+                logger.warning(
+                    "pywebview failed to start (%s); falling back to browser window.", exc
+                )
+                _run_browser_server_loop(f"{base_url}/", logger)
+        else:
+            _run_browser_server_loop(f"{base_url}/", logger)
     finally:
         bridge._cleanup_clipboard()
         server.should_exit = True

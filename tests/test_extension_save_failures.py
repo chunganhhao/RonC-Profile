@@ -1,4 +1,3 @@
-import asyncio
 import io
 import json
 import os
@@ -9,9 +8,8 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Event
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import Mock
 
-import flet as ft
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -20,12 +18,9 @@ from src.api.app import create_app
 from src.api.dependencies import get_event_bus, get_extension_service, get_profile_manager
 from src.api.routes.extensions import router
 from src.core.container import Container
-from src.core.strings import get_string
 from src.models.profile import Profile
 from src.services.browser.extensions import ExtensionService, compute_chrome_extension_id
 from src.services.profile import manager
-from src.ui.dialogs.extensions import open_extension_settings_dialog, open_extensions_dialog
-from src.ui.theme.colors import COLORS
 
 
 def archive(description="old"):
@@ -43,51 +38,6 @@ def archive(description="old"):
             ),
         )
     return buf.getvalue()
-
-
-def test_desktop_extension_sidebar_badge_tracks_upload_and_removal(tmp_path, monkeypatch):
-    from src.core import config
-    from src.ui.app import App
-
-    monkeypatch.setattr(manager, "PROFILES_FILE", str(tmp_path / "profiles.json"))
-    monkeypatch.setattr(manager, "DATA_DIR", str(tmp_path / "data"))
-    monkeypatch.setattr(config, "PROXY_POOL_FILE", str(tmp_path / "proxies.json"))
-    monkeypatch.setattr(config, "WARMING_FILE", str(tmp_path / "warming.json"))
-    monkeypatch.setattr(config, "EXTENSIONS_FILE", str(tmp_path / "extensions.json"))
-    monkeypatch.setattr(config, "EXTENSIONS_DIR", str(tmp_path / "extensions"))
-    app = App()
-    app.page = page = Mock(controls=[], width=1280, height=900)
-    page.add.side_effect = page.controls.append
-    upload_zip = tmp_path / "demo.zip"
-    upload_zip.write_bytes(archive())
-    app._file_picker = SimpleNamespace(
-        pick_files=AsyncMock(return_value=[SimpleNamespace(path=str(upload_zip))])
-    )
-    app._build_ui()
-
-    sidebar = page.controls[0].controls[0]
-    nav = next(c for c in controls(sidebar) if getattr(c, "on_click", None) == app._open_extensions)
-    badge = nav.content.controls[-1].content
-    assert badge.value == "0"
-    nav.on_click(None)
-    dialog = page.show_dialog.call_args.args[0]
-    upload_button = next(
-        c
-        for c in controls(dialog)
-        if getattr(c, "content", None) == f"+ {get_string('ext_upload_btn')}"
-    )
-    asyncio.run(upload_button.on_click(None))
-    assert len(app.extensions.list_entries()) == 1
-    assert badge.value == "1"
-
-    remove_button = next(
-        c
-        for c in controls(dialog)
-        if isinstance(c, ft.IconButton) and c.icon == ft.Icons.DELETE_OUTLINE
-    )
-    remove_button.on_click(None)
-    assert not app.extensions.list_entries()
-    assert badge.value == "0"
 
 
 @pytest.fixture
@@ -264,84 +214,6 @@ def test_install_save_failure_restores_files(state, monkeypatch, reinstall):
     assert ext._entries[entry.id].to_dict() == before
     assert json.loads((Path(entry.path) / "manifest.json").read_text())["description"] == "old"
     assert list(Path(ext.extensions_dir).iterdir()) == [Path(entry.path)]
-
-
-def page_fake():
-    return SimpleNamespace(
-        width=1200, height=900, on_resize=None, update=Mock(), pop_dialog=Mock(), show_dialog=Mock()
-    )
-
-
-def controls(control):
-    yield control
-    for child in getattr(control, "controls", None) or []:
-        yield from controls(child)
-    content = getattr(control, "content", None)
-    if isinstance(content, ft.Control):
-        yield from controls(content)
-
-
-def test_settings_save_error_keeps_dialog_open(state, monkeypatch):
-    ext, pm, entry = state
-    page, saved, log = page_fake(), Mock(), Mock()
-    open_extension_settings_dialog(page, entry, ext, pm, on_saved=saved, log_fn=log)
-    dialog = page.show_dialog.call_args.args[0]
-    next(c for c in controls(dialog.content) if isinstance(c, ft.Checkbox)).value = True
-    monkeypatch.setattr(manager, "_replace", fail_write)
-    dialog.actions[-1].content.on_click(None)
-    assert not saved.called
-    assert not page.pop_dialog.called
-    assert any(
-        isinstance(c, ft.Text) and c.visible and "disk full" in (c.value or "")
-        for c in controls(dialog.content)
-    )
-    assert "disk full" in log.call_args.args[0]
-
-
-def test_settings_renamed_profile_shows_conflict_and_keeps_dialog_open(state):
-    ext, pm, entry = state
-    assert pm.update_profile("alice", "alice", "", "windows", extension_ids=[entry.id])
-    page, saved = page_fake(), Mock()
-    open_extension_settings_dialog(page, entry, ext, pm, on_saved=saved)
-    dialog = page.show_dialog.call_args.args[0]
-    assert pm.update_profile("alice", "alicia", "", "windows")
-    dialog.actions[-1].content.on_click(None)
-    assert not saved.called
-    assert not page.pop_dialog.called
-    assert any(
-        isinstance(c, ft.Text) and c.visible and c.value == get_string("ext_selection_changed")
-        for c in controls(dialog.content)
-    )
-    assert pm.get_profile("alicia").extension_ids == [entry.id]
-
-
-def test_upload_reports_broken_and_valid(state, tmp_path):
-    ext, pm, _ = state
-    broken, valid = tmp_path / "broken.zip", tmp_path / "valid.zip"
-    broken.write_bytes(b"broken")
-    valid.write_bytes(archive())
-    picker = SimpleNamespace(
-        pick_files=AsyncMock(
-            return_value=[SimpleNamespace(path=str(broken)), SimpleNamespace(path=str(valid))]
-        )
-    )
-    page = page_fake()
-    open_extensions_dialog(page, ext, pm, file_picker=picker)
-    dialog = page.show_dialog.call_args.args[0]
-    upload = next(
-        c
-        for c in controls(dialog.content)
-        if getattr(getattr(c, "on_click", None), "__name__", "") == "_on_upload"
-    )
-    asyncio.run(upload.on_click(None))
-    feedback = next(
-        c
-        for c in controls(dialog.content)
-        if isinstance(c, ft.Text) and "broken.zip" in (c.value or "")
-    )
-    assert "Demo" in feedback.value and "1.0" in feedback.value
-    assert "\n" in feedback.value
-    assert feedback.color == COLORS["error"]
 
 
 def test_install_uses_target_path_for_chrome_id(state):

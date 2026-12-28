@@ -12,9 +12,9 @@ def isolate_browser_bundle(monkeypatch):
 @pytest.fixture(autouse=True)
 def isolate_preferences_file(monkeypatch, tmp_path):
     # Appearance changes made by tests must not land in the working directory.
-    from src.ui import app
+    from src.core import config
 
-    monkeypatch.setattr(app, "PREFERENCES_FILE", str(tmp_path / "preferences.json"))
+    monkeypatch.setattr(config, "PREFERENCES_FILE", str(tmp_path / "preferences.json"))
 
 
 @pytest.fixture(autouse=True)
