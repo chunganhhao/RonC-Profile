@@ -2879,3 +2879,211 @@ def test_live_vault_recovery_key_eye_toggle_and_safe_reset(tmp_path, monkeypatch
                 assert (archives[0] / "secrets_vault.json").is_file()
 
     loop.run_until_complete(_run())
+
+
+def test_live_vault_codex_r1_recovery_and_reset_regressions(tmp_path, monkeypatch, live_browser):
+    import asyncio
+    import re
+
+    import httpx
+
+    _forbid_real_pm(monkeypatch)
+    loop, browser = live_browser
+
+    async def _run():
+        with LiveVaultServer(tmp_path, encrypted_pw=None) as env:
+            async with _open_app_page(browser, env) as page:
+                # 1. #3: Abort first GET /api/v1/vault/status after setup -> workspace + retry + zero secrets in state
+                aborted_once = {"done": False}
+
+                async def _abort_first_status(route):
+                    if not aborted_once["done"] and route.request.method == "GET":
+                        aborted_once["done"] = True
+                        await route.abort("failed")
+                        return
+                    await route.continue_()
+
+                await page.click("#vault-btn")
+                await page.wait_for_selector("#vlt-setup-pw")
+                await page.route("**/api/v1/vault/status", _abort_first_status)
+                await page.fill("#vlt-setup-pw", "LiveR1Pass!99")
+                await page.fill("#vlt-setup-conf", "LiveR1Pass!99")
+                await page.click("#vlt-setup-submit")
+                await page.wait_for_selector("#vlt-recovery-banner")
+                await page.wait_for_selector("#vlt-load-retry-banner")
+                rk_old = (await page.locator("#vlt-rec-banner-key").inner_text()).strip()
+                has_secrets = await page.evaluate(
+                    "() => ('recovery_key' in vaultStatusState) || ('session_token' in vaultStatusState)"
+                )
+                assert has_secrets is False
+                await page.unroute("**/api/v1/vault/status", _abort_first_status)
+                await page.click("#vlt-load-retry-btn")
+                await page.wait_for_selector("#vlt-load-retry-banner", state="detached")
+
+                # 2. #5 + #1 + #2: Keep #vlt-recovery-banner UP while filling unsaved editor fields
+                await page.click("#vlt-new-btn")
+                await page.fill("#ve-title", "Draft Survives")
+                await page.fill("#ve-pass", "DraftSecret!7")
+                assert await page.locator("#vlt-recovery-banner").count() == 1
+
+                # 3. Hold real /vault/recovery-key response -> old banner vanishes immediately on dispatch,
+                #    Escape + reopen Settings keeps mutex held -> new key shown & kit bytes valid
+                gate = asyncio.Event()
+                seen = asyncio.Event()
+
+                async def _hold_rec_key(route):
+                    resp = await route.fetch()
+                    seen.set()
+                    await gate.wait()
+                    await route.fulfill(response=resp)
+
+                await page.route("**/api/v1/vault/recovery-key", _hold_rec_key)
+                await page.click("#vlt-settings-btn")
+                await page.wait_for_selector("#vs-rec-cur-pw")
+                await page.fill("#vs-rec-cur-pw", "LiveR1Pass!99")
+                await page.click("#vs-rec-gen-btn")
+                await seen.wait()
+                assert await page.locator("#vlt-recovery-banner").count() == 0
+                # Close Settings with Escape while response is held after server 200
+                await page.keyboard.press("Escape")
+                await page.wait_for_selector("#vs-rec-gen-btn", state="detached")
+                # Reopen Settings: all three writes must be disabled
+                await page.click("#vlt-settings-btn")
+                await page.wait_for_selector("#vs-rec-gen-btn")
+                assert await page.is_disabled("#vs-save-btn") is True
+                assert await page.is_disabled("#vs-rot-btn") is True
+                assert await page.is_disabled("#vs-rec-gen-btn") is True
+                gate.set()
+                await page.wait_for_selector("#vs-rec-key-val")
+                await page.unroute("**/api/v1/vault/recovery-key", _hold_rec_key)
+                rk_new = (await page.locator("#vs-rec-key-val").inner_text()).strip()
+                assert rk_new != rk_old
+                assert await page.input_value("#ve-title") == "Draft Survives"
+                assert await page.input_value("#ve-pass") == "DraftSecret!7"
+
+                # Download Emergency Kit .txt and verify actual downloaded bytes contain ONLY rk_new
+                async with page.expect_download() as dl_info:
+                    await page.click("#vs-rec-dl-btn")
+                dl = await dl_info.value
+                kit_path = tmp_path / dl.suggested_filename
+                await dl.save_as(str(kit_path))
+                kit_text = kit_path.read_text(encoding="utf-8")
+                keys_in_kit = re.findall(r"RONC-(?:[A-Z2-7]{4}-){7}[A-Z2-7]{4}", kit_text)
+                assert keys_in_kit == [rk_new]
+                await page.keyboard.press("Escape")
+                assert await page.locator("#vlt-recovery-banner").count() == 0
+
+                # 3b. Close Settings WITHOUT reopening during held key gen -> key delivered to banner,
+                #     and dismissing banner preserves unsaved editor drafts (#2, #5)
+                gate2 = asyncio.Event()
+                seen2 = asyncio.Event()
+
+                async def _hold_rec_key_2(route):
+                    resp = await route.fetch()
+                    seen2.set()
+                    await gate2.wait()
+                    await route.fulfill(response=resp)
+
+                await page.route("**/api/v1/vault/recovery-key", _hold_rec_key_2)
+                await page.click("#vlt-settings-btn")
+                await page.wait_for_selector("#vs-rec-cur-pw")
+                await page.fill("#vs-rec-cur-pw", "LiveR1Pass!99")
+                await page.click("#vs-rec-gen-btn")
+                await seen2.wait()
+                await page.keyboard.press("Escape")
+                await page.wait_for_selector("#vs-rec-gen-btn", state="detached")
+                gate2.set()
+                await page.wait_for_selector("#vlt-recovery-banner")
+                await page.unroute("**/api/v1/vault/recovery-key", _hold_rec_key_2)
+                rk_latest = (await page.locator("#vlt-rec-banner-key").inner_text()).strip()
+                assert rk_latest not in (rk_old, rk_new)
+                async with page.expect_download() as dl_info2:
+                    await page.click("#vlt-rec-dl-btn")
+                dl2 = await dl_info2.value
+                kit_path2 = tmp_path / f"banner-{dl2.suggested_filename}"
+                await dl2.save_as(str(kit_path2))
+                keys_in_kit2 = re.findall(
+                    r"RONC-(?:[A-Z2-7]{4}-){7}[A-Z2-7]{4}",
+                    kit_path2.read_text(encoding="utf-8"),
+                )
+                assert keys_in_kit2 == [rk_latest]
+                await page.click("#vlt-rec-dismiss-btn")
+                await page.wait_for_selector("#vlt-recovery-banner", state="detached")
+                assert await page.input_value("#ve-title") == "Draft Survives"
+                assert await page.input_value("#ve-pass") == "DraftSecret!7"
+
+                # Real HTTP recovery confirms rk_old & superseded rk_new -> 403, downloaded rk_latest -> 200
+                with httpx.Client(base_url=env.base_url) as cli:
+                    for stale_key in (rk_old, rk_new):
+                        r_stale = cli.post(
+                            "/api/v1/vault/recover",
+                            json={"recovery_key": stale_key, "new_password": "ShouldFail!1"},
+                        )
+                        assert r_stale.status_code == 403
+                    r_new = cli.post(
+                        "/api/v1/vault/recover",
+                        json={"recovery_key": rk_latest, "new_password": "RecoveredLive!2"},
+                    )
+                    assert r_new.status_code == 200
+
+                # 4. #7: Password eye remasks on tab switch & first click matches label
+                await page.click("#vlt-lock-btn")
+                await page.wait_for_selector("#vlt-forgot-btn")
+                await page.click("#vlt-forgot-btn")
+                await page.wait_for_selector("#vr-new-pw-eye")
+                await page.click("#vr-new-pw-eye")
+                assert await page.locator("#vr-new-pw").get_attribute("type") == "text"
+                await page.click("#vr-tab-reset")
+                await page.click("#vr-tab-recover")
+                assert await page.locator("#vr-new-pw").get_attribute("type") == "password"
+                assert "Show" in (
+                    await page.locator("#vr-new-pw-eye").get_attribute("aria-label") or ""
+                )
+                await page.click("#vr-new-pw-eye")
+                assert await page.locator("#vr-new-pw").get_attribute("type") == "text"
+
+                # 5. #6: Hold real /vault/reset -> tabs frozen while busy -> completes to setup
+                rst_gate = asyncio.Event()
+                rst_seen = asyncio.Event()
+
+                async def _hold_reset(route):
+                    resp = await route.fetch()
+                    rst_seen.set()
+                    await rst_gate.wait()
+                    await route.fulfill(response=resp)
+
+                await page.route("**/api/v1/vault/reset", _hold_reset)
+                await page.click("#vr-tab-reset")
+                await page.fill("#vr-reset-confirm", "RESET")
+                await page.click("#vr-reset-btn")
+                await rst_seen.wait()
+                assert await page.is_disabled("#vr-tab-recover") is True
+                rst_gate.set()
+                await page.wait_for_selector("#vlt-setup-pw")
+                await page.unroute("**/api/v1/vault/reset", _hold_reset)
+
+                # Close Vault overlay cleanly & check #11: /cores 503 hides alert for both engines
+                await page.keyboard.press("Escape")
+                await page.route(
+                    "**/api/v1/cores",
+                    lambda route: route.fulfill(
+                        status=503, content_type="application/json", body='{"detail":"down"}'
+                    ),
+                )
+                await page.click("#new-btn")
+                await page.wait_for_selector("#f-engine")
+                await page.wait_for_timeout(150)
+                assert await page.locator("#f-core-hint").get_attribute("data-core-missing") is None
+                assert await page.locator("#f-core-hint").is_hidden() is True
+                await page.select_option("#f-engine", "chrome")
+                assert await page.locator("#f-core-hint").get_attribute("data-core-missing") is None
+                assert await page.locator("#f-core-hint").is_hidden() is True
+
+                # Confirm pagehide teardown leaves zero one-time secrets in RAM state (#3)
+                await page.evaluate("() => window.dispatchEvent(new Event('pagehide'))")
+                clean_after_hide = await page.evaluate(
+                    "() => vaultPendingRecoveryKey === null && !('recovery_key' in vaultStatusState) && !('session_token' in vaultStatusState)"
+                )
+                assert clean_after_hide is True
+
+    loop.run_until_complete(_run())

@@ -1912,3 +1912,286 @@ def test_recovery_key_lifecycle_legacy_upgrade_and_reset_archive(tmp_path: Path)
     assert coord2.get_vault_status(tok_leg)["has_recovery_key"] is True
     assert coord2.recover_with_recovery_key(up["recovery_key"], "UpgradedPass!9")["recovered"]
     assert not isinstance(up["recovery_key"], VaultCorruptionError)
+
+
+def test_reset_archive_phase1_failure_preserves_pair_and_phase2_resumes_same_archive(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import errno
+    import os
+
+    from src.services.vault import coordinator as coord_mod
+
+    coord, sv, tv = _make_pair(tmp_path / "reset_atomic")
+    coord.setup("MasterPass!42")
+    s_path = Path(sv.file_path)
+    t_path = Path(tv.file_path)
+    s_before = s_path.read_bytes()
+    t_before = t_path.read_bytes()
+
+    real_copy = coord_mod._copy_file_private_verified
+    copy_calls = {"n": 0}
+
+    def _fail_second_copy(src: Path, dst: Path) -> str:
+        copy_calls["n"] += 1
+        if copy_calls["n"] == 2:
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return real_copy(src, dst)
+
+    monkeypatch.setattr(coord_mod, "_copy_file_private_verified", _fail_second_copy)
+    with pytest.raises(OSError, match="No space left"):
+        coord.reset_archive("RESET")
+
+    # Original pair stays 100% intact and no partial archive dir lingers.
+    assert s_path.read_bytes() == s_before
+    assert t_path.read_bytes() == t_before
+    assert list((tmp_path / "reset_atomic").glob("vault-archived-*")) == []
+    assert not ((tmp_path / "reset_atomic") / coord_mod.RESET_PENDING_NAME).exists()
+
+    # Phase 2 failure after unlinking secrets -> restart coordinator -> resume SAME archive.
+    monkeypatch.setattr(coord_mod, "_copy_file_private_verified", real_copy)
+    real_unlink = os.unlink
+    unlinked_secrets = {"hit": False}
+
+    def _fail_after_secrets_unlink(path):
+        if Path(path) == t_path and unlinked_secrets["hit"]:
+            raise OSError(errno.EIO, "Simulated interruption before totp unlink")
+        real_unlink(path)
+        if Path(path) == s_path:
+            unlinked_secrets["hit"] = True
+
+    monkeypatch.setattr(os, "unlink", _fail_after_secrets_unlink)
+    with pytest.raises(OSError, match="Simulated interruption"):
+        coord.reset_archive("RESET")
+    monkeypatch.setattr(os, "unlink", real_unlink)
+
+    archives_mid = list((tmp_path / "reset_atomic").glob("vault-archived-*"))
+    assert len(archives_mid) == 1
+    assert ((tmp_path / "reset_atomic") / coord_mod.RESET_PENDING_NAME).is_file()
+
+    # Brand-new coordinator instance resumes the exact same archive folder.
+    coord_restart, sv_r, tv_r = _make_pair(tmp_path / "reset_atomic")
+    res = coord_restart.reset_archive("RESET")
+    assert res["reset"] is True
+    assert res["archive_name"] == archives_mid[0].name
+    archives_end = list((tmp_path / "reset_atomic").glob("vault-archived-*"))
+    assert len(archives_end) == 1
+    assert (archives_end[0] / Path(sv_r.file_path).name).read_bytes() == s_before
+    assert (archives_end[0] / Path(tv_r.file_path).name).read_bytes() == t_before
+    assert not s_path.exists() and not t_path.exists()
+    assert not ((tmp_path / "reset_atomic") / coord_mod.RESET_PENDING_NAME).exists()
+    assert coord_restart.get_vault_status(None)["needs_setup"] is True
+
+    # Stale pending manifest next to a newly initialized vault must NOT skip archiving the new vault.
+    coord_restart.setup("FreshVault!77")
+    new_s_bytes = s_path.read_bytes()
+    stale_pending = (tmp_path / "reset_atomic") / coord_mod.RESET_PENDING_NAME
+    stale_pending.write_text(
+        json.dumps(
+            {
+                "format": coord_mod.RESET_PENDING_FORMAT,
+                "version": coord_mod.FORMAT_VERSION,
+                "archive_name": archives_end[0].name,
+                "entries": [
+                    {
+                        "role": "secrets",
+                        "src": str(s_path),
+                        "dst_name": s_path.name,
+                        "is_symlink": False,
+                        "sha256": coord_mod.sha256_bytes(s_before),
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    rst_fresh = coord_restart.reset_archive("RESET")
+    assert rst_fresh["archive_name"] != archives_end[0].name
+    assert not stale_pending.exists()
+    assert (
+        tmp_path / "reset_atomic" / rst_fresh["archive_name"] / s_path.name
+    ).read_bytes() == new_s_bytes
+
+
+@pytest.mark.skipif(__import__("os").name == "nt", reason="POSIX mode bits")
+def test_reset_archive_enforces_private_permissions_on_posix(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import os
+    import stat
+
+    # 1. Under normal 0o022 umask, archive dir is 0700 and archived files are 0600.
+    d1 = tmp_path / "posix_ok"
+    coord1, sv1, tv1 = _make_pair(d1)
+    coord1.setup("MasterPass!42")
+    old_umask = os.umask(0o022)
+    try:
+        res = coord1.reset_archive("RESET")
+    finally:
+        os.umask(old_umask)
+    arch = d1 / res["archive_name"]
+    assert stat.S_IMODE(os.lstat(arch).st_mode) == 0o700
+    assert stat.S_IMODE(os.lstat(arch / Path(sv1.file_path).name).st_mode) == 0o600
+    assert stat.S_IMODE(os.lstat(arch / Path(tv1.file_path).name).st_mode) == 0o600
+
+    # 2. Injected chmod failure on archive dir fails closed without removing originals.
+    d2 = tmp_path / "posix_fail"
+    coord2, sv2, tv2 = _make_pair(d2)
+    coord2.setup("MasterPass!42")
+    real_chmod = os.chmod
+
+    def _fail_arch_chmod(path, mode, *args, **kwargs):
+        if "vault-archived-" in str(path):
+            raise PermissionError("chmod denied")
+        return real_chmod(path, mode, *args, **kwargs)
+
+    monkeypatch.setattr(os, "chmod", _fail_arch_chmod)
+    with pytest.raises(PermissionError, match="chmod denied"):
+        coord2.reset_archive("RESET")
+    monkeypatch.setattr(os, "chmod", real_chmod)
+    assert Path(sv2.file_path).is_file() and Path(tv2.file_path).is_file()
+    assert list(d2.glob("vault-archived-*")) == []
+
+    # 3. Injected fchmod failure on archive file copy fails closed without removing originals.
+    real_fchmod = os.fchmod
+
+    def _fail_fchmod(fd, mode):
+        raise PermissionError("fchmod denied")
+
+    monkeypatch.setattr(os, "fchmod", _fail_fchmod)
+    with pytest.raises(PermissionError, match="fchmod denied"):
+        coord2.reset_archive("RESET")
+    monkeypatch.setattr(os, "fchmod", real_fchmod)
+    assert Path(sv2.file_path).is_file() and Path(tv2.file_path).is_file()
+    assert list(d2.glob("vault-archived-*")) == []
+
+
+def test_reset_archive_rejects_linked_journal_without_read_and_ignores_unverified_stages(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import builtins
+    import io
+    import os
+
+    from src.services.vault import coordinator as coord_mod
+
+    # 1. Symlinked journal: never read by paired_gate or reset_archive, yet link is archived.
+    d1 = tmp_path / "sym_journal"
+    coord1, sv1, tv1 = _make_pair(d1)
+    coord1.setup("MasterPass!42")
+    target = tmp_path / "outside_target.json"
+    target.write_text('{"secret":"do-not-read"}', encoding="utf-8")
+    jpath = Path(coord1.journal_path)
+    os.symlink(target, jpath)
+
+    reads = {"n": 0}
+    real_open = os.open
+    real_builtin_open = builtins.open
+    real_io_open = io.open
+
+    def _is_watched(path) -> bool:
+        try:
+            return Path(path) in (jpath, target)
+        except TypeError:
+            return False
+
+    def _count_os_open(path, flags, *args, **kwargs):
+        if _is_watched(path):
+            reads["n"] += 1
+        return real_open(path, flags, *args, **kwargs)
+
+    def _count_py_open(path, *args, **kwargs):
+        if _is_watched(path):
+            reads["n"] += 1
+        return real_builtin_open(path, *args, **kwargs)
+
+    def _count_io_open(path, *args, **kwargs):
+        if _is_watched(path):
+            reads["n"] += 1
+        return real_io_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", _count_os_open)
+    monkeypatch.setattr(builtins, "open", _count_py_open)
+    monkeypatch.setattr(io, "open", _count_io_open)
+    rst1 = coord1.reset_archive("RESET")
+    monkeypatch.setattr(os, "open", real_open)
+    monkeypatch.setattr(builtins, "open", real_builtin_open)
+    monkeypatch.setattr(io, "open", real_io_open)
+    assert reads["n"] == 0
+    arch1 = d1 / rst1["archive_name"]
+    assert os.path.islink(arch1 / jpath.name)
+    assert os.readlink(arch1 / jpath.name) == str(target)
+    assert target.is_file()
+
+    # 2. Malformed journal leaves matching .tx-*.tmp sentinel untouched while archiving journal.
+    d2 = tmp_path / "bad_journal"
+    coord2, _sv2, _tv2 = _make_pair(d2)
+    coord2.setup("MasterPass!42")
+    txid = "0123456789abcdef"
+    sentinel_stage = d2 / f".tx-{txid}-secrets.tmp"
+    sentinel_stage.write_bytes(b"unverified sentinel")
+    jpath2 = Path(coord2.journal_path)
+    jpath2.write_text(
+        json.dumps(
+            {
+                "txid": txid,
+                "targets": [{"role": "secrets", "stage_path": str(sentinel_stage)}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    rst2 = coord2.reset_archive("RESET")
+    arch2 = d2 / rst2["archive_name"]
+    assert (arch2 / jpath2.name).is_file()
+    assert sentinel_stage.read_bytes() == b"unverified sentinel"
+    assert not (arch2 / sentinel_stage.name).exists()
+
+    # 3. Valid journal with digest-matching stage archives it; mismatched stage is left alone.
+    d3 = tmp_path / "valid_journal_stage"
+    coord3, sv3, tv3 = _make_pair(d3)
+    coord3.setup("MasterPass!42")
+    s_bytes = Path(sv3.file_path).read_bytes()
+    t_bytes = Path(tv3.file_path).read_bytes()
+    s_sha = coord_mod.sha256_bytes(s_bytes)
+    t_sha = coord_mod.sha256_bytes(t_bytes)
+    txid3 = "abcdef0123456789"
+    s_stage = d3 / f".tx-{txid3}-secrets.tmp"
+    t_stage = d3 / f".tx-{txid3}-totp.tmp"
+    s_stage.write_bytes(s_bytes)
+    t_stage.write_bytes(b"wrong digest bytes")
+    m_sha = coord_mod.sha256_bytes(Path(coord3.marker_path).read_bytes())
+    jpath3 = Path(coord3.journal_path)
+    jpath3.write_text(
+        json.dumps(
+            {
+                "format": coord_mod.TX_JOURNAL_FORMAT,
+                "version": coord_mod.FORMAT_VERSION,
+                "txid": txid3,
+                "expected_invariant_marker_sha256": m_sha,
+                "targets": [
+                    {
+                        "role": "secrets",
+                        "path": str(sv3.file_path),
+                        "stage_path": str(s_stage),
+                        "old_state": "present",
+                        "old_sha256": s_sha,
+                        "new_sha256": s_sha,
+                    },
+                    {
+                        "role": "totp",
+                        "path": str(tv3.file_path),
+                        "stage_path": str(t_stage),
+                        "old_state": "present",
+                        "old_sha256": t_sha,
+                        "new_sha256": coord_mod.sha256_bytes(b"expected other bytes"),
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    rst3 = coord3.reset_archive("RESET")
+    arch3 = d3 / rst3["archive_name"]
+    assert (arch3 / jpath3.name).is_file()
+    assert t_stage.read_bytes() == b"wrong digest bytes"
+    assert not (arch3 / t_stage.name).exists()

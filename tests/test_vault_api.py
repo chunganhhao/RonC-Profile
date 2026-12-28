@@ -9269,3 +9269,60 @@ def test_vault_recovery_key_and_reset_api(tmp_path, monkeypatch):
     assert not sf.exists() and not tf.exists()
     arch = tmp_path / body["archive_name"]
     assert arch.is_dir() and (arch / sf.name).is_file() and (arch / tf.name).is_file()
+
+
+def test_vault_reset_api_symlink_journal_archived_without_read(tmp_path, monkeypatch):
+    import builtins
+    import io
+    import os
+
+    _container, vc, client, sf, _tf = _make_env(tmp_path, monkeypatch)
+    r_setup = client.post("/api/v1/vault/setup", json={"master_password": MASTER_PW})
+    assert r_setup.status_code == 200
+    target = tmp_path / "external_canary.json"
+    target.write_text('{"canary":"never-read"}', encoding="utf-8")
+    jpath = Path(vc.journal_path)
+    os.symlink(target, jpath)
+
+    reads = {"n": 0}
+    real_open = os.open
+    real_builtin_open = builtins.open
+    real_io_open = io.open
+
+    def _is_watched(path) -> bool:
+        try:
+            return Path(path) in (jpath, target)
+        except TypeError:
+            return False
+
+    def _spy_os_open(path, flags, *args, **kwargs):
+        if _is_watched(path):
+            reads["n"] += 1
+        return real_open(path, flags, *args, **kwargs)
+
+    def _spy_py_open(path, *args, **kwargs):
+        if _is_watched(path):
+            reads["n"] += 1
+        return real_builtin_open(path, *args, **kwargs)
+
+    def _spy_io_open(path, *args, **kwargs):
+        if _is_watched(path):
+            reads["n"] += 1
+        return real_io_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", _spy_os_open)
+    monkeypatch.setattr(builtins, "open", _spy_py_open)
+    monkeypatch.setattr(io, "open", _spy_io_open)
+    r_rst = client.post("/api/v1/vault/reset", json={"confirm_text": "RESET"})
+    monkeypatch.setattr(os, "open", real_open)
+    monkeypatch.setattr(builtins, "open", real_builtin_open)
+    monkeypatch.setattr(io, "open", real_io_open)
+    assert r_rst.status_code == 200
+    _assert_no_store(r_rst)
+    body = r_rst.json()
+    assert body["reset"] is True and body["needs_setup"] is True
+    assert reads["n"] == 0
+    assert not sf.exists()
+    arch = tmp_path / body["archive_name"]
+    assert os.path.islink(arch / jpath.name)
+    assert target.is_file()

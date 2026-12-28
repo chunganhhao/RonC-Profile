@@ -10138,12 +10138,17 @@ def test_core_manager_obra_nova_and_onboarding():
           const camReadyClass = byId['f-core-hint'].className;
           const camReadyText = byId['f-core-hint'].textContent;
 
-          // /cores fails -> no false alarm on Camoufox
+          // /cores fails -> no false alarm on Camoufox OR Chrome (#11)
           byId = {{}};
           failCores = true;
           openEditor(null);
           await flush(12);
           const failHidden = byId['f-core-hint'].className.includes('hidden');
+          const failCamNoAttr = !byId['f-core-hint'].attrs['data-core-missing'];
+          byId['f-engine'].value = 'chrome';
+          byId['f-engine'].onchange();
+          const failChromeHidden = byId['f-core-hint'].className.includes('hidden');
+          const failChromeNoAttr = !byId['f-core-hint'].attrs['data-core-missing'];
 
           console.log(JSON.stringify({{
             headings,
@@ -10167,6 +10172,9 @@ def test_core_manager_obra_nova_and_onboarding():
             camReadyClass,
             camReadyText,
             failHidden,
+            failCamNoAttr,
+            failChromeHidden,
+            failChromeNoAttr,
           }}));
         }})();
         """
@@ -10197,6 +10205,9 @@ def test_core_manager_obra_nova_and_onboarding():
     assert result["camReadyClass"] and "calm" in result["camReadyClass"]
     assert "159.0-beta.48" in result["camReadyText"]
     assert result["failHidden"] is True
+    assert result["failCamNoAttr"] is True
+    assert result["failChromeHidden"] is True
+    assert result["failChromeNoAttr"] is True
 
 
 def test_vault_recovery_key_and_reset_ui():
@@ -10243,6 +10254,17 @@ def test_vault_recovery_key_and_reset_ui():
             focus() {{}},
             querySelector() {{ return null; }},
             querySelectorAll() {{ return []; }},
+            remove() {{
+              if (this.id && byId[this.id] === this) delete byId[this.id];
+              this.isConnected = false;
+              for (const c of (this.children || [])) if (typeof c.remove === 'function') c.remove();
+            }},
+            insertBefore(node, ref) {{
+              const idx = this.children.indexOf(ref);
+              if (idx >= 0) this.children.splice(idx, 0, node);
+              else this.children.push(node);
+              return node;
+            }},
             replaceChildren(...next) {{
               this.children = [];
               for (const c of next.flat()) {{
@@ -10289,13 +10311,32 @@ def test_vault_recovery_key_and_reset_ui():
         }};
         const calls = [];
         let holdRecGen = null;
+        let failRecGen = null;
+        let holdReset = null;
+        let failNextStatus = false;
+        let nextRecKey = 'RONC-AAAA-BBBB-CCCC-DDDD-EEEE-FFFF-2222';
         const api = async (method, path, body) => {{
           calls.push({{ method, path, body }});
+          if (path === '/vault/status') {{
+            if (failNextStatus) {{ failNextStatus = false; throw Object.assign(new Error('offline'), {{ status: 503 }}); }}
+            return {{ needs_setup: false, locked: false, corrupted: false, has_recovery_key: true, auto_lock_minutes: 15, item_count: 0 }};
+          }}
+          if (path === '/vault/setup') {{
+            return {{ session_token: 'stok1', recovery_key: 'RONC-0000-1111-2222-3333-4444-5555-6666', needs_setup: false, locked: false, corrupted: false, has_recovery_key: true, auto_lock_minutes: 15 }};
+          }}
+          if (path === '/vault/vaults') return {{ vaults: [] }};
+          if (path.startsWith('/vault/items')) return {{ items: [] }};
+          if (path.startsWith('/vault/watchtower')) return {{}};
+          if (path === '/totp/entries') return {{ entries: [], running_profiles: [] }};
           if (path === '/vault/recover') return {{ needs_setup: false, locked: true, encrypted: true, paired: true, recovered: true, totp_recovered: true }};
-          if (path === '/vault/reset') return {{ needs_setup: true, setup_state: 'fresh', locked: true, reset: true, archive_name: 'vault-archived-20261229-test' }};
+          if (path === '/vault/reset') {{
+            if (holdReset) await holdReset();
+            return {{ needs_setup: true, setup_state: 'fresh', locked: true, reset: true, archive_name: 'vault-archived-20261229-test' }};
+          }}
           if (path === '/vault/recovery-key') {{
             if (holdRecGen) await holdRecGen();
-            return {{ recovery_key: 'RONC-AAAA-BBBB-CCCC-DDDD-EEEE-FFFF-2222', has_recovery_key: true }};
+            if (failRecGen) throw failRecGen;
+            return {{ recovery_key: nextRecKey, has_recovery_key: true }};
           }}
           return {{}};
         }};
@@ -10303,6 +10344,14 @@ def test_vault_recovery_key_and_reset_ui():
         const clearInterval = () => {{}};
         const setTimeout = () => 1;
         const clearTimeout = () => {{}};
+        let totpLockReqSeq = 0;
+        let totpLockGen = 0;
+        let totpStandaloneDocAuthed = false;
+        let totpLockStatus = 'idle';
+        let totpLockError = '';
+        let vaultSetupAmbiguous = false;
+        const _setTotpLockMarker = () => {{}};
+        const _clearTotpPendingOp = () => {{}};
         const flush = async (n = 8) => {{ for (let i = 0; i < n; i++) await Promise.resolve(); }};
 
         {block}
@@ -10348,23 +10397,95 @@ def test_vault_recovery_key_and_reset_ui():
           const resetCalled = calls.some((c) => c.path === '/vault/reset' && c.body.confirm_text === 'RESET');
           const backToSetup = Boolean(byId['vlt-setup-pw']);
 
-          // 5. Vault Settings generates Recovery Key, disables rot/save while in-flight, and wipes DOM + password on close
+          // 5. Vault Settings generates Recovery Key, invalidates old banner before dispatch,
+          //    tracks vaultRecGenInFlight across close+reopen, preserves open editor drafts (#1,#2,#5)
           vaultSessionToken = 'vtok2';
-          vaultStatusState = {{ locked: false, needs_setup: false, corrupted: false, has_recovery_key: false, auto_lock_minutes: 15 }};
+          vaultStatusState = sanitizeVaultStatus({{ locked: false, needs_setup: false, corrupted: false, has_recovery_key: true, auto_lock_minutes: 15 }});
+          vaultPendingRecoveryKey = 'RONC-OLD0-OLD0-OLD0-OLD0-OLD0-OLD0-OLD0';
+          renderVaultWorkspace();
+          // Open new-item editor draft and confirm banner dismiss does NOT wipe draft
+          vaultEditing = {{ mode: 'create', type: 'login' }};
+          renderVaultDetail();
+          byId['ve-title'].value = 'Keep Title';
+          byId['ve-pass'].value = 'KeepPass!1';
+          byId['vlt-rec-dismiss-btn'].onclick();
+          const draftKeptOnDismiss = byId['ve-title'].value === 'Keep Title' && byId['ve-pass'].value === 'KeepPass!1';
+          // Put old banner back, start Settings key gen, close & reopen while in-flight
+          vaultPendingRecoveryKey = 'RONC-OLD0-OLD0-OLD0-OLD0-OLD0-OLD0-OLD0';
+          syncVaultBanners();
           openVaultSettingsModal();
           let releaseRecGen = null;
           holdRecGen = () => new Promise((r) => {{ releaseRecGen = r; }});
           byId['vs-rec-cur-pw'].value = 'CurrentPass!1';
           const genPromise = byId['vs-rec-gen-btn'].onclick();
+          const oldBannerClearedOnDispatch = !vaultPendingRecoveryKey && !byId['vlt-recovery-banner'];
           const mutexLocksRotAndSave = Boolean(byId['vs-rot-btn'].disabled && byId['vs-save-btn'].disabled && byId['vs-rec-gen-btn'].disabled);
+          // Close & reopen Settings while write is in-flight (#2)
+          closeAllModals();
+          openVaultSettingsModal();
+          const mutexPersistsOnReopen = Boolean(byId['vs-rot-btn'].disabled && byId['vs-save-btn'].disabled && byId['vs-rec-gen-btn'].disabled);
           releaseRecGen();
           await genPromise;
           holdRecGen = null;
           await flush();
           const settingsKeyShown = byId['vs-rec-key-val']?.textContent === 'RONC-AAAA-BBBB-CCCC-DDDD-EEEE-FFFF-2222';
           const mutexReleased = Boolean(!byId['vs-rot-btn'].disabled && !byId['vs-save-btn'].disabled && !byId['vs-rec-gen-btn'].disabled);
+          const draftKeptOnGen = byId['ve-title'].value === 'Keep Title' && byId['ve-pass'].value === 'KeepPass!1';
           closeAllModals();
           const settingsPwWiped = byId['vs-rec-cur-pw'].value === '';
+
+          // 5b. Uncertain 500 error shows unconfirmed banner, never old key
+          nextRecKey = 'RONC-FAIL-FAIL-FAIL-FAIL-FAIL-FAIL-FAIL';
+          failRecGen = Object.assign(new Error('boom'), {{ status: 500 }});
+          openVaultSettingsModal();
+          byId['vs-rec-cur-pw'].value = 'CurrentPass!1';
+          await byId['vs-rec-gen-btn'].onclick();
+          failRecGen = null;
+          const unconfirmedShown = vaultRecGenUnconfirmed === true && vaultPendingRecoveryKey === null && Boolean(byId['vlt-rec-unconfirmed-banner']);
+          closeAllModals();
+
+          // 5c. Post-setup failed status refresh keeps workspace + retry + zero secrets in vaultStatusState (#3)
+          enterVaultLockedState({{ needs_setup: true, setup_state: 'fresh', locked: true }});
+          delete byId['vlt-rail'];
+          delete byId['vlt-banners'];
+          failNextStatus = true;
+          byId['vlt-setup-pw'].value = 'SetupPass!9';
+          byId['vlt-setup-conf'].value = 'SetupPass!9';
+          await byId['vlt-setup-form'].onsubmit({{ preventDefault() {{}} }});
+          await flush();
+          const statusHasNoSecrets = !('recovery_key' in vaultStatusState) && !('session_token' in vaultStatusState);
+          const loadRetryVisible = Boolean(byId['vlt-load-retry-banner'] && byId['vlt-recovery-banner']);
+          await byId['vlt-load-retry-btn'].onclick();
+          await flush();
+          const loadRetryCleared = !overlay.children.some((c) => c.id === 'vlt-banners' && (c.children || []).some((b) => b.id === 'vlt-load-retry-banner')) && vaultLoadError === '';
+          resetVaultSessionState({{ closeOverlay: true }});
+          const teardownClean = vaultPendingRecoveryKey === null && !('recovery_key' in vaultStatusState) && !('session_token' in vaultStatusState);
+
+          // 6. Recovery modal eye toggle remasks on tab switch & freezes tabs during submit (#6,#7)
+          vaultOverlayOpen = true;
+          enterVaultLockedState({{ needs_setup: false, locked: true, encrypted: true, paired: true }});
+          byId['vlt-forgot-btn'].onclick();
+          byId['vr-new-pw-eye'].onclick();
+          const recEyeShown = byId['vr-new-pw'].type === 'text';
+          byId['vr-tab-reset'].onclick();
+          byId['vr-tab-recover'].onclick();
+          const recEyeRemasked = byId['vr-new-pw'].type === 'password' && byId['vr-new-pw-eye'].attrs['aria-label'] === t('acct_pw_show');
+          byId['vr-new-pw-eye'].onclick();
+          const recEyeFirstClickWorks = byId['vr-new-pw'].type === 'text';
+          byId['vr-tab-reset'].onclick();
+          byId['vr-reset-confirm'].value = 'RESET';
+          byId['vr-reset-confirm'].oninput();
+          let releaseReset = null;
+          holdReset = () => new Promise((r) => {{ releaseReset = r; }});
+          const resetPromise = byId['vr-reset-btn'].onclick();
+          const tabsFrozenWhileBusy = Boolean(byId['vr-tab-recover'].disabled && byId['vr-tab-reset'].disabled);
+          // Even if modal closed while in flight, completion still transitions locked gate to setup
+          closeAllModals();
+          releaseReset();
+          await resetPromise;
+          holdReset = null;
+          await flush();
+          const resetCompletedAfterClose = Boolean(byId['vlt-setup-pw']);
 
           console.log(JSON.stringify({{
             hasBanner,
@@ -10378,10 +10499,24 @@ def test_vault_recovery_key_and_reset_ui():
             resetEnabledAfter,
             resetCalled,
             backToSetup,
+            draftKeptOnDismiss,
+            oldBannerClearedOnDispatch,
             mutexLocksRotAndSave,
-            mutexReleased,
+            mutexPersistsOnReopen,
             settingsKeyShown,
+            mutexReleased,
+            draftKeptOnGen,
             settingsPwWiped,
+            unconfirmedShown,
+            statusHasNoSecrets,
+            loadRetryVisible,
+            loadRetryCleared,
+            teardownClean,
+            recEyeShown,
+            recEyeRemasked,
+            recEyeFirstClickWorks,
+            tabsFrozenWhileBusy,
+            resetCompletedAfterClose,
           }}));
         }})();
         """
@@ -10398,8 +10533,22 @@ def test_vault_recovery_key_and_reset_ui():
         "resetEnabledAfter": True,
         "resetCalled": True,
         "backToSetup": True,
+        "draftKeptOnDismiss": True,
+        "oldBannerClearedOnDispatch": True,
         "mutexLocksRotAndSave": True,
-        "mutexReleased": True,
+        "mutexPersistsOnReopen": True,
         "settingsKeyShown": True,
+        "mutexReleased": True,
+        "draftKeptOnGen": True,
         "settingsPwWiped": True,
+        "unconfirmedShown": True,
+        "statusHasNoSecrets": True,
+        "loadRetryVisible": True,
+        "loadRetryCleared": True,
+        "teardownClean": True,
+        "recEyeShown": True,
+        "recEyeRemasked": True,
+        "recEyeFirstClickWorks": True,
+        "tabsFrozenWhileBusy": True,
+        "resetCompletedAfterClose": True,
     }

@@ -740,6 +740,7 @@ input.ext-switch:checked::after { transform: translateX(16px); background: var(-
 .vault-pill.warn { border-color: var(--warn); background: var(--warn-tint); color: var(--warn-ink); }
 .vault-pill.err { border-color: var(--err); background: var(--err-tint); color: var(--err-ink); }
 .vault-pill.accent { border-color: var(--chrome-border); background: var(--chrome-bg); color: var(--chrome-ink); }
+.vault-banners { display: flex; flex-direction: column; flex: none; }
 .vault-banner { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 9px 16px; font-size: 12.5px; border-bottom: 1px solid var(--rule); flex: none; flex-wrap: wrap; }
 .vault-banner.warn { background: var(--warn-tint); color: var(--warn-ink); border-color: var(--warn); }
 .vault-banner.err { background: var(--err-tint); color: var(--err-ink); border-color: var(--err); }
@@ -1504,6 +1505,8 @@ Object.assign(I18N.en, {
   vlt_set_rec_cur_pw: "Current Master Password",
   vlt_set_rec_gen_btn: "Generate new Recovery Key",
   vlt_set_rec_created: "New Recovery Key generated (shown once while this dialog is open).",
+  vlt_set_rec_unconfirmed: "Recovery Key change could not be shown or confirmed. Your previous key may be invalidated — generate a new Recovery Key now.",
+  vlt_load_err: "Vault unlocked, but failed to load items. Click Retry to refresh without repeating setup.",
   vlt_kit_downloaded: "Emergency Kit saved: {name}",
   vlt_throttle_err: "Too many attempts. Retry in {s}s.",
   vlt_corrupt_title: "Vault File Error",
@@ -1975,6 +1978,8 @@ Object.assign(I18N.vi, {
   vlt_set_rec_cur_pw: "Master Password hiện tại",
   vlt_set_rec_gen_btn: "Tạo Recovery Key mới",
   vlt_set_rec_created: "Đã tạo Recovery Key mới (chỉ hiện 1 lần khi hộp thoại này còn mở).",
+  vlt_set_rec_unconfirmed: "Không thể hiển thị hoặc xác nhận Recovery Key mới. Khóa cũ có thể đã hết hiệu lực — hãy tạo Recovery Key mới ngay.",
+  vlt_load_err: "Kho đã mở khóa nhưng không tải được dữ liệu. Bấm Thử lại để tải lại mà không cần khởi tạo lại.",
   vlt_kit_downloaded: "Đã lưu Emergency Kit: {name}",
   vlt_throttle_err: "Thử sai quá nhiều lần. Thử lại sau {s} giây.",
   vlt_corrupt_title: "Lỗi file Kho",
@@ -3598,7 +3603,11 @@ function openEditor(p) {
         }
       } else {
         const info = coreStatusState?.cores?.get("chrome");
-        if (info?.installed) {
+        if (!info) {
+          engineNote.className = "note hidden";
+          engineNote.removeAttribute("data-core-missing");
+          engineNote.replaceChildren();
+        } else if (info.installed) {
           engineNote.className = "note calm";
           engineNote.removeAttribute("data-core-missing");
           engineNote.replaceChildren(
@@ -3610,7 +3619,7 @@ function openEditor(p) {
           engineNote.setAttribute("data-core-missing", "chrome");
           engineNote.replaceChildren(
             icon("alert", true),
-            h("span", {}, info ? t("onboard_chrome_missing") : t("engine_note")),
+            h("span", {}, t("onboard_chrome_missing")),
           );
         }
       }
@@ -8744,6 +8753,10 @@ let vaultRotationInFlight = false;
 let vaultRotationId = 0;
 let vaultRotationLockGen = null;
 let vaultPendingRotationOutcome = null;
+let vaultRecGenInFlight = false;
+let vaultRecGenSeq = 0;
+let vaultRecGenUnconfirmed = false;
+let vaultLoadError = "";
 let vaultGateMsgHook = null;
 let vaultStatusState = { needs_setup: false, locked: true, corrupted: false };
 let vaultSection = "all"; // all | favorites | watchtower | api_key | login | note | totp | archive | trash | vault:<id> | tag:<tag>
@@ -8763,22 +8776,30 @@ let vaultNoRecoveryDismissed = false;
 let vaultPermDelConfirmId = null;
 let vaultRevealedFields = new Set();
 
+function sanitizeVaultStatus(st) {
+  if (!st || typeof st !== "object") return { needs_setup: false, locked: true, corrupted: false };
+  const { session_token: _tok, recovery_key: _rk, ...safe } = st;
+  return safe;
+}
+
 function pwFieldWithEye(inputEl, idPrefix = "") {
-  let shown = false;
   const eyeBtn = h("button", {
     type: "button",
     class: "pw-eye",
     id: idPrefix ? `${idPrefix}-eye` : undefined,
-    title: t("acct_pw_show"),
-    "aria-label": t("acct_pw_show"),
     onclick: () => {
-      shown = !shown;
-      inputEl.type = shown ? "text" : "password";
-      eyeBtn.title = t(shown ? "acct_pw_hide" : "acct_pw_show");
-      eyeBtn.setAttribute("aria-label", t(shown ? "acct_pw_hide" : "acct_pw_show"));
-      eyeBtn.replaceChildren(icon(shown ? "eye-off" : "eye", true));
+      inputEl.type = inputEl.type === "text" ? "password" : "text";
+      sync();
     },
-  }, icon("eye", true));
+  });
+  const sync = () => {
+    const shown = inputEl.type === "text";
+    const lbl = t(shown ? "acct_pw_hide" : "acct_pw_show");
+    eyeBtn.title = lbl;
+    eyeBtn.setAttribute?.("aria-label", lbl);
+    eyeBtn.replaceChildren?.(icon(shown ? "eye-off" : "eye", true));
+  };
+  sync();
   return h("div", { class: "pw-wrap" }, inputEl, eyeBtn);
 }
 
@@ -8956,6 +8977,9 @@ function resetVaultSettingsSaveState() {
   vaultSettingsPendingTarget = null;
   vaultSettingsRecheckInFlight = false;
   vaultSettingsRecheckSeq += 1;
+  vaultRecGenInFlight = false;
+  vaultRecGenSeq += 1;
+  vaultRecGenUnconfirmed = false;
 }
 function bumpVaultGeneration() {
   vaultUiGeneration += 1;
@@ -8995,6 +9019,7 @@ function wipeVaultDomAndDrafts() {
   vaultNeedsRepairBanner = false;
   vaultPendingRecoveryKey = null;
   vaultNoRecoveryDismissed = false;
+  vaultLoadError = "";
 }
 function resetVaultSessionState({ closeOverlay = false } = {}) {
   vaultSessionToken = null;
@@ -9009,7 +9034,7 @@ function resetVaultSessionState({ closeOverlay = false } = {}) {
   clearVaultClipboardIfMatches({ silent: true, teardown: true });
   if (typeof closeAllModals === "function") closeAllModals();
   wipeVaultDomAndDrafts();
-  vaultStatusState = { ...(vaultStatusState || {}), locked: true, unlocked_for_client: false };
+  vaultStatusState = sanitizeVaultStatus({ ...(vaultStatusState || {}), locked: true, unlocked_for_client: false });
   if (closeOverlay) {
     vaultOverlayOpen = false;
     const ov = $("vault-overlay");
@@ -9024,7 +9049,7 @@ function enterVaultLockedState(nextStatus = null, { msg = "", isErr = false } = 
   clearVaultClipboardIfMatches({ silent: true, teardown: true });
   if (typeof closeAllModals === "function") closeAllModals();
   wipeVaultDomAndDrafts();
-  vaultStatusState = { ...(nextStatus || vaultStatusState || {}), locked: true, unlocked_for_client: false };
+  vaultStatusState = sanitizeVaultStatus({ ...(nextStatus || vaultStatusState || {}), locked: true, unlocked_for_client: false });
   const trackRot = vaultRotationInFlight && !vaultStatusState.corrupted && !vaultStatusState.needs_setup;
   vaultRotationLockGen = trackRot ? vaultUiGeneration : null;
   let gateMsg = trackRot ? t("working") : msg;
@@ -9089,7 +9114,10 @@ function handleVaultError(err, msgCb = null) {
   }
   if (err.status === 409 && (err.vaultReason === "local_id_requires_repair" || err.message === "local_id_requires_repair")) {
     vaultNeedsRepairBanner = true;
-    if (vaultOverlayOpen && !vaultStatusState.locked && !vaultEditing) renderVaultWorkspace();
+    if (vaultOverlayOpen && !vaultStatusState.locked) {
+      if ($("vlt-banners")) syncVaultBanners();
+      else if (!vaultEditing) renderVaultWorkspace();
+    }
   }
   const text = err.status === 429 && err.retryAfter
     ? t("vlt_throttle_err", { s: err.retryAfter })
@@ -9415,7 +9443,7 @@ function renderVaultGate({ msg = "", isErr = false } = {}) {
             return { ok: false, stale: true };
           }
           if (st && typeof st.needs_setup === "boolean") {
-            vaultStatusState = st;
+            vaultStatusState = sanitizeVaultStatus(st);
             if (st.corrupted || !st.needs_setup) {
               const wasUnknown = totpStatusUnknown;
               if (typeof vaultSetupVerifiedEpoch !== "undefined") vaultSetupVerifiedEpoch = startEpoch;
@@ -9646,7 +9674,7 @@ function renderVaultGate({ msg = "", isErr = false } = {}) {
           vaultSetupAmbiguous = false;
           _clearTotpPendingOp?.();
           stopSetupAutoRetry();
-          vaultStatusState = res;
+          vaultStatusState = sanitizeVaultStatus(res);
           if (typeof res?.recovery_key === "string" && res.recovery_key) {
             vaultPendingRecoveryKey = res.recovery_key;
             vaultNoRecoveryDismissed = false;
@@ -9721,7 +9749,7 @@ function renderVaultGate({ msg = "", isErr = false } = {}) {
           }
           vaultSetupAmbiguous = false;
           _clearTotpPendingOp?.();
-          vaultStatusState = res;
+          vaultStatusState = sanitizeVaultStatus(res);
           pwIn.value = "";
           await loadVaultData();
         } catch (err) {
@@ -9749,8 +9777,42 @@ function renderVaultGate({ msg = "", isErr = false } = {}) {
   if (focusEl) focusEl.focus();
 }
 
+function syncVaultBanners() {
+  const ov = $("vault-overlay");
+  const banners = renderVaultBanners();
+  let host = $("vlt-banners");
+  if (!banners.length) {
+    if (host) {
+      if (typeof host.remove === "function") host.remove();
+      else if (ov && Array.isArray(ov.children)) {
+        const i = ov.children.indexOf(host);
+        if (i >= 0) ov.children.splice(i, 1);
+      }
+    }
+    return;
+  }
+  if (!host) {
+    const panes = ov && ov.children ? [...ov.children].find((c) => (c.className || "").includes("vault-panes")) : null;
+    if (!ov || !panes || typeof ov.insertBefore !== "function") return;
+    host = h("div", { id: "vlt-banners", class: "vault-banners" });
+    ov.insertBefore(host, panes);
+  }
+  host.replaceChildren(...banners);
+}
+
 function renderVaultBanners() {
   const out = [];
+  if (vaultLoadError) {
+    out.push(h("div", { class: "vault-banner err", id: "vlt-load-retry-banner" },
+      h("div", { class: "vault-banner-msg" }, icon("alert", true), h("span", {}, t("vlt_load_err"))),
+      h("div", { class: "vault-banner-acts" },
+        h("button", {
+          type: "button", class: "btn btn-line", id: "vlt-load-retry-btn",
+          onclick: () => loadVaultData(),
+        }, icon("refresh", true), t("retry")),
+      ),
+    ));
+  }
   if (vaultPendingRecoveryKey) {
     const recKey = vaultPendingRecoveryKey;
     out.push(h("div", { class: "vault-banner ok", id: "vlt-recovery-banner" },
@@ -9776,8 +9838,15 @@ function renderVaultBanners() {
         }, icon("download", true), t("vlt_rec_download_kit")),
         h("button", {
           type: "button", class: "btn btn-act", id: "vlt-rec-dismiss-btn",
-          onclick: () => { vaultPendingRecoveryKey = null; renderVaultWorkspace(); },
+          onclick: () => { vaultPendingRecoveryKey = null; syncVaultBanners(); },
         }, icon("check", true), t("vlt_rec_saved_btn")),
+      ),
+    ));
+  } else if (vaultRecGenUnconfirmed) {
+    out.push(h("div", { class: "vault-banner err", id: "vlt-rec-unconfirmed-banner" },
+      h("div", { class: "vault-banner-msg" }, icon("alert", true), h("span", {}, t("vlt_set_rec_unconfirmed"))),
+      h("div", { class: "vault-banner-acts" },
+        h("button", { type: "button", class: "btn btn-line", id: "vlt-rec-regen-btn", onclick: openVaultSettingsModal }, icon("key", true), t("vlt_set_rec_gen_btn")),
       ),
     ));
   } else if (vaultStatusState.has_recovery_key === false && !vaultNoRecoveryDismissed) {
@@ -9787,7 +9856,7 @@ function renderVaultBanners() {
         h("button", { type: "button", class: "btn btn-line", id: "vlt-setup-rec-btn", onclick: openVaultSettingsModal }, icon("key", true), t("vlt_rec_setup_cta")),
         h("button", {
           type: "button", class: "icon-btn", "aria-label": t("close"),
-          onclick: () => { vaultNoRecoveryDismissed = true; renderVaultWorkspace(); },
+          onclick: () => { vaultNoRecoveryDismissed = true; syncVaultBanners(); },
         }, icon("x", true)),
       ),
     ));
@@ -10676,9 +10745,10 @@ function renderVaultWorkspace() {
   if (!vaultOverlayOpen || vaultStatusState.locked || vaultStatusState.corrupted || vaultStatusState.needs_setup) return;
   const ov = $("vault-overlay");
   if (!ov) return;
+  const banners = renderVaultBanners();
   ov.replaceChildren(
     vaultTopBar({ unlocked: true }),
-    ...renderVaultBanners(),
+    ...(banners.length ? [h("div", { id: "vlt-banners", class: "vault-banners" }, ...banners)] : []),
     h("div", { class: "vault-panes" },
       h("aside", { class: "vault-rail", id: "vlt-rail" }),
       h("section", { class: "vault-list-pane", id: "vlt-list-pane" }),
@@ -10711,7 +10781,7 @@ async function checkVaultLockStatus() {
       vaultSetupAmbiguous = true;
     }
     if (st.corrupted || st.needs_setup || st.locked) {
-      vaultStatusState = st;
+      vaultStatusState = sanitizeVaultStatus(st);
       enterVaultLockedState(st);
       return;
     }
@@ -10858,7 +10928,7 @@ async function loadVaultData({ silent = false, fromPoll = false } = {}) {
       vaultSetupAmbiguous = true;
     }
     if (st.corrupted || st.needs_setup || st.locked) {
-      vaultStatusState = st;
+      vaultStatusState = sanitizeVaultStatus(st);
       enterVaultLockedState(st);
       return;
     }
@@ -10915,10 +10985,13 @@ async function loadVaultData({ silent = false, fromPoll = false } = {}) {
       }
     }
     if (isStaleList() || vaultStatusState.locked || vaultStatusState.corrupted || vaultStatusState.needs_setup) return;
+    const hadLoadErr = Boolean(vaultLoadError);
+    vaultLoadError = "";
     const cnt = $("vault-count");
     if (cnt) cnt.textContent = String(st.item_count || 0);
     if ((!silent && !vaultEditing) || !$("vlt-rail")) renderVaultWorkspace();
     else {
+      if (hadLoadErr) syncVaultBanners();
       renderVaultRail();
       renderVaultList({ preserveScroll: fromPoll || !!vaultEditing });
       if (vaultEditing) syncVaultEditorFolderSelect();
@@ -10926,6 +10999,14 @@ async function loadVaultData({ silent = false, fromPoll = false } = {}) {
     }
   } catch (err) {
     if (gen !== vaultUiGeneration || isStaleList()) return;
+    if (err?.status === 423) { handleVaultError(err); return; }
+    if (err?.name === "AbortError" && vaultAbortCtrl?.signal?.aborted) return;
+    if (vaultSessionToken && !vaultStatusState.locked && !vaultStatusState.needs_setup && !vaultStatusState.corrupted) {
+      vaultLoadError = (err && err.message) || t("vlt_load_err");
+      if (!$("vlt-rail")) renderVaultWorkspace();
+      else syncVaultBanners();
+      return;
+    }
     handleVaultError(err);
   }
 }
@@ -11036,7 +11117,7 @@ function openVaultResyncModal() {
         try {
           const res = await vaultApi("POST", "/vault/resync-totp", { master_password: mIn.value, old_totp_password: oIn.value });
           if (gen !== vaultUiGeneration) return;
-          vaultStatusState = res;
+          vaultStatusState = sanitizeVaultStatus(res);
           mIn.value = oIn.value = "";
           toast(t("vlt_resync_ok"));
           close();
@@ -11311,12 +11392,12 @@ function applyVaultStatusPolicy(st, read) {
   const byVersion = typeof version === "number" && vaultSettingsVersion !== null && version !== vaultSettingsVersion;
   const newer = byVersion ? version > vaultSettingsVersion : read > vaultPolicyAppliedSeq;
   if (read <= vaultPolicyReadCutoff || !newer) {
-    vaultStatusState = { ...st, auto_lock_minutes: vaultStatusState.auto_lock_minutes, settings_version: vaultSettingsVersion };
+    vaultStatusState = sanitizeVaultStatus({ ...st, auto_lock_minutes: vaultStatusState.auto_lock_minutes, settings_version: vaultSettingsVersion });
     return;
   }
   vaultPolicyAppliedSeq = Math.max(read, vaultPolicyAppliedSeq);
   if (typeof version === "number") vaultSettingsVersion = version;
-  vaultStatusState = st;
+  vaultStatusState = sanitizeVaultStatus(st);
   const wasUnconfirmed = vaultSettingsSaveUnconfirmed;
   const intended = vaultSettingsPendingTarget;
   if (wasUnconfirmed) {
@@ -11387,6 +11468,7 @@ async function recheckVaultSettingsPolicy(startToken, expectedSeq) {
 
 function openVaultRecoveryModal({ defaultTab = "recover" } = {}) {
   let clearRefs = null;
+  let modalClosed = false;
   modal((close) => {
     let tab = defaultTab === "reset" ? "reset" : "recover";
     const keyIn = h("input", { id: "vr-key", type: "text", class: "data", autocomplete: "off", spellcheck: "false", placeholder: t("vlt_rec_key_ph") });
@@ -11395,10 +11477,32 @@ function openVaultRecoveryModal({ defaultTab = "recover" } = {}) {
     const resetIn = h("input", { id: "vr-reset-confirm", type: "text", class: "data", autocomplete: "off", spellcheck: "false", placeholder: "RESET" });
     const msgEl = h("div", { class: "msg", id: "vr-msg", role: "alert", style: "display:none" });
     const say = (cls, txt) => { msgEl.className = "msg " + cls; msgEl.textContent = txt; msgEl.style.display = txt ? "block" : "none"; };
-    clearRefs = () => { keyIn.value = ""; newPw.value = ""; confPw.value = ""; resetIn.value = ""; };
+    clearRefs = () => {
+      keyIn.value = "";
+      newPw.value = "";
+      confPw.value = "";
+      newPw.type = "password";
+      confPw.type = "password";
+      resetIn.value = "";
+    };
     const body = h("div", { class: "modal-body" });
     let busy = false;
-    const recoverBtn = h("button", {
+    let recTabBtn;
+    let rstTabBtn;
+    let recoverBtn;
+    let resetBtn;
+    const setBusy = (next) => {
+      busy = next;
+      if (recTabBtn) recTabBtn.disabled = next;
+      if (rstTabBtn) rstTabBtn.disabled = next;
+      if (recoverBtn) recoverBtn.disabled = next;
+      if (resetBtn) resetBtn.disabled = next || resetIn.value !== "RESET";
+      keyIn.disabled = next;
+      newPw.disabled = next;
+      confPw.disabled = next;
+      resetIn.disabled = next;
+    };
+    recoverBtn = h("button", {
       type: "button", class: "btn btn-act", id: "vr-recover-btn",
       onclick: async () => {
         if (busy) return;
@@ -11408,54 +11512,61 @@ function openVaultRecoveryModal({ defaultTab = "recover" } = {}) {
         if (newPw.value !== confPw.value) return say("err", t("vlt_setup_mismatch"));
         const startEpoch = typeof authEpoch !== "undefined" ? authEpoch : 0;
         const startGen = vaultUiGeneration;
-        busy = true;
-        recoverBtn.disabled = true;
+        setBusy(true);
         say("info", t("working"));
         try {
           const res = await api("POST", "/vault/recover", { recovery_key: rk, new_password: newPw.value });
-          if ((typeof authEpoch !== "undefined" ? authEpoch : 0) !== startEpoch || startGen !== vaultUiGeneration || !recoverBtn.isConnected) return;
-          clearRefs();
-          close();
-          enterVaultLockedState(res, { msg: res?.totp_recovered === false ? t("vlt_rec_ok_partial") : t("vlt_rec_ok"), isErr: false });
+          if ((typeof authEpoch !== "undefined" ? authEpoch : 0) !== startEpoch || startGen !== vaultUiGeneration) return;
+          if (!modalClosed) { clearRefs(); close(); }
+          if (vaultOverlayOpen && !vaultSessionToken) {
+            enterVaultLockedState(res, { msg: res?.totp_recovered === false ? t("vlt_rec_ok_partial") : t("vlt_rec_ok"), isErr: false });
+          }
         } catch (err) {
-          if ((typeof authEpoch !== "undefined" ? authEpoch : 0) !== startEpoch || startGen !== vaultUiGeneration || !recoverBtn.isConnected) return;
-          if (err?.status === 422) say("err", t("vlt_rec_bad_key"));
-          else if (err?.status === 403) say("err", t("vlt_rec_wrong_key"));
-          else if (err?.status === 429 && err.retryAfter) say("err", t("vlt_throttle_err", { s: err.retryAfter }));
-          else say("err", err?.message || "Error");
+          if ((typeof authEpoch !== "undefined" ? authEpoch : 0) !== startEpoch || startGen !== vaultUiGeneration) return;
+          if (!modalClosed) {
+            if (err?.status === 422) say("err", t("vlt_rec_bad_key"));
+            else if (err?.status === 403) say("err", t("vlt_rec_wrong_key"));
+            else if (err?.status === 429 && err.retryAfter) say("err", t("vlt_throttle_err", { s: err.retryAfter }));
+            else say("err", err?.message || "Error");
+          } else if (vaultOverlayOpen && !vaultSessionToken) {
+            loadVaultData({ silent: true });
+          }
         } finally {
-          busy = false;
-          if (recoverBtn.isConnected) recoverBtn.disabled = false;
+          if (!modalClosed) setBusy(false);
+          else busy = false;
         }
       },
     }, icon("key", true), t("vlt_rec_submit"));
-    const resetBtn = h("button", {
+    resetBtn = h("button", {
       type: "button", class: "btn btn-danger", id: "vr-reset-btn", disabled: true,
       onclick: async () => {
         if (busy || resetIn.value !== "RESET") return;
         const startEpoch = typeof authEpoch !== "undefined" ? authEpoch : 0;
         const startGen = vaultUiGeneration;
-        busy = true;
-        resetBtn.disabled = true;
+        setBusy(true);
         say("info", t("working"));
         try {
           const res = await api("POST", "/vault/reset", { confirm_text: "RESET" });
-          if ((typeof authEpoch !== "undefined" ? authEpoch : 0) !== startEpoch || startGen !== vaultUiGeneration || !resetBtn.isConnected) return;
-          clearRefs();
-          close();
-          enterVaultLockedState(res, { msg: t("vlt_reset_done", { dir: res?.archive_name || "vault-archived" }), isErr: false });
+          if ((typeof authEpoch !== "undefined" ? authEpoch : 0) !== startEpoch || startGen !== vaultUiGeneration) return;
+          if (!modalClosed) { clearRefs(); close(); }
+          if (vaultOverlayOpen && !vaultSessionToken) {
+            enterVaultLockedState(res, { msg: t("vlt_reset_done", { dir: res?.archive_name || "vault-archived" }), isErr: false });
+          }
         } catch (err) {
-          if ((typeof authEpoch !== "undefined" ? authEpoch : 0) !== startEpoch || startGen !== vaultUiGeneration || !resetBtn.isConnected) return;
-          say("err", err?.message || "Error");
+          if ((typeof authEpoch !== "undefined" ? authEpoch : 0) !== startEpoch || startGen !== vaultUiGeneration) return;
+          if (!modalClosed) say("err", err?.message || "Error");
+          else if (vaultOverlayOpen && !vaultSessionToken) loadVaultData({ silent: true });
         } finally {
-          busy = false;
-          if (resetBtn.isConnected) resetBtn.disabled = resetIn.value !== "RESET";
+          if (!modalClosed) setBusy(false);
+          else busy = false;
         }
       },
     }, icon("archive", true), t("vlt_reset_btn"));
     resetIn.oninput = () => { resetBtn.disabled = busy || resetIn.value !== "RESET"; };
     const draw = () => {
       say("", "");
+      newPw.type = "password";
+      confPw.type = "password";
       if (tab === "recover") {
         body.replaceChildren(
           h("p", { style: "margin:0 0 10px;font-size:12.5px;color:var(--ink-2)" }, t("vlt_rec_hint")),
@@ -11476,10 +11587,10 @@ function openVaultRecoveryModal({ defaultTab = "recover" } = {}) {
         );
       }
     };
-    const recTabBtn = h("button", { type: "button", class: "totp-tab" + (tab === "recover" ? " active" : ""), id: "vr-tab-recover" }, t("vlt_rec_tab_recover"));
-    const rstTabBtn = h("button", { type: "button", class: "totp-tab" + (tab === "reset" ? " active" : ""), id: "vr-tab-reset" }, t("vlt_rec_tab_reset"));
-    recTabBtn.onclick = () => { tab = "recover"; recTabBtn.classList.add("active"); rstTabBtn.classList.remove("active"); draw(); };
-    rstTabBtn.onclick = () => { tab = "reset"; rstTabBtn.classList.add("active"); recTabBtn.classList.remove("active"); draw(); };
+    recTabBtn = h("button", { type: "button", class: "totp-tab" + (tab === "recover" ? " active" : ""), id: "vr-tab-recover" }, t("vlt_rec_tab_recover"));
+    rstTabBtn = h("button", { type: "button", class: "totp-tab" + (tab === "reset" ? " active" : ""), id: "vr-tab-reset" }, t("vlt_rec_tab_reset"));
+    recTabBtn.onclick = () => { if (busy || tab === "recover") return; tab = "recover"; recTabBtn.classList.add("active"); rstTabBtn.classList.remove("active"); draw(); };
+    rstTabBtn.onclick = () => { if (busy || tab === "reset") return; tab = "reset"; rstTabBtn.classList.add("active"); recTabBtn.classList.remove("active"); draw(); };
     const tabs = h("div", { class: "totp-tabs", style: "margin:0 22px 10px" }, recTabBtn, rstTabBtn);
     draw();
     return h("div", {},
@@ -11488,7 +11599,7 @@ function openVaultRecoveryModal({ defaultTab = "recover" } = {}) {
       body,
       h("div", { class: "modal-foot" }, h("button", { type: "button", class: "btn btn-line", onclick: close }, t("close"))),
     );
-  }, { onClose: () => { if (clearRefs) clearRefs(); } });
+  }, { onClose: () => { modalClosed = true; if (clearRefs) clearRefs(); } });
 }
 
 function openVaultSettingsModal() {
@@ -11538,9 +11649,35 @@ function openVaultSettingsModal() {
     let recheckBtn;
     let rotBtn;
     let recGenBtn;
-    let recGenInFlight = false;
+    const clearRecKeyCard = () => {
+      generatedRecKey = null;
+      recCardSlot.replaceChildren();
+    };
+    const setRecStatus = (hasKey) => {
+      recStatusPill.className = "vault-rec-pill " + (hasKey ? "ok" : "warn");
+      recStatusPill.textContent = hasKey ? t("vlt_set_rec_active") : t("vlt_set_rec_missing");
+    };
+    const showRecoveryKey = (k) => {
+      generatedRecKey = k;
+      recCardSlot.replaceChildren(h("div", { class: "vault-rec-card", id: "vs-rec-key-card" },
+        h("div", { style: "font-size:12px;font-weight:600" }, t("vlt_set_rec_created")),
+        h("code", { class: "vault-rec-key-box", id: "vs-rec-key-val" }, k),
+        h("div", { class: "vault-banner-acts" },
+          h("button", { type: "button", class: "btn btn-line", id: "vs-rec-copy-btn", onclick: () => copyVaultSecret(k, t("vlt_rec_key_lbl")) }, icon("copy", true), t("vlt_copy")),
+          h("button", {
+            type: "button", class: "btn btn-line", id: "vs-rec-dl-btn",
+            onclick: async () => {
+              const stamp = new Date().toISOString().slice(0, 10);
+              const saved = await download(`ronc-vault-emergency-kit-${stamp}.txt`, buildEmergencyKitText(k), "text/plain");
+              if (saved?.saved) toast(t("vlt_kit_downloaded", { name: saved.filename || "Emergency Kit" }));
+              else if (saved && !saved.cancelled) toast(saved.error || "Save failed", true);
+            },
+          }, icon("download", true), t("vlt_rec_download_kit")),
+        ),
+      ));
+    };
     const syncBusy = () => {
-      const busy = vaultSettingsSaveInFlight || vaultRotationInFlight || recGenInFlight;
+      const busy = vaultSettingsSaveInFlight || vaultRotationInFlight || vaultRecGenInFlight;
       if (saveBtn) saveBtn.disabled = busy;
       if (alSel) alSel.disabled = busy;
       if (rotBtn) rotBtn.disabled = busy;
@@ -11554,7 +11691,7 @@ function openVaultSettingsModal() {
       }
     };
     myHook = {
-      say, sayPolicy,
+      say, sayPolicy, sayRec, clearRecKeyCard, showRecoveryKey, setRecStatus,
       setAutoLock: (v, { force = false } = {}) => {
         if ((force || !dirtyAutoLock) && alSel) {
           alSel.value = String(v);
@@ -11576,7 +11713,7 @@ function openVaultSettingsModal() {
     saveBtn = h("button", {
       type: "button", class: "btn btn-line", id: "vs-save-btn", style: "margin-top:8px",
       onclick: async () => {
-        if (vaultSettingsSaveInFlight || vaultRotationInFlight || recGenInFlight || !vaultSessionToken) return;
+        if (vaultSettingsSaveInFlight || vaultRotationInFlight || vaultRecGenInFlight || !vaultSessionToken) return;
         const startToken = vaultSessionToken;
         const mySeq = ++vaultSettingsSaveSeq;
         const targetVal = Number(alSel.value);
@@ -11641,7 +11778,7 @@ function openVaultSettingsModal() {
     rotBtn = h("button", {
       type: "button", class: "btn btn-act", id: "vs-rot-btn", style: "margin-top:10px",
       onclick: async () => {
-        if (vaultRotationInFlight || vaultSettingsSaveInFlight || recGenInFlight) return;
+        if (vaultRotationInFlight || vaultSettingsSaveInFlight || vaultRecGenInFlight) return;
         if (newPw.value.length < 8) return say("err", t("vlt_setup_short"));
         const startToken = vaultSessionToken;
         const myRotId = ++vaultRotationId;
@@ -11727,51 +11864,67 @@ function openVaultSettingsModal() {
     recGenBtn = h("button", {
       type: "button", class: "btn btn-line", id: "vs-rec-gen-btn", style: "margin-top:8px",
       onclick: async () => {
-        if (vaultRotationInFlight || vaultSettingsSaveInFlight || recGenInFlight || !vaultSessionToken) return;
+        if (vaultRotationInFlight || vaultSettingsSaveInFlight || vaultRecGenInFlight || !vaultSessionToken) return;
         if (!recCurPw.value) return sayRec("err", t("vlt_unlock_err"));
         const startToken = vaultSessionToken;
-        const startGen = vaultUiGeneration;
-        recGenInFlight = true;
-        syncBusy();
-        sayRec("info", t("working"));
+        const mySeq = ++vaultRecGenSeq;
+        const curVal = recCurPw.value;
+        // Invalidate any previously displayed Recovery Key / setup banner before replacing it.
+        vaultPendingRecoveryKey = null;
+        vaultRecGenUnconfirmed = false;
+        syncVaultBanners();
+        myHook.clearRecKeyCard();
+        vaultRecGenInFlight = true;
+        vaultSettingsActiveHook?.syncBusy();
+        vaultSettingsActiveHook?.sayRec("info", t("working"));
         try {
-          const res = await vaultApi("POST", "/vault/recovery-key", { current_password: recCurPw.value }, { signal: null });
-          if (!recCardSlot.isConnected || startGen !== vaultUiGeneration || !vaultSessionToken || vaultSessionToken !== startToken) return;
-          recCurPw.value = "";
-          generatedRecKey = res?.recovery_key || null;
-          vaultStatusState.has_recovery_key = Boolean(res?.has_recovery_key);
+          const res = await vaultApi("POST", "/vault/recovery-key", { current_password: curVal }, { signal: null });
+          if (mySeq !== vaultRecGenSeq || !vaultSessionToken || vaultSessionToken !== startToken) return;
+          vaultRecGenInFlight = false;
+          if (recCurPw.isConnected) recCurPw.value = "";
+          const hasKey = Boolean(res?.has_recovery_key);
+          vaultStatusState.has_recovery_key = hasKey;
           vaultNoRecoveryDismissed = false;
-          if (vaultOverlayOpen && !vaultStatusState.locked) renderVaultWorkspace();
-          recStatusPill.className = "vault-rec-pill ok";
-          recStatusPill.textContent = t("vlt_set_rec_active");
-          if (generatedRecKey) {
-            const k = generatedRecKey;
-            recCardSlot.replaceChildren(h("div", { class: "vault-rec-card", id: "vs-rec-key-card" },
-              h("div", { style: "font-size:12px;font-weight:600" }, t("vlt_set_rec_created")),
-              h("code", { class: "vault-rec-key-box", id: "vs-rec-key-val" }, k),
-              h("div", { class: "vault-banner-acts" },
-                h("button", { type: "button", class: "btn btn-line", id: "vs-rec-copy-btn", onclick: () => copyVaultSecret(k, t("vlt_rec_key_lbl")) }, icon("copy", true), t("vlt_copy")),
-                h("button", {
-                  type: "button", class: "btn btn-line", id: "vs-rec-dl-btn",
-                  onclick: async () => {
-                    const stamp = new Date().toISOString().slice(0, 10);
-                    const saved = await download(`ronc-vault-emergency-kit-${stamp}.txt`, buildEmergencyKitText(k), "text/plain");
-                    if (saved?.saved) toast(t("vlt_kit_downloaded", { name: saved.filename || "Emergency Kit" }));
-                    else if (saved && !saved.cancelled) toast(saved.error || "Save failed", true);
-                  },
-                }, icon("download", true), t("vlt_rec_download_kit")),
-              ),
-            ));
+          const newKey = typeof res?.recovery_key === "string" && res.recovery_key ? res.recovery_key : null;
+          if (newKey && vaultSettingsActiveHook) {
+            vaultPendingRecoveryKey = null;
+            vaultRecGenUnconfirmed = false;
+            syncVaultBanners();
+            vaultSettingsActiveHook.setRecStatus(hasKey);
+            vaultSettingsActiveHook.showRecoveryKey(newKey);
+            vaultSettingsActiveHook.sayRec("ok", t("vlt_set_rec_active"));
+          } else if (newKey && vaultOverlayOpen && !vaultStatusState.locked) {
+            vaultPendingRecoveryKey = newKey;
+            vaultRecGenUnconfirmed = false;
+            syncVaultBanners();
+          } else {
+            vaultPendingRecoveryKey = null;
+            vaultRecGenUnconfirmed = true;
+            syncVaultBanners();
+            vaultSettingsActiveHook?.setRecStatus(hasKey);
+            vaultSettingsActiveHook?.sayRec("err", t("vlt_set_rec_unconfirmed"));
           }
-          sayRec("ok", t("vlt_set_rec_active"));
         } catch (err) {
-          if (recCardSlot.isConnected && startGen === vaultUiGeneration && vaultSessionToken === startToken) {
-            handleVaultError(err, (m) => sayRec("err", m));
+          if (mySeq !== vaultRecGenSeq || !vaultSessionToken || vaultSessionToken !== startToken) return;
+          vaultRecGenInFlight = false;
+          const unconfirmed = !err?.status || err.status >= 500;
+          if (unconfirmed) {
+            vaultPendingRecoveryKey = null;
+            vaultRecGenUnconfirmed = true;
+            syncVaultBanners();
+            if (vaultSettingsActiveHook) {
+              vaultSettingsActiveHook.clearRecKeyCard();
+              vaultSettingsActiveHook.sayRec("err", t("vlt_set_rec_unconfirmed"));
+            } else if (vaultOverlayOpen) {
+              toast(t("vlt_set_rec_unconfirmed"), true);
+            }
+          } else {
+            handleVaultError(err, vaultSettingsActiveHook ? (m) => vaultSettingsActiveHook.sayRec("err", m) : null);
           }
         } finally {
-          recGenInFlight = false;
-          if (recCardSlot.isConnected && startGen === vaultUiGeneration && vaultSessionToken === startToken) {
-            syncBusy();
+          if (mySeq === vaultRecGenSeq) {
+            vaultRecGenInFlight = false;
+            vaultSettingsActiveHook?.syncBusy();
           }
         }
       },
@@ -11803,10 +11956,13 @@ function openVaultSettingsModal() {
       ),
       h("div", { class: "modal-foot" }, h("button", { type: "button", class: "btn btn-line", onclick: close }, t("close")))
     );
-    if (vaultSettingsSaveInFlight || vaultRotationInFlight) {
+    if (vaultSettingsSaveInFlight || vaultRotationInFlight || vaultRecGenInFlight) {
       syncBusy();
       if (vaultRotationInFlight) say("info", t("working"));
       if (vaultSettingsSaveInFlight) sayPolicy("info", t("working"));
+      if (vaultRecGenInFlight) sayRec("info", t("working"));
+    } else if (vaultRecGenUnconfirmed) {
+      sayRec("err", t("vlt_set_rec_unconfirmed"));
     }
     if (!vaultSettingsSaveInFlight && vaultSettingsSaveUnconfirmed) {
       syncBusy();

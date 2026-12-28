@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import collections
 import contextlib
+import errno
 import hashlib
 import hmac
 import itertools
@@ -13,6 +14,7 @@ import os
 import re
 import secrets
 import shutil
+import stat
 import threading
 import time
 from collections.abc import Callable
@@ -75,10 +77,13 @@ logger = get_logger("vault.coordinator")
 
 PAIRED_MARKER_NAME = ".ronc_vault_paired.json"
 TX_JOURNAL_NAME = ".ronc_vault_tx.json"
+RESET_PENDING_NAME = ".ronc_vault_reset_pending.json"
 PAIRED_MARKER_FORMAT = "ronc-vault-paired"
 TX_JOURNAL_FORMAT = "ronc-vault-tx"
+RESET_PENDING_FORMAT = "ronc-vault-reset-pending"
 UNIFIED_BACKUP_FORMAT = "ronc-unified-backup"
 FORMAT_VERSION = 1
+_ARCHIVE_DIR_RE = re.compile(r"^vault-archived-[0-9]{8}-[0-9]{6}-[0-9a-f]{8}$")
 
 MAX_SESSIONS = 16
 MAX_SETTINGS_SEQ = 10**18
@@ -184,31 +189,116 @@ def _classify_live_target(
     return "OTHER"
 
 
-def recover_pending_tx_on_disk(
+def _read_regular_nofollow(path: Path) -> bytes:
+    """Read a regular file without following symlinks."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    fd = os.open(str(path), flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(errno.ELOOP, f"Expected regular file: {path}")
+        chunks: list[bytes] = []
+        while True:
+            buf = os.read(fd, 65536)
+            if not buf:
+                break
+            chunks.append(buf)
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+
+
+def _sha256_regular_nofollow(path: Path) -> str | None:
+    """Return SHA-256 hex digest of a regular non-symlink file, or None."""
+    if not os.path.lexists(path) or os.path.islink(path):
+        return None
+    try:
+        return sha256_bytes(_read_regular_nofollow(path))
+    except OSError:
+        return None
+
+
+def _ensure_private_archive_dir(archive_dir: Path) -> None:
+    """Create archive directory with strict 0700 mode on POSIX; fail closed if not private."""
+    os.mkdir(archive_dir, 0o700)
+    try:
+        if os.name != "nt":
+            os.chmod(archive_dir, 0o700)
+            st = os.lstat(archive_dir)
+            if not stat.S_ISDIR(st.st_mode) or (stat.S_IMODE(st.st_mode) & 0o077) != 0:
+                raise PermissionError(f"Archive directory is not private (0700): {archive_dir}")
+    except Exception:
+        with contextlib.suppress(OSError):
+            os.rmdir(archive_dir)
+        raise
+
+
+def _copy_file_private_verified(src: Path, dst: Path) -> str:
+    """Copy a regular file without following symlinks into a new 0600 file and verify SHA-256."""
+    rflags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    wflags = (
+        os.O_WRONLY
+        | os.O_CREAT
+        | os.O_EXCL
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
+    rfd = os.open(str(src), rflags)
+    try:
+        rst = os.fstat(rfd)
+        if not stat.S_ISREG(rst.st_mode):
+            raise OSError(errno.ELOOP, f"Expected regular file: {src}")
+        wfd = os.open(str(dst), wflags, 0o600)
+        try:
+            if os.name != "nt":
+                os.fchmod(wfd, 0o600)
+                wst = os.fstat(wfd)
+                if (stat.S_IMODE(wst.st_mode) & 0o077) != 0:
+                    raise PermissionError(f"Archive file is not private (0600): {dst}")
+            h = hashlib.sha256()
+            copied = 0
+            while True:
+                chunk = os.read(rfd, 65536)
+                if not chunk:
+                    break
+                h.update(chunk)
+                view = memoryview(chunk)
+                written = 0
+                while written < len(view):
+                    n = os.write(wfd, view[written:])
+                    if n <= 0:
+                        raise OSError(errno.EIO, f"Short write while archiving {dst}")
+                    written += n
+                copied += len(chunk)
+            os.fsync(wfd)
+            src_digest = h.hexdigest()
+        finally:
+            os.close(wfd)
+    finally:
+        os.close(rfd)
+    dst_digest = _sha256_regular_nofollow(dst)
+    if dst_digest != src_digest or os.lstat(dst).st_size != copied:
+        raise OSError(errno.EIO, f"Archive copy verification failed for {dst}")
+    return src_digest
+
+
+def _parse_and_validate_tx_journal(
     *,
     journal_path: str | Path,
     secrets_path: str | Path,
     totp_path: str | Path,
     marker_path: str | Path,
-) -> str:
-    """Recover an interrupted cross-file transaction under held multi_store_lease (§14.1).
-
-    Returns: "none" | "committed" | "aborted". Raises VaultCorruptionError on K5b or CONFLICT.
-    """
+) -> tuple[str, list[dict[str, Any]], str | None] | None:
+    """Strictly parse and validate a transaction journal without following symlinks."""
     jpath = Path(journal_path)
-    parent_dirs = {
-        Path(os.path.abspath(str(secrets_path))).parent,
-        Path(os.path.abspath(str(totp_path))).parent,
-        Path(os.path.abspath(str(marker_path))).parent,
-        Path(os.path.abspath(str(jpath))).parent,
-    }
-    if not jpath.exists():
-        # Never sweep unowned .tx-*.tmp files when journal is absent (#2).
-        return "none"
+    if not os.path.lexists(jpath):
+        return None
+    if os.path.islink(jpath):
+        raise VaultCorruptionError("Vault transaction journal cannot be a symlink")
 
     try:
-        journal = json.loads(jpath.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
+        journal = json.loads(_read_regular_nofollow(jpath).decode("utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError) as exc:
         raise VaultCorruptionError(f"Unreadable vault transaction journal: {exc}") from exc
 
     if (
@@ -287,12 +377,46 @@ def recover_pending_tx_on_disk(
     if seen_roles != expected_roles:
         raise VaultCorruptionError("Transaction journal does not match configured vault targets")
 
+    inv_marker_sha: str | None = None
     if len(targets) == 2:
         inv_marker_sha = journal.get("expected_invariant_marker_sha256")
         if not _is_hex_len(inv_marker_sha, 64):
             raise VaultCorruptionError(
                 "Pending 2-target transaction missing valid marker invariant"
             )
+    return txid, parsed_targets, inv_marker_sha
+
+
+def recover_pending_tx_on_disk(
+    *,
+    journal_path: str | Path,
+    secrets_path: str | Path,
+    totp_path: str | Path,
+    marker_path: str | Path,
+) -> str:
+    """Recover an interrupted cross-file transaction under held multi_store_lease (§14.1).
+
+    Returns: "none" | "committed" | "aborted". Raises VaultCorruptionError on K5b or CONFLICT.
+    """
+    jpath = Path(journal_path)
+    parent_dirs = {
+        Path(os.path.abspath(str(secrets_path))).parent,
+        Path(os.path.abspath(str(totp_path))).parent,
+        Path(os.path.abspath(str(marker_path))).parent,
+        Path(os.path.abspath(str(jpath))).parent,
+    }
+    parsed = _parse_and_validate_tx_journal(
+        journal_path=jpath,
+        secrets_path=secrets_path,
+        totp_path=totp_path,
+        marker_path=marker_path,
+    )
+    if parsed is None:
+        # Never sweep unowned .tx-*.tmp files when journal is absent (#2).
+        return "none"
+    _txid, parsed_targets, inv_marker_sha = parsed
+
+    if len(parsed_targets) == 2:
         cur_marker_sha = sha256_file(marker_path)
         if cur_marker_sha != inv_marker_sha:
             raise VaultCorruptionError(
@@ -324,11 +448,11 @@ def recover_pending_tx_on_disk(
         fsync_dir(jpath.parent)
         return "committed"
 
-    # Validate required stages for every target still in OLD.
+    # Validate required stages for every target still in OLD without following symlinks.
     stages_valid = True
     for pt in parsed_targets:
         if pt["status"] == "OLD":
-            stage_sha = sha256_file(pt["stage_path"])
+            stage_sha = _sha256_regular_nofollow(pt["stage_path"])
             if stage_sha is None or stage_sha != pt["new_sha256"]:
                 stages_valid = False
                 break
@@ -2486,25 +2610,205 @@ class VaultCoordinator:
         finally:
             _EXPENSIVE_OP_SEM.release()
 
+    def _reset_clear_state_locked(self) -> None:
+        self._confirmed_corrupt_files.clear()
+        self._corrupt_error = None
+        self.secrets_vault._corrupt_error = None
+        self.totp_vault._corrupt_error = None
+        self._revoke_all_locked()
+        self._bump_standalone_lock_epoch_locked()
+        self._disk_state = "fresh_install"
+        self.secrets_vault._last_store_key = None
+        self.totp_vault._last_store_key = None
+        self.totp_vault._encrypted = False
+        self.totp_vault._locked = False
+        self.secrets_vault._disk_item_count = 0
+        self.secrets_vault._disk_vault_count = 0
+        self.totp_vault._disk_entry_count = 0
+        self._throttle.reset(self._throttle_key())
+
+    def _allowed_reset_source_dirs_locked(self) -> set[str]:
+        return {
+            os.path.realpath(str(Path(os.path.abspath(str(p))).parent))
+            for p in (self.secrets_path, self.totp_path, self.marker_path, self.journal_path)
+        }
+
+    def _try_resume_pending_reset_locked(self, base_dir: Path) -> str | None:
+        """Resume an interrupted Phase-2 reset using its verified pending archive manifest."""
+        pending_path = base_dir / RESET_PENDING_NAME
+        if not os.path.lexists(pending_path) or os.path.islink(pending_path):
+            return None
+        try:
+            doc = json.loads(_read_regular_nofollow(pending_path).decode("utf-8"))
+        except (OSError, UnicodeDecodeError, ValueError):
+            return None
+        if (
+            not isinstance(doc, dict)
+            or doc.get("format") != RESET_PENDING_FORMAT
+            or type(doc.get("version")) is not int
+            or doc.get("version") != FORMAT_VERSION
+        ):
+            return None
+        archive_name = doc.get("archive_name")
+        entries = doc.get("entries")
+        if (
+            not isinstance(archive_name, str)
+            or not _ARCHIVE_DIR_RE.match(archive_name)
+            or not isinstance(entries, list)
+            or not entries
+        ):
+            return None
+        archive_dir = base_dir / archive_name
+        if not os.path.lexists(archive_dir) or os.path.islink(archive_dir):
+            return None
+        try:
+            ast = os.lstat(archive_dir)
+        except OSError:
+            return None
+        if not stat.S_ISDIR(ast.st_mode):
+            return None
+        if os.name != "nt" and (stat.S_IMODE(ast.st_mode) & 0o077) != 0:
+            return None
+
+        allowed_dirs = self._allowed_reset_source_dirs_locked()
+        exact_core_paths = {
+            "secrets": Path(os.path.abspath(self.secrets_path)),
+            "totp": Path(os.path.abspath(self.totp_path)),
+            "marker": Path(os.path.abspath(self.marker_path)),
+            "journal": Path(os.path.abspath(self.journal_path)),
+        }
+        verified_entries: list[dict[str, Any]] = []
+        used_dst_names: set[str] = set()
+        for rec in entries:
+            if not isinstance(rec, dict):
+                return None
+            role = rec.get("role")
+            raw_src = rec.get("src")
+            dst_name = rec.get("dst_name")
+            is_symlink = rec.get("is_symlink")
+            if (
+                not isinstance(role, str)
+                or not isinstance(raw_src, str)
+                or not raw_src
+                or not isinstance(dst_name, str)
+                or not dst_name
+                or "/" in dst_name
+                or "\\" in dst_name
+                or dst_name in (".", "..")
+                or dst_name in used_dst_names
+                or type(is_symlink) is not bool
+            ):
+                return None
+            used_dst_names.add(dst_name)
+            src = Path(os.path.abspath(raw_src))
+            if role in exact_core_paths:
+                if not _paths_match(src, exact_core_paths[role]):
+                    return None
+            elif role.startswith("stage_"):
+                if os.path.realpath(str(src.parent)) not in allowed_dirs:
+                    return None
+                if not re.match(r"^\.tx-[0-9a-f]{16}-[a-z_]+\.tmp$", src.name):
+                    return None
+            else:
+                return None
+            dst = archive_dir / dst_name
+            if not os.path.lexists(dst):
+                return None
+            if is_symlink:
+                link_target = rec.get("link_target")
+                if not isinstance(link_target, str) or not os.path.islink(dst):
+                    return None
+                try:
+                    if os.readlink(dst) != link_target:
+                        return None
+                except OSError:
+                    return None
+                verified_entries.append(
+                    {"role": role, "src": src, "is_symlink": True, "link_target": link_target}
+                )
+            else:
+                exp_sha = rec.get("sha256")
+                if not _is_hex_len(exp_sha, 64):
+                    return None
+                if _sha256_regular_nofollow(dst) != exp_sha:
+                    return None
+                verified_entries.append(
+                    {"role": role, "src": src, "is_symlink": False, "sha256": exp_sha}
+                )
+
+        # Reject stale manifest if a new/different live core file exists on disk.
+        verified_by_role = {item["role"]: item for item in verified_entries}
+        for core_role, core_path in exact_core_paths.items():
+            if not os.path.lexists(core_path):
+                continue
+            item = verified_by_role.get(core_role)
+            if item is None:
+                with contextlib.suppress(FileNotFoundError):
+                    os.unlink(pending_path)
+                fsync_dir(base_dir)
+                return None
+            if item["is_symlink"]:
+                if not os.path.islink(core_path) or os.readlink(core_path) != item["link_target"]:
+                    with contextlib.suppress(FileNotFoundError):
+                        os.unlink(pending_path)
+                    fsync_dir(base_dir)
+                    return None
+            else:
+                if _sha256_regular_nofollow(core_path) != item["sha256"]:
+                    with contextlib.suppress(FileNotFoundError):
+                        os.unlink(pending_path)
+                    fsync_dir(base_dir)
+                    return None
+
+        # Remove remaining originals ONLY when they still match the verified archive.
+        touched_dirs: set[Path] = {archive_dir, base_dir}
+
+        def _unlink_priority(item: dict[str, Any]) -> int:
+            r = item["role"]
+            if r == "journal":
+                return 0
+            if r.startswith("stage_"):
+                return 1
+            if r in ("secrets", "totp"):
+                return 2
+            return 3
+
+        for item in sorted(verified_entries, key=_unlink_priority):
+            src = item["src"]
+            if not os.path.lexists(src):
+                continue
+            touched_dirs.add(src.parent)
+            if item["is_symlink"]:
+                if os.path.islink(src) and os.readlink(src) == item["link_target"]:
+                    os.unlink(src)
+            else:
+                if _sha256_regular_nofollow(src) == item["sha256"]:
+                    os.unlink(src)
+        for d in touched_dirs:
+            if d.is_dir():
+                fsync_dir(d)
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(pending_path)
+        fsync_dir(base_dir)
+        return archive_name
+
     def reset_archive(self, confirm_text: str) -> dict[str, Any]:
-        """Archive paired vault files into a 0700 directory so user can re-initialize safely."""
+        """Archive paired vault files into a private 0700 directory before removing originals."""
         if not isinstance(confirm_text, str) or confirm_text != "RESET":
             raise VaultValidationError("invalid_confirmation", "confirm_text")
         with self.paired_gate() as state:
+            base_dir = Path(os.path.abspath(self.secrets_path)).parent
+            resumed_name = self._try_resume_pending_reset_locked(base_dir)
+            if resumed_name is not None:
+                self._reset_clear_state_locked()
+                return {"reset": True, "archive_name": resumed_name}
+
             if not self.is_paired_on_disk() and state in (
                 "fresh_install",
                 "plaintext_totp_only",
                 "encrypted_totp_only",
             ):
                 raise VaultConflictError("Vault is not initialized", code="needs_setup")
-
-            base_dir = Path(os.path.abspath(self.secrets_path)).parent
-            archive_name = f"vault-archived-{time.strftime('%Y%m%d-%H%M%S')}-{secrets.token_hex(4)}"
-            archive_dir = base_dir / archive_name
-            archive_dir.mkdir(parents=True, exist_ok=False)
-            if os.name != "nt":
-                with contextlib.suppress(OSError):
-                    os.chmod(archive_dir, 0o700)
 
             candidates: list[tuple[str, Path]] = [
                 ("secrets", Path(os.path.abspath(self.secrets_path))),
@@ -2513,74 +2817,107 @@ class VaultCoordinator:
             ]
             jpath = Path(os.path.abspath(self.journal_path))
             if os.path.lexists(jpath):
-                if not jpath.is_symlink():
-                    with contextlib.suppress(OSError, ValueError):
-                        jdoc = json.loads(jpath.read_text(encoding="utf-8"))
-                        txid = jdoc.get("txid") if isinstance(jdoc, dict) else None
-                        targets = jdoc.get("targets") if isinstance(jdoc, dict) else None
-                        if _is_hex_len(txid, 16) and isinstance(targets, list):
-                            expected_by_role = {
-                                "secrets": Path(os.path.abspath(self.secrets_path)),
-                                "totp": Path(os.path.abspath(self.totp_path)),
-                                "paired_marker": Path(os.path.abspath(self.marker_path)),
-                            }
-                            for rec in targets:
-                                if not isinstance(rec, dict):
-                                    continue
-                                role = rec.get("role")
-                                raw_s = rec.get("stage_path")
-                                exp_t = (
-                                    expected_by_role.get(role) if isinstance(role, str) else None
-                                )
-                                if exp_t is not None and isinstance(raw_s, str):
-                                    exp_s = exp_t.parent / f".tx-{txid}-{role}.tmp"
-                                    if _paths_match(Path(raw_s), exp_s):
-                                        candidates.append((f"stage_{role}", exp_s))
+                if not os.path.islink(jpath):
+                    with contextlib.suppress(VaultCorruptionError):
+                        parsed = _parse_and_validate_tx_journal(
+                            journal_path=jpath,
+                            secrets_path=self.secrets_path,
+                            totp_path=self.totp_path,
+                            marker_path=self.marker_path,
+                        )
+                        if parsed is not None:
+                            _txid, parsed_targets, _inv_sha = parsed
+                            for pt in parsed_targets:
+                                s_path = pt["stage_path"]
+                                if (
+                                    os.path.lexists(s_path)
+                                    and not os.path.islink(s_path)
+                                    and _sha256_regular_nofollow(s_path) == pt["new_sha256"]
+                                ):
+                                    candidates.append((f"stage_{pt['role']}", s_path))
                 candidates.append(("journal", jpath))
 
-            touched_dirs: set[Path] = {archive_dir, base_dir}
-            used_names: set[str] = set()
-            for role, src in candidates:
-                if not os.path.lexists(src):
-                    continue
-                dst_name = src.name if src.name not in used_names else f"{role}_{src.name}"
-                used_names.add(dst_name)
-                dst = archive_dir / dst_name
-                touched_dirs.add(src.parent)
-                try:
-                    replace_file(src, dst)
-                except OSError:
-                    if src.is_symlink():
-                        os.symlink(os.readlink(src), dst)
-                        os.unlink(src)
-                    else:
-                        shutil.copyfile(src, dst, follow_symlinks=False)
-                        if os.name != "nt":
-                            with contextlib.suppress(OSError):
-                                os.chmod(dst, 0o600)
-                        with dst.open("rb") as f:
-                            os.fsync(f.fileno())
-                        os.unlink(src)
+            existing_candidates = [(role, src) for role, src in candidates if os.path.lexists(src)]
+            base_dir.mkdir(parents=True, exist_ok=True)
+            archive_name = f"vault-archived-{time.strftime('%Y%m%d-%H%M%S')}-{secrets.token_hex(4)}"
+            archive_dir = base_dir / archive_name
+            pending_path = base_dir / RESET_PENDING_NAME
+            _ensure_private_archive_dir(archive_dir)
 
+            # Phase 1: copy & verify EVERY file privately before removing ANY live original.
+            manifest_entries: list[dict[str, Any]] = []
+            used_names: set[str] = set()
+            try:
+                for role, src in existing_candidates:
+                    dst_name = src.name if src.name not in used_names else f"{role}_{src.name}"
+                    used_names.add(dst_name)
+                    dst = archive_dir / dst_name
+                    if os.path.islink(src):
+                        link_target = os.readlink(src)
+                        os.symlink(link_target, dst)
+                        manifest_entries.append(
+                            {
+                                "role": role,
+                                "src": str(src),
+                                "dst_name": dst_name,
+                                "is_symlink": True,
+                                "link_target": link_target,
+                            }
+                        )
+                    else:
+                        digest = _copy_file_private_verified(src, dst)
+                        manifest_entries.append(
+                            {
+                                "role": role,
+                                "src": str(src),
+                                "dst_name": dst_name,
+                                "is_symlink": False,
+                                "sha256": digest,
+                            }
+                        )
+                fsync_dir(archive_dir)
+                fsync_dir(base_dir)
+                pending_payload = {
+                    "format": RESET_PENDING_FORMAT,
+                    "version": FORMAT_VERSION,
+                    "archive_name": archive_name,
+                    "entries": manifest_entries,
+                }
+                atomic_write_bytes(
+                    pending_path,
+                    json.dumps(pending_payload, indent=2, ensure_ascii=False).encode("utf-8"),
+                    prefix=".ronc_reset_",
+                )
+            except Exception:
+                shutil.rmtree(archive_dir, ignore_errors=True)
+                with contextlib.suppress(OSError):
+                    fsync_dir(base_dir)
+                raise
+
+            # Phase 2: unlink live originals in crash-safe order (journal/stages first, marker last).
+            def _unlink_priority(item: tuple[str, Path]) -> int:
+                r = item[0]
+                if r == "journal":
+                    return 0
+                if r.startswith("stage_"):
+                    return 1
+                if r in ("secrets", "totp"):
+                    return 2
+                return 3
+
+            touched_dirs: set[Path] = {archive_dir, base_dir}
+            for _role, src in sorted(existing_candidates, key=_unlink_priority):
+                if os.path.lexists(src):
+                    touched_dirs.add(src.parent)
+                    os.unlink(src)
             for d in touched_dirs:
                 if d.is_dir():
                     fsync_dir(d)
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(pending_path)
+            fsync_dir(base_dir)
 
-            self._confirmed_corrupt_files.clear()
-            self._corrupt_error = None
-            self.secrets_vault._corrupt_error = None
-            self.totp_vault._corrupt_error = None
-            self._revoke_all_locked()
-            self._bump_standalone_lock_epoch_locked()
-            self._disk_state = "fresh_install"
-            self.secrets_vault._last_store_key = None
-            self.totp_vault._last_store_key = None
-            self.totp_vault._encrypted = False
-            self.totp_vault._locked = False
-            self.secrets_vault._disk_item_count = 0
-            self.secrets_vault._disk_vault_count = 0
-            self.totp_vault._disk_entry_count = 0
-            self._throttle.reset(self._throttle_key())
+            self._reset_clear_state_locked()
             return {"reset": True, "archive_name": archive_name}
 
     # --- Protected Vault Operations (require valid X-Vault-Session) -------
