@@ -97,6 +97,7 @@ python -m src.main          # Desktop window (pywebview, or Chromium --app / bro
 
 - **macOS 1-click:** double-click `run_ronc_profile.command` (prefers `.venv` and launches `src.webview_app` directly, falling back automatically to a Chromium `--app` window or default browser when `pywebview` is not installed).
 - **Windows 1-click:** double-click `run_ronc_profile.bat` (launches `pywebview` WebView2, falling back automatically to a Chromium `--app` window or default browser when WebView2 is absent; legacy `--webview` is still accepted).
+- **Desktop shortcut & app icon (macOS / Windows / Linux):** run `python -m src.desktop_shortcut` once to install the native **RonC Profile** launcher with the RC icon into Applications, Start Menu/Desktop, or Linux app menu (including Wayland).
 
 The desktop app (`src.webview_app` / `src.main`) serves the API on a random free loopback port (override with `--port`), while server mode (`src.server`) defaults to `http://127.0.0.1:8000`; API docs are at `/docs`. Set `FOXPROFILE_LANG=vi` for the Vietnamese UI.
 

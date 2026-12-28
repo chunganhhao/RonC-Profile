@@ -33,6 +33,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 _DARK_BG = "#09090B"
 _LIGHT_BG = "#FAFAFA"
+_LINUX_APP_ID = "ronc-profile"
 
 
 def _pick_free_port() -> int:
@@ -87,6 +88,26 @@ def _apply_macos_bundle_name(app_name: str = "RonC Profile", *, _appkit: Any = N
             return False
         info["CFBundleName"] = app_name
         info["CFBundleDisplayName"] = app_name
+        return True
+    except Exception:
+        return False
+
+
+def _apply_linux_app_id(app_id: str = _LINUX_APP_ID, *, _glib: Any = None) -> bool:
+    """Set GTK/GLib prgname so X11 WM_CLASS and Wayland app_id match ronc-profile.desktop."""
+    glib = _glib
+    if glib is None:
+        if not sys.platform.startswith("linux"):
+            return False
+        try:
+            from gi.repository import GLib as glib
+        except (ImportError, ValueError, AttributeError):
+            return False
+    try:
+        if hasattr(glib, "set_prgname"):
+            glib.set_prgname(app_id)
+        if hasattr(glib, "set_application_name"):
+            glib.set_application_name("RonC Profile")
         return True
     except Exception:
         return False
@@ -743,6 +764,8 @@ def main() -> None:
         if use_webview:
             if sys.platform == "darwin":
                 _apply_macos_bundle_name()
+            elif sys.platform.startswith("linux"):
+                _apply_linux_app_id()
             try:
                 import webview as _webview
             except ImportError:
