@@ -7146,6 +7146,41 @@ async function settleStandaloneTotpLockBeforePaired({ retryIfFailed = false } = 
 function openTotpVaultModal() {
   if (pendingModals.has("totp")) return;
   pendingModals.add("totp");
+  const openedAuthEpoch = typeof authEpoch !== "undefined" ? authEpoch : 0;
+  const openedVaultGen = typeof vaultUiGeneration !== "undefined" ? vaultUiGeneration : 0;
+  const openedSetupHook = typeof vaultSetupGateHook !== "undefined" ? vaultSetupGateHook : null;
+  const getSameSetupHook = () => (
+    openedSetupHook
+    && (typeof authEpoch === "undefined" || authEpoch === openedAuthEpoch)
+    && (typeof vaultOverlayOpen === "undefined" || vaultOverlayOpen)
+    && (typeof vaultUiGeneration === "undefined" || vaultUiGeneration === openedVaultGen)
+    && typeof vaultSetupGateHook !== "undefined"
+    && vaultSetupGateHook === openedSetupHook
+      ? openedSetupHook
+      : null
+  );
+  const isResetUnverified = (err) => (
+    typeof isResetUnverifiedError === "function"
+      ? isResetUnverifiedError(err)
+      : Boolean(
+        (err?.status === 409 || err?.status === 503)
+        && (err.vaultReason === "reset_unverified" || err.message === "reset_unverified")
+      )
+  );
+  const refreshSetupAfterResetWrite = async () => {
+    if (typeof vaultUnresolvedResetReason === "undefined" || vaultUnresolvedResetReason !== "reset_unverified") return;
+    const setupHook = getSameSetupHook();
+    if (setupHook) await setupHook.refreshFromServer();
+  };
+  let showMsgRef = null;
+  const reportTotpError = (err, fallbackMsg = null) => {
+    if (isResetUnverified(err)) {
+      if (!closed) getSameSetupHook()?.reportResetUnverified?.();
+      showMsgRef?.("err", t("vlt_reset_incomplete"));
+      return;
+    }
+    showMsgRef?.("err", fallbackMsg ?? err?.message ?? "Error");
+  };
   let tab = "codes";
   let scope = "all";
   let query = "";
@@ -7280,6 +7315,7 @@ function openTotpVaultModal() {
       msgEl.textContent = display;
       msgEl.style.display = display ? "block" : "none";
     };
+    showMsgRef = showMsg;
     const clearMsg = () => showMsg("", "");
 
     const parsePeriodVal = (raw) => {
@@ -7927,7 +7963,7 @@ function openTotpVaultModal() {
             verifyingCodes = true;
             drawShell();
           }
-          await loadState();
+          await Promise.all([loadState(), refreshSetupAfterResetWrite()]);
           if (isJobValid() && typeof refresh === "function") refresh();
         } else {
           importBox.value = (importBox.value.trim() ? importBox.value.trim() + "\n" : "") + raw;
@@ -7936,7 +7972,7 @@ function openTotpVaultModal() {
       } catch (e) {
         if (!isJobValid()) return;
         if (e?.status === 423) return enterLockedView();
-        showMsg("err", t("totp_qr_fail", { err: e.message }));
+        reportTotpError(e, t("totp_qr_fail", { err: e.message }));
       }
     };
 
@@ -8287,11 +8323,12 @@ function openTotpVaultModal() {
             try {
               const res = await totpApi("POST", "/totp/import-profiles");
               showMsg("ok", t("totp_synced", { imp: res.imported, skip: res.skipped }));
-              await loadState({ silent: true });
+              await Promise.all([loadState({ silent: true }), refreshSetupAfterResetWrite()]);
               refresh();
             } catch (err) {
+              if (closed) return;
               if (err?.status === 423) return enterLockedView();
-              showMsg("err", err.message);
+              reportTotpError(err);
             }
           }
         }, icon("reload", true), syncLbl);
@@ -8386,11 +8423,12 @@ function openTotpVaultModal() {
               }
               resetForm();
               tab = "codes";
-              await loadState();
+              await Promise.all([loadState(), refreshSetupAfterResetWrite()]);
               refresh();
             } catch (err) {
+              if (closed) return;
               if (err?.status === 423) return enterLockedView();
-              showMsg("err", err.message);
+              reportTotpError(err);
             }
           }
         },
@@ -8455,11 +8493,12 @@ function openTotpVaultModal() {
                   importBox.value = "";
                   showMsg("ok", t("totp_import_done", { imp: res.imported, skip: res.skipped }));
                   tab = "codes";
-                  await loadState();
+                  await Promise.all([loadState(), refreshSetupAfterResetWrite()]);
                   refresh();
                 } catch (err) {
+                  if (closed) return;
                   if (err?.status === 423) return enterLockedView();
-                  showMsg("err", err.message);
+                  reportTotpError(err);
                 }
               }
             }, t("totp_import_btn")),
@@ -8488,12 +8527,12 @@ function openTotpVaultModal() {
               if (closed || vaultStatus.locked || myLockSeq !== totpLockSeq) return;
               bkPwIn.value = "";
               showMsg("ok", t("totp_bk_imported", { imp: res.imported, skip: res.skipped }));
-              await loadState();
+              await Promise.all([loadState(), refreshSetupAfterResetWrite()]);
               if (!closed && myLockSeq === totpLockSeq && typeof refresh === "function") refresh();
             } catch (err) {
               if (closed || myLockSeq !== totpLockSeq) return;
               if (err?.status === 423) return enterLockedView();
-              showMsg("err", err.message);
+              reportTotpError(err);
             } finally {
               if (mySeq === totpBkSeq) setTotpBkBusy(false);
             }
@@ -8524,6 +8563,7 @@ function openTotpVaultModal() {
                 curPwIn.value = newPwIn.value = confPwIn.value = "";
                 showMsg("ok", t("totp_pw_saved"));
               }
+              await refreshSetupAfterResetWrite();
               if (typeof outcome?.res?.encrypted !== "boolean") {
                 await loadState({ silent: true, refreshPw: true });
               }
@@ -8535,7 +8575,7 @@ function openTotpVaultModal() {
               ) return;
               if (err?.status === 423) return enterLockedView(null, { keepChangeNotice: !!changeNotice.textContent });
               passwordChange(null);
-              showMsg("err", err.message);
+              reportTotpError(err);
             }
           }
         }, icon("lock", true), t("totp_sec_save"));
@@ -8563,7 +8603,7 @@ function openTotpVaultModal() {
                 || (!vaultSessionToken && totpLockStatus !== "idle")
               ) return;
               if (err?.status === 423) return enterLockedView();
-              showMsg("err", err.message);
+              reportTotpError(err);
             }
           }
         }, t("totp_sec_remove"));
@@ -8798,6 +8838,13 @@ function sanitizeVaultStatus(st) {
   if (!st || typeof st !== "object") return { needs_setup: false, locked: true, corrupted: false };
   const { session_token: _tok, recovery_key: _rk, ...safe } = st;
   return safe;
+}
+
+function isResetUnverifiedError(err) {
+  return Boolean(
+    (err?.status === 409 || err?.status === 503)
+    && (err.vaultReason === "reset_unverified" || err.message === "reset_unverified")
+  );
 }
 
 function pwFieldWithEye(inputEl, idPrefix = "") {
@@ -9154,7 +9201,7 @@ function handleVaultError(err, msgCb = null) {
   const text = err.status === 429 && err.retryAfter
     ? t("vlt_throttle_err", { s: err.retryAfter })
     : (err.status === 403 && err.vaultReason === "invalid_passphrase" ? t("vlt_unlock_err")
-    : ((err.status === 409 || err.status === 503) && (err.vaultReason === "reset_unverified" || err.message === "reset_unverified") ? t("vlt_reset_incomplete")
+    : (isResetUnverifiedError(err) ? t("vlt_reset_incomplete")
     : (err.message || "Error")));
   if (msgCb) msgCb(text);
   else toast(text, true);
@@ -9244,8 +9291,12 @@ function renderVaultGate({ msg = "", isErr = false } = {}) {
   if (!ov) return;
   const msgEl = h("div", { class: "msg" + (msg ? (isErr === "info" ? " info" : (isErr ? " err" : " ok")) : ""), role: "alert", style: msg ? "display:block" : "display:none" }, msg);
   let setupWaitBannerActive = false;
-  const showMsg = (txt, err = true, { fromWait = false } = {}) => {
+  let setupResetNoticeActive = Boolean(
+    msg && isErr === true && vaultUnresolvedResetReason === "reset_unverified" && msg === t("vlt_reset_incomplete")
+  );
+  const showMsg = (txt, err = true, { fromWait = false, fromReset = false } = {}) => {
     setupWaitBannerActive = Boolean(txt && fromWait);
+    setupResetNoticeActive = Boolean(txt && fromReset);
     msgEl.className = "msg " + (err === "info" ? "info" : (err ? "err" : "ok"));
     msgEl.textContent = txt;
     msgEl.style.display = txt ? "block" : "none";
@@ -9512,6 +9563,7 @@ function renderVaultGate({ msg = "", isErr = false } = {}) {
             const nextStateB = st.setup_state === "state_b";
             if (st.setup_state !== "fresh") {
               vaultUnresolvedResetReason = null;
+              if (setupResetNoticeActive) showMsg("");
             }
             let formChanged = false;
             if (nextStateB !== isStateB) {
@@ -9617,6 +9669,12 @@ function renderVaultGate({ msg = "", isErr = false } = {}) {
         && setupRefreshEpoch === (typeof totpWriteEpoch !== "undefined" ? totpWriteEpoch : 0)
         && (setupRefreshTarget === null || setupRefreshTarget === targetStateB)
       ),
+      reportResetUnverified() {
+        if (gateGen !== vaultUiGeneration || !vaultOverlayOpen) return;
+        if (!vaultStatusState?.needs_setup || vaultStatusState.setup_state !== "fresh") return;
+        vaultUnresolvedResetReason = "reset_unverified";
+        showMsg(t("vlt_reset_incomplete"), true, { fromReset: true });
+      },
       dispose: stopSetupAutoRetry,
     };
     syncSetupBusy();
@@ -9730,13 +9788,11 @@ function renderVaultGate({ msg = "", isErr = false } = {}) {
           await loadVaultData();
         } catch (err) {
           if (gen !== vaultUiGeneration || !vaultOverlayOpen) return;
-          if (
-            (err?.status === 409 || err?.status === 503)
-            && (err.vaultReason === "reset_unverified" || err.message === "reset_unverified")
-          ) {
+          const isResetUnverified = isResetUnverifiedError(err);
+          if (isResetUnverified) {
             vaultUnresolvedResetReason = "reset_unverified";
           }
-          handleVaultError(err, (m) => showMsg(m, true));
+          handleVaultError(err, (m) => showMsg(m, true, { fromReset: isResetUnverified }));
         } finally {
           setSetupBusy(false);
         }
@@ -11644,11 +11700,7 @@ function openVaultRecoveryModal({ defaultTab = "recover" } = {}) {
         if (!err?.status || err.status >= 500 || err.status === 408 || err.status === 409) {
           if (err?.status === 409 && !reset) {
             op.conflict = err.message === "secrets_missing" ? "secrets_missing" : "changed";
-          } else if (
-            reset
-            && (err?.status === 409 || err?.status === 503)
-            && (err.vaultReason === "reset_unverified" || err.message === "reset_unverified")
-          ) {
+          } else if (reset && isResetUnverifiedError(err)) {
             op.reason = "reset_unverified";
           }
           closeFromSubmit();
