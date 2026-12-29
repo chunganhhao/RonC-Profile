@@ -221,6 +221,15 @@ Known limitations:
 - **Pinned behind upstream Chrome.** `fingerprint-chromium` 148 stays pinned because 150 crashes when rendering emoji onto canvas.
 - **WebRTC behind a proxy disables UDP.** Prevents address leaks; WebRTC calls work only via TCP TURN servers.
 
+## Built-in VPN Tunnels (`usque` + `wireproxy`)
+
+Open **VPN Tunnels** in the sidebar to run userspace tunnels (no root/TUN required) for profiles without a dedicated proxy:
+
+- **Quick Free VPN (Cloudflare WARP · `usque` v5.0.0, MIT):** Free, no account required. Uses Cloudflare Anycast nearest PoP (cannot pick a country; shared datacenter IP). First enrollment requires explicit ToS acceptance.
+- **Per-Profile WireGuard `.conf` (`wireproxy` v1.1.3, ISC):** Import `.conf` files from Proton VPN Free (1 active connection per free account), Mullvad / Proton Plus / Surfshark / IVPN, or a self-hosted VPS (e.g. `wg-easy` / Golden VPN). Each profile runs its own isolated authenticated `127.0.0.1:<port>` loopback proxy.
+
+Binaries are downloaded **only on explicit confirmation**, strictly pinned by SHA-256 (`FOXPROFILE_TUNNEL_HOME`, defaulting to `/data/tunnels` in Docker). WireGuard configs reject shell hooks (`PreUp`/`PostUp`/`PreDown`/`PostDown`), `$ENV` expansion, and non-WireGuard sections. Private keys are stored locally (`0600` on POSIX), never echoed by the API, and stripped from profile ZIP exports.
+
 ## Safe core management
 
 Open **Browser cores** in the sidebar. Inventory is read-only. Explicit downloads come strictly from the approved, SHA-256-verified allowlist into a separate staging cache—no automatic activation or arbitrary `latest`/URL installs.
@@ -310,6 +319,9 @@ curl "http://127.0.0.1:8000/api/v1/profiles/tiktok-us-02/cookies?format=netscape
 | | `GET` / `POST /browser/{name}/page/tabs`, `POST .../tabs/{index}/select`, `DELETE .../tabs/{index}` | Tab management |
 | **Proxy Pool** | `POST /proxy/check`, `POST /proxy/geo-check` | Single proxy &amp; unsaved Geo/IP check |
 | | `GET /proxy/pool`, `POST /proxy/pool/{bulk,assign,check-all}`, `POST /proxy/pool/{id}/check`, `DELETE /proxy/pool/{dead,{id}}` | Pool CRUD, bulk import, assign, health checks |
+| **VPN Tunnels** | `GET /tunnels`, `POST /tunnels/binaries/install` | Tunnel inventory &amp; explicit SHA-256 binary install |
+| | `POST /tunnels/warp/{start,stop,test}` | Cloudflare WARP (`usque`) lifecycle &amp; IP probe |
+| | `POST /tunnels/wireguard`, `DELETE /tunnels/wireguard/{id}`, `POST /tunnels/wireguard/{id}/test` | Per-profile WireGuard `.conf` import, delete &amp; probe |
 | **Vault** | `GET /vault/status`, `POST /vault/{setup,unlock,lock,touch,password,resync-totp}`, `PATCH /vault/settings` | Paired vault lifecycle &amp; idle auto-lock |
 | | `GET` / `POST /vault/items`, `GET` / `PATCH` / `DELETE /vault/items/{id}`, `POST .../restore`, `POST /vault/trash/empty` | Vault items &amp; trash |
 | | `GET` / `POST /vault/vaults`, `PATCH` / `DELETE /vault/vaults/{id}` | Vault folders |

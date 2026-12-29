@@ -289,6 +289,11 @@ class ProfileManager:
                         clean_data = {
                             "name": p_data.get("name"),
                             "proxy": p_data.get("proxy"),
+                            "tunnel_id": (
+                                p_data.get("tunnel_id").strip() or None
+                                if isinstance(p_data.get("tunnel_id"), str)
+                                else None
+                            ),
                             "os_type": p_data.get(
                                 "os_type",
                                 p_data.get("config", {}).get("os", "windows"),
@@ -416,6 +421,7 @@ class ProfileManager:
         locale: str | None = None,
         engine: str = "camoufox",
         *,
+        tunnel_id: str | None = None,
         group: str | None = None,
         tags: list[str] | None = None,
         extension_ids: list[str] | None = None,
@@ -504,6 +510,7 @@ class ProfileManager:
                     self.profiles[name] = Profile(
                         name=name,
                         proxy=proxy or None,
+                        tunnel_id=(tunnel_id or "").strip() or None,
                         os_type=os_type,
                         timezone=timezone or None,
                         locale=locale or None,
@@ -953,6 +960,7 @@ class ProfileManager:
         new_timezone: str | None = None,
         new_locale: str | None = None,
         *,
+        tunnel_id: Any = ...,
         group: str | None = None,
         tags: list[str] | None = None,
         extension_ids: list[str] | None = None,
@@ -1140,6 +1148,10 @@ class ProfileManager:
                 old_os = profile.os_type
                 profile.name = new_name
                 profile.proxy = new_proxy or None
+                if tunnel_id is not ...:
+                    profile.tunnel_id = (
+                        tunnel_id.strip() or None if isinstance(tunnel_id, str) else None
+                    )
                 profile.os_type = new_os
                 profile.timezone = new_timezone or None
                 profile.locale = new_locale or None

@@ -13,6 +13,7 @@ class ProfileCreate(BaseModel):
 
     name: str
     proxy: str | None = None
+    tunnel_id: str | None = None
     os_type: str = "windows"
     timezone: str | None = Field(
         None, description="IANA timezone, e.g. Asia/Ho_Chi_Minh. Unset = follow the IP"
@@ -46,6 +47,7 @@ class ProfileUpdate(BaseModel):
 
     name: str | None = None
     proxy: str | None = None
+    tunnel_id: str | None = None
     os_type: str | None = None
     timezone: str | None = Field(None, description='"" switches back to automatic')
     locale: str | None = Field(None, description='"" switches back to automatic')
@@ -69,6 +71,7 @@ class ProfileUpdate(BaseModel):
 class ProfileResponse(BaseModel):
     name: str
     proxy: str | None
+    tunnel_id: str | None = None
     os_type: str
     timezone: str | None = None
     locale: str | None = None

@@ -47,6 +47,7 @@ from .routes import (
     profiles_router,
     proxy_router,
     totp_router,
+    tunnels_router,
     vault_router,
     warming_router,
 )
@@ -57,6 +58,7 @@ if TYPE_CHECKING:
     from ..core.container import Container
 
 logger = get_logger("api")
+_WG_422_ALLOWED_FIELDS = frozenset({"body", "name", "config_text"})
 
 API_PREFIX = "/api/v1"
 VERSION = "2.6.1"
@@ -102,6 +104,9 @@ def create_app(
                 yield
         finally:
             container.warming_scheduler.stop_daemon()
+            tm = getattr(container, "tunnel_manager", None)
+            if tm is not None:
+                tm.shutdown_all()
 
     app = FastAPI(
         lifespan=lifespan,
@@ -123,6 +128,21 @@ def create_app(
                 status_code=422,
                 content={"detail": redact_validation_errors(errors)},
             )
+        if request.url.path == "/api/v1/tunnels/wireguard":
+            # Fixed allowlisted field names only; never echo rejected keys or private keys.
+            detail = [
+                {
+                    "type": error["type"],
+                    "loc": [
+                        part if part in _WG_422_ALLOWED_FIELDS else "field"
+                        for part in error["loc"]
+                        if isinstance(part, str)
+                    ]
+                    or ["body"],
+                }
+                for error in errors
+            ]
+            return JSONResponse(status_code=422, content={"detail": detail})
         if request.url.path == "/api/v1/profiles/parse-account":
             # Never echo rejected secrets, passphrases, or request bodies in 422 responses.
             detail = [
@@ -193,6 +213,7 @@ def create_app(
     app.include_router(browser_router, prefix=API_PREFIX, dependencies=protected)
     app.include_router(page_router, prefix=API_PREFIX, dependencies=protected)
     app.include_router(proxy_router, prefix=API_PREFIX, dependencies=protected)
+    app.include_router(tunnels_router, prefix=API_PREFIX, dependencies=protected)
     app.include_router(extensions_router, prefix=API_PREFIX, dependencies=protected)
     app.include_router(totp_router, prefix=API_PREFIX, dependencies=protected)
     app.include_router(vault_router, prefix=API_PREFIX, dependencies=protected)

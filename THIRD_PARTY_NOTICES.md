@@ -69,6 +69,12 @@ These upstream projects are not vendored in full inside this repository; they ar
 - **[Google Dawn](https://dawn.googlesource.com/dawn)** by **The Dawn Authors**
   - **License:** **BSD-3-Clause**.
   - **Usage:** Pinned [`src/dawn/gpu_info.json`](https://dawn.googlesource.com/dawn/+/78a9030d63048d832c4b822839bffe38ad4f20e5/src/dawn/gpu_info.json) (`78a9030d63048d832c4b822839bffe38ad4f20e5`) referenced for WebGPU vendor/architecture identifiers in [`native/chromium-148/patches/022-native-gpu-realms.patch`](native/chromium-148/patches/022-native-gpu-realms.patch).
+- **[usque](https://github.com/Diniboy1123/usque)** by **Diniboy1123**
+  - **License:** **MIT License**.
+  - **Usage:** Optional, SHA-256-pinned `v5.0.0` userspace Cloudflare WARP (MASQUE) binary declared in [`src/services/tunnels/binaries.py`](src/services/tunnels/binaries.py), downloaded only on explicit user confirmation and launched as an isolated loopback HTTP proxy subprocess (not vendored in this repository).
+- **[wireproxy](https://github.com/whyvl/wireproxy)** by **whyvl** / **octeep**
+  - **License:** **ISC License**.
+  - **Usage:** Optional, SHA-256-pinned `v1.1.3` userspace WireGuard proxy binary declared in [`src/services/tunnels/binaries.py`](src/services/tunnels/binaries.py), downloaded only on explicit user confirmation and launched per profile as an isolated loopback HTTP proxy subprocess (not vendored in this repository).
 
 ---
 

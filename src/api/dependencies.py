@@ -44,6 +44,11 @@ def get_proxy_pool(
     return container.proxy_pool
 
 
+def get_tunnel_manager(request: Request):
+    container = getattr(request.app.state, "container", None)
+    return getattr(container, "tunnel_manager", None) if container is not None else None
+
+
 def get_warming_scheduler(
     container: Container = Depends(_container),
 ):

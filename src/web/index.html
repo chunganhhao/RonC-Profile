@@ -423,6 +423,16 @@ main { min-width: 0; padding: 22px 26px 36px; }
 .core-stat-card { padding: 12px 14px; border-radius: 10px; border: 1px solid var(--rule); background: var(--paper-sunk); display: flex; flex-direction: column; gap: 6px; min-width: 0; box-shadow: var(--shadow-2xs); }
 .core-stat-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-width: 0; }
 .core-stat-name { font-size: 13px; font-weight: 600; color: var(--ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.vpn-card { padding: 14px; border-radius: 10px; border: 1px solid var(--rule); background: var(--paper-sunk); display: flex; flex-direction: column; gap: 10px; margin-bottom: 12px; }
+.vpn-card-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.vpn-card-head b { font-size: 14px; font-weight: 600; color: var(--ink); }
+.vpn-note { font-size: 12px; line-height: 1.45; color: var(--ink-2); padding: 8px 10px; border-radius: 8px; border: 1px solid var(--rule); background: var(--paper-raised); }
+.vpn-guide { font-size: 12px; color: var(--ink-2); border: 1px solid var(--rule); border-radius: 8px; padding: 8px 10px; background: var(--paper-raised); }
+.vpn-guide summary { cursor: pointer; font-weight: 500; color: var(--ink); }
+.vpn-guide ul { margin: 6px 0 0 18px; padding: 0; display: flex; flex-direction: column; gap: 3px; }
+.vpn-badge { display: inline-flex; align-items: center; gap: 4px; max-width: 100%; padding: 2px 8px; border-radius: 999px; border: 1px solid var(--chrome-border); background: var(--chrome-bg); color: var(--chrome-ink); font-family: var(--data); font-size: 11px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.vpn-badge.warp { border-color: var(--green-bdr); background: var(--green-bg); color: var(--green-ink); }
+.net-mode-seg { margin-bottom: 10px; }
 .core-pill { display: inline-flex; align-items: center; gap: 4px; padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 600; white-space: nowrap; flex: none; border: 1px solid var(--rule); background: var(--paper-raised); color: var(--ink-2); }
 .core-pill.ok { border-color: var(--green-bdr); background: var(--green-bg); color: var(--green-ink); }
 .core-pill.missing { border-color: var(--warn); background: var(--warn-tint); color: var(--warn-ink); }
@@ -895,6 +905,7 @@ input.ext-switch:checked::after { transform: translateX(16px); background: var(-
   <symbol id="i-note" viewBox="0 0 24 24"><path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9Z"/><path d="M14 3v6h6M8 13h8M8 17h6"/></symbol>
   <symbol id="i-settings" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.6 1.6 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.6 1.6 0 0 0-1.8-.3 1.6 1.6 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.6 1.6 0 0 0-1-1.5 1.6 1.6 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.6 1.6 0 0 0 .3-1.8 1.6 1.6 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.6 1.6 0 0 0 1.5-1 1.6 1.6 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.6 1.6 0 0 0 1.8.3h.1a1.6 1.6 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.6 1.6 0 0 0 1 1.5 1.6 1.6 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.6 1.6 0 0 0-.3 1.8v.1a1.6 1.6 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.6 1.6 0 0 0-1.5 1Z"/></symbol>
   <symbol id="i-link" viewBox="0 0 24 24"><path d="M10 13a5 5 0 0 0 7.1 0l2.8-2.8a5 5 0 0 0-7.1-7.1L11.2 4.7M14 11a5 5 0 0 0-7.1 0l-2.8 2.8a5 5 0 0 0 7.1 7.1l1.6-1.6"/></symbol>
+  <symbol id="i-tunnel" viewBox="0 0 24 24"><path d="M12 3a9 9 0 0 0-9 9v6h4v-6a5 5 0 0 1 10 0v6h4v-6a9 9 0 0 0-9-9Z"/><path d="M9 18v-5a3 3 0 0 1 6 0v5"/></symbol>
 </svg>
 <div class="macos-dragbar pywebview-drag-region" id="macos-dragbar" aria-hidden="true"></div>
 
@@ -927,6 +938,7 @@ input.ext-switch:checked::after { transform: translateX(16px); background: var(-
       <button class="rail-link" id="vault-btn"><svg class="i" aria-hidden="true"><use href="#i-shield"/></svg><span data-t="nav_vault"></span><span class="count data" id="vault-count" style="margin-left:auto;font-size:11.5px;opacity:.8"></span></button>
       <button class="rail-link" id="warming-btn"><svg class="i" aria-hidden="true"><use href="#i-flame"/></svg><span data-t="nav_warming"></span></button>
       <button class="rail-link" id="proxy-pool-btn"><svg class="i" aria-hidden="true"><use href="#i-globe"/></svg><span data-t="nav_proxy_pool"></span><span class="count data" id="proxy-pool-count" style="margin-left:auto;font-size:11.5px;opacity:.8">0</span></button>
+      <button class="rail-link" id="tunnels-btn"><svg class="i" aria-hidden="true"><use href="#i-tunnel"/></svg><span data-t="nav_tunnels"></span><span class="count data" id="tunnels-count" style="margin-left:auto;font-size:11.5px;opacity:.8">0</span></button>
       <button class="rail-link" id="ext-btn"><svg class="i" aria-hidden="true"><use href="#i-ext"/></svg><span data-t="nav_extensions"></span><span class="count data" id="ext-count" style="margin-left:auto;font-size:11.5px;opacity:.8">0</span></button>
       <button class="rail-link" id="cores-btn"><svg class="i" aria-hidden="true"><use href="#i-download"/></svg><span data-t="core_manager"></span></button>
       <button class="rail-link" id="mcp-btn"><svg class="i" aria-hidden="true"><use href="#i-bot"/></svg><span data-t="mcp_button"></span></button>
@@ -1332,6 +1344,51 @@ Object.assign(I18N.en, {
   pool_imported: "Imported {added} proxy line(s) ({invalid} invalid)", pool_cleared_dead: "Removed {n} dead proxy entries",
   pool_assigned: "Assigned proxies to {n} profile(s)", pool_working: "Working", pool_dead: "Dead", pool_untested: "Untested",
   pool_used_by: "{n} profiles",
+  nav_tunnels: "VPN Tunnels",
+  tunnels_title: "VPN Tunnels",
+  tunnels_sub: "Userspace tunnels (zero root required). Optional SHA-256-verified binaries.",
+  net_mode_proxy: "Proxy / Direct",
+  net_mode_vpn: "VPN Tunnel",
+  tunnel_select_label: "VPN Tunnel",
+  tunnel_select_placeholder: "Select a VPN tunnel…",
+  tunnel_manage_btn: "Manage VPN Tunnels",
+  tunnel_profile_note: "VPN tunnels route only this profile through an isolated loopback proxy. Shared/datacenter IPs may trigger extra verification on strict sites.",
+  warp_title: "Quick Free VPN · Cloudflare WARP (usque · MIT)",
+  warp_note: "Free, no account needed. Routes via Cloudflare Anycast nearest location (country cannot be chosen; shared datacenter IP).",
+  warp_tos_label: "I accept Cloudflare WARP Terms of Service (required once for registration)",
+  warp_start_btn: "Start WARP",
+  warp_stop_btn: "Stop WARP",
+  warp_test_btn: "Test IP",
+  warp_running: "Running",
+  warp_stopped: "Stopped",
+  warp_enrolled: "Enrolled",
+  warp_not_enrolled: "Not enrolled",
+  tunnel_install_btn: "Install {tool} v{ver} (SHA-256)",
+  tunnel_installing: "Downloading & verifying SHA-256…",
+  tunnel_installed: "Installed ({plat})",
+  tunnel_not_installed: "Not installed",
+  tunnel_unsupported: "Unsupported platform ({plat})",
+  wg_title: "Per-Profile WireGuard (.conf · wireproxy · ISC)",
+  wg_guide_summary: "Where to get a WireGuard .conf file?",
+  wg_guide_proton: "Proton VPN Free: account.protonvpn.com → Downloads → WireGuard configuration (1 active connection per free account).",
+  wg_guide_paid: "Mullvad / Proton Plus / Surfshark / IVPN: export one .conf per country/city for parallel profiles.",
+  wg_guide_vps: "Self-hosted VPS: install WireGuard (e.g. wg-easy / Golden VPN) and import the client .conf.",
+  wg_name_ph: "Tunnel name (e.g. Proton-US, Home-VPS)",
+  wg_conf_ph: "Paste WireGuard .conf ([Interface] + [Peer]) or choose a .conf file…",
+  wg_pick_file: "Load .conf file",
+  wg_save_btn: "Save WireGuard Tunnel",
+  wg_empty: "No WireGuard tunnels saved yet.",
+  wg_saved: "Saved WireGuard tunnel '{name}'",
+  wg_deleted: "Deleted WireGuard tunnel",
+  wg_delete_confirm: "Delete WireGuard tunnel '{name}'? Stopped profiles bound to it will be unbound.",
+  wg_test_btn: "Test",
+  wg_delete_btn: "Delete",
+  wg_use_btn: "Use",
+  wg_private_note: "Private keys are stored locally (0600 on POSIX), never echoed by the API, and stripped from profile ZIP exports.",
+  vpn_badge_warp: "VPN · WARP",
+  vpn_badge_wg: "VPN · {name}",
+  vpn_sub_warp: "Cloudflare Anycast",
+  vpn_sub_wg: "WireGuard",
   folder_tag_label: "Folder / Tag", folder_tag_hint: "Comma-separated tags (e.g. Gmail, Work)",
   acct_section_title: "Account & 2FA (Optional)", quick_paste_label: "Quick Paste (UID|Pass|2FA|Note or Space)",
   quick_paste_ph: "uid|password|2FA_SECRET|note", quick_paste_btn: "Parse", quick_paste_ok: "Parsed account fields",
@@ -1812,6 +1869,51 @@ Object.assign(I18N.vi, {
   pool_imported: "Đã nhập {added} proxy ({invalid} dòng lỗi)", pool_cleared_dead: "Đã xóa {n} proxy chết",
   pool_assigned: "Đã gán proxy cho {n} profile", pool_working: "Sống", pool_dead: "Chết", pool_untested: "Chưa test",
   pool_used_by: "{n} profile",
+  nav_tunnels: "VPN Tunnels",
+  tunnels_title: "VPN Tunnels",
+  tunnels_sub: "Tunnel userspace (không cần root). Binary tùy chọn có kiểm SHA-256.",
+  net_mode_proxy: "Proxy / Trực tiếp",
+  net_mode_vpn: "VPN Tunnel",
+  tunnel_select_label: "VPN Tunnel",
+  tunnel_select_placeholder: "Chọn một VPN tunnel…",
+  tunnel_manage_btn: "Quản lý VPN Tunnels",
+  tunnel_profile_note: "VPN tunnel chỉ định tuyến riêng profile này qua proxy loopback cô lập. IP dùng chung / datacenter có thể dễ gặp CAPTCHA hơn proxy dân cư.",
+  warp_title: "VPN Free nhanh · Cloudflare WARP (usque · MIT)",
+  warp_note: "Miễn phí, không cần tài khoản. Đi qua Cloudflare Anycast gần nhất (không chọn được quốc gia; IP datacenter dùng chung).",
+  warp_tos_label: "Tôi đồng ý Điều khoản sử dụng Cloudflare WARP (chỉ cần 1 lần khi đăng ký)",
+  warp_start_btn: "Bật WARP",
+  warp_stop_btn: "Tắt WARP",
+  warp_test_btn: "Kiểm tra IP",
+  warp_running: "Đang chạy",
+  warp_stopped: "Đã tắt",
+  warp_enrolled: "Đã đăng ký",
+  warp_not_enrolled: "Chưa đăng ký",
+  tunnel_install_btn: "Cài {tool} v{ver} (SHA-256)",
+  tunnel_installing: "Đang tải & kiểm SHA-256…",
+  tunnel_installed: "Đã cài ({plat})",
+  tunnel_not_installed: "Chưa cài",
+  tunnel_unsupported: "Không hỗ trợ nền tảng ({plat})",
+  wg_title: "WireGuard riêng từng profile (.conf · wireproxy · ISC)",
+  wg_guide_summary: "Lấy file WireGuard .conf ở đâu?",
+  wg_guide_proton: "Proton VPN Free: account.protonvpn.com → Downloads → WireGuard configuration (1 kết nối đồng thời / tài khoản free).",
+  wg_guide_paid: "Mullvad / Proton Plus / Surfshark / IVPN: xuất nhiều file .conf theo từng nước để chạy song song.",
+  wg_guide_vps: "VPS tự host: cài WireGuard (VD: wg-easy / Golden VPN) rồi nhập file .conf client.",
+  wg_name_ph: "Tên tunnel (VD: Proton-US, VPS-SG)",
+  wg_conf_ph: "Dán nội dung WireGuard .conf ([Interface] + [Peer]) hoặc chọn file .conf…",
+  wg_pick_file: "Chọn file .conf",
+  wg_save_btn: "Lưu Tunnel WireGuard",
+  wg_empty: "Chưa có tunnel WireGuard nào.",
+  wg_saved: "Đã lưu tunnel WireGuard '{name}'",
+  wg_deleted: "Đã xóa tunnel WireGuard",
+  wg_delete_confirm: "Xóa tunnel WireGuard '{name}'? Các profile đang dừng gắn tunnel này sẽ được gỡ liên kết.",
+  wg_test_btn: "Kiểm tra",
+  wg_delete_btn: "Xóa",
+  wg_use_btn: "Dùng",
+  wg_private_note: "PrivateKey được lưu cục bộ (0600 trên POSIX), API không bao giờ trả lại và luôn bị loại khỏi ZIP export.",
+  vpn_badge_warp: "VPN · WARP",
+  vpn_badge_wg: "VPN · {name}",
+  vpn_sub_warp: "Cloudflare Anycast",
+  vpn_sub_wg: "WireGuard",
   folder_tag_label: "Thư mục / Nhãn", folder_tag_hint: "Ngăn cách bằng dấu phẩy (VD: Gmail, Work)",
   acct_section_title: "Tài khoản & 2FA (Tùy chọn)", quick_paste_label: "Dán nhanh (UID|Pass|2FA|Ghi chú hoặc dấu cách)",
   quick_paste_ph: "uid|password|2FA_SECRET|note", quick_paste_btn: "Tách", quick_paste_ok: "Đã tách thông tin tài khoản",
@@ -2248,6 +2350,7 @@ let pageSize = Number((panelPrefs.persist && panelPrefs.page_size) || store.get(
 if (!PAGE_SIZES.includes(pageSize)) pageSize = 20;
 let currentPage = 1;
 let profiles = [], running = new Set(), extensions = [];
+let tunnelsSnapshot = null;
 let storageOffline = false, storageError = "";
 let syncOpenCookies = null;
 let filter = "all";
@@ -2960,6 +3063,15 @@ function row(p) {
     h("div", { class: "c-tags", role: "cell" }, editable(p, "tags", h("div", {class:"tag-list"},
       profileTags(p).length ? profileTags(p).map((tag) => h("span", {class:"tag " + tagTone(tag), title:tag}, tag)) : h("span", {class:"minor"}, t("no_tags"))))),
     h("div", { class: "c-proxy", role: "cell" }, editable(p, "proxy", (() => {
+      if (p.tunnel_id) {
+        const isWarp = p.tunnel_id === "warp";
+        const wgItem = !isWarp && tunnelsSnapshot?.wireguard ? tunnelsSnapshot.wireguard.find((x) => x.id === p.tunnel_id) : null;
+        const badgeText = isWarp ? t("vpn_badge_warp") : t("vpn_badge_wg", { name: wgItem ? wgItem.name : p.tunnel_id });
+        const tip = isWarp ? t("warp_note") : (wgItem?.endpoint ? `${wgItem.name} (${wgItem.endpoint})` : badgeText);
+        return h("div", { class: "stack" },
+          h("span", { class: "vpn-badge" + (isWarp ? " warp" : ""), title: tip }, icon("tunnel", true), h("span", {}, badgeText)),
+          h("span", { class: "minor" }, isWarp ? t("vpn_sub_warp") : t("vpn_sub_wg")));
+      }
       if (!proxy) return h("div", { class: "stack" }, h("span", { class: "direct", title: t("direct") }, t("direct")), h("span", { class: "minor" }, t("no_proxy_short")));
       const [schemeRaw, ...restParts] = proxy.split("://");
       const hostPort = restParts.length ? restParts.join("://") : proxy;
@@ -3731,6 +3843,54 @@ function openEditor(p) {
       openProxyPoolModal({ onPick: (proxyStr) => { proxy.value = proxyStr; loadPoolSelect(); } });
     } }, icon("globe", true), t("pool_pick_btn"));
 
+    // Network mode toggle (Proxy / Direct vs VPN Tunnel)
+    let netMode = (p && p.tunnel_id) ? "vpn" : "proxy";
+    const netProxyBtn = h("button", { type: "button", id: "f-net-mode-proxy", class: netMode === "proxy" ? "active" : "" }, t("net_mode_proxy"));
+    const netVpnBtn = h("button", { type: "button", id: "f-net-mode-vpn", class: netMode === "vpn" ? "active" : "" }, t("net_mode_vpn"));
+    const tunnelSelect = h("select", { id: "f-tunnel-id" }, h("option", { value: "" }, t("tunnel_select_placeholder")));
+    if (p && p.tunnel_id) {
+      const existingWg = p.tunnel_id !== "warp" && tunnelsSnapshot?.wireguard
+        ? tunnelsSnapshot.wireguard.find((x) => x.id === p.tunnel_id)
+        : null;
+      const existingLabel = p.tunnel_id === "warp"
+        ? "Cloudflare WARP (Free · Anycast)"
+        : (existingWg ? `${existingWg.name}${existingWg.endpoint ? ` · ${existingWg.endpoint}` : ""}` : p.tunnel_id);
+      tunnelSelect.append(h("option", { value: p.tunnel_id }, existingLabel));
+      tunnelSelect.value = p.tunnel_id;
+    }
+    let tunnelSelectSeq = 0;
+    const loadTunnelSelect = async (preferredId = null) => {
+      const seq = ++tunnelSelectSeq;
+      try {
+        const snap = await api("GET", "/tunnels");
+        if (seq !== tunnelSelectSeq) return;
+        tunnelsSnapshot = snap;
+        if (!editorAlive || !tunnelSelect.isConnected) return;
+        const targetVal = preferredId !== null ? preferredId : (tunnelSelect.value || p?.tunnel_id || "");
+        const opts = [
+          h("option", { value: "" }, t("tunnel_select_placeholder")),
+          h("option", { value: "warp" }, `Cloudflare WARP (Free · Anycast)${snap.warp?.running ? " ●" : ""}`),
+          ...(snap.wireguard || []).map((w) => h("option", { value: w.id }, `${w.name}${w.endpoint ? ` · ${w.endpoint}` : ""}`)),
+        ];
+        tunnelSelect.replaceChildren(...opts);
+        tunnelSelect.value = targetVal;
+      } catch {}
+    };
+    const manageTunnelsBtn = h("button", { type: "button", class: "btn btn-line", id: "f-manage-tunnels", onclick: () => {
+      openTunnelsModal({ onSelect: (tid) => { setNetMode("vpn"); loadTunnelSelect(tid); } });
+    } }, icon("tunnel", true), t("tunnel_manage_btn"));
+    const proxyModeWrap = h("div", { id: "f-proxy-wrap", class: netMode === "proxy" ? "" : "hidden" });
+    const vpnModeWrap = h("div", { id: "f-vpn-wrap", class: netMode === "vpn" ? "" : "hidden" });
+    const setNetMode = (mode) => {
+      netMode = mode;
+      netProxyBtn.classList.toggle("active", mode === "proxy");
+      netVpnBtn.classList.toggle("active", mode === "vpn");
+      proxyModeWrap.classList.toggle("hidden", mode !== "proxy");
+      vpnModeWrap.classList.toggle("hidden", mode !== "vpn");
+    };
+    netProxyBtn.onclick = () => setNetMode("proxy");
+    netVpnBtn.onclick = () => { setNetMode("vpn"); loadTunnelSelect(); };
+
     const tz = h("input", { id: "f-tz", value: p && p.timezone ? p.timezone : "", placeholder: t("tz_hint"), autocomplete: "off", class: "data" });
     const loc = h("input", { id: "f-locale", value: p && p.locale ? p.locale : "", placeholder: t("locale_hint"), autocomplete: "off", class: "data" });
 
@@ -4042,8 +4202,9 @@ function openEditor(p) {
       check.disabled = false;
     } }, icon("plug", true), t("check_proxy"));
 
-    // Hydrate Pool, Fingerprint Options, core status, and full Fingerprint summary asynchronously
+    // Hydrate Pool, Tunnels, Fingerprint Options, core status, and full Fingerprint summary asynchronously
     loadPoolSelect();
+    loadTunnelSelect();
     reloadCoreStatus();
     api("GET", "/fingerprint-options").then((res) => {
       if (!editorAlive) return;
@@ -4091,10 +4252,13 @@ function openEditor(p) {
       const nextUid = uidInput.value.trim();
       const pwVal = pwInput.value;
       const twoFaVal = twoFaInput.value.trim();
+      const nextProxy = netMode === "proxy" ? (proxy.value.trim() || null) : null;
+      const nextTunnel = netMode === "vpn" ? (tunnelSelect.value.trim() || null) : null;
       const body = {
         name: name.value.trim(),
         os_type: os.value,
-        proxy: proxy.value.trim() || null,
+        proxy: nextProxy,
+        tunnel_id: nextTunnel,
         timezone: tz.value.trim(),
         locale: loc.value.trim(),
         tags: (!p || tagsChanged) ? parsedTags : undefined,
@@ -4114,6 +4278,7 @@ function openEditor(p) {
           name: p.name,
           os_type: p.os_type,
           proxy: p.proxy?.trim() || null,
+          tunnel_id: p.tunnel_id?.trim() || null,
           timezone: p.timezone?.trim() || "",
           locale: p.locale?.trim() || "",
           recovery_email: p.recovery_email?.trim() || "",
@@ -4163,9 +4328,23 @@ function openEditor(p) {
             tagsDatalist,
             h("div", { class: "field-row" }, field(t("engine"), engine, p ? t("engine_locked") : null), field(t("os"), os)),
             engineNote,
-            field(t("proxy_label"), proxy, t("proxy_hint")),
-            h("div", { class: "field", style: "margin-top:8px" }, poolSelect),
-            h("div", { class: "inline-btns" }, check, checkIp, pickFromPoolBtn),
+            h("div", { class: "seg net-mode-seg", role: "group", "aria-label": "Connection mode" }, netProxyBtn, netVpnBtn),
+            (() => {
+              proxyModeWrap.replaceChildren(
+                field(t("proxy_label"), proxy, t("proxy_hint")),
+                h("div", { class: "field", style: "margin-top:8px" }, poolSelect),
+                h("div", { class: "inline-btns" }, check, checkIp, pickFromPoolBtn),
+              );
+              return proxyModeWrap;
+            })(),
+            (() => {
+              vpnModeWrap.replaceChildren(
+                field(t("tunnel_select_label"), tunnelSelect),
+                h("div", { class: "vpn-note", style: "margin-top:8px" }, t("tunnel_profile_note")),
+                h("div", { class: "inline-btns" }, manageTunnelsBtn),
+              );
+              return vpnModeWrap;
+            })(),
             msg,
             h("div", { class: "field-row" }, field(t("timezone"), tz), field(t("locale"), loc)),
             h("div", { class: "hint", style: "margin-top:4px;font-size:12px;color:var(--ink-3)" }, t("geo_hint")),
@@ -5428,6 +5607,263 @@ async function openProxyPoolModal({ onPick = null } = {}) {
   }, { wide: true, onClose: () => { poolAlive = false; } });
 }
 
+async function refreshTunnelsCount() {
+  try {
+    const snap = await api("GET", "/tunnels");
+    tunnelsSnapshot = snap;
+    const el = $("tunnels-count");
+    if (el) {
+      const count = (snap.wireguard || []).length + (snap.warp?.running ? 1 : 0);
+      el.textContent = String(count);
+    }
+    if (profiles.some((p) => p.tunnel_id && p.tunnel_id !== "warp")) {
+      lastRender = "";
+      render();
+    }
+    return snap;
+  } catch {
+    return null;
+  }
+}
+
+async function openTunnelsModal({ onSelect = null } = {}) {
+  let alive = true;
+  modal((close) => {
+    const subtitle = h("p", {}, t("tunnels_sub"));
+    const bodyEl = h("div", { class: "modal-body", id: "tunnels-modal-body" });
+    const msgEl = h("div", { class: "msg", role: "status", id: "tunnels-msg" });
+    const sayTunnel = (cls, text) => {
+      if (!msgEl.isConnected) return;
+      msgEl.className = "msg " + cls;
+      msgEl.textContent = text;
+    };
+
+    const wgNameInput = h("input", { id: "wg-name", placeholder: t("wg_name_ph"), autocomplete: "off" });
+    const wgConfInput = h("textarea", { id: "wg-conf", rows: 5, placeholder: t("wg_conf_ph"), class: "data", autocomplete: "off" });
+    const wgFileInput = h("input", { type: "file", id: "wg-file", accept: ".conf,.txt", class: "hidden" });
+    wgFileInput.onchange = () => {
+      const file = wgFileInput.files && wgFileInput.files[0];
+      if (!file) return;
+      const reader = new FileReader();
+      reader.onload = () => {
+        if (typeof reader.result === "string") wgConfInput.value = reader.result;
+        if (!wgNameInput.value.trim()) wgNameInput.value = file.name.replace(/\.conf$/i, "").slice(0, 64);
+      };
+      reader.readAsText(file);
+    };
+    const warpTosCb = h("input", { type: "checkbox", id: "warp-tos-cb" });
+    const warpOutEl = h("div", { class: "msg hidden", id: "warp-test-out" });
+    const wgListEl = h("div", { class: "pool-list", id: "wg-list" });
+    const warpCard = h("div", { class: "vpn-card", id: "warp-card" });
+    const wgCard = h("div", { class: "vpn-card", id: "wg-card" });
+
+    const installBinBtn = (info, onDone) => {
+      if (!info.supported) {
+        return h("span", { class: "pool-pill dead" }, t("tunnel_unsupported", { plat: info.platform }));
+      }
+      if (info.installed) {
+        return h("span", { class: "pool-pill working" }, t("tunnel_installed", { plat: info.platform }));
+      }
+      const btn = h("button", { type: "button", class: "btn btn-line", id: `install-${info.tool}-btn`, onclick: async () => {
+        btn.disabled = true;
+        sayTunnel("info", t("tunnel_installing"));
+        try {
+          await api("POST", "/tunnels/binaries/install", { tool: info.tool, confirm_download: true });
+          sayTunnel("ok", t("tunnel_installed", { plat: info.platform }));
+          await onDone();
+        } catch (ex) {
+          sayTunnel("err", ex.message);
+          btn.disabled = false;
+        }
+      } }, icon("download", true), t("tunnel_install_btn", { tool: info.tool, ver: info.version }));
+      return btn;
+    };
+
+    const renderSnapshot = (snap) => {
+      if (!alive || !bodyEl.isConnected || !snap) return;
+      tunnelsSnapshot = snap;
+      const cntEl = $("tunnels-count");
+      if (cntEl) cntEl.textContent = String((snap.wireguard || []).length + (snap.warp?.running ? 1 : 0));
+
+      const warp = snap.warp || {};
+      const usqueBin = snap.binaries?.usque || {};
+      const warpBadges = h("div", { style: "display:flex;gap:6px;flex-wrap:wrap;align-items:center" },
+        h("span", { class: "pool-pill" + (warp.running ? " working" : "") }, warp.running ? t("warp_running") : t("warp_stopped")),
+        h("span", { class: "pool-pill" }, warp.enrolled ? t("warp_enrolled") : t("warp_not_enrolled")),
+        installBinBtn(usqueBin, reload),
+      );
+      const warpActions = [];
+      if (warp.running) {
+        const testBtn = h("button", { type: "button", class: "btn btn-line", id: "warp-test-btn", onclick: async () => {
+          testBtn.disabled = true;
+          warpOutEl.className = "msg info";
+          warpOutEl.textContent = t("checking");
+          try {
+            const res = await api("POST", "/tunnels/warp/test");
+            warpOutEl.className = "msg " + (res.success ? "ok" : "err");
+            warpOutEl.textContent = res.success ? `${res.ip || ""}${res.location ? " · " + res.location : ""} ${res.message || ""}`.trim() : res.message;
+          } catch (ex) {
+            warpOutEl.className = "msg err";
+            warpOutEl.textContent = ex.message;
+          } finally {
+            testBtn.disabled = false;
+          }
+        } }, icon("globe", true), t("warp_test_btn"));
+        const stopBtn = h("button", { type: "button", class: "btn btn-line", id: "warp-stop-btn", onclick: async () => {
+          stopBtn.disabled = true;
+          try {
+            await api("POST", "/tunnels/warp/stop", { force: false });
+            await reload();
+          } catch (ex) {
+            sayTunnel("err", ex.message);
+            stopBtn.disabled = false;
+          }
+        } }, icon("stop", true), t("warp_stop_btn"));
+        warpActions.push(testBtn, stopBtn);
+        if (onSelect) {
+          warpActions.push(h("button", { type: "button", class: "btn btn-act", onclick: () => { onSelect("warp"); close(); } }, t("wg_use_btn")));
+        }
+      } else {
+        const startBtn = h("button", { type: "button", class: "btn btn-act", id: "warp-start-btn", disabled: !warp.installed, onclick: async () => {
+          startBtn.disabled = true;
+          sayTunnel("info", t("checking"));
+          try {
+            await api("POST", "/tunnels/warp/start", { accept_tos: Boolean(warpTosCb.checked) });
+            sayTunnel("ok", t("warp_running"));
+            await reload();
+          } catch (ex) {
+            sayTunnel("err", ex.message);
+            startBtn.disabled = !warp.installed;
+          }
+        } }, icon("play", true), t("warp_start_btn"));
+        warpActions.push(startBtn);
+        if (onSelect) {
+          warpActions.push(h("button", { type: "button", class: "btn btn-line", onclick: () => { onSelect("warp"); close(); } }, t("wg_use_btn")));
+        }
+      }
+      warpCard.replaceChildren(
+        h("div", { class: "vpn-card-head" }, h("b", {}, t("warp_title")), warpBadges),
+        h("div", { class: "vpn-note" }, t("warp_note")),
+        (!warp.enrolled && !warp.running)
+          ? h("label", { class: "check", style: "margin-top:0" }, warpTosCb, h("span", {}, t("warp_tos_label")))
+          : null,
+        warp.proxy_masked ? h("div", { class: "data", style: "font-size:12px;color:var(--ink-2)" }, `Loopback: ${warp.proxy_masked}`) : null,
+        h("div", { class: "inline-btns", style: "margin-top:0" }, ...warpActions),
+        warpOutEl,
+      );
+
+      const wpBin = snap.binaries?.wireproxy || {};
+      const wgItems = snap.wireguard || [];
+      if (!wgItems.length) {
+        wgListEl.replaceChildren(h("div", { class: "empty", style: "padding:16px;font-size:12.5px" }, t("wg_empty")));
+      } else {
+        wgListEl.replaceChildren(...wgItems.map((item) => {
+          const rowMsg = h("span", { class: "minor data" });
+          const testBtn = h("button", { type: "button", class: "btn btn-line", style: "height:28px;padding:0 10px;font-size:12px", disabled: !wpBin.installed, onclick: async () => {
+            testBtn.disabled = true;
+            rowMsg.textContent = t("checking");
+            try {
+              const res = await api("POST", `/tunnels/wireguard/${enc(item.id)}/test`);
+              rowMsg.textContent = res.success ? `${res.ip || "OK"}${res.location ? " · " + res.location : ""}` : res.message;
+            } catch (ex) {
+              rowMsg.textContent = ex.message;
+            } finally {
+              testBtn.disabled = !wpBin.installed;
+            }
+          } }, t("wg_test_btn"));
+          const delBtn = h("button", { type: "button", class: "btn btn-line", style: "height:28px;padding:0 10px;font-size:12px", "data-wg-delete": item.id, onclick: async () => {
+            if (!window.confirm(t("wg_delete_confirm", { name: item.name }))) return;
+            delBtn.disabled = true;
+            try {
+              await api("DELETE", `/tunnels/wireguard/${enc(item.id)}`);
+              sayTunnel("ok", t("wg_deleted"));
+              await reload();
+            } catch (ex) {
+              sayTunnel("err", ex.message);
+              delBtn.disabled = false;
+            }
+          } }, t("wg_delete_btn"));
+          const acts = [testBtn, delBtn];
+          if (onSelect) {
+            acts.unshift(h("button", { type: "button", class: "btn btn-act", style: "height:28px;padding:0 10px;font-size:12px", onclick: () => { onSelect(item.id); close(); } }, t("wg_use_btn")));
+          }
+          return h("div", { class: "pool-row", "data-wg-id": item.id },
+            h("div", { class: "pool-main" },
+              h("div", { class: "pool-addr" }, item.name),
+              h("div", { class: "pool-meta" },
+                h("span", { class: "pool-pill" }, item.endpoint || "WireGuard"),
+                item.address ? h("span", {}, item.address) : null,
+                h("span", {}, t("pool_used_by", { n: item.assigned_count || 0 })),
+                rowMsg,
+              ),
+            ),
+            h("div", { class: "pool-acts" }, ...acts),
+          );
+        }));
+      }
+
+      const saveBtn = h("button", { type: "button", class: "btn btn-act", id: "wg-save-btn", onclick: async () => {
+        saveBtn.disabled = true;
+        sayTunnel("info", "");
+        try {
+          const rec = await api("POST", "/tunnels/wireguard", {
+            name: wgNameInput.value.trim(),
+            config_text: wgConfInput.value,
+          });
+          wgNameInput.value = "";
+          wgConfInput.value = "";
+          sayTunnel("ok", t("wg_saved", { name: rec.name }));
+          await reload();
+        } catch (ex) {
+          sayTunnel("err", ex.message);
+        } finally {
+          saveBtn.disabled = false;
+        }
+      } }, icon("plus", true), t("wg_save_btn"));
+
+      wgCard.replaceChildren(
+        h("div", { class: "vpn-card-head" }, h("b", {}, t("wg_title")), installBinBtn(wpBin, reload)),
+        h("details", { class: "vpn-guide" },
+          h("summary", {}, t("wg_guide_summary")),
+          h("ul", {},
+            h("li", {}, t("wg_guide_proton")),
+            h("li", {}, t("wg_guide_paid")),
+            h("li", {}, t("wg_guide_vps")),
+          ),
+        ),
+        h("div", { class: "field" }, wgNameInput),
+        h("div", { class: "field" }, wgConfInput),
+        wgFileInput,
+        h("div", { class: "inline-btns", style: "margin-top:0" },
+          saveBtn,
+          h("button", { type: "button", class: "btn btn-line", id: "wg-pick-file-btn", onclick: () => wgFileInput.click() }, t("wg_pick_file")),
+        ),
+        h("div", { class: "minor", style: "font-size:11.5px" }, t("wg_private_note")),
+        wgListEl,
+      );
+    };
+
+    const reload = async () => {
+      try {
+        const snap = await api("GET", "/tunnels");
+        renderSnapshot(snap);
+      } catch (ex) {
+        sayTunnel("err", ex.message);
+      }
+    };
+
+    bodyEl.replaceChildren(msgEl, warpCard, wgCard);
+    reload();
+
+    return h("div", {},
+      modalHead(t("tunnels_title"), subtitle.textContent, close),
+      bodyEl,
+      h("div", { class: "modal-foot" },
+        h("button", { type: "button", class: "btn btn-line", onclick: close }, t("close"))),
+    );
+  }, { wide: true, onClose: () => { alive = false; } });
+}
+
 async function showApp(authRequired) {
   const epoch = ++authEpoch;
   rowProxyChecks.clear();
@@ -5437,6 +5873,7 @@ async function showApp(authRequired) {
   await refresh();
   refreshTotpCount();
   refreshProxyPoolCount();
+  refreshTunnelsCount();
   if (epoch === authEpoch && !listTimer) listTimer = setInterval(() => { if (!viewing && !document.hidden) refresh(); }, 4000);
 }
 let loginSeq = 0;
@@ -12264,6 +12701,7 @@ function openVaultSettingsModal() {
 $("vault-btn").onclick = openVaultOverlay;
 $("warming-btn").onclick = openWarmingModal;
 $("proxy-pool-btn").onclick = () => openProxyPoolModal();
+$("tunnels-btn").onclick = () => openTunnelsModal();
 $("ext-btn").onclick = () => openExtensionsModal();
 $("cores-btn").onclick = openCores;
 $("new-btn").onclick = () => openEditor(null);

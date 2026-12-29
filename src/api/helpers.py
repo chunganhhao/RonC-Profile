@@ -66,6 +66,7 @@ def profile_response(profile: Profile, bl: IBrowserLauncher) -> ProfileResponse:
     return ProfileResponse(
         name=profile.name,
         proxy=profile.proxy,
+        tunnel_id=profile.tunnel_id,
         os_type=profile.os_type,
         timezone=profile.timezone,
         locale=profile.locale,

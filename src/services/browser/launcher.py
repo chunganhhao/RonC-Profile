@@ -1,5 +1,6 @@
 import atexit
 import contextlib
+import dataclasses
 import json
 import subprocess
 import threading
@@ -251,7 +252,8 @@ class BrowserControlError(Exception):
 
 
 class BrowserLauncher:
-    def __init__(self) -> None:
+    def __init__(self, tunnel_manager: Any = None) -> None:
+        self._tunnel_manager = tunnel_manager
         self._lock = threading.Lock()
         self._active_sessions: dict[str, subprocess.Popen] = {}
         self._stop_notifiers: dict[str, threading.Event] = {}
@@ -320,6 +322,9 @@ class BrowserLauncher:
             elif notifier:
                 notifier.set()
             terminate(proc, name)
+            if self._tunnel_manager is not None:
+                with contextlib.suppress(Exception):
+                    self._tunnel_manager.release_for_profile(name)
             stopped_at = time.time()
             if finalizer:
                 finalizer(stopped_at)
@@ -423,15 +428,20 @@ class BrowserLauncher:
                     return
                 stop_event.set()
                 result.settle(False, "Browser exited before it was ready")
+                owned_session = False
                 with self._lock:
                     # A newer launch may already own this name; leave it alone.
                     if self._stop_notifiers.get(profile.name) is stop_event:
+                        owned_session = True
                         self._controls.pop(profile.name, None)
                         self._no_control.discard(profile.name)
                         self._active_sessions.pop(profile.name, None)
                         self._stop_notifiers.pop(profile.name, None)
                         self._stop_finalizers.pop(profile.name, None)
                         self._stop_cancellers.pop(profile.name, None)
+            if owned_session and self._tunnel_manager is not None:
+                with contextlib.suppress(Exception):
+                    self._tunnel_manager.release_for_profile(profile.name)
             record_stop_once(stopped_at)
             log_callback(get_string("session_ended", name=profile.name))
             logger.info(f"Session ended for profile: {profile.name}")
@@ -447,13 +457,23 @@ class BrowserLauncher:
             if on_start:
                 on_start()
 
+            tunnel_acquired = False
             try:
+                spawn_profile = profile
+                if profile.tunnel_id:
+                    if self._tunnel_manager is None:
+                        raise RuntimeError("VPN tunnel manager is not configured")
+                    effective_proxy = self._tunnel_manager.acquire_for_profile(
+                        profile.name, profile.tunnel_id
+                    )
+                    tunnel_acquired = True
+                    spawn_profile = dataclasses.replace(profile, proxy=effective_proxy)
                 spawn_kwargs: dict[str, Any] = {}
                 if headless is not None:
                     spawn_kwargs["headless"] = headless
                 if control is False:
                     spawn_kwargs["control"] = False
-                proc = spawn_browser(profile, **spawn_kwargs)
+                proc = spawn_browser(spawn_profile, **spawn_kwargs)
                 lease_owner = getattr(proc, "_ronc_lease_owner", None)
                 with self._lock:
                     self._controls.pop(profile.name, None)
@@ -484,6 +504,9 @@ class BrowserLauncher:
                     daemon=True,
                 ).start()
             except Exception as e:
+                if tunnel_acquired and self._tunnel_manager is not None:
+                    with contextlib.suppress(Exception):
+                        self._tunnel_manager.release_for_profile(profile.name)
                 logger.exception(f"Error starting browser for {profile.name}: {e}")
                 result.settle(False, str(e))
                 with self._lock:
@@ -515,6 +538,9 @@ class BrowserLauncher:
         elif notifier:
             notifier.set()
         terminate(proc, profile_name, timeout)
+        if self._tunnel_manager is not None:
+            with contextlib.suppress(Exception):
+                self._tunnel_manager.release_for_profile(profile_name)
         stopped_at = time.time()
         if finalizer:
             finalizer(stopped_at)

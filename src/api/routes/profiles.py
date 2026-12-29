@@ -42,7 +42,12 @@ from ...utils.validation import (
     validate_proxy_format,
     validate_timezone,
 )
-from ..dependencies import get_browser_launcher, get_event_bus, get_profile_manager
+from ..dependencies import (
+    get_browser_launcher,
+    get_event_bus,
+    get_profile_manager,
+    get_tunnel_manager,
+)
 from ..helpers import (
     build_profile_response,
     profile_response,
@@ -132,6 +137,19 @@ def _require_start_url(value: str | None) -> None:
         raise HTTPException(status_code=400, detail=get_string(error))
 
 
+def _require_tunnel_id(value: str | None, tm: object) -> str | None:
+    if value is None:
+        return None
+    cleaned = value.strip()
+    if not cleaned:
+        return None
+    if tm is None:
+        raise HTTPException(status_code=400, detail="VPN tunnel manager is not configured")
+    if not tm.has_tunnel(cleaned):
+        raise HTTPException(status_code=400, detail=f"Unknown VPN tunnel '{cleaned}'")
+    return cleaned
+
+
 @router.get("", response_model=PanelProfileListResponse | ProfileListResponse)
 def list_profiles(
     pm: IProfileManager = Depends(get_profile_manager),
@@ -205,6 +223,7 @@ def create_profile(
     pm: IProfileManager = Depends(get_profile_manager),
     bl: IBrowserLauncher = Depends(get_browser_launcher),
     bus: EventBus = Depends(get_event_bus),
+    tm: object = Depends(get_tunnel_manager),
 ) -> ProfileResponse:
     require_encodable(body.model_dump())
     valid, msg = validate_profile_name(body.name)
@@ -216,8 +235,16 @@ def create_profile(
     _require_tags(body.tags)
     _require_backup_codes(body.backup_codes)
 
-    if body.proxy:
-        valid, msg = validate_proxy_format(body.proxy)
+    clean_proxy = (body.proxy or "").strip()
+    clean_tunnel = (body.tunnel_id or "").strip()
+    if clean_proxy and clean_tunnel:
+        raise HTTPException(
+            status_code=400,
+            detail="Choose either a proxy or a VPN tunnel, not both",
+        )
+    resolved_tunnel = _require_tunnel_id(clean_tunnel, tm)
+    if clean_proxy:
+        valid, msg = validate_proxy_format(clean_proxy)
         if not valid:
             raise HTTPException(status_code=400, detail=msg)
     if (
@@ -242,11 +269,12 @@ def create_profile(
     try:
         created = pm.add_profile(
             body.name,
-            body.proxy or "",
+            clean_proxy,
             body.os_type,
             body.timezone or None,
             body.locale or None,
             body.engine,
+            tunnel_id=resolved_tunnel,
             group=body.group,
             tags=body.tags,
             extension_ids=body.extension_ids,
@@ -405,6 +433,7 @@ def update_profile(
     pm: IProfileManager = Depends(get_profile_manager),
     bl: IBrowserLauncher = Depends(get_browser_launcher),
     bus: EventBus = Depends(get_event_bus),
+    tm: object = Depends(get_tunnel_manager),
 ) -> ProfileResponse:
     profile = require_profile(name, pm)
     supplied = body.model_dump(exclude_unset=True)
@@ -433,10 +462,22 @@ def update_profile(
         _require_os(supplied["os_type"])
     _require_geo(supplied.get("timezone"), supplied.get("locale"))
 
+    if (
+        "proxy" in supplied
+        and "tunnel_id" in supplied
+        and (supplied.get("proxy") or "").strip()
+        and (supplied.get("tunnel_id") or "").strip()
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail="Choose either a proxy or a VPN tunnel, not both",
+        )
     if new_proxy := supplied.get("proxy"):
         valid, msg = validate_proxy_format(new_proxy)
         if not valid:
             raise HTTPException(status_code=400, detail=msg)
+    if "tunnel_id" in supplied:
+        supplied["tunnel_id"] = _require_tunnel_id(supplied.get("tunnel_id"), tm)
     raw_2fa = supplied.get("two_fa_secret")
     if raw_2fa and raw_2fa.strip() and not clean_totp_secret(raw_2fa):
         raise HTTPException(
@@ -459,6 +500,7 @@ def update_profile(
         for k in (
             "name",
             "proxy",
+            "tunnel_id",
             "os_type",
             "timezone",
             "locale",
@@ -479,6 +521,10 @@ def update_profile(
         )
         if k in supplied
     }
+    if changes.get("tunnel_id") and "proxy" not in changes:
+        changes["proxy"] = ""
+    elif (changes.get("proxy") or "").strip() and "tunnel_id" not in changes:
+        changes["tunnel_id"] = None
     for field, empty in {"notes": "", "account_uid": "", "start_url": "", "tags": []}.items():
         if field in changes and changes[field] is None:
             changes[field] = empty
@@ -767,13 +813,39 @@ def reset_fingerprint(
 def check_profile_ip(
     name: str,
     pm: IProfileManager = Depends(get_profile_manager),
+    tm: object = Depends(get_tunnel_manager),
 ) -> GeoCheckResponse:
     """Where GeoIP sources place the profile's exit IP vs. the timezone/locale it presents.
 
-    Goes out through the profile's proxy to Cloudflare, ipinfo and ip-api (~10s).
+    Goes out through the profile's proxy or VPN tunnel to Cloudflare, ipinfo and ip-api (~10s).
     """
+    from ...services.tunnels import (
+        TunnelBinaryNotInstalledError,
+        TunnelError,
+        TunnelNotFoundError,
+    )
+
     profile = require_profile(name, pm)
     data_dir = os.path.join(os.getcwd(), DATA_DIR, profile.name)
+    if profile.tunnel_id:
+        if tm is None:
+            raise HTTPException(status_code=409, detail="VPN tunnel manager is not configured")
+        active_proxy = tm.active_proxy_for_profile(profile.name)
+        if active_proxy:
+            return GeoCheckResponse.from_result(
+                check_geo(active_proxy, profile.timezone, profile.locale, data_dir)
+            )
+        try:
+            with tm.ephemeral_proxy(profile.tunnel_id) as proxy_url:
+                return GeoCheckResponse.from_result(
+                    check_geo(proxy_url, profile.timezone, profile.locale, data_dir)
+                )
+        except TunnelNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except TunnelBinaryNotInstalledError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except TunnelError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
     return GeoCheckResponse.from_result(
         check_geo(profile.proxy, profile.timezone, profile.locale, data_dir)
     )

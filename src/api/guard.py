@@ -143,6 +143,10 @@ def _is_vault_path(path: str) -> bool:
     return path == "/api/v1/vault" or path.startswith("/api/v1/vault/")
 
 
+def _is_tunnels_path(path: str) -> bool:
+    return path == "/api/v1/tunnels" or path.startswith("/api/v1/tunnels/")
+
+
 def _sensitive_body_limit(method: str, path: str) -> int:
     return _BODY_LIMIT_ROUTES.get((method.upper(), path), _BODY_LIMIT_DEFAULT)
 
@@ -254,6 +258,16 @@ class VaultSecurityMiddleware:
             await self.app(scope, receive, send)
             return
         path = scope.get("path", "")
+        if _is_tunnels_path(path):
+
+            async def send_tunnels_headers(message: Message) -> None:
+                if message["type"] == "http.response.start":
+                    raw_headers = list(message.get("headers") or ())
+                    message = {**message, "headers": _with_security_headers(raw_headers)}
+                await send(message)
+
+            await self.app(scope, receive, send_tunnels_headers)
+            return
         if not is_sensitive_vault_path(path):
             await self.app(scope, receive, send)
             return
