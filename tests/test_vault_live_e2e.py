@@ -8,6 +8,7 @@ no-store on every Vault/2FA response, and never touches NSPasteboard.generalPast
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import socket
 import sys
@@ -4106,6 +4107,15 @@ def test_live_standalone_2fa_and_setup_reset_unverified_sync(tmp_path, monkeypat
         "retry",
         "validation",
         "orphan_retry",
+        "reopen_save",
+        "reopen_reject",
+        "empty_sync",
+        "empty_sync_drop_back",
+        "empty_backup",
+        "empty_backup_escape",
+        "empty_after_409",
+        "cross_sync",
+        "cross_text",
     ],
 )
 def test_live_reset_repair_order(tmp_path, monkeypatch, live_browser, case):
@@ -4149,7 +4159,14 @@ def test_live_reset_repair_order(tmp_path, monkeypatch, live_browser, case):
         assert pending.exists()
         (archive,) = tmp_path.glob("vault-archived-*")
         damaged = archive / "secrets_vault.json"
-        cold = case in ("closed", "overlap", "sync0_overlap", "old_status")
+        cold = case in (
+            "closed",
+            "overlap",
+            "sync0_overlap",
+            "old_status",
+            "cross_sync",
+            "cross_text",
+        )
         if cold:
             damaged.write_bytes(b"")
             # The empty, interrupted store has no #vault-count text to wait for.
@@ -4180,8 +4197,111 @@ def test_live_reset_repair_order(tmp_path, monkeypatch, live_browser, case):
             await save.click()
             return save
 
+        outgoing = _RouteGate()
+
+        async def hold_outgoing(route):
+            if route.request.method == "POST" and not outgoing.started.is_set():
+                outgoing.started.set()
+                await outgoing.wait_release()
+            await route.continue_()
+
+        sync_url = "**/api/v1/totp/import-profiles"
         try:
-            if case == "old_status":
+            if case.startswith("reopen_"):
+                if case == "reopen_reject":
+                    damaged.write_bytes(b"")
+                await page.route(entries_url, hold_outgoing)
+                original = await submit_add()
+                await outgoing.wait_started("Add")
+                await page.keyboard.press("Escape")
+                await page.click("#vlt-open-2fa-btn")
+                await page.get_by_role("button", name="Add / Import").click()
+                second = page.get_by_role("button", name="Save Entry")
+                assert await second.is_disabled()
+                await second.evaluate("btn => btn.form.requestSubmit()")
+                async with page.expect_response(
+                    lambda r: r.request.method == "POST" and r.url.endswith("/totp/entries")
+                ) as added:
+                    outgoing.release.set()
+                assert (await added.value).status == (409 if case == "reopen_reject" else 201)
+                await page.wait_for_function("btn => !btn.disabled", arg=original)
+                assert await second.is_enabled()
+                assert writes == ["reset", "entries"]
+                if case == "reopen_reject":
+                    assert pending.exists() and warning in await msg.inner_text()
+                    return
+                await page.get_by_role("button", name="Codes").click()
+                await page.get_by_text("Acme", exact=False).first.wait_for()
+                assert len(env.tv.list_entries()) == 1
+            elif case == "empty_sync_drop_back":
+                reads = []
+
+                async def drop_two_reads(route):
+                    reads.append(route.request.url)
+                    if len(reads) <= 2:
+                        await route.abort("failed")
+                    else:
+                        await route.continue_()
+
+                await page.route(status_url, drop_two_reads)
+                async with page.expect_response(sync_url) as repair:
+                    await page.locator(".totp-toolbar button").first.click()
+                assert (await repair.value).status == 200
+                assert (await (await repair.value).json())["imported"] == 0
+                assert not pending.exists()
+                await page.keyboard.press("Escape")
+                await page.locator("#vlt-setup-retry-check-btn").wait_for()
+                assert len(reads) == 2
+                await page.click("#vlt-back-btn")
+                await page.click("#vault-btn")
+                await draft.wait_for()
+                assert len(reads) >= 3
+                assert env.vc.get_vault_status(None)["setup_state"] == "fresh"
+                assert env.vc.get_vault_status(None)["reset_pending"] is False
+                assert not await msg.is_visible()
+                assert writes == ["reset", "import-profiles"]
+                return
+            elif case.startswith("empty_"):
+                if case == "empty_after_409":
+                    damaged.write_bytes(b"")
+                    async with page.expect_response(sync_url) as failed:
+                        await page.locator(".totp-toolbar button").first.click()
+                    assert (await failed.value).status == 409
+                    await page.locator(".modal .msg").filter(has_text=warning).first.wait_for()
+                    assert pending.exists() and warning in await msg.inner_text()
+                    damaged.write_bytes(b"{")
+                async with page.expect_response(status_url) as read:
+                    if case.startswith("empty_backup"):
+                        backup = env.tv.export_encrypted_backup("BackupTest!99")
+                        assert backup["entry_count"] == 0
+                        await page.get_by_role("button", name="Security & Backup").click()
+                        await page.fill("#tv-bk-pw", "BackupTest!99")
+                        backup_url = "**/api/v1/totp/backup/import"
+                        if case == "empty_backup_escape":
+                            await page.route(backup_url, hold_outgoing)
+                        async with page.expect_response(backup_url) as repair:
+                            await page.locator("#modal-root input[type=file]").set_input_files(
+                                {
+                                    "name": "empty.json",
+                                    "mimeType": "application/json",
+                                    "buffer": json.dumps(backup).encode(),
+                                }
+                            )
+                            if case == "empty_backup_escape":
+                                await outgoing.wait_started("empty backup import")
+                                await page.keyboard.press("Escape")
+                                await page.click("#vlt-open-2fa-btn")
+                                await page.locator(".totp-toolbar button").first.wait_for()
+                                outgoing.release.set()
+                    else:
+                        async with page.expect_response(sync_url) as repair:
+                            await page.locator(".totp-toolbar button").first.click()
+                assert (await (await repair.value).json())["imported"] == 0
+                assert (await (await read.value).json())["setup_state"] == "fresh"
+                await page.wait_for_selector("#vlt-setup-submit:enabled")
+                assert not pending.exists()
+                assert not await msg.is_visible()
+            elif case == "old_status":
                 await page.get_by_role("button", name="Security & Backup").click()
                 await page.fill("#tv-pw-new", "FirstPw!99")
                 await page.fill("#tv-pw-conf", "FirstPw!99")
@@ -4206,6 +4326,19 @@ def test_live_reset_repair_order(tmp_path, monkeypatch, live_browser, case):
                 assert (await (await old.value).json())["setup_state"] == "fresh"
                 assert writes == ["reset", "password", "entries"]
             elif cold:
+                cross = case.startswith("cross_")
+                if cross:
+                    target = sync_url if case == "cross_sync" else "**/api/v1/totp/import"
+                    await page.route(target, hold_outgoing)
+                    if case == "cross_sync":
+                        await page.locator(".totp-toolbar button").first.click()
+                    else:
+                        await page.get_by_role("button", name="Add / Import").click()
+                        await page.fill("#tv-import", "Acme|user@example.com|JBSWY3DPEHPK3PXP")
+                        await page.get_by_role("button", name="Import Text / URIs").click()
+                    await outgoing.wait_started("repair")
+                    await page.keyboard.press("Escape")
+                    await page.click("#vlt-open-2fa-btn")
                 await page.route(entries_url, hold_first)
                 save = await submit_add()
                 await asyncio.wait_for(held.wait(), timeout=5)
@@ -4216,6 +4349,21 @@ def test_live_reset_repair_order(tmp_path, monkeypatch, live_browser, case):
                     await page.click("#vlt-back-btn")
                     await page.click("#vault-btn")
                     await draft.wait_for()
+                elif cross:
+                    damaged.write_bytes(b"{")
+                    async with (
+                        page.expect_response(target) as repaired,
+                        page.expect_response("**/api/v1/profiles?panel=true") as refreshed,
+                    ):
+                        outgoing.release.set()
+                    assert (await (await repaired.value).json())["imported"] == int(
+                        case == "cross_text"
+                    )
+                    assert not pending.exists()
+                    assert (await refreshed.value).status == 200
+                    await page.wait_for_function(
+                        "() => vaultSetupGateHook.totpWrites.repairVersion > 0"
+                    )
                 elif case == "sync0_overlap":
                     damaged.write_bytes(b"{")
                     await page.get_by_role("button", name="Codes").click()
@@ -4247,8 +4395,11 @@ def test_live_reset_repair_order(tmp_path, monkeypatch, live_browser, case):
                     assert not await msg.is_visible()
                     assert writes == ["reset", "entries"]
                     return
-                if case == "sync0_overlap":
-                    assert writes == ["reset", "entries", "import-profiles"]
+                if case == "sync0_overlap" or cross:
+                    if cross:
+                        assert writes == ["reset", target.split("/")[-1], "entries"]
+                    else:
+                        assert writes == ["reset", "entries", "import-profiles"]
                     assert warning not in await page.locator(".modal .msg").first.text_content()
                     await page.keyboard.press("Escape")
                     await page.wait_for_selector("#vlt-setup-submit:enabled")
@@ -4322,13 +4473,15 @@ def test_live_reset_repair_order(tmp_path, monkeypatch, live_browser, case):
                 if case != "orphan_retry":
                     assert writes == ["reset", "entries"]
         finally:
+            outgoing.close()
             release.set()
 
-        if cold:
+        if cold or case.startswith(("empty_", "reopen_")):
             await page.keyboard.press("Escape")
         await page.wait_for_selector("#vlt-setup-submit:enabled")
         assert not pending.exists()
-        assert env.vc.get_vault_status(None)["setup_state"] == "state_a"
+        expected_state = "fresh" if case.startswith("empty_") else "state_a"
+        assert env.vc.get_vault_status(None)["setup_state"] == expected_state
         assert await draft.input_value() == "abc"
         if case == "validation":
             assert "at least 8 characters" in await msg.inner_text()

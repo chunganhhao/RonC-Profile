@@ -10844,6 +10844,7 @@ def test_totp_modal_and_setup_reset_unverified_sync():
         let vaultStatusCalls = 0;
         let totpEntriesPosts = 0;
         let totpStatusOverride = null;
+        let syncGate = null;
         const api = async (method, path, body) => {{
           if (path === '/vault/status') {{
             vaultStatusCalls += 1;
@@ -10869,6 +10870,7 @@ def test_totp_modal_and_setup_reset_unverified_sync():
             return {{ id: 'e1', issuer: 'Acme' }};
           }}
           if (path === '/totp/import-profiles' && method === 'POST') {{
+            if (syncGate) await syncGate;
             return {{ imported: 0, skipped: 0, total: 0 }};
           }}
           if (path === '/totp/import' && method === 'POST') {{
@@ -11090,6 +11092,64 @@ def test_totp_modal_and_setup_reset_unverified_sync():
           );
           holdTotpEntries = null;
 
+          // §23: Save stays busy across Escape, including direct submission on the reopened form.
+          const openAdd = async () => {{
+            openTotpVaultModal();
+            await flush();
+            clickBtn(modalRoot.lastElementChild, t('totp_tab_add')).onclick();
+            const form = findNodes(modalRoot.lastElementChild, n => n.tag === 'form')[0];
+            return {{
+              save: findNodes(form, n => n.tag === 'button' && n.type === 'submit')[0],
+              submit: () => form.onsubmit({{ preventDefault() {{}} }}),
+            }};
+          }};
+          let finishSave;
+          holdTotpEntries = {{ promise: new Promise(resolve => {{ finishSave = resolve; }}) }};
+          const beforeReopen = totpEntriesPosts;
+          const firstSave = (await openAdd()).submit();
+          closeTopModal();
+          const reopened = await openAdd();
+          const busyOnReopen = reopened.save.disabled;
+          const duplicate = reopened.submit();
+          finishSave();
+          await Promise.all([firstSave, duplicate]);
+          holdTotpEntries = null;
+          const guardedReopen = busyOnReopen && !reopened.save.disabled && totpEntriesPosts === beforeReopen + 1;
+          closeTopModal();
+
+          // The same confirmed empty sync must clear a delivered error and suppress a delayed one.
+          const syncProfiles = () => clickBtn(modalRoot.lastElementChild, t('totp_sync_short')).onclick();
+          const acrossDialogs = async (errorFirst) => {{
+            serverVaultState.setup_state = 'fresh';
+            serverTotpState.entry_count = 0;
+            vaultUnresolvedResetReason = null;
+            enterVaultLockedState({{ ...serverVaultState }});
+            openTotpVaultModal();
+            await flush();
+            let finishSync, rejectAdd;
+            syncGate = new Promise(resolve => {{ finishSync = resolve; }});
+            const syncing = syncProfiles();
+            closeTopModal();
+            holdTotpEntries = {{ promise: new Promise((_, reject) => {{ rejectAdd = reject; }}) }};
+            const adding = (await openAdd()).submit();
+            const reject = async () => {{
+              rejectAdd(Object.assign(new Error('reset_unverified'), {{ status: 409 }}));
+              await adding;
+            }};
+            if (errorFirst) await reject();
+            const before = getSetupMsgEl().textContent === (errorFirst ? t('vlt_reset_incomplete') : '');
+            finishSync();
+            await syncing;
+            if (!errorFirst) await reject();
+            const currentMsg = findNodes(modalRoot.lastElementChild, n => (n.className || '').includes('msg'))[0];
+            closeTopModal();
+            syncGate = holdTotpEntries = null;
+            return before && vaultUnresolvedResetReason === null && !getSetupMsgEl().textContent
+              && !currentMsg.textContent.includes(t('vlt_reset_incomplete'));
+          }};
+          const crossEarly = await acrossDialogs(true);
+          const crossLate = await acrossDialogs(false);
+
           // §22 CI #3 (Finding #2): Sync from Profiles (imported: 0) advances repairVersion and blocks late Add 409
           timers.clear();
           serverVaultState = {{ needs_setup: true, setup_state: 'fresh', locked: true, paired: false, encrypted: false, corrupted: false }};
@@ -11222,6 +11282,64 @@ def test_totp_modal_and_setup_reset_unverified_sync():
           totpPasswordErr = null;
           totpStatusOverride = null;
 
+          // §24 Hướng 2 #1: empty Sync proof retires on Setup dispose() even when post-write GET fails;
+          // and server reset_pending boolean is authoritative on fresh status.
+          timers.clear();
+          _clearTotpPendingOp?.();
+          vaultSetupAmbiguous = false;
+          totpStatusUnknown = false;
+          totpUncertainWriteKind = null;
+          serverVaultState = {{ needs_setup: true, setup_state: 'fresh', locked: true, paired: false, encrypted: false, corrupted: false }};
+          serverTotpState = {{ encrypted: false, locked: false, paired: false, corrupted: false, entry_count: 0, groups: [], unsynced_profiles: 0 }};
+          vaultUnresolvedResetReason = 'reset_unverified';
+          enterVaultLockedState({{ ...serverVaultState }});
+          openTotpVaultModal();
+          await flush();
+          vaultStatusFailCount = 2;
+          await syncProfiles();
+          await flush();
+          closeTopModal();
+          closeVaultOverlay();
+          const reasonAfterDispose = vaultUnresolvedResetReason;
+          vaultStatusFailCount = 0;
+          await openVaultOverlay();
+          await flush();
+          const clearedAfterEmptyDispose = reasonAfterDispose === null && getSetupMsgEl().textContent === '';
+          // Authoritative reset_pending boolean: false clears, true preserves.
+          vaultUnresolvedResetReason = 'reset_unverified';
+          enterVaultLockedState({{ ...serverVaultState, reset_pending: false }});
+          const falseClearsReason = vaultUnresolvedResetReason === null && getSetupMsgEl().textContent === '';
+          vaultUnresolvedResetReason = 'reset_unverified';
+          enterVaultLockedState({{ ...serverVaultState, reset_pending: true }});
+          const trueKeepsReason = vaultUnresolvedResetReason === 'reset_unverified' && getSetupMsgEl().textContent === t('vlt_reset_incomplete');
+          const emptyRepairSurvivesTeardownAndResetPendingFalse = clearedAfterEmptyDispose && falseClearsReason && trueKeepsReason;
+
+          // §24 Hướng 2 #2: module-scoped manual Save lock survives Escape + Back -> Vault reopen.
+          timers.clear();
+          vaultUnresolvedResetReason = null;
+          enterVaultLockedState({{ ...serverVaultState, reset_pending: false }});
+          let finishCrossOverlaySave;
+          holdTotpEntries = {{ promise: new Promise((resolve) => {{ finishCrossOverlaySave = resolve; }}) }};
+          const postsBeforeBack = totpEntriesPosts;
+          const pCrossOverlay = (await openAdd()).submit();
+          closeTopModal();
+          closeVaultOverlay();
+          await openVaultOverlay();
+          await flush();
+          const reopenedAfterBack = await openAdd();
+          const busyAfterBack = reopenedAfterBack.save.disabled;
+          const dupAfterBack = reopenedAfterBack.submit();
+          finishCrossOverlaySave();
+          await Promise.all([pCrossOverlay, dupAfterBack]);
+          await flush();
+          holdTotpEntries = null;
+          const saveBusyAcrossBackAndReopen = (
+            busyAfterBack
+            && !reopenedAfterBack.save.disabled
+            && totpEntriesPosts === postsBeforeBack + 1
+          );
+          closeTopModal();
+
           console.log(JSON.stringify({{
             warnBeforeAdd,
             clearedAfterAdd,
@@ -11236,10 +11354,15 @@ def test_totp_modal_and_setup_reset_unverified_sync():
             staleIgnored,
             oldStatusIgnoredAfterAdd,
             doubleSubmitBlockedAndOverlapIgnored,
+            guardedReopen,
+            crossEarly,
+            crossLate,
             sync0BlocksLate409,
             dropRetryAndManualRetryCheck,
             validationCancelsResetRetry,
             orphanRetryClearedOnPendingOp,
+            emptyRepairSurvivesTeardownAndResetPendingFalse,
+            saveBusyAcrossBackAndReopen,
           }}));
         }})();
         """
@@ -11258,8 +11381,13 @@ def test_totp_modal_and_setup_reset_unverified_sync():
         "staleIgnored": True,
         "oldStatusIgnoredAfterAdd": True,
         "doubleSubmitBlockedAndOverlapIgnored": True,
+        "guardedReopen": True,
+        "crossEarly": True,
+        "crossLate": True,
         "sync0BlocksLate409": True,
         "dropRetryAndManualRetryCheck": True,
         "validationCancelsResetRetry": True,
         "orphanRetryClearedOnPendingOp": True,
+        "emptyRepairSurvivesTeardownAndResetPendingFalse": True,
+        "saveBusyAcrossBackAndReopen": True,
     }

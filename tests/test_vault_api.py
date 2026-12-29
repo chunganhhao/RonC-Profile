@@ -9534,9 +9534,11 @@ def test_api_last_claim_standalone_totp_write_and_op_tracking(tmp_path, monkeypa
     )
     _assert_no_store(r_setup)
     assert r_setup.status_code == 200
+    assert "reset_pending" not in r_setup.json()
     r_reset = client.post("/api/v1/vault/reset", json={"confirm_text": "RESET"})
     _assert_no_store(r_reset)
     assert r_reset.status_code == 200 and r_reset.json()["setup_state"] == "fresh"
+    assert r_reset.json()["reset_pending"] is False
 
 
 @pytest.mark.parametrize("fixture_kind", ["corrupt_secrets", "invalid_marker"])
@@ -9569,6 +9571,7 @@ def test_api_warm_empty_2fa_after_corrupt_last_claim_and_503_reset_header(
     v_after = client.get("/api/v1/vault/status")
     _assert_no_store(v_after)
     assert v_after.json()["setup_state"] == "fresh"
+    assert v_after.json()["reset_pending"] is True
     for _ in range(2):
         t_after = client.get("/api/v1/totp/status")
         _assert_no_store(t_after)
@@ -9609,6 +9612,7 @@ def test_api_warm_empty_2fa_after_corrupt_last_claim_and_503_reset_header(
     )
     _assert_no_store(r_add)
     assert r_add.status_code == 201
+    assert client.get("/api/v1/vault/status").json()["reset_pending"] is False
     good_op = "op-warm-503-good"
     r_pw = client.post(
         "/api/v1/totp/password",
@@ -9623,6 +9627,45 @@ def test_api_warm_empty_2fa_after_corrupt_last_claim_and_503_reset_header(
     t_locked = client.get("/api/v1/totp/status")
     _assert_no_store(t_locked)
     assert t_locked.json()["encrypted"] is True and t_locked.json()["locked"] is True
+
+
+def test_api_status_reset_pending_clears_on_empty_sync_and_omitted_when_paired(
+    tmp_path, monkeypatch
+):
+    _container, vc, client, sf, tf = _make_env(tmp_path, monkeypatch)
+    sf.write_bytes(b"{")
+    claim = coord_mod._rename_claim_file
+
+    def interrupt(src, dst):
+        claim(src, dst)
+        raise OSError("stop after last claim")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(coord_mod, "_rename_claim_file", interrupt)
+        r_rst = client.post("/api/v1/vault/reset", json={"confirm_text": "RESET"})
+    _assert_no_store(r_rst)
+    assert r_rst.status_code == 503
+    v_pending = client.get("/api/v1/vault/status")
+    _assert_no_store(v_pending)
+    assert v_pending.json()["setup_state"] == "fresh"
+    assert v_pending.json()["reset_pending"] is True
+
+    r_sync = client.post("/api/v1/totp/import-profiles")
+    _assert_no_store(r_sync)
+    assert r_sync.status_code == 200 and r_sync.json()["imported"] == 0
+    v_cleared = client.get("/api/v1/vault/status")
+    _assert_no_store(v_cleared)
+    assert v_cleared.json()["setup_state"] == "fresh"
+    assert v_cleared.json()["reset_pending"] is False
+
+    r_setup = client.post("/api/v1/vault/setup", json={"master_password": "StrongPass!123"})
+    _assert_no_store(r_setup)
+    assert r_setup.status_code == 200
+    assert "reset_pending" not in r_setup.json()
+    client.post("/api/v1/vault/lock")
+    v_locked = client.get("/api/v1/vault/status")
+    _assert_no_store(v_locked)
+    assert v_locked.json()["locked"] is True and "reset_pending" not in v_locked.json()
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX symlink regression")

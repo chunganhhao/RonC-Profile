@@ -1279,6 +1279,10 @@ class VaultCoordinator:
                         "unlocked_for_client": False,
                         "totp_encrypted": state == "encrypted_totp_only",
                         "corrupted": False,
+                        "reset_pending": bool(
+                            state == "fresh_install"
+                            and _lstat_optional(Path(self.reset_pending_path)) is not None
+                        ),
                         **self._standalone_pw_op_fields(),
                     }
                 # Session rule FIRST before exposing any paired recovery flags!

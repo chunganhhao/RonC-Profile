@@ -6810,6 +6810,8 @@ let totpUnlockInFlight = false;
 let totpUnlockPromise = null;
 let totpLockPromise = null;
 let totpPasswordInFlight = false;
+let totpManualSaveInFlight = false;
+let totpManualSaveSeq = 0;
 let totpPasswordPromise = null;
 let totpPasswordInFlightKind = null; // null | "set_first" | "change" | "remove"
 let totpPasswordStartLockGen = 0;
@@ -7167,19 +7169,30 @@ function openTotpVaultModal() {
         && (err.vaultReason === "reset_unverified" || err.message === "reset_unverified")
       )
   );
-  // A repair also invalidates outstanding reset errors when Setup had no notice yet.
-  let repairVersion = 0;
-  const refreshSetupAfterResetWrite = async ({ password = false } = {}) => {
-    ++repairVersion;
-    if (typeof vaultUnresolvedResetReason === "undefined" || vaultUnresolvedResetReason !== "reset_unverified") return;
+  // Escape destroys the dialog, not requests already sent by this Setup.
+  const writes = openedSetupHook?.totpWrites ?? { repairVersion: 0 };
+  const refreshSetupAfterResetWrite = async ({ password = false, emptyRepair = false } = {}) => {
     const setupHook = getSameSetupHook();
+    if (openedSetupHook && !setupHook) return;
+    ++writes.repairVersion;
+    if (
+      closed
+      && totpLockActiveModal
+      && (openedSetupHook ? totpLockActiveModal.writes === writes : (typeof authEpoch === "undefined" || authEpoch === openedAuthEpoch))
+    ) {
+      totpLockActiveModal.onRepair();
+    }
+    if (!setupHook) return;
+    if (typeof vaultUnresolvedResetReason === "undefined" || vaultUnresolvedResetReason !== "reset_unverified") return;
+    // Empty profile and backup merges verify the pending archive but write no 2FA file.
+    if (emptyRepair) writes.emptyRepair = true;
     // Only submitTotpPassword already started a post-write read in its finally.
-    if (setupHook) await setupHook.refreshFromServer(!password);
+    await setupHook.refreshFromServer(!password);
   };
   let showMsgRef = null;
   const reportTotpError = (err, startedAt, fallbackMsg = null) => {
     if (isResetUnverified(err)) {
-      if (startedAt !== repairVersion) return;
+      if (startedAt !== writes.repairVersion) return;
       if (!closed) getSameSetupHook()?.reportResetUnverified?.();
       showMsgRef?.("err", t("vlt_reset_incomplete"));
       return;
@@ -7314,8 +7327,10 @@ function openTotpVaultModal() {
     const tabsBar = h("div", { class: "totp-tabs" });
     const bodyEl = h("div", { class: "modal-body" });
     const msgEl = h("div", { class: "msg", role: "status" });
+    let showingReset = false;
     const showMsg = (kind, text) => {
       const display = kind === "err" && text === "reset_unverified" ? t("vlt_reset_incomplete") : (text || "");
+      showingReset = kind === "err" && display === t("vlt_reset_incomplete");
       msgEl.className = kind ? "msg " + (kind === "err" ? "err" : (kind === "info" ? "info" : "ok")) : "msg";
       msgEl.textContent = display;
       msgEl.style.display = display ? "block" : "none";
@@ -7396,7 +7411,7 @@ function openTotpVaultModal() {
     const profSel = h("select", { id: "tv-profile" });
     const notesIn = h("textarea", { id: "tv-notes", rows: "2" });
     const importBox = h("textarea", { id: "tv-import", rows: "4", class: "data", placeholder: t("totp_import_ph") });
-    const manualSaveBtn = h("button", { type: "submit", class: "btn btn-act" });
+    const manualSaveBtn = h("button", { type: "submit", class: "btn btn-act", disabled: totpManualSaveInFlight });
     const bkPwIn = h("input", { type: "password", id: "tv-bk-pw", autocomplete: "new-password" });
     const isPwBusy = () => totpPasswordInFlight || pwRefreshing || !!totpPendingOp?.cancelling;
     const curPwIn = h("input", { type: "password", id: "tv-pw-cur", autocomplete: "current-password", disabled: isPwBusy() });
@@ -7698,7 +7713,15 @@ function openTotpVaultModal() {
         loadState();
       }
     };
-    modalLockHook = { syncLockState: syncStandaloneLockUi, syncPwBusy, passwordChange };
+    modalLockHook = {
+      syncLockState: syncStandaloneLockUi, syncPwBusy, passwordChange,
+      writes,
+      syncManualSaveBusy() { manualSaveBtn.disabled = totpManualSaveInFlight; },
+      onRepair() {
+        if (showingReset) clearMsg();
+        if (!vaultStatus.locked && !vaultStatus.corrupted) loadState({ silent: true });
+      },
+    };
     totpLockActiveModal = modalLockHook;
 
     const renderInitLoadError = (errText) => {
@@ -7953,12 +7976,15 @@ function openTotpVaultModal() {
         }
         if (!all.length) throw new Error("No QR code found");
         const raw = all.join("\n");
-        startedAt = repairVersion;
+        startedAt = writes.repairVersion;
         const imp = await totpApi("POST", "/totp/import", {
           text: raw,
           group: targetGroup,
           profile_name: targetProfile,
         });
+        if (closed && myLockSeq === totpLockSeq && (imp.imported > 0 || imp.skipped > 0)) {
+          return refreshSetupAfterResetWrite();
+        }
         if (!isJobValid()) return;
         if (imp.imported > 0 || imp.skipped > 0) {
           showMsg("ok", t("totp_import_done", { imp: imp.imported, skip: imp.skipped }));
@@ -8328,11 +8354,11 @@ function openTotpVaultModal() {
         const syncBtn = h("button", {
           type: "button", class: "btn btn-line",
           onclick: async () => {
-            const startedAt = repairVersion;
+            const startedAt = writes.repairVersion;
             try {
               const res = await totpApi("POST", "/totp/import-profiles");
               showMsg("ok", t("totp_synced", { imp: res.imported, skip: res.skipped }));
-              await Promise.all([loadState({ silent: true }), refreshSetupAfterResetWrite()]);
+              await Promise.all([loadState({ silent: true }), refreshSetupAfterResetWrite({ emptyRepair: res.imported === 0 })]);
               refresh();
             } catch (err) {
               if (closed) return;
@@ -8395,9 +8421,10 @@ function openTotpVaultModal() {
           class: "totp-panel",
           onsubmit: async (e) => {
             e.preventDefault();
-            if (manualSaveBtn.disabled) return;
-            manualSaveBtn.disabled = true;
-            const startedAt = repairVersion;
+            if (totpManualSaveInFlight) return;
+            const mySaveSeq = ++totpManualSaveSeq;
+            totpManualSaveInFlight = manualSaveBtn.disabled = true;
+            const startedAt = writes.repairVersion;
             try {
               const secretVal = secretIn.value.trim();
               const isUri = secretVal.toLowerCase().startsWith("otpauth://");
@@ -8443,6 +8470,10 @@ function openTotpVaultModal() {
               if (err?.status === 423) return enterLockedView();
               reportTotpError(err, startedAt);
             } finally {
+              if (totpManualSaveSeq === mySaveSeq) {
+                totpManualSaveInFlight = false;
+                totpLockActiveModal?.syncManualSaveBusy?.();
+              }
               manualSaveBtn.disabled = false;
             }
           }
@@ -8498,7 +8529,7 @@ function openTotpVaultModal() {
             h("button", {
               type: "button", class: "btn btn-act",
               onclick: async () => {
-                const startedAt = repairVersion;
+                const startedAt = writes.repairVersion;
                 try {
                   const res = await totpApi("POST", "/totp/import", {
                     text: importBox.value,
@@ -8540,12 +8571,14 @@ function openTotpVaultModal() {
             try {
               const text = await f.text();
               if (closed || vaultStatus.locked || myLockSeq !== totpLockSeq) return;
-              startedAt = repairVersion;
+              startedAt = writes.repairVersion;
               const res = await totpApi("POST", "/totp/backup/import", { backup: text, passphrase });
-              if (closed || vaultStatus.locked || myLockSeq !== totpLockSeq) return;
+              if (vaultStatus.locked || myLockSeq !== totpLockSeq) return;
+              const repair = refreshSetupAfterResetWrite({ emptyRepair: res.imported === 0 });
+              if (closed) return repair;
               bkPwIn.value = "";
               showMsg("ok", t("totp_bk_imported", { imp: res.imported, skip: res.skipped }));
-              await Promise.all([loadState(), refreshSetupAfterResetWrite()]);
+              await Promise.all([loadState(), repair]);
               if (!closed && myLockSeq === totpLockSeq && typeof refresh === "function") refresh();
             } catch (err) {
               if (closed || myLockSeq !== totpLockSeq) return;
@@ -8565,12 +8598,13 @@ function openTotpVaultModal() {
             if (newPwIn.value !== confPwIn.value) return showMsg("err", t("totp_pw_mismatch"));
             const myLockSeq = totpLockSeq;
             const startLockGen = totpLockGen;
-            const startedAt = repairVersion;
+            const startedAt = writes.repairVersion;
             try {
               const outcome = await submitTotpPassword({
                 current_password: vaultStatus.encrypted ? curPwIn.value : null,
                 new_password: newPwIn.value,
               }, modalLockHook);
+              if (closed && outcome?.ok) return refreshSetupAfterResetWrite({ password: true });
               if (
                 closed || outcome?.skipped || outcome?.stale
                 || myLockSeq !== totpLockSeq || startLockGen !== totpLockGen
@@ -8603,9 +8637,10 @@ function openTotpVaultModal() {
           onclick: async () => {
             const myLockSeq = totpLockSeq;
             const startLockGen = totpLockGen;
-            const startedAt = repairVersion;
+            const startedAt = writes.repairVersion;
             try {
               const outcome = await submitTotpPassword({ current_password: curPwIn.value, remove: true }, modalLockHook);
+              if (closed && outcome?.ok) return refreshSetupAfterResetWrite({ password: true });
               if (
                 closed || outcome?.skipped || outcome?.stale
                 || myLockSeq !== totpLockSeq || startLockGen !== totpLockGen
@@ -9111,6 +9146,10 @@ function wipeVaultDomAndDrafts() {
 function resetVaultSessionState({ closeOverlay = false } = {}) {
   vaultRecoveryOp = null;
   vaultUnresolvedResetReason = null;
+  if (typeof totpManualSaveInFlight !== "undefined") {
+    totpManualSaveInFlight = false;
+    ++totpManualSaveSeq;
+  }
   vaultSessionToken = null;
   totpSessionToken = null;
   resetVaultSettingsSaveState();
@@ -9141,7 +9180,14 @@ function enterVaultLockedState(nextStatus = null, { msg = "", isErr = false } = 
   vaultStatusState = sanitizeVaultStatus({ ...(nextStatus || vaultStatusState || {}), locked: true, unlocked_for_client: false });
   const keepUnresolvedReset = (
     vaultUnresolvedResetReason === "reset_unverified"
-    && (vaultStatusState.corrupted || (vaultStatusState.needs_setup && vaultStatusState.setup_state === "fresh"))
+    && (
+      vaultStatusState.corrupted
+      || (
+        vaultStatusState.needs_setup
+        && vaultStatusState.setup_state === "fresh"
+        && vaultStatusState.reset_pending !== false
+      )
+    )
   );
   if (nextStatus && !keepUnresolvedReset) {
     vaultUnresolvedResetReason = null;
@@ -9312,12 +9358,14 @@ function renderVaultGate({ msg = "", isErr = false } = {}) {
   if (!ov) return;
   const msgEl = h("div", { class: "msg" + (msg ? (isErr === "info" ? " info" : (isErr ? " err" : " ok")) : ""), role: "alert", style: msg ? "display:block" : "display:none" }, msg);
   let setupWaitBannerActive = false;
+  const totpWrites = { repairVersion: 0, emptyRepair: false };
   let setupResetNoticeActive = Boolean(
     msg && isErr === true && vaultUnresolvedResetReason === "reset_unverified" && msg === t("vlt_reset_incomplete")
   );
   const showMsg = (txt, err = true, { fromWait = false, fromReset = false } = {}) => {
     setupWaitBannerActive = Boolean(txt && fromWait);
     setupResetNoticeActive = Boolean(txt && fromReset);
+    if (fromReset) totpWrites.emptyRepair = false;
     msgEl.className = "msg " + (err === "info" ? "info" : (err ? "err" : "ok"));
     msgEl.textContent = txt;
     msgEl.style.display = txt ? "block" : "none";
@@ -9493,7 +9541,7 @@ function renderVaultGate({ msg = "", isErr = false } = {}) {
     const handleSetupRecheckResult = (r, errCount = 0, resetOnly = false) => {
       if (gateGen !== vaultUiGeneration || !vaultOverlayOpen) return;
       if (!r || r.stale) return;
-      // Only a verified non-fresh status can dismiss a reset notice. Never clear
+      // Only a verified repair can dismiss a reset notice. Never clear
       // a newer validation error or replace the notice with a wait banner.
       if (resetOnly && (!setupResetNoticeActive || r.ok)) return;
       if (!r.ok) {
@@ -9591,9 +9639,14 @@ function renderVaultGate({ msg = "", isErr = false } = {}) {
               clearSetupActions();
               stopSetupAutoRetry();
             }
-            if (st.setup_state !== "fresh") {
+            const resetResolved = st.setup_state !== "fresh"
+              || (typeof st.reset_pending === "boolean" ? !st.reset_pending : totpWrites.emptyRepair);
+            if (resetResolved) {
+              totpWrites.emptyRepair = false;
               vaultUnresolvedResetReason = null;
               if (setupResetNoticeActive) showMsg("");
+            } else if (st.reset_pending === true) {
+              totpWrites.emptyRepair = false;
             }
             let formChanged = false;
             if (nextStateB !== isStateB) {
@@ -9687,6 +9740,7 @@ function renderVaultGate({ msg = "", isErr = false } = {}) {
       return p;
     };
     vaultSetupGateHook = {
+      totpWrites,
       passwordChange(state, opId) {
         if (state === "committed" && editedDuringOp !== opId) curTotpIn.value = "";
         changeNotice = state ? t("totp_change_" + state) + " " : "";
@@ -9706,7 +9760,13 @@ function renderVaultGate({ msg = "", isErr = false } = {}) {
         vaultUnresolvedResetReason = "reset_unverified";
         showMsg(t("vlt_reset_incomplete"), true, { fromReset: true });
       },
-      dispose: stopSetupAutoRetry,
+      dispose() {
+        stopSetupAutoRetry();
+        if (totpWrites.emptyRepair && vaultUnresolvedResetReason === "reset_unverified") {
+          totpWrites.emptyRepair = false;
+          vaultUnresolvedResetReason = null;
+        }
+      },
     };
     syncSetupBusy();
     if (
