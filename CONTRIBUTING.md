@@ -70,6 +70,14 @@ src/
 tests/          pytest suite
 ```
 
+## Releasing
+
+1. Update the version in both `src/core/version.py` (`APP_VERSION`) and `pyproject.toml` (`version`).
+2. Move release notes from `Unreleased` into `## X.Y.Z - YYYY-MM-DD` in **both** `CHANGELOG.md` and `CHANGELOG.vi.md`, commit, and merge to `main`.
+3. Push a stable tag `git tag vX.Y.Z && git push ronc vX.Y.Z`.
+   - `.github/workflows/release.yml` verifies tag/version parity, extracts bilingual notes via `scripts/release_notes.py`, and creates the GitHub Release.
+   - `.github/workflows/docker-publish.yml` builds, smoke-tests, and publishes `ghcr.io/chunganhhao/ronc-profile:X.Y.Z`.
+
 ## License
 
 By submitting a contribution, you agree that it will be released under the project's [MIT License](LICENSE).
@@ -149,6 +157,14 @@ src/
   utils/        kiểm tra tên, phân tích proxy
 tests/          pytest
 ```
+
+## Quy trình phát hành
+
+1. Cập nhật phiên bản ở cả `src/core/version.py` (`APP_VERSION`) và `pyproject.toml` (`version`).
+2. Chuyển ghi chú từ `Unreleased` sang `## X.Y.Z - YYYY-MM-DD` trong **cả** `CHANGELOG.md` và `CHANGELOG.vi.md`, commit rồi merge vào `main`.
+3. Đẩy tag ổn định `git tag vX.Y.Z && git push ronc vX.Y.Z`.
+   - `.github/workflows/release.yml` kiểm khớp version, trích release notes song ngữ qua `scripts/release_notes.py` và tạo GitHub Release.
+   - `.github/workflows/docker-publish.yml` build, smoke-test và đẩy `ghcr.io/chunganhhao/ronc-profile:X.Y.Z`.
 
 ## Giấy phép
 

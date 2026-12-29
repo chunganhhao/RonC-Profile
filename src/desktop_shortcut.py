@@ -34,13 +34,15 @@ def repo_root() -> Path:
 
 
 def _app_version(root: Path) -> str:
+    from .core.version import APP_VERSION
+
     pyproject = root / "pyproject.toml"
     if pyproject.is_file():
         text = pyproject.read_text(encoding="utf-8", errors="ignore")
         match = re.search(r'^version\s*=\s*"([^"]+)"', text, flags=re.MULTILINE)
         if match:
             return match.group(1).strip()
-    return "2.6.1"
+    return APP_VERSION
 
 
 def _validate_desktop_value(value: str) -> str:
