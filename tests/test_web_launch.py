@@ -9950,3 +9950,1444 @@ def test_totp_qr_drop_and_paste_auth_and_guards():
         "importCount": 1,
         "pastePrevented": False,
     }
+
+
+def test_core_manager_obra_nova_and_onboarding():
+    cores_js = PANEL[
+        PANEL.index("let _openCoresOnClose = null;") : PANEL.index(
+            "function openExtensionSettingsModal"
+        )
+    ]
+    editor_start = PANEL.index("function openEditor(p)")
+    editor_end = PANEL.index("function geoLines(")
+    editor_js = PANEL[editor_start:editor_end]
+    i18n_js = (
+        PANEL[PANEL.index("const I18N = {") : PANEL.index("let lang =")]
+        + "\n"
+        + PANEL[PANEL.index("Object.assign(I18N.en, {") : PANEL.index("const PAGE_SIZES =")]
+    )
+    result = run_js(
+        f"""
+        {i18n_js}
+        let lang = 'en';
+        const t = (k, vars = {{}}) => {{
+          let s = (I18N[lang] && I18N[lang][k]) ?? (I18N.en && I18N.en[k]) ?? k;
+          for (const [vk, vv] of Object.entries(vars)) s = s.replaceAll('{{' + vk + '}}', String(vv));
+          return s;
+        }};
+        function makeEl(tag, attrs = {{}}, ...children) {{
+          const el = {{
+            tag,
+            className: attrs.class || '',
+            attrs: {{}},
+            dataset: {{}},
+            children: [],
+            isConnected: true,
+            disabled: Boolean(attrs.disabled),
+            checked: Boolean(attrs.checked),
+            value: attrs.value ?? '',
+            textContent: '',
+            options: [],
+            style: {{}},
+            addEventListener(ev, fn) {{ this['on' + ev] = fn; }},
+            setAttribute(k, v) {{ this.attrs[k] = String(v); }},
+            removeAttribute(k) {{ delete this.attrs[k]; }},
+            replaceChildren(...next) {{
+              this.children = [];
+              this.options = [];
+              for (const c of next.flat()) {{
+                if (c === null || c === undefined || c === false) continue;
+                if (typeof c === 'string' || typeof c === 'number') this.children.push({{ tag: '#text', textContent: String(c), children: [] }});
+                else {{
+                  this.children.push(c);
+                  if (c.tag === 'option') this.options.push(c);
+                }}
+              }}
+              this.textContent = this.children.map((c) => c.textContent || '').join('');
+              if (this.tag === 'select' && !this.options.some((o) => o.value === this.value) && this.options.length) {{
+                this.value = this.options[0].value;
+              }}
+            }},
+            focus() {{}},
+            querySelector() {{ return null; }},
+          }};
+          for (const [k, v] of Object.entries(attrs)) {{
+            if (k === 'class') el.className = v;
+            else if (k === 'onclick' || k === 'onchange' || k === 'oninput' || k === 'onsubmit') el[k] = v;
+            else if (k.startsWith('data-')) el.attrs[k] = String(v);
+            else if (k !== 'disabled' && k !== 'checked' && k !== 'value' && k !== 'selected') el.attrs[k] = String(v);
+          }}
+          if (attrs.id) byId[attrs.id] = el;
+          if (attrs.value !== undefined) el.value = String(attrs.value);
+          el.replaceChildren(...children);
+          return el;
+        }}
+        function findAll(root, pred, out = []) {{
+          if (!root || typeof root !== 'object') return out;
+          if (pred(root)) out.push(root);
+          for (const c of (root.children || [])) findAll(c, pred, out);
+          return out;
+        }}
+        let byId = {{}};
+        let modalRoot = {{ lastElementChild: null, children: [] }};
+        const $ = (id) => (id === 'modal-root' ? modalRoot : byId[id] || null);
+        const h = makeEl;
+        const icon = (name) => makeEl('svg', {{ 'data-icon': name }});
+        const modalHead = (title, sub, close) => makeEl('div', {{ class: 'modal-head' }}, makeEl('h2', {{}}, title), makeEl('p', {{}}, sub));
+        const field = (label, input, hint) => makeEl('div', {{ class: 'field' }}, makeEl('label', {{}}, label), input, hint ? makeEl('div', {{ class: 'hint' }}, hint) : null);
+        const enc = encodeURIComponent;
+        const toast = () => {{}};
+        const pendingModals = new Set();
+        let authEpoch = 1;
+        let hostOS = 'macos';
+        let chromeDefaultMajor = '158';
+        let profiles = [];
+        let extensions = [];
+        const panelHardware = {{}};
+        const document = {{ activeElement: null }};
+        let modalTree = null;
+        let lastModalOpts = null;
+        const modal = (build, opts = {{}}) => {{
+          lastModalOpts = opts;
+          const close = () => {{
+            modalRoot.lastElementChild = null;
+            if (typeof opts.onClose === 'function') opts.onClose();
+          }};
+          modalTree = build(close);
+          modalRoot.lastElementChild = modalTree;
+        }};
+        let coresResponse = {{
+          cores: [
+            {{ engine: 'camoufox', selected_version: '159.0-beta.48', installed: true }},
+            {{ engine: 'chrome', selected_version: '158.0.8127.89', installed: true }},
+          ],
+          candidates: [
+            {{ engine: 'camoufox', version: '159.0-beta.48', staged: false, can_stage: true, can_activate: true, blocked_reason: null, activation_blocked_reason: null }},
+            {{ engine: 'chrome', version: '148.0.7778.215', staged: false, can_stage: true, can_activate: true, blocked_reason: null, activation_blocked_reason: null }},
+            {{ engine: 'chrome', version: '158.0.8127.89', staged: true, can_stage: true, can_activate: true, blocked_reason: null, activation_blocked_reason: null }},
+            {{ engine: 'chrome', version: '159.0.8154.59', staged: false, can_stage: true, can_activate: false, blocked_reason: null, activation_blocked_reason: 'Fury 159 is staged for live Windows/macOS audit; Core Manager activation unlocks after Wave 3 signoff' }},
+          ],
+          storage_home: '/tmp/ronc-core-staging',
+          free_bytes: 53687091200,
+          activation_allowed: true,
+          activation_blocked_reason: null,
+        }};
+        let failCores = false;
+        const api = async (method, path) => {{
+          if (path === '/cores') {{
+            if (failCores) throw new Error('offline');
+            return JSON.parse(JSON.stringify(coresResponse));
+          }}
+          if (path === '/profiles') {{
+            return {{ profiles: [{{ name: 'shop-1', engine: 'camoufox', is_running: false }}, {{ name: 'ads-1', engine: 'chrome', is_running: false }}] }};
+          }}
+          return {{ os_options: {{}}, proxies: [] }};
+        }};
+        const openExtensionsModal = () => {{}};
+        const openProxyPoolModal = () => {{}};
+        const normalizeBackupText = (x) => x;
+        const computeClientTotp = async () => null;
+        const clearInterval = () => {{}};
+        const setInterval = () => 1;
+        const flush = async (n = 8) => {{ for (let i = 0; i < n; i++) await Promise.resolve(); }};
+
+        {cores_js}
+        {editor_js}
+
+        (async () => {{
+          // 1. Browser Cores modal layout, short labels, friendly preview call-out, engine mismatch, prune visible
+          await openCores();
+          const headings = findAll(modalTree, (n) => ['h1', 'h2', 'h3', 'h4'].includes(n.tag)).map((n) => n.textContent);
+          const optTexts = byId['core-choice'].options.map((o) => o.textContent);
+          const hasFreeSpace = findAll(modalTree, (n) => n.className === 'core-free').map((n) => n.textContent);
+          byId['core-choice'].value = 'chrome:159.0.8154.59';
+          byId['core-choice'].onchange();
+          const previewNote = byId['core-candidate-note'].textContent;
+          const previewNoteHidden = byId['core-candidate-note'].className.includes('hidden');
+          const resultOnSelect = byId['core-result'].textContent;
+          const stageDisabledBeforeAck = byId['core-stage'].disabled;
+          byId['core-confirm'].checked = true;
+          byId['core-confirm'].onchange();
+          const stageEnabledAfterAck = !byId['core-stage'].disabled;
+          byId['core-profile'].value = 'shop-1';
+          byId['core-profile'].onchange();
+          const mismatchText = byId['core-mismatch-note'].textContent;
+          const mismatchHidden = byId['core-mismatch-note'].className.includes('hidden');
+          const pruneVisible = Boolean(byId['core-prune-ack'] && byId['core-prune']);
+          const wideModal = Boolean(lastModalOpts && lastModalOpts.wide);
+          modalRoot.lastElementChild = null;
+
+          // 2. Onboarding in openEditor(null): Camoufox missing -> warning + Open Browser cores + CLI command
+          byId = {{}};
+          coresResponse.cores[0].installed = false;
+          coresResponse.cores[1].installed = false;
+          openEditor(null);
+          await flush(12);
+          const camMissingAttr = byId['f-core-hint'].attrs['data-core-missing'] || '';
+          const camMissingHasOpenBtn = Boolean(byId['f-open-cores-btn']);
+          const camMissingHasCopyBtn = Boolean(byId['f-copy-camoucat-cmd']);
+          const camMissingText = byId['f-core-hint'].textContent;
+
+          // Switch to Chrome while missing -> chrome onboarding note
+          byId['f-engine'].value = 'chrome';
+          byId['f-engine'].onchange();
+          const chrMissingAttr = byId['f-core-hint'].attrs['data-core-missing'] || '';
+          const chrMissingText = byId['f-core-hint'].textContent;
+
+          // Camoufox installed -> calm ready note
+          byId = {{}};
+          coresResponse.cores[0].installed = true;
+          openEditor(null);
+          await flush(12);
+          const camReadyClass = byId['f-core-hint'].className;
+          const camReadyText = byId['f-core-hint'].textContent;
+
+          // /cores fails -> no false alarm on Camoufox OR Chrome (#11)
+          byId = {{}};
+          failCores = true;
+          openEditor(null);
+          await flush(12);
+          const failHidden = byId['f-core-hint'].className.includes('hidden');
+          const failCamNoAttr = !byId['f-core-hint'].attrs['data-core-missing'];
+          byId['f-engine'].value = 'chrome';
+          byId['f-engine'].onchange();
+          const failChromeHidden = byId['f-core-hint'].className.includes('hidden');
+          const failChromeNoAttr = !byId['f-core-hint'].attrs['data-core-missing'];
+
+          console.log(JSON.stringify({{
+            headings,
+            optTexts,
+            hasFreeSpace,
+            previewNote,
+            previewNoteHidden,
+            resultOnSelect,
+            stageDisabledBeforeAck,
+            stageEnabledAfterAck,
+            mismatchText,
+            mismatchHidden,
+            pruneVisible,
+            wideModal,
+            camMissingAttr,
+            camMissingHasOpenBtn,
+            camMissingHasCopyBtn,
+            camMissingText,
+            chrMissingAttr,
+            chrMissingText,
+            camReadyClass,
+            camReadyText,
+            failHidden,
+            failCamNoAttr,
+            failChromeHidden,
+            failChromeNoAttr,
+          }}));
+        }})();
+        """
+    )
+    assert result["headings"] == ["Browser cores"]
+    assert result["wideModal"] is True
+    assert result["pruneVisible"] is True
+    assert result["hasFreeSpace"] == ["50 GB free"]
+    assert all("Wave 3" not in o and "signoff" not in o for o in result["optTexts"])
+    assert any("Active · Not staged" in o for o in result["optTexts"])
+    assert any("(Preview)" in o for o in result["optTexts"])
+    assert any("(Legacy)" in o for o in result["optTexts"])
+    assert any("(Default)" in o for o in result["optTexts"])
+    assert result["previewNoteHidden"] is False
+    assert "Preview build" in result["previewNote"]
+    assert "Wave 3" not in result["previewNote"]
+    assert result["resultOnSelect"] == ""
+    assert result["stageDisabledBeforeAck"] is True
+    assert result["stageEnabledAfterAck"] is True
+    assert result["mismatchHidden"] is False
+    assert "camoufox" in result["mismatchText"] and "chrome" in result["mismatchText"]
+    assert result["camMissingAttr"] == "camoufox"
+    assert result["camMissingHasOpenBtn"] is True
+    assert result["camMissingHasCopyBtn"] is True
+    assert "python -m camoucat fetch" in result["camMissingText"]
+    assert result["chrMissingAttr"] == "chrome"
+    assert "auto-download" in result["chrMissingText"]
+    assert result["camReadyClass"] and "calm" in result["camReadyClass"]
+    assert "159.0-beta.48" in result["camReadyText"]
+    assert result["failHidden"] is True
+    assert result["failCamNoAttr"] is True
+    assert result["failChromeHidden"] is True
+    assert result["failChromeNoAttr"] is True
+
+
+def test_vault_recovery_key_and_reset_ui():
+    block = _extract_vault_block()
+    i18n_js = (
+        PANEL[PANEL.index("const I18N = {") : PANEL.index("let lang =")]
+        + "\n"
+        + PANEL[PANEL.index("Object.assign(I18N.en, {") : PANEL.index("const PAGE_SIZES =")]
+    )
+    result = run_js(
+        f"""
+        {i18n_js}
+        let lang = 'en';
+        const t = (k, vars = {{}}) => {{
+          let s = (I18N[lang] && I18N[lang][k]) ?? (I18N.en && I18N.en[k]) ?? k;
+          for (const [vk, vv] of Object.entries(vars)) s = s.replaceAll('{{' + vk + '}}', String(vv));
+          return s;
+        }};
+        let byId = {{}};
+        const makeClassList = () => {{
+          const s = new Set();
+          return {{
+            add: (...xs) => xs.forEach((x) => s.add(x)),
+            remove: (...xs) => xs.forEach((x) => s.delete(x)),
+            toggle: (x, f) => (f === undefined ? (s.has(x) ? s.delete(x) : s.add(x)) : (f ? s.add(x) : s.delete(x))),
+            contains: (x) => s.has(x),
+          }};
+        }};
+        const makeEl = (tag, attrs = {{}}, ...children) => {{
+          const el = {{
+            tag,
+            id: attrs.id || '',
+            type: attrs.type || '',
+            value: attrs.value ?? '',
+            className: attrs.class || '',
+            classList: makeClassList(),
+            style: {{ display: attrs.style?.includes('display:block') ? 'block' : attrs.style?.includes('display:none') ? 'none' : '' }},
+            attrs: {{}},
+            children: [],
+            isConnected: true,
+            disabled: Boolean(attrs.disabled),
+            checked: Boolean(attrs.checked),
+            textContent: '',
+            addEventListener(k, fn) {{ this['on' + k] = fn; }},
+            removeEventListener() {{}},
+            setAttribute(k, v) {{ this.attrs[k] = String(v); }},
+            removeAttribute(k) {{ delete this.attrs[k]; }},
+            focus() {{}},
+            querySelector() {{ return null; }},
+            querySelectorAll() {{ return []; }},
+            remove() {{
+              if (this.id && byId[this.id] === this) delete byId[this.id];
+              this.isConnected = false;
+              for (const c of (this.children || [])) if (typeof c.remove === 'function') c.remove();
+            }},
+            insertBefore(node, ref) {{
+              const idx = this.children.indexOf(ref);
+              if (idx >= 0) this.children.splice(idx, 0, node);
+              else this.children.push(node);
+              return node;
+            }},
+            replaceChildren(...next) {{
+              this.children = [];
+              for (const c of next.flat()) {{
+                if (c === null || c === undefined || c === false) continue;
+                if (typeof c === 'string' || typeof c === 'number') this.children.push({{ tag: '#text', textContent: String(c), children: [] }});
+                else this.children.push(c);
+              }}
+              this.textContent = this.children.map((c) => c.textContent || '').join('');
+            }},
+          }};
+          for (const [k, v] of Object.entries(attrs)) {{
+            if (['onclick', 'onchange', 'oninput', 'onsubmit'].includes(k)) el[k] = v;
+            else if (k !== 'class' && k !== 'id' && k !== 'type' && k !== 'value' && k !== 'disabled' && k !== 'checked') el.attrs[k] = String(v);
+          }}
+          if (el.id) byId[el.id] = el;
+          el.replaceChildren(...children);
+          return el;
+        }};
+        const overlay = makeEl('div', {{ id: 'vault-overlay' }});
+        const modalRoot = makeEl('div', {{ id: 'modal-root' }});
+        modalRoot.lastElementChild = null;
+        const $ = (id) => (id === 'vault-overlay' ? overlay : id === 'modal-root' ? modalRoot : byId[id] || null);
+        const h = makeEl;
+        const icon = (n) => makeEl('svg', {{ 'data-icon': n }});
+        const field = (lbl, el) => makeEl('div', {{ class: 'field' }}, makeEl('label', {{}}, lbl), el);
+        const modalHead = (title) => makeEl('div', {{ class: 'modal-head' }}, makeEl('h2', {{}}, title));
+        const enc = encodeURIComponent;
+        const toast = () => {{}};
+        const refreshTotpCount = () => {{}};
+        const window = {{ addEventListener() {{}}, pywebview: null }};
+        const document = {{ addEventListener() {{}}, querySelector: () => null, getElementById: $ }};
+        const navigator = {{ clipboard: {{ writeText: async () => {{}}, readText: async () => '' }} }};
+        let lastDownload = null;
+        const download = async (name, text, type) => {{ lastDownload = {{ name, text, type }}; return {{ saved: true, filename: name }}; }};
+        let lastModalClose = null;
+        const closeAllModals = () => {{ if (lastModalClose) {{ const fn = lastModalClose; lastModalClose = null; fn(); }} modalRoot.lastElementChild = null; }};
+        const modal = (build, opts = {{}}) => {{
+          const close = () => {{
+            modalRoot.lastElementChild = null;
+            if (typeof opts.onClose === 'function') opts.onClose();
+          }};
+          lastModalClose = close;
+          const dom = build(close);
+          modalRoot.lastElementChild = dom;
+        }};
+        const calls = [];
+        let holdRecGen = null;
+        let failRecGen = null;
+        let holdReset = null;
+        let failReset = null;
+        let failSetup = null;
+        let lockedStatus = null;
+        let failNextStatus = false;
+        let nextRecKey = 'RONC-AAAA-BBBB-CCCC-DDDD-EEEE-FFFF-2222';
+        const api = async (method, path, body) => {{
+          calls.push({{ method, path, body }});
+          if (path === '/vault/status') {{
+            if (failNextStatus) {{ failNextStatus = false; throw Object.assign(new Error('offline'), {{ status: 503 }}); }}
+            if (lockedStatus) return lockedStatus;
+            return {{ needs_setup: false, locked: false, corrupted: false, has_recovery_key: true, auto_lock_minutes: 15, item_count: 0 }};
+          }}
+          if (path === '/vault/setup') {{
+            if (failSetup) {{ const err = failSetup; failSetup = null; throw err; }}
+            lockedStatus = null;
+            return {{ session_token: 'stok1', recovery_key: 'RONC-0000-1111-2222-3333-4444-5555-6666', needs_setup: false, locked: false, corrupted: false, has_recovery_key: true, auto_lock_minutes: 15 }};
+          }}
+          if (path === '/vault/vaults') return {{ vaults: [] }};
+          if (path.startsWith('/vault/items')) return {{ items: [] }};
+          if (path.startsWith('/vault/watchtower')) return {{}};
+          if (path === '/totp/entries') return {{ entries: [], running_profiles: [] }};
+          if (path === '/vault/recover') {{
+            lockedStatus = {{ locked: true, encrypted: true, paired: true }};
+            return {{ ...lockedStatus, recovered: true, totp_recovered: true }};
+          }}
+          if (path === '/vault/reset') {{
+            if (holdReset) await holdReset();
+            if (failReset) {{ const err = failReset; failReset = null; throw err; }}
+            lockedStatus = {{ needs_setup: true, setup_state: 'fresh', locked: true }};
+            return {{ ...lockedStatus, reset: true, archive_name: 'vault-archived-20261229-test' }};
+          }}
+          if (path === '/vault/recovery-key') {{
+            if (holdRecGen) await holdRecGen();
+            if (failRecGen) throw failRecGen;
+            return {{ recovery_key: nextRecKey, has_recovery_key: true }};
+          }}
+          return {{}};
+        }};
+        const setInterval = () => 1;
+        const clearInterval = () => {{}};
+        const setTimeout = () => 1;
+        const clearTimeout = () => {{}};
+        let totpLockReqSeq = 0;
+        let totpLockGen = 0;
+        let totpStandaloneDocAuthed = false;
+        let totpLockStatus = 'idle';
+        let totpLockError = '';
+        let vaultSetupAmbiguous = false;
+        const _setTotpLockMarker = () => {{}};
+        const _clearTotpPendingOp = () => {{}};
+        const flush = async (n = 8) => {{ for (let i = 0; i < n; i++) await Promise.resolve(); }};
+
+        {block}
+
+        (async () => {{
+          // 1. Recovery banner renders key, downloads kit, clears RAM on lock
+          vaultOverlayOpen = true;
+          vaultSessionToken = 'vtok';
+          vaultStatusState = {{ locked: false, needs_setup: false, corrupted: false, has_recovery_key: true, auto_lock_minutes: 15 }};
+          vaultPendingRecoveryKey = 'RONC-1111-2222-3333-4444-5555-6666-7777';
+          const banners = renderVaultBanners();
+          const hasBanner = banners.some((b) => b.id === 'vlt-recovery-banner');
+          await byId['vlt-rec-dl-btn'].onclick();
+          const kitOk = Boolean(lastDownload && lastDownload.text.includes('RONC-1111-2222-3333-4444-5555-6666-7777'));
+          enterVaultLockedState(null);
+          const wipedOnLock = vaultPendingRecoveryKey === null;
+
+          // 2. Locked gate has eye toggle and Forgot Master Password button
+          const eyeExists = Boolean(byId['vlt-unlock-pw'] && byId['vlt-unlock-pw-eye'] && byId['vlt-forgot-btn']);
+          byId['vlt-unlock-pw-eye'].onclick();
+          const eyeShown = byId['vlt-unlock-pw'].type === 'text';
+          byId['vlt-unlock-pw-eye'].onclick();
+          const eyeHidden = byId['vlt-unlock-pw'].type === 'password';
+
+          // 3. Recovery modal recovers and clears inputs
+          byId['vlt-forgot-btn'].onclick();
+          byId['vr-key'].value = 'RONC-1111-2222-3333-4444-5555-6666-7777';
+          byId['vr-new-pw'].value = 'NewPass!123';
+          byId['vr-conf-pw'].value = 'NewPass!123';
+          await byId['vr-recover-btn'].onclick();
+          await flush();
+          const recoverCalled = calls.some((c) => c.path === '/vault/recover');
+
+          // 4. Reset tab requires exact RESET and navigates to setup
+          byId['vlt-forgot-btn'].onclick();
+          byId['vr-tab-reset'].onclick();
+          const resetDisabledBefore = byId['vr-reset-btn'].disabled;
+          byId['vr-reset-confirm'].value = 'RESET';
+          byId['vr-reset-confirm'].oninput();
+          const resetEnabledAfter = !byId['vr-reset-btn'].disabled;
+          await byId['vr-reset-btn'].onclick();
+          await flush();
+          const resetCalled = calls.some((c) => c.path === '/vault/reset' && c.body.confirm_text === 'RESET');
+          const backToSetup = Boolean(byId['vlt-setup-pw']);
+
+          // 5. Vault Settings generates Recovery Key, invalidates old banner before dispatch,
+          //    tracks vaultRecGenInFlight across close+reopen, preserves open editor drafts (#1,#2,#5)
+          vaultSessionToken = 'vtok2';
+          vaultStatusState = sanitizeVaultStatus({{ locked: false, needs_setup: false, corrupted: false, has_recovery_key: true, auto_lock_minutes: 15 }});
+          vaultPendingRecoveryKey = 'RONC-OLD0-OLD0-OLD0-OLD0-OLD0-OLD0-OLD0';
+          renderVaultWorkspace();
+          // Open new-item editor draft and confirm banner dismiss does NOT wipe draft
+          vaultEditing = {{ mode: 'create', type: 'login' }};
+          renderVaultDetail();
+          byId['ve-title'].value = 'Keep Title';
+          byId['ve-pass'].value = 'KeepPass!1';
+          byId['vlt-rec-dismiss-btn'].onclick();
+          const draftKeptOnDismiss = byId['ve-title'].value === 'Keep Title' && byId['ve-pass'].value === 'KeepPass!1';
+          // Put old banner back, start Settings key gen, close & reopen while in-flight
+          vaultPendingRecoveryKey = 'RONC-OLD0-OLD0-OLD0-OLD0-OLD0-OLD0-OLD0';
+          syncVaultBanners();
+          openVaultSettingsModal();
+          let releaseRecGen = null;
+          holdRecGen = () => new Promise((r) => {{ releaseRecGen = r; }});
+          byId['vs-rec-cur-pw'].value = 'CurrentPass!1';
+          const genPromise = byId['vs-rec-gen-btn'].onclick();
+          const oldBannerClearedOnDispatch = !vaultPendingRecoveryKey && !byId['vlt-recovery-banner'];
+          const mutexLocksRotAndSave = Boolean(byId['vs-rot-btn'].disabled && byId['vs-save-btn'].disabled && byId['vs-rec-gen-btn'].disabled);
+          // Close & reopen Settings while write is in-flight (#2)
+          closeAllModals();
+          openVaultSettingsModal();
+          const mutexPersistsOnReopen = Boolean(byId['vs-rot-btn'].disabled && byId['vs-save-btn'].disabled && byId['vs-rec-gen-btn'].disabled);
+          releaseRecGen();
+          await genPromise;
+          holdRecGen = null;
+          await flush();
+          const settingsKeyShown = byId['vs-rec-key-val']?.textContent === 'RONC-AAAA-BBBB-CCCC-DDDD-EEEE-FFFF-2222';
+          const mutexReleased = Boolean(!byId['vs-rot-btn'].disabled && !byId['vs-save-btn'].disabled && !byId['vs-rec-gen-btn'].disabled);
+          const draftKeptOnGen = byId['ve-title'].value === 'Keep Title' && byId['ve-pass'].value === 'KeepPass!1';
+          closeAllModals();
+          const settingsPwWiped = byId['vs-rec-cur-pw'].value === '';
+
+          // 5b. Uncertain 500 error shows unconfirmed banner, never old key
+          nextRecKey = 'RONC-FAIL-FAIL-FAIL-FAIL-FAIL-FAIL-FAIL';
+          failRecGen = Object.assign(new Error('boom'), {{ status: 500 }});
+          openVaultSettingsModal();
+          byId['vs-rec-cur-pw'].value = 'CurrentPass!1';
+          await byId['vs-rec-gen-btn'].onclick();
+          failRecGen = null;
+          const unconfirmedShown = vaultRecGenUnconfirmed === true && vaultPendingRecoveryKey === null && Boolean(byId['vlt-rec-unconfirmed-banner']);
+          closeAllModals();
+
+          // 5c. Post-setup failed status refresh keeps workspace + retry + zero secrets in vaultStatusState (#3)
+          enterVaultLockedState({{ needs_setup: true, setup_state: 'fresh', locked: true }});
+          delete byId['vlt-rail'];
+          delete byId['vlt-banners'];
+          failNextStatus = true;
+          byId['vlt-setup-pw'].value = 'SetupPass!9';
+          byId['vlt-setup-conf'].value = 'SetupPass!9';
+          await byId['vlt-setup-form'].onsubmit({{ preventDefault() {{}} }});
+          await flush();
+          const statusHasNoSecrets = !('recovery_key' in vaultStatusState) && !('session_token' in vaultStatusState);
+          const loadRetryVisible = Boolean(byId['vlt-load-retry-banner'] && byId['vlt-recovery-banner']);
+          await byId['vlt-load-retry-btn'].onclick();
+          await flush();
+          const loadRetryCleared = !overlay.children.some((c) => c.id === 'vlt-banners' && (c.children || []).some((b) => b.id === 'vlt-load-retry-banner')) && vaultLoadError === '';
+          resetVaultSessionState({{ closeOverlay: true }});
+          const teardownClean = vaultPendingRecoveryKey === null && !('recovery_key' in vaultStatusState) && !('session_token' in vaultStatusState);
+
+          // 6. Recovery modal eye toggle remasks on tab switch & freezes tabs during submit (#6,#7)
+          vaultOverlayOpen = true;
+          enterVaultLockedState({{ needs_setup: false, locked: true, encrypted: true, paired: true }});
+          byId['vlt-forgot-btn'].onclick();
+          byId['vr-new-pw-eye'].onclick();
+          const recEyeShown = byId['vr-new-pw'].type === 'text';
+          byId['vr-tab-reset'].onclick();
+          byId['vr-tab-recover'].onclick();
+          const recEyeRemasked = byId['vr-new-pw'].type === 'password' && byId['vr-new-pw-eye'].attrs['aria-label'] === t('acct_pw_show');
+          byId['vr-new-pw-eye'].onclick();
+          const recEyeFirstClickWorks = byId['vr-new-pw'].type === 'text';
+          byId['vr-tab-reset'].onclick();
+          byId['vr-reset-confirm'].value = 'RESET';
+          byId['vr-reset-confirm'].oninput();
+          let releaseReset = null;
+          holdReset = () => new Promise((r) => {{ releaseReset = r; }});
+          const resetPromise = byId['vr-reset-btn'].onclick();
+          const tabsFrozenWhileBusy = Boolean(byId['vr-tab-recover'].disabled && byId['vr-tab-reset'].disabled);
+          // Even if modal closed while in flight, completion still transitions locked gate to setup
+          closeAllModals();
+          releaseReset();
+          await resetPromise;
+          holdReset = null;
+          await flush();
+          const resetCompletedAfterClose = Boolean(byId['vlt-setup-pw']);
+
+          // 7. 409 reset_unverified on reset (while status is fresh) and setup shows vlt_reset_incomplete
+          const findGateMsg = () => {{
+            const stack = [...(overlay.children || [])];
+            while (stack.length) {{
+              const n = stack.shift();
+              if (!n) continue;
+              if (n.id === 'vlt-setup-form') {{
+                return (n.children || []).find((c) => c.className?.includes?.('msg'))?.textContent || '';
+              }}
+              if (Array.isArray(n.children)) stack.push(...n.children);
+            }}
+            return '';
+          }};
+          lockedStatus = {{ needs_setup: true, setup_state: 'fresh', locked: true }};
+          enterVaultLockedState({{ needs_setup: false, locked: true, encrypted: true, paired: true, corrupted: true }});
+          byId['vlt-corrupt-reset-btn'].onclick();
+          byId['vr-reset-confirm'].value = 'RESET';
+          byId['vr-reset-confirm'].oninput();
+          failReset = Object.assign(new Error('reset_unverified'), {{ status: 409, vaultReason: 'reset_unverified' }});
+          await byId['vr-reset-btn'].onclick();
+          await flush();
+          const resetMsgAfter409 = findGateMsg();
+          const reset409UsesIncomplete = resetMsgAfter409 === t('vlt_reset_incomplete') && resetMsgAfter409 !== t('vlt_reset_unknown');
+          byId['vlt-setup-pw'].value = 'SetupPass!9';
+          byId['vlt-setup-conf'].value = 'SetupPass!9';
+          failSetup = Object.assign(new Error('reset_unverified'), {{ status: 409, vaultReason: 'reset_unverified' }});
+          await byId['vlt-setup-form'].onsubmit({{ preventDefault() {{}} }});
+          await flush();
+          const setupMsgAfter409 = findGateMsg();
+          const setup409UsesIncomplete = setupMsgAfter409 === t('vlt_reset_incomplete');
+          // 7a. Closing AFTER 409 warning is visible still shows warning on reopen in EN and after EN->VI switch
+          closeVaultOverlay();
+          await openVaultOverlay();
+          await flush();
+          const reset409KeptOnReopenEn = findGateMsg() === t('vlt_reset_incomplete');
+          closeVaultOverlay();
+          lang = 'vi';
+          await openVaultOverlay();
+          await flush();
+          const reset409KeptOnReopenVi = findGateMsg() === t('vlt_reset_incomplete') && findGateMsg().includes('Chưa xác nhận được');
+          lang = 'en';
+
+          // 7b. 503 reset_unverified preserves incomplete warning across Retry Check & BOTH close timings without replaying Reset
+          const resetPostsBefore503 = calls.filter((c) => c.path === '/vault/reset').length;
+          lockedStatus = {{ needs_setup: true, setup_state: 'fresh', locked: true }};
+          enterVaultLockedState({{ needs_setup: false, locked: true, encrypted: true, paired: true, corrupted: true }});
+          byId['vlt-corrupt-reset-btn'].onclick();
+          byId['vr-reset-confirm'].value = 'RESET';
+          byId['vr-reset-confirm'].oninput();
+          failNextStatus = true;
+          failReset = Object.assign(new Error('reset_unverified'), {{ status: 503, vaultReason: 'reset_unverified' }});
+          await byId['vr-reset-btn'].onclick();
+          await flush();
+          const recheckVisibleAfter503 = Boolean(byId['vlt-recovery-recheck']);
+          closeVaultOverlay();
+          await openVaultOverlay();
+          await flush();
+          const recheckVisibleAfterReopen = Boolean(byId['vlt-recovery-recheck']);
+          await byId['vlt-recovery-recheck'].onclick();
+          await flush();
+          const resetMsgAfter503 = findGateMsg();
+          const reset503UsesIncomplete = (
+            resetMsgAfter503 === t('vlt_reset_incomplete')
+            && resetMsgAfter503 !== t('vlt_reset_unknown')
+            && resetMsgAfter503 !== 'reset_unverified'
+          );
+          closeVaultOverlay();
+          await openVaultOverlay();
+          await flush();
+          const reset503KeptOnReopenEn = findGateMsg() === t('vlt_reset_incomplete');
+          closeVaultOverlay();
+          lang = 'vi';
+          await openVaultOverlay();
+          await flush();
+          const reset503KeptOnReopenVi = findGateMsg() === t('vlt_reset_incomplete') && findGateMsg().includes('Chưa xác nhận được');
+          lang = 'en';
+          const reset503NoReplay = calls.filter((c) => c.path === '/vault/reset').length === resetPostsBefore503 + 1;
+
+          // Successful setup clears unresolved reason so reopen shows no stale warning
+          byId['vlt-setup-pw'].value = 'SetupPass!9';
+          byId['vlt-setup-conf'].value = 'SetupPass!9';
+          failSetup = null;
+          await byId['vlt-setup-form'].onsubmit({{ preventDefault() {{}} }});
+          await flush();
+          const clearedAfterSetup = vaultUnresolvedResetReason === null;
+          closeVaultOverlay();
+          await openVaultOverlay();
+          await flush();
+          const noStaleAfterSetupReopen = findGateMsg() === '';
+
+          // 7c. Distinct lost-reply control: generic 503 without reset_unverified keeps vlt_reset_unknown & clears unresolved reason
+          lockedStatus = {{ needs_setup: true, setup_state: 'fresh', locked: true }};
+          enterVaultLockedState({{ needs_setup: false, locked: true, encrypted: true, paired: true, corrupted: true }});
+          byId['vlt-corrupt-reset-btn'].onclick();
+          byId['vr-reset-confirm'].value = 'RESET';
+          byId['vr-reset-confirm'].oninput();
+          failReset = Object.assign(new Error('offline'), {{ status: 503 }});
+          await byId['vr-reset-btn'].onclick();
+          await flush();
+          const generic503UsesUnknown = findGateMsg() === t('vlt_reset_unknown');
+
+          console.log(JSON.stringify({{
+            hasBanner,
+            kitOk,
+            wipedOnLock,
+            eyeExists,
+            eyeShown,
+            eyeHidden,
+            recoverCalled,
+            resetDisabledBefore,
+            resetEnabledAfter,
+            resetCalled,
+            backToSetup,
+            draftKeptOnDismiss,
+            oldBannerClearedOnDispatch,
+            mutexLocksRotAndSave,
+            mutexPersistsOnReopen,
+            settingsKeyShown,
+            mutexReleased,
+            draftKeptOnGen,
+            settingsPwWiped,
+            unconfirmedShown,
+            statusHasNoSecrets,
+            loadRetryVisible,
+            loadRetryCleared,
+            teardownClean,
+            recEyeShown,
+            recEyeRemasked,
+            recEyeFirstClickWorks,
+            tabsFrozenWhileBusy,
+            resetCompletedAfterClose,
+            reset409UsesIncomplete,
+            setup409UsesIncomplete,
+            reset409KeptOnReopenEn,
+            reset409KeptOnReopenVi,
+            recheckVisibleAfter503,
+            recheckVisibleAfterReopen,
+            reset503UsesIncomplete,
+            reset503KeptOnReopenEn,
+            reset503KeptOnReopenVi,
+            reset503NoReplay,
+            clearedAfterSetup,
+            noStaleAfterSetupReopen,
+            generic503UsesUnknown,
+          }}));
+        }})();
+        """
+    )
+    assert result == {
+        "hasBanner": True,
+        "kitOk": True,
+        "wipedOnLock": True,
+        "eyeExists": True,
+        "eyeShown": True,
+        "eyeHidden": True,
+        "recoverCalled": True,
+        "resetDisabledBefore": True,
+        "resetEnabledAfter": True,
+        "resetCalled": True,
+        "backToSetup": True,
+        "draftKeptOnDismiss": True,
+        "oldBannerClearedOnDispatch": True,
+        "mutexLocksRotAndSave": True,
+        "mutexPersistsOnReopen": True,
+        "settingsKeyShown": True,
+        "mutexReleased": True,
+        "draftKeptOnGen": True,
+        "settingsPwWiped": True,
+        "unconfirmedShown": True,
+        "statusHasNoSecrets": True,
+        "loadRetryVisible": True,
+        "loadRetryCleared": True,
+        "teardownClean": True,
+        "recEyeShown": True,
+        "recEyeRemasked": True,
+        "recEyeFirstClickWorks": True,
+        "tabsFrozenWhileBusy": True,
+        "resetCompletedAfterClose": True,
+        "reset409UsesIncomplete": True,
+        "setup409UsesIncomplete": True,
+        "reset409KeptOnReopenEn": True,
+        "reset409KeptOnReopenVi": True,
+        "recheckVisibleAfter503": True,
+        "recheckVisibleAfterReopen": True,
+        "reset503UsesIncomplete": True,
+        "reset503KeptOnReopenEn": True,
+        "reset503KeptOnReopenVi": True,
+        "reset503NoReplay": True,
+        "clearedAfterSetup": True,
+        "noStaleAfterSetupReopen": True,
+        "generic503UsesUnknown": True,
+    }
+
+
+def test_totp_modal_and_setup_reset_unverified_sync():
+    i18n_js = (
+        PANEL[PANEL.index("const I18N = {") : PANEL.index("let lang =")]
+        + "\n"
+        + PANEL[PANEL.index("Object.assign(I18N.en, {") : PANEL.index("const PAGE_SIZES =")]
+    )
+    totp_and_vault = PANEL[
+        PANEL.index("const TOTP_LOCK_MARKER_KEY =") : PANEL.index(
+            '$("vault-btn").onclick = openVaultOverlay;'
+        )
+    ]
+    result = run_js(
+        f"""
+        {i18n_js}
+        let lang = 'en';
+        let authEpoch = 1;
+        const t = (k, vars = {{}}) => {{
+          let s = (I18N[lang] && I18N[lang][k]) ?? (I18N.en && I18N.en[k]) ?? k;
+          for (const [vk, vv] of Object.entries(vars)) s = s.replaceAll('{{' + vk + '}}', String(vv));
+          return s;
+        }};
+        let byId = {{}};
+        const makeClassList = () => {{
+          const s = new Set();
+          return {{
+            add: (...xs) => xs.forEach((x) => s.add(x)),
+            remove: (...xs) => xs.forEach((x) => s.delete(x)),
+            toggle: (x, f) => (f === undefined ? (s.has(x) ? s.delete(x) : s.add(x)) : (f ? s.add(x) : s.delete(x))),
+            contains: (x) => s.has(x),
+          }};
+        }};
+        const makeEl = (tag, attrs = {{}}, ...children) => {{
+          const el = {{
+            tag,
+            id: attrs.id || '',
+            type: attrs.type || '',
+            value: attrs.value ?? '',
+            placeholder: attrs.placeholder || '',
+            className: attrs.class || '',
+            classList: makeClassList(),
+            style: {{ display: attrs.style?.includes('display:block') ? 'block' : attrs.style?.includes('display:none') ? 'none' : '' }},
+            attrs: {{}},
+            dataset: {{}},
+            children: [],
+            isConnected: true,
+            disabled: Boolean(attrs.disabled),
+            checked: Boolean(attrs.checked),
+            textContent: '',
+            addEventListener(k, fn) {{ this['on' + k] = fn; }},
+            removeEventListener() {{}},
+            setAttribute(k, v) {{ this.attrs[k] = String(v); }},
+            removeAttribute(k) {{ delete this.attrs[k]; }},
+            focus() {{}},
+            click() {{ if (this.onclick) this.onclick({{ preventDefault() {{}} }}); }},
+            contains() {{ return false; }},
+            querySelector() {{ return null; }},
+            querySelectorAll() {{ return []; }},
+            append(...xs) {{ this.children.push(...xs.filter((c) => c != null && c !== false)); }},
+            remove() {{
+              if (this.id && byId[this.id] === this) delete byId[this.id];
+              this.isConnected = false;
+            }},
+            replaceChildren(...next) {{
+              this.children = [];
+              for (const c of next.flat()) {{
+                if (c === null || c === undefined || c === false) continue;
+                this.children.push(typeof c === 'object' ? c : {{ textContent: String(c), children: [] }});
+              }}
+              this.textContent = this.children.map((c) => c.textContent || '').join('');
+            }},
+          }};
+          for (const [k, v] of Object.entries(attrs)) {{
+            if (['onclick', 'onchange', 'oninput', 'onsubmit', 'ondragover', 'ondragleave', 'ondrop', 'onpaste'].includes(k)) el[k] = v;
+            else if (k !== 'class' && k !== 'id' && k !== 'type' && k !== 'value' && k !== 'disabled' && k !== 'checked' && k !== 'placeholder') el.attrs[k] = String(v);
+          }}
+          if (el.id) byId[el.id] = el;
+          el.replaceChildren(...children);
+          return el;
+        }};
+        const findNodes = (root, pred, out = []) => {{
+          if (!root || typeof root !== 'object') return out;
+          if (pred(root)) out.push(root);
+          for (const c of (root.children || [])) findNodes(c, pred, out);
+          return out;
+        }};
+        const overlay = makeEl('div', {{ id: 'vault-overlay' }});
+        const modalRoot = makeEl('div', {{ id: 'modal-root' }});
+        modalRoot.lastElementChild = null;
+        const $ = (id) => (id === 'vault-overlay' ? overlay : id === 'modal-root' ? modalRoot : byId[id] || null);
+        const h = makeEl;
+        const icon = (n) => makeEl('svg', {{ 'data-icon': n }});
+        const field = (lbl, el) => makeEl('div', {{ class: 'field' }}, makeEl('label', {{}}, lbl), el);
+        const enc = encodeURIComponent;
+        const toast = () => {{}};
+        const refresh = () => {{}};
+        const refreshTotpCount = () => {{}};
+        const profiles = [];
+        const pendingModals = new Set();
+        const memStore = new Map();
+        const window = {{ addEventListener() {{}}, removeEventListener() {{}}, pywebview: null }};
+        const document = {{ addEventListener() {{}}, removeEventListener() {{}}, querySelector: () => null, getElementById: $ }};
+        const navigator = {{ clipboard: {{ writeText: async () => {{}}, readText: async () => '' }} }};
+        const timers = new Map();
+        let nextTimerId = 1;
+        const setTimeout = (fn) => {{ const id = nextTimerId++; timers.set(id, fn); return id; }};
+        const clearTimeout = (id) => {{ timers.delete(id); }};
+        const runTimers = async () => {{
+          const pending = [...timers.values()];
+          timers.clear();
+          for (const fn of pending) await fn();
+          await flush();
+        }};
+        const setInterval = () => 1;
+        const clearInterval = () => {{}};
+        const parseOtpAuthUriClient = () => null;
+        let lastDismiss = null;
+        const closeAllModals = () => {{
+          if (lastDismiss) {{ const fn = lastDismiss; lastDismiss = null; fn(); }}
+          modalRoot.lastElementChild = null;
+        }};
+        const modal = (build, opts = {{}}) => {{
+          const close = () => {{
+            modalRoot.lastElementChild = null;
+            if (typeof opts.onClose === 'function') opts.onClose();
+          }};
+          lastDismiss = opts.onDismiss || close;
+          modalRoot.lastElementChild = build(close);
+        }};
+        const closeTopModal = () => {{
+          if (lastDismiss) {{ const fn = lastDismiss; lastDismiss = null; fn(); }}
+        }};
+        const flush = async () => {{ for (let i = 0; i < 8; i++) await Promise.resolve(); }};
+
+        let serverVaultState = {{ needs_setup: true, setup_state: 'fresh', locked: true, paired: false, encrypted: false, corrupted: false }};
+        let serverTotpState = {{ encrypted: false, locked: false, paired: false, corrupted: false, entry_count: 0, groups: [], unsynced_profiles: 0 }};
+        let totpEntriesErr = null;
+        let totpPasswordErr = null;
+        let holdTotpEntries = null;
+        let holdVaultStatus = null;
+        let vaultStatusFailCount = 0;
+        let vaultStatusCalls = 0;
+        let totpEntriesPosts = 0;
+        let totpStatusOverride = null;
+        let syncGate = null;
+        const api = async (method, path, body) => {{
+          if (path === '/vault/status') {{
+            vaultStatusCalls += 1;
+            if (holdVaultStatus) {{
+              const h = holdVaultStatus;
+              holdVaultStatus = null;
+              return await h.promise;
+            }}
+            if (vaultStatusFailCount > 0) {{
+              vaultStatusFailCount -= 1;
+              throw new Error('status network down');
+            }}
+            return {{ ...serverVaultState }};
+          }}
+          if (path === '/totp/status') return totpStatusOverride ? {{ ...totpStatusOverride }} : {{ ...serverTotpState }};
+          if (path === '/totp/entries' && method === 'GET') return {{ entries: [], running_profiles: [], groups: [], entry_count: 0, unsynced_profiles: 0 }};
+          if (path === '/totp/entries' && method === 'POST') {{
+            totpEntriesPosts += 1;
+            if (holdTotpEntries) await holdTotpEntries.promise;
+            if (totpEntriesErr) throw totpEntriesErr;
+            serverVaultState = {{ ...serverVaultState, setup_state: 'state_a' }};
+            serverTotpState = {{ ...serverTotpState, entry_count: 1 }};
+            return {{ id: 'e1', issuer: 'Acme' }};
+          }}
+          if (path === '/totp/import-profiles' && method === 'POST') {{
+            if (syncGate) await syncGate;
+            return {{ imported: 0, skipped: 0, total: 0 }};
+          }}
+          if (path === '/totp/import' && method === 'POST') {{
+            serverVaultState = {{ ...serverVaultState, setup_state: 'state_a' }};
+            serverTotpState = {{ ...serverTotpState, entry_count: 1 }};
+            return {{ imported: 1, skipped: 0, errors: [] }};
+          }}
+          if (path === '/totp/password' && method === 'POST') {{
+            if (totpPasswordErr) throw totpPasswordErr;
+            serverVaultState = {{ ...serverVaultState, setup_state: 'state_b', totp_encrypted: true }};
+            serverTotpState = {{ ...serverTotpState, encrypted: true, locked: false }};
+            return {{ encrypted: true, locked: false, paired: false, totp_password_op_state: 'committed' }};
+          }}
+          return {{}};
+        }};
+
+        {totp_and_vault}
+
+        const getSetupMsgEl = () => findNodes(byId['vlt-setup-form'], (n) => (n.className || '').includes('msg'))[0];
+        const hasRetryBtn = () => findNodes(byId['vlt-setup-form'], (n) => n.id === 'vlt-setup-retry-check-btn').length > 0;
+        const clickBtn = (root, text) => findNodes(root, (n) => n.tag === 'button' && (n.textContent || '').includes(text))[0];
+
+        (async () => {{
+          // #1a: active reset_unverified + draft preserved; Add 201 clears Setup warning immediately
+          vaultOverlayOpen = true;
+          vaultUnresolvedResetReason = 'reset_unverified';
+          enterVaultLockedState({{ ...serverVaultState }});
+          byId['vlt-setup-pw'].value = 'KeepDraft!1';
+          const warnBeforeAdd = getSetupMsgEl().textContent === t('vlt_reset_incomplete') && getSetupMsgEl().style.display === 'block';
+          openTotpVaultModal();
+          await flush();
+          clickBtn(modalRoot.lastElementChild, t('totp_tab_add')).onclick();
+          byId['tv-issuer'].value = 'Acme';
+          byId['tv-account'].value = 'u@example.com';
+          byId['tv-secret'].value = 'JBSWY3DPEHPK3PXP';
+          await findNodes(modalRoot.lastElementChild, (n) => n.tag === 'form')[0].onsubmit({{ preventDefault() {{}} }});
+          await flush();
+          closeTopModal();
+          const clearedAfterAdd = getSetupMsgEl().textContent === '' && getSetupMsgEl().style.display === 'none' && vaultUnresolvedResetReason === null;
+          const draftPreserved = byId['vlt-setup-pw'].value === 'KeepDraft!1';
+
+          // #1b: active reset_unverified; Set First Password 200 clears Setup warning and reveals state_b field
+          serverVaultState = {{ needs_setup: true, setup_state: 'fresh', locked: true, paired: false, encrypted: false, corrupted: false }};
+          serverTotpState = {{ encrypted: false, locked: false, paired: false, corrupted: false, entry_count: 0, groups: [], unsynced_profiles: 0 }};
+          vaultUnresolvedResetReason = 'reset_unverified';
+          enterVaultLockedState({{ ...serverVaultState }});
+          openTotpVaultModal();
+          await flush();
+          clickBtn(modalRoot.lastElementChild, t('totp_tab_security')).onclick();
+          await flush();
+          byId['tv-pw-new'].value = 'FirstPw!99';
+          byId['tv-pw-conf'].value = 'FirstPw!99';
+          await byId['tv-pw-save-btn'].onclick();
+          await flush();
+          closeTopModal();
+          const clearedAfterPw = getSetupMsgEl().textContent === '' && getSetupMsgEl().style.display === 'none' && vaultUnresolvedResetReason === null;
+          const stateBVisible = Boolean(byId['vlt-setup-cur-totp']?.isConnected);
+
+          // #1c: non-reset validation error (vlt_setup_short) is NOT cleared by fresh -> state_a refresh
+          serverVaultState = {{ needs_setup: true, setup_state: 'fresh', locked: true, paired: false, encrypted: false, corrupted: false }};
+          serverTotpState = {{ encrypted: false, locked: false, paired: false, corrupted: false, entry_count: 0, groups: [], unsynced_profiles: 0 }};
+          vaultUnresolvedResetReason = null;
+          enterVaultLockedState({{ ...serverVaultState }});
+          byId['vlt-setup-pw'].value = 'short';
+          byId['vlt-setup-conf'].value = 'short';
+          await byId['vlt-setup-form'].onsubmit({{ preventDefault() {{}} }});
+          const shortBefore = getSetupMsgEl().textContent === t('vlt_setup_short');
+          serverVaultState = {{ ...serverVaultState, setup_state: 'state_a' }};
+          await vaultSetupGateHook.refreshFromServer();
+          const validationPreserved = shortBefore && getSetupMsgEl().textContent === t('vlt_setup_short') && getSetupMsgEl().style.display === 'block';
+
+          // #2a: fresh Setup + Add 409 reset_unverified -> forwarded immediately & survives EN/VI reopen
+          serverVaultState = {{ needs_setup: true, setup_state: 'fresh', locked: true, paired: false, encrypted: false, corrupted: false }};
+          serverTotpState = {{ encrypted: false, locked: false, paired: false, corrupted: false, entry_count: 0, groups: [], unsynced_profiles: 0 }};
+          vaultUnresolvedResetReason = null;
+          enterVaultLockedState({{ ...serverVaultState }});
+          totpEntriesErr = Object.assign(new Error('reset_unverified'), {{ status: 409, vaultReason: 'reset_unverified' }});
+          openTotpVaultModal();
+          await flush();
+          clickBtn(modalRoot.lastElementChild, t('totp_tab_add')).onclick();
+          byId['tv-issuer'].value = 'Acme';
+          byId['tv-account'].value = 'u@example.com';
+          byId['tv-secret'].value = 'JBSWY3DPEHPK3PXP';
+          await findNodes(modalRoot.lastElementChild, (n) => n.tag === 'form')[0].onsubmit({{ preventDefault() {{}} }});
+          await flush();
+          closeTopModal();
+          const add409Immediate = getSetupMsgEl().textContent === t('vlt_reset_incomplete') && vaultUnresolvedResetReason === 'reset_unverified';
+          closeVaultOverlay();
+          lang = 'vi';
+          await openVaultOverlay();
+          await flush();
+          const add409ViReopen = getSetupMsgEl().textContent === t('vlt_reset_incomplete') && getSetupMsgEl().textContent.includes('Chưa xác nhận được');
+          lang = 'en';
+          totpEntriesErr = null;
+
+          // #2b: fresh Setup + Password 409 reset_unverified -> forwarded immediately
+          vaultUnresolvedResetReason = null;
+          enterVaultLockedState({{ ...serverVaultState }});
+          totpPasswordErr = Object.assign(new Error('reset_unverified'), {{ status: 409, vaultReason: 'reset_unverified' }});
+          openTotpVaultModal();
+          await flush();
+          clickBtn(modalRoot.lastElementChild, t('totp_tab_security')).onclick();
+          await flush();
+          byId['tv-pw-new'].value = 'FirstPw!99';
+          byId['tv-pw-conf'].value = 'FirstPw!99';
+          await byId['tv-pw-save-btn'].onclick();
+          await flush();
+          closeTopModal();
+          const pw409Immediate = getSetupMsgEl().textContent === t('vlt_reset_incomplete') && vaultUnresolvedResetReason === 'reset_unverified';
+          totpPasswordErr = null;
+
+          // Control: generic 2FA error (500) never sets vaultUnresolvedResetReason or Setup warning
+          vaultUnresolvedResetReason = null;
+          enterVaultLockedState({{ ...serverVaultState }});
+          totpEntriesErr = Object.assign(new Error('disk boom'), {{ status: 500 }});
+          openTotpVaultModal();
+          await flush();
+          clickBtn(modalRoot.lastElementChild, t('totp_tab_add')).onclick();
+          byId['tv-issuer'].value = 'Acme';
+          byId['tv-account'].value = 'u@example.com';
+          byId['tv-secret'].value = 'JBSWY3DPEHPK3PXP';
+          await findNodes(modalRoot.lastElementChild, (n) => n.tag === 'form')[0].onsubmit({{ preventDefault() {{}} }});
+          await flush();
+          closeTopModal();
+          const genericIgnored = vaultUnresolvedResetReason === null && getSetupMsgEl().textContent === '';
+          totpEntriesErr = null;
+
+          // Stale-dialog control: close 2FA + reopen Vault while POST /totp/entries is in flight -> late 409 ignored
+          vaultUnresolvedResetReason = null;
+          enterVaultLockedState({{ ...serverVaultState }});
+          let rejectHeld;
+          holdTotpEntries = {{ promise: new Promise((_, rej) => {{ rejectHeld = rej; }}) }};
+          openTotpVaultModal();
+          await flush();
+          clickBtn(modalRoot.lastElementChild, t('totp_tab_add')).onclick();
+          byId['tv-issuer'].value = 'Acme';
+          byId['tv-account'].value = 'u@example.com';
+          byId['tv-secret'].value = 'JBSWY3DPEHPK3PXP';
+          const pHeld = findNodes(modalRoot.lastElementChild, (n) => n.tag === 'form')[0].onsubmit({{ preventDefault() {{}} }});
+          closeTopModal();
+          closeVaultOverlay();
+          await openVaultOverlay();
+          await flush();
+          rejectHeld(Object.assign(new Error('reset_unverified'), {{ status: 409, vaultReason: 'reset_unverified' }}));
+          await pHeld;
+          await flush();
+          const staleIgnored = vaultUnresolvedResetReason === null && getSetupMsgEl().textContent === '';
+          holdTotpEntries = null;
+
+          // §21/§22 CI #1: Password 409 holds fresh GET /vault/status -> Add 201 forces new GET (state_a)
+          timers.clear();
+          totpStatusOverride = null;
+          vaultStatusFailCount = 0;
+          serverVaultState = {{ needs_setup: true, setup_state: 'fresh', locked: true, paired: false, encrypted: false, corrupted: false }};
+          serverTotpState = {{ encrypted: false, locked: false, paired: false, corrupted: false, entry_count: 0, groups: [], unsynced_profiles: 0 }};
+          vaultUnresolvedResetReason = null;
+          enterVaultLockedState({{ ...serverVaultState }});
+          byId['vlt-setup-pw'].value = 'KeepOrder!1';
+          let resolveOldStatus;
+          holdVaultStatus = {{ promise: new Promise((res) => {{ resolveOldStatus = res; }}) }};
+          totpPasswordErr = Object.assign(new Error('reset_unverified'), {{ status: 409, vaultReason: 'reset_unverified' }});
+          openTotpVaultModal();
+          await flush();
+          clickBtn(modalRoot.lastElementChild, t('totp_tab_security')).onclick();
+          await flush();
+          byId['tv-pw-new'].value = 'FirstPw!99';
+          byId['tv-pw-conf'].value = 'FirstPw!99';
+          const pwCallsBefore = vaultStatusCalls;
+          await byId['tv-pw-save-btn'].onclick();
+          await flush();
+          const warnAfterPw409 = getSetupMsgEl().textContent === t('vlt_reset_incomplete') && vaultStatusCalls === pwCallsBefore + 1;
+          totpPasswordErr = null;
+          clickBtn(modalRoot.lastElementChild, t('totp_tab_add')).onclick();
+          byId['tv-issuer'].value = 'Acme';
+          byId['tv-account'].value = 'u@example.com';
+          byId['tv-secret'].value = 'JBSWY3DPEHPK3PXP';
+          await findNodes(modalRoot.lastElementChild, (n) => n.tag === 'form')[0].onsubmit({{ preventDefault() {{}} }});
+          await flush();
+          const clearedBeforeOld = vaultStatusCalls === pwCallsBefore + 2 && getSetupMsgEl().textContent === '' && byId['vlt-setup-pw'].value === 'KeepOrder!1';
+          resolveOldStatus({{ needs_setup: true, setup_state: 'fresh', locked: true, paired: false, encrypted: false, corrupted: false }});
+          await flush();
+          closeTopModal();
+          const oldStatusIgnoredAfterAdd = warnAfterPw409 && clearedBeforeOld && getSetupMsgEl().textContent === '' && vaultUnresolvedResetReason === null;
+
+          // §21/§22 CI #2: Double submit blocked while pending + overlapping Import Text repair beats late Add 409
+          timers.clear();
+          serverVaultState = {{ needs_setup: true, setup_state: 'fresh', locked: true, paired: false, encrypted: false, corrupted: false }};
+          serverTotpState = {{ encrypted: false, locked: false, paired: false, corrupted: false, entry_count: 0, groups: [], unsynced_profiles: 0 }};
+          vaultUnresolvedResetReason = null;
+          enterVaultLockedState({{ ...serverVaultState }});
+          let rejectOverlap;
+          holdTotpEntries = {{ promise: new Promise((_, rej) => {{ rejectOverlap = rej; }}) }};
+          openTotpVaultModal();
+          await flush();
+          clickBtn(modalRoot.lastElementChild, t('totp_tab_add')).onclick();
+          byId['tv-issuer'].value = 'Acme';
+          byId['tv-account'].value = 'u@example.com';
+          byId['tv-secret'].value = 'JBSWY3DPEHPK3PXP';
+          const addForm = findNodes(modalRoot.lastElementChild, (n) => n.tag === 'form')[0];
+          const saveBtn = findNodes(addForm, (n) => n.tag === 'button' && n.type === 'submit')[0];
+          const postsBefore = totpEntriesPosts;
+          const pFirst = addForm.onsubmit({{ preventDefault() {{}} }});
+          await flush();
+          const btnDisabledInFlight = saveBtn.disabled === true;
+          await addForm.onsubmit({{ preventDefault() {{}} }});
+          const noSecondPost = totpEntriesPosts === postsBefore + 1;
+          await clickBtn(modalRoot.lastElementChild, t('totp_import_btn')).onclick();
+          await flush();
+          rejectOverlap(Object.assign(new Error('reset_unverified'), {{ status: 409, vaultReason: 'reset_unverified' }}));
+          await pFirst;
+          await flush();
+          const modalMsgOverlap = findNodes(modalRoot.lastElementChild, (n) => (n.className || '').includes('msg'))[0];
+          const btnReenabled = saveBtn.disabled === false;
+          closeTopModal();
+          const doubleSubmitBlockedAndOverlapIgnored = (
+            btnDisabledInFlight && noSecondPost && btnReenabled
+            && !modalMsgOverlap.textContent.includes(t('vlt_reset_incomplete'))
+            && getSetupMsgEl().textContent === '' && vaultUnresolvedResetReason === null
+          );
+          holdTotpEntries = null;
+
+          // §23: Save stays busy across Escape, including direct submission on the reopened form.
+          const openAdd = async () => {{
+            openTotpVaultModal();
+            await flush();
+            clickBtn(modalRoot.lastElementChild, t('totp_tab_add')).onclick();
+            const form = findNodes(modalRoot.lastElementChild, n => n.tag === 'form')[0];
+            return {{
+              save: findNodes(form, n => n.tag === 'button' && n.type === 'submit')[0],
+              submit: () => form.onsubmit({{ preventDefault() {{}} }}),
+            }};
+          }};
+          let finishSave;
+          holdTotpEntries = {{ promise: new Promise(resolve => {{ finishSave = resolve; }}) }};
+          const beforeReopen = totpEntriesPosts;
+          const firstSave = (await openAdd()).submit();
+          closeTopModal();
+          const reopened = await openAdd();
+          const busyOnReopen = reopened.save.disabled;
+          const duplicate = reopened.submit();
+          finishSave();
+          await Promise.all([firstSave, duplicate]);
+          holdTotpEntries = null;
+          const guardedReopen = busyOnReopen && !reopened.save.disabled && totpEntriesPosts === beforeReopen + 1;
+          closeTopModal();
+
+          // The same confirmed empty sync must clear a delivered error and suppress a delayed one.
+          const syncProfiles = () => clickBtn(modalRoot.lastElementChild, t('totp_sync_short')).onclick();
+          const acrossDialogs = async (errorFirst) => {{
+            serverVaultState.setup_state = 'fresh';
+            serverTotpState.entry_count = 0;
+            vaultUnresolvedResetReason = null;
+            enterVaultLockedState({{ ...serverVaultState }});
+            openTotpVaultModal();
+            await flush();
+            let finishSync, rejectAdd;
+            syncGate = new Promise(resolve => {{ finishSync = resolve; }});
+            const syncing = syncProfiles();
+            closeTopModal();
+            holdTotpEntries = {{ promise: new Promise((_, reject) => {{ rejectAdd = reject; }}) }};
+            const adding = (await openAdd()).submit();
+            const reject = async () => {{
+              rejectAdd(Object.assign(new Error('reset_unverified'), {{ status: 409 }}));
+              await adding;
+            }};
+            if (errorFirst) await reject();
+            const before = getSetupMsgEl().textContent === (errorFirst ? t('vlt_reset_incomplete') : '');
+            finishSync();
+            await syncing;
+            if (!errorFirst) await reject();
+            const currentMsg = findNodes(modalRoot.lastElementChild, n => (n.className || '').includes('msg'))[0];
+            closeTopModal();
+            syncGate = holdTotpEntries = null;
+            return before && vaultUnresolvedResetReason === null && !getSetupMsgEl().textContent
+              && !currentMsg.textContent.includes(t('vlt_reset_incomplete'));
+          }};
+          const crossEarly = await acrossDialogs(true);
+          const crossLate = await acrossDialogs(false);
+
+          // §22 CI #3 (Finding #2): Sync from Profiles (imported: 0) advances repairVersion and blocks late Add 409
+          timers.clear();
+          serverVaultState = {{ needs_setup: true, setup_state: 'fresh', locked: true, paired: false, encrypted: false, corrupted: false }};
+          serverTotpState = {{ encrypted: false, locked: false, paired: false, corrupted: false, entry_count: 0, groups: [], unsynced_profiles: 0 }};
+          vaultUnresolvedResetReason = null;
+          enterVaultLockedState({{ ...serverVaultState }});
+          let rejectSync0;
+          holdTotpEntries = {{ promise: new Promise((_, rej) => {{ rejectSync0 = rej; }}) }};
+          openTotpVaultModal();
+          await flush();
+          clickBtn(modalRoot.lastElementChild, t('totp_tab_add')).onclick();
+          byId['tv-issuer'].value = 'Acme';
+          byId['tv-account'].value = 'u@example.com';
+          byId['tv-secret'].value = 'JBSWY3DPEHPK3PXP';
+          const pSync0 = findNodes(modalRoot.lastElementChild, (n) => n.tag === 'form')[0].onsubmit({{ preventDefault() {{}} }});
+          await flush();
+          clickBtn(modalRoot.lastElementChild, t('totp_tab_codes')).onclick();
+          await flush();
+          await clickBtn(modalRoot.lastElementChild, t('totp_sync_short')).onclick();
+          await flush();
+          rejectSync0(Object.assign(new Error('reset_unverified'), {{ status: 409, vaultReason: 'reset_unverified' }}));
+          await pSync0;
+          await flush();
+          const modalMsgSync0 = findNodes(modalRoot.lastElementChild, (n) => (n.className || '').includes('msg'))[0];
+          closeTopModal();
+          const sync0BlocksLate409 = (
+            !modalMsgSync0.textContent.includes(t('vlt_reset_incomplete'))
+            && getSetupMsgEl().textContent === '' && vaultUnresolvedResetReason === null
+          );
+          holdTotpEntries = null;
+
+          // §21/§22 CI #4: Dropped GET retries once then shows Retry Check; manual click clears warning & button
+          timers.clear();
+          serverVaultState = {{ needs_setup: true, setup_state: 'fresh', locked: true, paired: false, encrypted: false, corrupted: false }};
+          serverTotpState = {{ encrypted: false, locked: false, paired: false, corrupted: false, entry_count: 0, groups: [], unsynced_profiles: 0 }};
+          vaultUnresolvedResetReason = 'reset_unverified';
+          enterVaultLockedState({{ ...serverVaultState }});
+          openTotpVaultModal();
+          await flush();
+          clickBtn(modalRoot.lastElementChild, t('totp_tab_add')).onclick();
+          byId['tv-issuer'].value = 'Acme';
+          byId['tv-account'].value = 'u@example.com';
+          byId['tv-secret'].value = 'JBSWY3DPEHPK3PXP';
+          vaultStatusFailCount = 1;
+          await findNodes(modalRoot.lastElementChild, (n) => n.tag === 'form')[0].onsubmit({{ preventDefault() {{}} }});
+          await flush();
+          const keptAfter1Drop = getSetupMsgEl().textContent === t('vlt_reset_incomplete') && timers.size === 1;
+          await runTimers();
+          closeTopModal();
+          const clearedAfterAutoRetry = keptAfter1Drop && getSetupMsgEl().textContent === '' && vaultUnresolvedResetReason === null;
+          // Now fail 2 GETs and verify manual Retry Check
+          timers.clear();
+          serverVaultState = {{ needs_setup: true, setup_state: 'fresh', locked: true, paired: false, encrypted: false, corrupted: false }};
+          vaultUnresolvedResetReason = 'reset_unverified';
+          enterVaultLockedState({{ ...serverVaultState }});
+          openTotpVaultModal();
+          await flush();
+          clickBtn(modalRoot.lastElementChild, t('totp_tab_add')).onclick();
+          byId['tv-issuer'].value = 'Acme';
+          byId['tv-account'].value = 'u@example.com';
+          byId['tv-secret'].value = 'JBSWY3DPEHPK3PXP';
+          vaultStatusFailCount = 2;
+          await findNodes(modalRoot.lastElementChild, (n) => n.tag === 'form')[0].onsubmit({{ preventDefault() {{}} }});
+          await flush();
+          await runTimers();
+          const retryBtnShown = hasRetryBtn() && getSetupMsgEl().textContent === t('vlt_reset_incomplete');
+          await byId['vlt-setup-retry-check-btn'].onclick();
+          await flush();
+          closeTopModal();
+          const dropRetryAndManualRetryCheck = clearedAfterAutoRetry && retryBtnShown && !hasRetryBtn() && getSetupMsgEl().textContent === '';
+
+          // §21/§22 CI #5: Short Setup password validation cancels reset auto-retry timer and preserves draft
+          timers.clear();
+          serverVaultState = {{ needs_setup: true, setup_state: 'fresh', locked: true, paired: false, encrypted: false, corrupted: false }};
+          vaultUnresolvedResetReason = 'reset_unverified';
+          enterVaultLockedState({{ ...serverVaultState }});
+          byId['vlt-setup-pw'].value = 'abc';
+          openTotpVaultModal();
+          await flush();
+          clickBtn(modalRoot.lastElementChild, t('totp_tab_add')).onclick();
+          byId['tv-issuer'].value = 'Acme';
+          byId['tv-account'].value = 'u@example.com';
+          byId['tv-secret'].value = 'JBSWY3DPEHPK3PXP';
+          vaultStatusFailCount = 1;
+          await findNodes(modalRoot.lastElementChild, (n) => n.tag === 'form')[0].onsubmit({{ preventDefault() {{}} }});
+          await flush();
+          closeTopModal();
+          const callsBeforeVal = vaultStatusCalls;
+          await byId['vlt-setup-form'].onsubmit({{ preventDefault() {{}} }});
+          await runTimers();
+          const validationCancelsResetRetry = (
+            vaultStatusCalls === callsBeforeVal
+            && getSetupMsgEl().textContent === t('vlt_setup_short')
+            && byId['vlt-setup-pw'].value === 'abc'
+            && !hasRetryBtn()
+          );
+
+          // §22 CI #6 (Finding #1): Pending password op clears Retry Check button along with reset warning
+          timers.clear();
+          serverVaultState = {{ needs_setup: true, setup_state: 'fresh', locked: true, paired: false, encrypted: false, corrupted: false }};
+          serverTotpState = {{ encrypted: false, locked: false, paired: false, corrupted: false, entry_count: 0, groups: [], unsynced_profiles: 0 }};
+          vaultUnresolvedResetReason = 'reset_unverified';
+          enterVaultLockedState({{ ...serverVaultState }});
+          openTotpVaultModal();
+          await flush();
+          clickBtn(modalRoot.lastElementChild, t('totp_tab_add')).onclick();
+          byId['tv-issuer'].value = 'Acme';
+          byId['tv-account'].value = 'u@example.com';
+          byId['tv-secret'].value = 'JBSWY3DPEHPK3PXP';
+          vaultStatusFailCount = 2;
+          await findNodes(modalRoot.lastElementChild, (n) => n.tag === 'form')[0].onsubmit({{ preventDefault() {{}} }});
+          await flush();
+          await runTimers();
+          const retryBeforePending = hasRetryBtn();
+          totpPasswordErr = new Error('network dropped');
+          totpStatusOverride = {{ ...serverTotpState, totp_password_op_state: 'not_seen' }};
+          clickBtn(modalRoot.lastElementChild, t('totp_tab_security')).onclick();
+          await flush();
+          byId['tv-pw-new'].value = 'FirstPw!99';
+          byId['tv-pw-conf'].value = 'FirstPw!99';
+          await byId['tv-pw-save-btn'].onclick();
+          await flush();
+          closeTopModal();
+          const orphanRetryClearedOnPendingOp = (
+            retryBeforePending
+            && !hasRetryBtn()
+            && getSetupMsgEl().textContent === ''
+            && vaultUnresolvedResetReason === null
+          );
+          totpPasswordErr = null;
+          totpStatusOverride = null;
+
+          // §24 Hướng 2 #1: empty Sync proof retires on Setup dispose() even when post-write GET fails;
+          // and server reset_pending boolean is authoritative on fresh status.
+          timers.clear();
+          _clearTotpPendingOp?.();
+          vaultSetupAmbiguous = false;
+          totpStatusUnknown = false;
+          totpUncertainWriteKind = null;
+          serverVaultState = {{ needs_setup: true, setup_state: 'fresh', locked: true, paired: false, encrypted: false, corrupted: false }};
+          serverTotpState = {{ encrypted: false, locked: false, paired: false, corrupted: false, entry_count: 0, groups: [], unsynced_profiles: 0 }};
+          vaultUnresolvedResetReason = 'reset_unverified';
+          enterVaultLockedState({{ ...serverVaultState }});
+          openTotpVaultModal();
+          await flush();
+          vaultStatusFailCount = 2;
+          await syncProfiles();
+          await flush();
+          closeTopModal();
+          closeVaultOverlay();
+          const reasonAfterDispose = vaultUnresolvedResetReason;
+          vaultStatusFailCount = 0;
+          await openVaultOverlay();
+          await flush();
+          const clearedAfterEmptyDispose = reasonAfterDispose === null && getSetupMsgEl().textContent === '';
+          // Authoritative reset_pending boolean: false clears, true preserves.
+          vaultUnresolvedResetReason = 'reset_unverified';
+          enterVaultLockedState({{ ...serverVaultState, reset_pending: false }});
+          const falseClearsReason = vaultUnresolvedResetReason === null && getSetupMsgEl().textContent === '';
+          vaultUnresolvedResetReason = 'reset_unverified';
+          enterVaultLockedState({{ ...serverVaultState, reset_pending: true }});
+          const trueKeepsReason = vaultUnresolvedResetReason === 'reset_unverified' && getSetupMsgEl().textContent === t('vlt_reset_incomplete');
+          const emptyRepairSurvivesTeardownAndResetPendingFalse = clearedAfterEmptyDispose && falseClearsReason && trueKeepsReason;
+
+          // §24 Hướng 2 #2: module-scoped manual Save lock survives Escape + Back -> Vault reopen.
+          timers.clear();
+          vaultUnresolvedResetReason = null;
+          enterVaultLockedState({{ ...serverVaultState, reset_pending: false }});
+          let finishCrossOverlaySave;
+          holdTotpEntries = {{ promise: new Promise((resolve) => {{ finishCrossOverlaySave = resolve; }}) }};
+          const postsBeforeBack = totpEntriesPosts;
+          const pCrossOverlay = (await openAdd()).submit();
+          closeTopModal();
+          closeVaultOverlay();
+          await openVaultOverlay();
+          await flush();
+          const reopenedAfterBack = await openAdd();
+          const busyAfterBack = reopenedAfterBack.save.disabled;
+          const dupAfterBack = reopenedAfterBack.submit();
+          finishCrossOverlaySave();
+          await Promise.all([pCrossOverlay, dupAfterBack]);
+          await flush();
+          holdTotpEntries = null;
+          const saveBusyAcrossBackAndReopen = (
+            busyAfterBack
+            && !reopenedAfterBack.save.disabled
+            && totpEntriesPosts === postsBeforeBack + 1
+          );
+          closeTopModal();
+
+          console.log(JSON.stringify({{
+            warnBeforeAdd,
+            clearedAfterAdd,
+            draftPreserved,
+            clearedAfterPw,
+            stateBVisible,
+            validationPreserved,
+            add409Immediate,
+            add409ViReopen,
+            pw409Immediate,
+            genericIgnored,
+            staleIgnored,
+            oldStatusIgnoredAfterAdd,
+            doubleSubmitBlockedAndOverlapIgnored,
+            guardedReopen,
+            crossEarly,
+            crossLate,
+            sync0BlocksLate409,
+            dropRetryAndManualRetryCheck,
+            validationCancelsResetRetry,
+            orphanRetryClearedOnPendingOp,
+            emptyRepairSurvivesTeardownAndResetPendingFalse,
+            saveBusyAcrossBackAndReopen,
+          }}));
+        }})();
+        """
+    )
+    assert result == {
+        "warnBeforeAdd": True,
+        "clearedAfterAdd": True,
+        "draftPreserved": True,
+        "clearedAfterPw": True,
+        "stateBVisible": True,
+        "validationPreserved": True,
+        "add409Immediate": True,
+        "add409ViReopen": True,
+        "pw409Immediate": True,
+        "genericIgnored": True,
+        "staleIgnored": True,
+        "oldStatusIgnoredAfterAdd": True,
+        "doubleSubmitBlockedAndOverlapIgnored": True,
+        "guardedReopen": True,
+        "crossEarly": True,
+        "crossLate": True,
+        "sync0BlocksLate409": True,
+        "dropRetryAndManualRetryCheck": True,
+        "validationCancelsResetRetry": True,
+        "orphanRetryClearedOnPendingOp": True,
+        "emptyRepairSurvivesTeardownAndResetPendingFalse": True,
+        "saveBusyAcrossBackAndReopen": True,
+    }

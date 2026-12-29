@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import collections
 import contextlib
+import errno
 import hashlib
 import hmac
 import itertools
@@ -12,6 +13,8 @@ import json
 import os
 import re
 import secrets
+import shutil
+import stat
 import threading
 import time
 from collections.abc import Callable
@@ -29,7 +32,9 @@ from .crypto import (
     MAX_SECRETS_ITEMS,
     MIN_BACKUP_PASSPHRASE_LEN,
     MIN_MASTER_PASSWORD_LEN,
+    SECRETS_VAULT_AAD,
     TOTP_BACKUP_MAX_ENTRIES,
+    TOTP_VAULT_AAD,
     UNIFIED_BACKUP_AAD,
     UNIFIED_BACKUP_MAX_DECODED_BYTES,
     UNIFIED_BACKUP_MAX_WIRE_BYTES,
@@ -48,9 +53,13 @@ from .crypto import (
     elapsed_clock,
     encrypt_blob,
     fsync_dir,
+    generate_recovery_key,
+    normalize_recovery_key,
     parse_kdf_block,
+    seal_vault_key_for_recovery,
     sha256_bytes,
     sha256_file,
+    validate_recovery_block,
     write_staged_file,
 )
 from .importers import parse_import_source
@@ -68,10 +77,13 @@ logger = get_logger("vault.coordinator")
 
 PAIRED_MARKER_NAME = ".ronc_vault_paired.json"
 TX_JOURNAL_NAME = ".ronc_vault_tx.json"
+RESET_PENDING_NAME = ".ronc_vault_reset_pending.json"
 PAIRED_MARKER_FORMAT = "ronc-vault-paired"
 TX_JOURNAL_FORMAT = "ronc-vault-tx"
+RESET_PENDING_FORMAT = "ronc-vault-reset-pending"
 UNIFIED_BACKUP_FORMAT = "ronc-unified-backup"
 FORMAT_VERSION = 1
+_ARCHIVE_DIR_RE = re.compile(r"^vault-archived-[0-9]{8}-[0-9]{6}-[0-9a-f]{8}$")
 
 MAX_SESSIONS = 16
 MAX_SETTINGS_SEQ = 10**18
@@ -177,31 +189,134 @@ def _classify_live_target(
     return "OTHER"
 
 
-def recover_pending_tx_on_disk(
+def _read_regular_nofollow(path: Path) -> bytes:
+    """Read a regular file without following symlinks."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    fd = os.open(str(path), flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(errno.ELOOP, f"Expected regular file: {path}")
+        chunks: list[bytes] = []
+        while True:
+            buf = os.read(fd, 65536)
+            if not buf:
+                break
+            chunks.append(buf)
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+
+
+def _lstat_optional(path: Path) -> os.stat_result | None:
+    try:
+        return os.lstat(path)
+    except FileNotFoundError:
+        return None
+
+
+def _sha256_regular_nofollow(path: Path) -> str | None:
+    """A failed read is not evidence of a missing stage."""
+    st = _lstat_optional(path)
+    if st is None or not stat.S_ISREG(st.st_mode):
+        return None
+    return sha256_bytes(_read_regular_nofollow(path))
+
+
+def _ensure_private_archive_dir(archive_dir: Path) -> None:
+    """Create archive directory with strict 0700 mode on POSIX; fail closed if not private."""
+    os.mkdir(archive_dir, 0o700)
+    try:
+        if os.name != "nt":
+            os.chmod(archive_dir, 0o700)
+            st = os.lstat(archive_dir)
+            if not stat.S_ISDIR(st.st_mode) or (stat.S_IMODE(st.st_mode) & 0o077) != 0:
+                raise PermissionError(f"Archive directory is not private (0700): {archive_dir}")
+    except Exception:
+        with contextlib.suppress(OSError):
+            os.rmdir(archive_dir)
+        raise
+
+
+def _rename_claim_file(src: Path, dst: Path, attempts: int = 10) -> None:
+    """Move src into a new private slot without clobbering dst; retry Windows AV locks."""
+    tries = attempts if os.name == "nt" else 1
+    for i in range(tries):
+        try:
+            os.rename(src, dst)
+            return
+        except PermissionError:
+            if i == tries - 1:
+                raise
+            time.sleep(0.02 * (i + 1))
+
+
+def _copy_file_private_verified(src: Path, dst: Path) -> str:
+    """Copy a regular file without following symlinks into a new 0600 file and verify SHA-256."""
+    rflags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    wflags = (
+        os.O_WRONLY
+        | os.O_CREAT
+        | os.O_EXCL
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
+    rfd = os.open(str(src), rflags)
+    try:
+        rst = os.fstat(rfd)
+        if not stat.S_ISREG(rst.st_mode):
+            raise OSError(errno.ELOOP, f"Expected regular file: {src}")
+        wfd = os.open(str(dst), wflags, 0o600)
+        try:
+            if os.name != "nt":
+                os.fchmod(wfd, 0o600)
+                wst = os.fstat(wfd)
+                if (stat.S_IMODE(wst.st_mode) & 0o077) != 0:
+                    raise PermissionError(f"Archive file is not private (0600): {dst}")
+            h = hashlib.sha256()
+            copied = 0
+            while True:
+                chunk = os.read(rfd, 65536)
+                if not chunk:
+                    break
+                h.update(chunk)
+                view = memoryview(chunk)
+                written = 0
+                while written < len(view):
+                    n = os.write(wfd, view[written:])
+                    if n <= 0:
+                        raise OSError(errno.EIO, f"Short write while archiving {dst}")
+                    written += n
+                copied += len(chunk)
+            os.fsync(wfd)
+            src_digest = h.hexdigest()
+        finally:
+            os.close(wfd)
+    finally:
+        os.close(rfd)
+    dst_digest = _sha256_regular_nofollow(dst)
+    if dst_digest != src_digest or os.lstat(dst).st_size != copied:
+        raise OSError(errno.EIO, f"Archive copy verification failed for {dst}")
+    return src_digest
+
+
+def _parse_and_validate_tx_journal(
     *,
     journal_path: str | Path,
     secrets_path: str | Path,
     totp_path: str | Path,
     marker_path: str | Path,
-) -> str:
-    """Recover an interrupted cross-file transaction under held multi_store_lease (§14.1).
-
-    Returns: "none" | "committed" | "aborted". Raises VaultCorruptionError on K5b or CONFLICT.
-    """
+) -> tuple[str, list[dict[str, Any]], str | None] | None:
+    """Strictly parse and validate a transaction journal without following symlinks."""
     jpath = Path(journal_path)
-    parent_dirs = {
-        Path(os.path.abspath(str(secrets_path))).parent,
-        Path(os.path.abspath(str(totp_path))).parent,
-        Path(os.path.abspath(str(marker_path))).parent,
-        Path(os.path.abspath(str(jpath))).parent,
-    }
-    if not jpath.exists():
-        # Never sweep unowned .tx-*.tmp files when journal is absent (#2).
-        return "none"
+    if not os.path.lexists(jpath):
+        return None
+    if os.path.islink(jpath):
+        raise VaultCorruptionError("Vault transaction journal cannot be a symlink")
 
     try:
-        journal = json.loads(jpath.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
+        journal = json.loads(_read_regular_nofollow(jpath).decode("utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError) as exc:
         raise VaultCorruptionError(f"Unreadable vault transaction journal: {exc}") from exc
 
     if (
@@ -280,12 +395,46 @@ def recover_pending_tx_on_disk(
     if seen_roles != expected_roles:
         raise VaultCorruptionError("Transaction journal does not match configured vault targets")
 
+    inv_marker_sha: str | None = None
     if len(targets) == 2:
         inv_marker_sha = journal.get("expected_invariant_marker_sha256")
         if not _is_hex_len(inv_marker_sha, 64):
             raise VaultCorruptionError(
                 "Pending 2-target transaction missing valid marker invariant"
             )
+    return txid, parsed_targets, inv_marker_sha
+
+
+def recover_pending_tx_on_disk(
+    *,
+    journal_path: str | Path,
+    secrets_path: str | Path,
+    totp_path: str | Path,
+    marker_path: str | Path,
+) -> str:
+    """Recover an interrupted cross-file transaction under held multi_store_lease (§14.1).
+
+    Returns: "none" | "committed" | "aborted". Raises VaultCorruptionError on K5b or CONFLICT.
+    """
+    jpath = Path(journal_path)
+    parent_dirs = {
+        Path(os.path.abspath(str(secrets_path))).parent,
+        Path(os.path.abspath(str(totp_path))).parent,
+        Path(os.path.abspath(str(marker_path))).parent,
+        Path(os.path.abspath(str(jpath))).parent,
+    }
+    parsed = _parse_and_validate_tx_journal(
+        journal_path=jpath,
+        secrets_path=secrets_path,
+        totp_path=totp_path,
+        marker_path=marker_path,
+    )
+    if parsed is None:
+        # Never sweep unowned .tx-*.tmp files when journal is absent (#2).
+        return "none"
+    _txid, parsed_targets, inv_marker_sha = parsed
+
+    if len(parsed_targets) == 2:
         cur_marker_sha = sha256_file(marker_path)
         if cur_marker_sha != inv_marker_sha:
             raise VaultCorruptionError(
@@ -317,11 +466,11 @@ def recover_pending_tx_on_disk(
         fsync_dir(jpath.parent)
         return "committed"
 
-    # Validate required stages for every target still in OLD.
+    # Validate required stages for every target still in OLD without following symlinks.
     stages_valid = True
     for pt in parsed_targets:
         if pt["status"] == "OLD":
-            stage_sha = sha256_file(pt["stage_path"])
+            stage_sha = _sha256_regular_nofollow(pt["stage_path"])
             if stage_sha is None or stage_sha != pt["new_sha256"]:
                 stages_valid = False
                 break
@@ -483,7 +632,9 @@ def _inspect_totp_file_kind(path: str) -> tuple[str, int, str | None]:
     """Return ('absent' | 'plain' | 'encrypted' | 'corrupt', entry_count, error)."""
     try:
         raw = Path(path).read_bytes()
-    except FileNotFoundError:
+    except FileNotFoundError as exc:
+        if os.path.lexists(path):
+            return "corrupt", 0, f"Unreadable 2FA vault entry: {exc}"
         return "absent", 0, None
     except OSError as exc:
         return "corrupt", 0, str(exc)
@@ -502,6 +653,11 @@ def _inspect_totp_file_kind(path: str) -> tuple[str, int, str | None]:
     cnt = env.get("entry_count", 0)
     if type(cnt) is not int or cnt < 0:
         return "corrupt", 0, "Invalid entry_count in 2FA vault"
+    if is_enc:
+        try:
+            validate_recovery_block(env.get("recovery"))
+        except VaultCorruptionError as exc:
+            return "corrupt", 0, str(exc)
     return ("encrypted" if is_enc else "plain"), cnt, None
 
 
@@ -509,7 +665,9 @@ def _inspect_secrets_file_kind(path: str) -> tuple[str, int, int, str | None]:
     """Return ('absent' | 'encrypted' | 'corrupt', item_count, vault_count, error)."""
     try:
         raw = Path(path).read_bytes()
-    except FileNotFoundError:
+    except FileNotFoundError as exc:
+        if os.path.lexists(path):
+            return "corrupt", 0, 0, f"Unreadable secrets vault entry: {exc}"
         return "absent", 0, 0, None
     except OSError as exc:
         return "corrupt", 0, 0, str(exc)
@@ -528,6 +686,10 @@ def _inspect_secrets_file_kind(path: str) -> tuple[str, int, int, str | None]:
     vc = env.get("vault_count", 0)
     if type(ic) is not int or ic < 0 or type(vc) is not int or vc < 0:
         return "corrupt", 0, 0, "Invalid item_count/vault_count in secrets vault"
+    try:
+        validate_recovery_block(env.get("recovery"))
+    except VaultCorruptionError as exc:
+        return "corrupt", 0, 0, str(exc)
     return "encrypted", ic, vc, None
 
 
@@ -594,12 +756,26 @@ class VaultCoordinator:
     def journal_path(self) -> str:
         return str(Path(os.path.abspath(self.secrets_path)).parent / TX_JOURNAL_NAME)
 
+    @property
+    def reset_pending_path(self) -> str:
+        return str(Path(os.path.abspath(self.secrets_path)).parent / RESET_PENDING_NAME)
+
     def is_paired_on_disk(self) -> bool:
-        """True if any paired-vault artifact exists on disk (secrets, marker, or journal)."""
+        """True if any paired-vault artifact exists on disk (secrets, marker, journal, or pending reset)."""
         return (
-            os.path.exists(self.secrets_path)
-            or os.path.exists(self.marker_path)
-            or os.path.exists(self.journal_path)
+            os.path.lexists(self.secrets_path)
+            or os.path.lexists(self.marker_path)
+            or os.path.lexists(self.journal_path)
+            or os.path.lexists(self.reset_pending_path)
+        )
+
+    def _has_paired_or_pending_totp_on_disk(self) -> bool:
+        """True when paired artifacts exist, or a pending reset still has a public 2FA file."""
+        return (
+            os.path.lexists(self.secrets_path)
+            or os.path.lexists(self.marker_path)
+            or os.path.lexists(self.journal_path)
+            or (os.path.lexists(self.reset_pending_path) and os.path.lexists(self.totp_path))
         )
 
     def _throttle_key(self) -> str:
@@ -677,7 +853,7 @@ class VaultCoordinator:
     @contextlib.contextmanager
     def track_standalone_password_op(self, op_id: str | None = None):
         """Track non-secret settlement state of standalone password writes across Retry/reload."""
-        if self.is_paired_on_disk():
+        if self._has_paired_or_pending_totp_on_disk():
             yield
             return
         norm_id = self._normalize_password_op_id(op_id)
@@ -761,7 +937,7 @@ class VaultCoordinator:
         self.secrets_vault._clear_key_locked()
         # Preserve genuine unpaired plaintext 2FA store on emergency lock (R3 #4).
         if (
-            not self.is_paired_on_disk()
+            not self._has_paired_or_pending_totp_on_disk()
             and not self.totp_vault._encrypted
             and self.totp_vault._corrupt_error is None
         ):
@@ -871,7 +1047,7 @@ class VaultCoordinator:
     def _classify_disk_locked(self) -> str:
         s_kind, _s_ic, _s_vc, s_err = _inspect_secrets_file_kind(self.secrets_path)
         t_kind, _t_cnt, t_err = _inspect_totp_file_kind(self.totp_path)
-        marker_exists = os.path.exists(self.marker_path)
+        marker_exists = os.path.lexists(self.marker_path)
         marker_valid = False
         marker_err: str | None = None
         if marker_exists:
@@ -919,12 +1095,18 @@ class VaultCoordinator:
             self._confirmed_corrupt_files.pop(role, None)
 
         self._corrupt_error = None
-        if s_kind == "absent" and t_kind == "absent" and not marker_valid:
-            return "fresh_install"
-        if s_kind == "absent" and t_kind == "plain" and not marker_valid:
-            return "plaintext_totp_only"
-        if s_kind == "absent" and t_kind == "encrypted" and not marker_valid:
-            return "encrypted_totp_only"
+        if s_kind == "absent" and not marker_valid:
+            if t_kind == "absent":
+                return "fresh_install"
+            # A partially claimed pair is not a standalone 2FA store. Keep it
+            # read-only and offer confirmed Reset, not Setup or standalone edits.
+            if _lstat_optional(Path(self.reset_pending_path)) is not None:
+                self._corrupt_error = "Vault reset is incomplete"
+                return "corrupted_or_unreadable"
+            if t_kind == "plain":
+                return "plaintext_totp_only"
+            if t_kind == "encrypted":
+                return "encrypted_totp_only"
         if s_kind == "encrypted" and t_kind == "encrypted":
             if not marker_valid:
                 # Auto-create paired marker atomically strictly inside paired_gate (§14.1)
@@ -1025,7 +1207,8 @@ class VaultCoordinator:
                 t_raw = self.totp_vault._read_raw(self.totp_path)
                 prev_t_key = self.totp_vault._last_store_key
                 if (self.totp_path, t_raw) != prev_t_key or (
-                    prev_state == "corrupted_or_unreadable" and state == "plaintext_totp_only"
+                    prev_state == "corrupted_or_unreadable"
+                    and state in ("fresh_install", "plaintext_totp_only")
                 ):
                     prev_t_kdf = self.totp_vault._master_kdf
                     self.totp_vault._apply_raw_locked(self.totp_path, t_raw, strict=False)
@@ -1096,6 +1279,10 @@ class VaultCoordinator:
                         "unlocked_for_client": False,
                         "totp_encrypted": state == "encrypted_totp_only",
                         "corrupted": False,
+                        "reset_pending": bool(
+                            state == "fresh_install"
+                            and _lstat_optional(Path(self.reset_pending_path)) is not None
+                        ),
                         **self._standalone_pw_op_fields(),
                     }
                 # Session rule FIRST before exposing any paired recovery flags!
@@ -1111,6 +1298,13 @@ class VaultCoordinator:
                 wt_count = 0
                 if not self.secrets_vault._locked and self.secrets_vault._master_key is not None:
                     wt_count = self.secrets_vault.watchtower_summary_locked()["total_flagged"]
+                has_rec = bool(
+                    self.secrets_vault._recovery_block is not None
+                    and (
+                        state == "missing_totp_partner"
+                        or self.totp_vault._recovery_block is not None
+                    )
+                )
                 return {
                     "initialized": True,
                     "needs_setup": False,
@@ -1123,6 +1317,7 @@ class VaultCoordinator:
                     ),
                     "totp_missing": bool(state == "missing_totp_partner"),
                     "corrupted": False,
+                    "has_recovery_key": has_rec,
                     "auto_lock_minutes": self.secrets_vault._auto_lock_minutes,
                     "settings_version": self._settings_version,
                     "item_count": len(self.secrets_vault._items),
@@ -1294,6 +1489,10 @@ class VaultCoordinator:
                 if state == "paired_encrypted":
                     raise VaultConflictError("Vault is already initialized", code="already_setup")
 
+                # A crash after the final move can look like an unused vault.
+                # Setup must never finish a reset by moving a still-public file.
+                self._finish_pending_reset_before_fresh_write_locked()
+
                 now = time.time()
                 existing_totp_entries: dict[str, TotpEntry] = {}
                 if state == "plaintext_totp_only":
@@ -1354,11 +1553,25 @@ class VaultCoordinator:
                 }
                 items: dict[str, SecretItem] = {}
 
+                recovery_key, rec_pub_bytes = generate_recovery_key()
+                s_rec = seal_vault_key_for_recovery(s_key, rec_pub_bytes, aad=SECRETS_VAULT_AAD)
+                t_rec = seal_vault_key_for_recovery(t_key, rec_pub_bytes, aad=TOTP_VAULT_AAD)
+
                 s_bytes = self.secrets_vault._build_encrypted_bytes(
-                    vaults, items, s_key, s_kdf, auto_lock_minutes=15, now=now
+                    vaults,
+                    items,
+                    s_key,
+                    s_kdf,
+                    auto_lock_minutes=15,
+                    now=now,
+                    recovery_block=s_rec,
                 )
                 t_bytes = self.totp_vault._build_encrypted_bytes(
-                    existing_totp_entries, t_key, t_kdf, now=now
+                    existing_totp_entries,
+                    t_key,
+                    t_kdf,
+                    now=now,
+                    recovery_block=t_rec,
                 )
                 m_bytes = _build_paired_marker_bytes(created_at=now)
 
@@ -1375,10 +1588,22 @@ class VaultCoordinator:
                     fault_hook=self._fault_hook,
                 )
                 self.secrets_vault._apply_committed_encrypted_locked(
-                    self.secrets_path, s_bytes, vaults, items, 15, s_key, s_kdf
+                    self.secrets_path,
+                    s_bytes,
+                    vaults,
+                    items,
+                    15,
+                    s_key,
+                    s_kdf,
+                    recovery_block=s_rec,
                 )
                 self.totp_vault._apply_committed_encrypted_locked(
-                    self.totp_path, t_bytes, existing_totp_entries, t_key, t_kdf
+                    self.totp_path,
+                    t_bytes,
+                    existing_totp_entries,
+                    t_key,
+                    t_kdf,
+                    recovery_block=t_rec,
                 )
                 self._totp_password_mismatch = False
                 self._idle_policy_loaded = True
@@ -1389,6 +1614,8 @@ class VaultCoordinator:
                     "session_token": token,
                     "paired": True,
                     "totp_entry_count": len(existing_totp_entries),
+                    "recovery_key": recovery_key,
+                    "has_recovery_key": True,
                 }
         finally:
             _EXPENSIVE_OP_SEM.release()
@@ -1445,15 +1672,29 @@ class VaultCoordinator:
                             self._record_confirmed_corruption_locked("totp", raw_t, str(exc))
                             raise VaultConflictError(str(exc), code="vault_corrupted") from exc
 
+                s_rec = self.secrets_vault._extract_recovery_block_from_raw(raw_s)
                 self.secrets_vault._apply_committed_encrypted_locked(
-                    self.secrets_path, raw_s, vaults, items, auto_lock, s_key, s_kdf
+                    self.secrets_path,
+                    raw_s,
+                    vaults,
+                    items,
+                    auto_lock,
+                    s_key,
+                    s_kdf,
+                    recovery_block=s_rec,
                 )
                 self._idle_policy_loaded = True
                 self._throttle.reset(tkey)
                 if totp_result is not None and raw_t is not None:
                     entries, t_key, t_kdf = totp_result
+                    t_rec = self.totp_vault._extract_recovery_block_from_raw(raw_t)
                     self.totp_vault._apply_committed_encrypted_locked(
-                        self.totp_path, raw_t, entries, t_key, t_kdf
+                        self.totp_path,
+                        raw_t,
+                        entries,
+                        t_key,
+                        t_kdf,
+                        recovery_block=t_rec,
                     )
                 else:
                     if state == "paired_encrypted" and totp_missing:
@@ -1503,8 +1744,9 @@ class VaultCoordinator:
                 except VaultCorruptionError as exc:
                     self._record_confirmed_corruption_locked("totp", raw_t, str(exc))
                     raise VaultConflictError(str(exc), code="vault_corrupted") from exc
+                t_rec = self.totp_vault._extract_recovery_block_from_raw(raw_t)
                 self.totp_vault._apply_committed_encrypted_locked(
-                    self.totp_path, raw_t, entries, t_key, t_kdf
+                    self.totp_path, raw_t, entries, t_key, t_kdf, recovery_block=t_rec
                 )
                 self._throttle.reset(tkey)
                 token = self._issue_session_locked(self._totp_sessions)
@@ -1527,12 +1769,11 @@ class VaultCoordinator:
             try:
                 with self.paired_gate() as state:
                     paired_on_disk = self.is_paired_on_disk()
-                    if not paired_on_disk and state in (
+                    if state in (
                         "fresh_install",
                         "plaintext_totp_only",
                         "encrypted_totp_only",
-                        "corrupted_or_unreadable",
-                    ):
+                    ) or (state == "corrupted_or_unreadable" and not paired_on_disk):
                         if state == "corrupted_or_unreadable":
                             raise VaultCorruptionError(
                                 self.totp_vault._corrupt_error
@@ -1570,8 +1811,9 @@ class VaultCoordinator:
                     except VaultCorruptionError as exc:
                         self._record_confirmed_corruption_locked("totp", raw_t, str(exc))
                         raise VaultConflictError(str(exc), code="vault_corrupted") from exc
+                    t_rec = self.totp_vault._extract_recovery_block_from_raw(raw_t)
                     self.totp_vault._apply_committed_encrypted_locked(
-                        self.totp_path, raw_t, entries, t_key, t_kdf
+                        self.totp_path, raw_t, entries, t_key, t_kdf, recovery_block=t_rec
                     )
                     self._throttle.reset(tkey)
                     token = self._issue_session_locked(self._totp_sessions)
@@ -1595,12 +1837,11 @@ class VaultCoordinator:
         """Hold paired_gate() across authorization and the actual TOTP read/write (#6, #19)."""
         with self.paired_gate() as state:
             paired_on_disk = self.is_paired_on_disk()
-            if not paired_on_disk and state in (
+            if state in (
                 "fresh_install",
                 "plaintext_totp_only",
                 "encrypted_totp_only",
-                "corrupted_or_unreadable",
-            ):
+            ) or (state == "corrupted_or_unreadable" and not paired_on_disk):
                 yield False
                 return
             active, _is_vault = self._resolve_totp_caller_locked(vault_session, totp_session)
@@ -1884,12 +2125,14 @@ class VaultCoordinator:
                 self.secrets_vault._master_kdf,
                 auto_lock_minutes=self.secrets_vault._auto_lock_minutes,
                 now=ts,
+                recovery_block=self.secrets_vault._recovery_block,
             )
             t_bytes = self.totp_vault._build_encrypted_bytes(
                 new_totp,
                 self.totp_vault._master_key,
                 self.totp_vault._master_kdf,
                 now=ts,
+                recovery_block=self.totp_vault._recovery_block,
             )
             commit_tx_targets(
                 op="delete_totp_entry",
@@ -1908,6 +2151,7 @@ class VaultCoordinator:
                 new_totp,
                 self.totp_vault._master_key,
                 self.totp_vault._master_kdf,
+                recovery_block=self.totp_vault._recovery_block,
             )
             self.secrets_vault._apply_committed_encrypted_locked(
                 self.secrets_path,
@@ -1917,6 +2161,7 @@ class VaultCoordinator:
                 self.secrets_vault._auto_lock_minutes,
                 self.secrets_vault._master_key,
                 self.secrets_vault._master_kdf,
+                recovery_block=self.secrets_vault._recovery_block,
             )
             return True
 
@@ -2010,10 +2255,26 @@ class VaultCoordinator:
         )
         t_key = derive_key(new_password, t_salt)
 
+        existing_s_rec = self.secrets_vault._extract_recovery_block_from_raw(raw_s)
+        s_rec: dict[str, str] | None = None
+        t_rec: dict[str, str] | None = None
+        if existing_s_rec is not None:
+            rec_pub_bytes = base64.b64decode(existing_s_rec["pub"], validate=True)
+            s_rec = seal_vault_key_for_recovery(s_key, rec_pub_bytes, aad=SECRETS_VAULT_AAD)
+            t_rec = seal_vault_key_for_recovery(t_key, rec_pub_bytes, aad=TOTP_VAULT_AAD)
+
         s_bytes = self.secrets_vault._build_encrypted_bytes(
-            vaults, items, s_key, s_kdf, auto_lock_minutes=auto_lock, now=now
+            vaults,
+            items,
+            s_key,
+            s_kdf,
+            auto_lock_minutes=auto_lock,
+            now=now,
+            recovery_block=s_rec,
         )
-        t_bytes = self.totp_vault._build_encrypted_bytes(entries, t_key, t_kdf, now=now)
+        t_bytes = self.totp_vault._build_encrypted_bytes(
+            entries, t_key, t_kdf, now=now, recovery_block=t_rec
+        )
 
         commit_tx_targets(
             op="rotate_master_password",
@@ -2116,7 +2377,14 @@ class VaultCoordinator:
                     DEFAULT_SCRYPT_P,
                 )
                 t_key = derive_key(master_password, t_salt)
-                t_bytes = self.totp_vault._build_encrypted_bytes(entries, t_key, t_kdf, now=now)
+                existing_s_rec = self.secrets_vault._extract_recovery_block_from_raw(raw_s)
+                t_rec: dict[str, str] | None = None
+                if existing_s_rec is not None:
+                    rec_pub_bytes = base64.b64decode(existing_s_rec["pub"], validate=True)
+                    t_rec = seal_vault_key_for_recovery(t_key, rec_pub_bytes, aad=TOTP_VAULT_AAD)
+                t_bytes = self.totp_vault._build_encrypted_bytes(
+                    entries, t_key, t_kdf, now=now, recovery_block=t_rec
+                )
 
                 commit_tx_targets(
                     op="resync_totp",
@@ -2130,7 +2398,7 @@ class VaultCoordinator:
                     fault_hook=self._fault_hook,
                 )
                 self.totp_vault._apply_committed_encrypted_locked(
-                    self.totp_path, t_bytes, entries, t_key, t_kdf
+                    self.totp_path, t_bytes, entries, t_key, t_kdf, recovery_block=t_rec
                 )
                 self._totp_password_mismatch = False
                 # Revoke any X-Totp-Session minted with the old mismatched password (§10.2, §12.2, P2 #2).
@@ -2139,6 +2407,638 @@ class VaultCoordinator:
                 return {"resynced": True, "entry_count": len(entries)}
         finally:
             _EXPENSIVE_OP_SEM.release()
+
+    def generate_recovery_key_for_vault(
+        self, session_token: str | None, current_password: str
+    ) -> dict[str, Any]:
+        """Generate or rotate the paired vault's X25519 Recovery Key while keeping caller active."""
+        with self.paired_gate():
+            self._require_vault_session_locked(session_token)
+        if not _EXPENSIVE_OP_SEM.acquire(timeout=0.05):
+            raise VaultThrottleError(1)
+        try:
+            with self.paired_gate() as state:
+                self._require_vault_session_locked(session_token)
+                if state == "corrupted_or_unreadable":
+                    raise VaultConflictError(
+                        self._corrupt_error or "vault_corrupted", code="vault_corrupted"
+                    )
+                if state == "missing_secrets_partner":
+                    raise VaultPairingError("secrets_missing")
+                if state == "missing_totp_partner":
+                    raise VaultPairingError("totp_missing")
+                if state != "paired_encrypted":
+                    raise VaultPairingError("Vault is not paired")
+                if self._totp_password_mismatch:
+                    raise VaultConflictError(
+                        "totp_password_mismatch", code="totp_password_mismatch"
+                    )
+
+                tkey = self._throttle_key()
+                self._throttle.check(tkey, self._clock())
+
+                raw_s = self.secrets_vault._read_raw(self.secrets_path)
+                raw_t = self.totp_vault._read_raw(self.totp_path)
+                if raw_s is None or raw_t is None:
+                    raise VaultPairingError("Paired vault file missing")
+                try:
+                    vaults, items, auto_lock, _sk, _skdf = (
+                        self.secrets_vault._decrypt_bytes_with_password(raw_s, current_password)
+                    )
+                except VaultPassphraseError:
+                    self._throttle.record_failure(tkey, self._clock())
+                    raise
+                except VaultCorruptionError as exc:
+                    self._record_confirmed_corruption_locked("secrets", raw_s, str(exc))
+                    raise VaultConflictError(str(exc), code="vault_corrupted") from exc
+                try:
+                    entries, _tk, _tkdf = self.totp_vault._decrypt_bytes_with_password(
+                        raw_t, current_password
+                    )
+                except VaultPassphraseError:
+                    self._throttle.record_failure(tkey, self._clock())
+                    raise
+                except VaultCorruptionError as exc:
+                    self._record_confirmed_corruption_locked("totp", raw_t, str(exc))
+                    raise VaultConflictError(str(exc), code="vault_corrupted") from exc
+                self._throttle.reset(tkey)
+
+                inv_marker_sha = sha256_file(self.marker_path)
+                now = time.time()
+                self.secrets_vault._purge_expired_trash_into(items, now)
+
+                recovery_key, rec_pub_bytes = generate_recovery_key()
+                s_salt = os.urandom(16)
+                s_kdf = (
+                    base64.b64encode(s_salt).decode("ascii"),
+                    DEFAULT_SCRYPT_N,
+                    DEFAULT_SCRYPT_R,
+                    DEFAULT_SCRYPT_P,
+                )
+                s_key = derive_key(current_password, s_salt)
+                s_rec = seal_vault_key_for_recovery(s_key, rec_pub_bytes, aad=SECRETS_VAULT_AAD)
+
+                t_salt = os.urandom(16)
+                t_kdf = (
+                    base64.b64encode(t_salt).decode("ascii"),
+                    DEFAULT_SCRYPT_N,
+                    DEFAULT_SCRYPT_R,
+                    DEFAULT_SCRYPT_P,
+                )
+                t_key = derive_key(current_password, t_salt)
+                t_rec = seal_vault_key_for_recovery(t_key, rec_pub_bytes, aad=TOTP_VAULT_AAD)
+
+                s_bytes = self.secrets_vault._build_encrypted_bytes(
+                    vaults,
+                    items,
+                    s_key,
+                    s_kdf,
+                    auto_lock_minutes=auto_lock,
+                    now=now,
+                    recovery_block=s_rec,
+                )
+                t_bytes = self.totp_vault._build_encrypted_bytes(
+                    entries, t_key, t_kdf, now=now, recovery_block=t_rec
+                )
+                commit_tx_targets(
+                    op="rotate_recovery_key",
+                    journal_path=self.journal_path,
+                    marker_path=self.marker_path,
+                    targets=[
+                        ("secrets", self.secrets_path, s_bytes),
+                        ("totp", self.totp_path, t_bytes),
+                    ],
+                    invariant_marker_sha256=inv_marker_sha,
+                    fault_hook=self._fault_hook,
+                )
+                self.secrets_vault._apply_committed_encrypted_locked(
+                    self.secrets_path,
+                    s_bytes,
+                    vaults,
+                    items,
+                    auto_lock,
+                    s_key,
+                    s_kdf,
+                    recovery_block=s_rec,
+                )
+                self.totp_vault._apply_committed_encrypted_locked(
+                    self.totp_path,
+                    t_bytes,
+                    entries,
+                    t_key,
+                    t_kdf,
+                    recovery_block=t_rec,
+                )
+                # Keep ONLY caller's session alive so they can copy/download the Emergency Kit.
+                caller_rec = self._lookup_valid_session_locked(session_token, self._vault_sessions)
+                self._generation += 1
+                self._vault_sessions.clear()
+                self._totp_sessions.clear()
+                if caller_rec is not None:
+                    caller_rec.generation = self._generation
+                    self._vault_sessions[caller_rec.token_hash] = caller_rec
+                    self._touch_session_locked(session_token)
+                return {"recovery_key": recovery_key, "has_recovery_key": True}
+        finally:
+            _EXPENSIVE_OP_SEM.release()
+
+    def recover_with_recovery_key(self, recovery_key: str, new_password: str) -> dict[str, Any]:
+        """Reset Master Password using the X25519 Recovery Key without losing vault data."""
+        if not isinstance(new_password, str) or len(new_password) < MIN_MASTER_PASSWORD_LEN:
+            raise VaultValidationError("password_too_short", "new_password")
+        # Validate checksum & syntax before acquiring throttle/semaphore.
+        normalize_recovery_key(recovery_key)
+
+        tkey = self._throttle_key()
+        self._throttle.check(tkey, self._clock())
+        if not _EXPENSIVE_OP_SEM.acquire(timeout=0.05):
+            raise VaultThrottleError(1)
+        try:
+            with self.paired_gate() as state:
+                if state == "corrupted_or_unreadable":
+                    raise VaultConflictError(
+                        self._corrupt_error or "vault_corrupted", code="vault_corrupted"
+                    )
+                if state == "missing_secrets_partner":
+                    raise VaultConflictError("secrets_missing", code="secrets_missing")
+                if state in ("fresh_install", "plaintext_totp_only", "encrypted_totp_only"):
+                    raise VaultConflictError("Vault is not initialized", code="needs_setup")
+
+                raw_s = self.secrets_vault._read_raw(self.secrets_path)
+                if raw_s is None:
+                    raise VaultConflictError("secrets_missing", code="secrets_missing")
+                try:
+                    vaults, items, auto_lock, _sk, _skdf, rec_pub_bytes = (
+                        self.secrets_vault._decrypt_bytes_with_recovery_key(raw_s, recovery_key)
+                    )
+                except VaultPassphraseError:
+                    self._throttle.record_failure(tkey, self._clock())
+                    raise
+                except VaultCorruptionError as exc:
+                    self._record_confirmed_corruption_locked("secrets", raw_s, str(exc))
+                    raise VaultConflictError(str(exc), code="vault_corrupted") from exc
+
+                now = time.time()
+                self.secrets_vault._purge_expired_trash_into(items, now)
+                s_salt = os.urandom(16)
+                s_kdf = (
+                    base64.b64encode(s_salt).decode("ascii"),
+                    DEFAULT_SCRYPT_N,
+                    DEFAULT_SCRYPT_R,
+                    DEFAULT_SCRYPT_P,
+                )
+                s_key = derive_key(new_password, s_salt)
+                s_rec = seal_vault_key_for_recovery(s_key, rec_pub_bytes, aad=SECRETS_VAULT_AAD)
+                s_bytes = self.secrets_vault._build_encrypted_bytes(
+                    vaults,
+                    items,
+                    s_key,
+                    s_kdf,
+                    auto_lock_minutes=auto_lock,
+                    now=now,
+                    recovery_block=s_rec,
+                )
+
+                totp_recovered = False
+                if state == "paired_encrypted":
+                    raw_t = self.totp_vault._read_raw(self.totp_path)
+                    if raw_t is None:
+                        atomic_write_bytes(self.secrets_path, s_bytes, prefix=".secrets_vault_")
+                        self.secrets_vault._last_store_key = (self.secrets_path, s_bytes)
+                    else:
+                        t_bytes_to_write = raw_t
+                        try:
+                            entries, _tk, _tkdf, t_pub = (
+                                self.totp_vault._decrypt_bytes_with_recovery_key(
+                                    raw_t, recovery_key
+                                )
+                            )
+                        except VaultPassphraseError:
+                            # 2FA had no matching recovery block: keep raw_t untouched (State F).
+                            totp_recovered = False
+                        except VaultCorruptionError as exc:
+                            self._record_confirmed_corruption_locked("totp", raw_t, str(exc))
+                            raise VaultConflictError(str(exc), code="vault_corrupted") from exc
+                        else:
+                            t_salt = os.urandom(16)
+                            t_kdf = (
+                                base64.b64encode(t_salt).decode("ascii"),
+                                DEFAULT_SCRYPT_N,
+                                DEFAULT_SCRYPT_R,
+                                DEFAULT_SCRYPT_P,
+                            )
+                            t_key = derive_key(new_password, t_salt)
+                            t_rec = seal_vault_key_for_recovery(t_key, t_pub, aad=TOTP_VAULT_AAD)
+                            t_bytes_to_write = self.totp_vault._build_encrypted_bytes(
+                                entries, t_key, t_kdf, now=now, recovery_block=t_rec
+                            )
+                            totp_recovered = True
+
+                        inv_marker_sha = sha256_file(self.marker_path)
+                        commit_tx_targets(
+                            op="recover_master_password",
+                            journal_path=self.journal_path,
+                            marker_path=self.marker_path,
+                            targets=[
+                                ("secrets", self.secrets_path, s_bytes),
+                                ("totp", self.totp_path, t_bytes_to_write),
+                            ],
+                            invariant_marker_sha256=inv_marker_sha,
+                            fault_hook=self._fault_hook,
+                        )
+                        self.secrets_vault._last_store_key = (self.secrets_path, s_bytes)
+                        self.totp_vault._last_store_key = (self.totp_path, t_bytes_to_write)
+                else:
+                    atomic_write_bytes(self.secrets_path, s_bytes, prefix=".secrets_vault_")
+                    self.secrets_vault._last_store_key = (self.secrets_path, s_bytes)
+
+                self._throttle.reset(tkey)
+                self._revoke_all_locked()
+                self._bump_standalone_lock_epoch_locked()
+                return {"recovered": True, "totp_recovered": bool(totp_recovered)}
+        finally:
+            _EXPENSIVE_OP_SEM.release()
+
+    def _reset_clear_state_locked(self) -> None:
+        self._confirmed_corrupt_files.clear()
+        self._corrupt_error = None
+        self.secrets_vault._corrupt_error = None
+        self.totp_vault._corrupt_error = None
+        self._revoke_all_locked()
+        self._bump_standalone_lock_epoch_locked()
+        self._disk_state = "fresh_install"
+        self.secrets_vault._last_store_key = None
+        self.totp_vault._last_store_key = None
+        self.totp_vault._encrypted = False
+        self.totp_vault._locked = False
+        self.secrets_vault._disk_item_count = 0
+        self.secrets_vault._disk_vault_count = 0
+        self.totp_vault._disk_entry_count = 0
+        self._throttle.reset(self._throttle_key())
+
+    def _finish_pending_reset_before_fresh_write_locked(self) -> None:
+        """Finish a verified last-claim pending reset before writing a fresh vault or 2FA store."""
+        base_dir = Path(os.path.abspath(self.secrets_path)).parent
+        try:
+            self._finish_pending_reset_locked(base_dir, before_setup=True)
+        except OSError as exc:
+            raise VaultConflictError(
+                "Cannot verify pending reset", code="reset_unverified"
+            ) from exc
+
+    def _finish_pending_reset_locked(
+        self,
+        base_dir: Path,
+        *,
+        expected: dict[str, Any] | None = None,
+        paired: bool = False,
+        before_setup: bool = False,
+    ) -> str | None:
+        """Only absence or a stale record beside a replacement pair permits a new archive."""
+        pending_path = base_dir / RESET_PENDING_NAME
+        conflict = VaultConflictError("Cannot verify pending reset", code="reset_unverified")
+        pending_stat = _lstat_optional(pending_path)
+        if pending_stat is None and expected is None:
+            return None
+        if pending_stat is None or not stat.S_ISREG(pending_stat.st_mode):
+            raise conflict
+        try:
+            doc = json.loads(_read_regular_nofollow(pending_path).decode("utf-8"))
+        except ValueError as exc:
+            raise conflict from exc
+        if (
+            not isinstance(doc, dict)
+            or (expected is not None and doc != expected)
+            or doc.get("format") != RESET_PENDING_FORMAT
+            or type(doc.get("version")) is not int
+            or doc.get("version") != FORMAT_VERSION
+        ):
+            raise conflict
+        archive_name = doc.get("archive_name")
+        entries = doc.get("entries")
+        if (
+            not isinstance(archive_name, str)
+            or not _ARCHIVE_DIR_RE.fullmatch(archive_name)
+            or not isinstance(entries, list)
+            or not entries
+        ):
+            raise conflict
+        archive_dir = base_dir / archive_name
+
+        exact_core_paths = {
+            "secrets": Path(os.path.abspath(self.secrets_path)),
+            "totp": Path(os.path.abspath(self.totp_path)),
+            "marker": Path(os.path.abspath(self.marker_path)),
+            "journal": Path(os.path.abspath(self.journal_path)),
+        }
+        sources: dict[str, Path] = {}
+        used_dst_names: set[str] = set()
+        for rec in entries:
+            if not isinstance(rec, dict):
+                raise conflict
+            role = rec.get("role")
+            raw_src = rec.get("src")
+            dst_name = rec.get("dst_name")
+            is_symlink = rec.get("is_symlink")
+            if (
+                not isinstance(role, str)
+                or role in sources
+                or not isinstance(raw_src, str)
+                or not raw_src
+                or not isinstance(dst_name, str)
+                or not dst_name
+                or "/" in dst_name
+                or "\\" in dst_name
+                or dst_name in (".", "..")
+                or dst_name in used_dst_names
+                or type(is_symlink) is not bool
+            ):
+                raise conflict
+            used_dst_names.add(dst_name)
+            src = Path(os.path.abspath(raw_src))
+            if role in exact_core_paths:
+                if not _paths_match(src, exact_core_paths[role]):
+                    raise conflict
+            elif role in {"stage_secrets", "stage_totp", "stage_paired_marker"}:
+                target = role.removeprefix("stage_")
+                core = exact_core_paths["marker" if target == "paired_marker" else target]
+                if not _paths_match(src, core.parent / src.name):
+                    raise conflict
+                if not re.fullmatch(r"\.tx-[0-9a-f]{16}-" + target + r"\.tmp", src.name):
+                    raise conflict
+            else:
+                raise conflict
+            sources[role] = src
+            if is_symlink:
+                if not isinstance(rec.get("link_target"), str):
+                    raise conflict
+            elif not _is_hex_len(rec.get("sha256"), 64):
+                raise conflict
+
+        def matches(path: Path, rec: dict[str, Any], st: os.stat_result) -> bool:
+            if rec["is_symlink"]:
+                return stat.S_ISLNK(st.st_mode) and os.readlink(path) == rec["link_target"]
+            return stat.S_ISREG(st.st_mode) and _sha256_regular_nofollow(path) == rec["sha256"]
+
+        def identity(st: os.stat_result) -> tuple[int, ...]:
+            return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+
+        def verify_archive(records) -> None:
+            ast = _lstat_optional(archive_dir)
+            if (
+                ast is None
+                or not stat.S_ISDIR(ast.st_mode)
+                or (os.name != "nt" and ast.st_mode & 0o077)
+            ):
+                raise conflict
+            for record in records:
+                dst = archive_dir / record["dst_name"]
+                dst_stat = _lstat_optional(dst)
+                if dst_stat is None or not matches(dst, record, dst_stat):
+                    raise conflict
+
+        def verify_pending() -> None:
+            if identity(os.lstat(pending_path)) != identity(pending_stat):
+                raise conflict
+
+        # A private slot beside each source works even when 2FA lives on another volume.
+        # Its deterministic name also makes a crash after rename resumable.
+        slots = {
+            role: src.parent / f".ronc-{archive_name}-{role}" / "original"
+            for role, src in sources.items()
+        }
+        claimed: set[str] = set()
+        snapshots: dict[str, tuple[int, ...]] = {}
+        empty_slot_dirs: list[Path] = []
+        changed = {
+            role
+            for role, path in exact_core_paths.items()
+            if role not in sources and _lstat_optional(path) is not None
+        }
+        for rec in entries:
+            role = rec["role"]
+            src = sources[role]
+            st = _lstat_optional(src)
+            slot = slots[role]
+            parent = _lstat_optional(slot.parent)
+            if parent is not None:
+                if not stat.S_ISDIR(parent.st_mode) or (os.name != "nt" and parent.st_mode & 0o077):
+                    raise conflict
+                held = _lstat_optional(slot)
+                if held is not None:
+                    if not matches(slot, rec, held):
+                        raise conflict
+                    claimed.add(role)
+            if st is not None:
+                if not matches(src, rec, st):
+                    changed.add(role)
+                elif role in claimed and role != "marker":
+                    # A restored copy of an old partner is not a distinct new pair.
+                    raise conflict
+                snapshots[role] = identity(st)
+            if parent is not None and role not in claimed:
+                empty_slot_dirs.append(slot.parent)
+
+        if before_setup and (snapshots or changed):
+            raise conflict
+        # Only a distinct replacement pair can retire a previous reset. A
+        # marker is reproducible; any old data claim still needs a verified copy.
+        stale = expected is None and paired and {"secrets", "totp"} <= changed
+        if changed and not stale:
+            raise conflict
+        require_archive = not stale or bool(claimed - {"marker"})
+        if require_archive:
+            verify_archive(entries)
+        verify_pending()
+        for slot_dir in empty_slot_dirs:
+            os.rmdir(slot_dir)
+            fsync_dir(slot_dir.parent)
+
+        def priority(rec: dict[str, Any]) -> int:
+            role = rec["role"]
+            if role.startswith("stage_"):
+                return 1
+            return {"journal": 0, "secrets": 2, "totp": 2, "marker": 3}[role]
+
+        def check_absent(paths) -> None:
+            if any(_lstat_optional(path) is not None for path in paths):
+                raise conflict
+
+        ordered = sorted(entries, key=priority)
+        for rec in () if stale else ordered:
+            role = rec["role"]
+            if role == "marker":
+                check_absent([exact_core_paths["secrets"], exact_core_paths["totp"]])
+            if role not in snapshots and role not in claimed:
+                continue
+            src, slot = sources[role], slots[role]
+            if role not in claimed:
+                cur_st = os.lstat(src)
+                if not matches(src, rec, cur_st) or identity(cur_st) != snapshots[role]:
+                    raise conflict
+                _ensure_private_archive_dir(slot.parent)
+                _rename_claim_file(src, slot)
+                fsync_dir(slot.parent)
+                fsync_dir(src.parent)
+            # Never unlink a public path after a check. Verify the instance we actually
+            # moved, and never overwrite a writer that has since recreated the source.
+            held = os.lstat(slot)
+            if not matches(slot, rec, held) or (
+                role in snapshots and (held.st_dev, held.st_ino) != snapshots[role][:2]
+            ):
+                # Restore without clobbering. If links are unsupported or the path
+                # is occupied, the private slot and pending record retain the data.
+                if stat.S_ISREG(held.st_mode):
+                    with contextlib.suppress(OSError):
+                        os.link(slot, src, follow_symlinks=False)
+                        fsync_dir(src.parent)
+                raise conflict
+            check_absent([src])
+            if role not in claimed:
+                verify_archive([rec])
+                claimed.add(role)
+
+        # Keep every original until the last (possibly retried) rename has
+        # finished. A previous destination may have changed during that wait.
+        public_paths = set(exact_core_paths.values()) | set(sources.values())
+        if not stale:
+            check_absent(public_paths)
+            verify_archive(entries)
+        verify_pending()
+        for rec in ordered:
+            role = rec["role"]
+            if role not in claimed:
+                continue
+            slot = slots[role]
+            if not matches(slot, rec, os.lstat(slot)):
+                raise conflict
+            if require_archive:
+                verify_archive([rec])
+            os.unlink(slot)
+            os.rmdir(slot.parent)
+            fsync_dir(slot.parent.parent)
+        if require_archive:
+            verify_archive(entries)
+        if not stale:
+            check_absent(public_paths)
+        verify_pending()
+        os.unlink(pending_path)
+        fsync_dir(base_dir)
+        return None if stale else archive_name
+
+    def reset_archive(self, confirm_text: str) -> dict[str, Any]:
+        """Archive paired vault files into a private 0700 directory before removing originals."""
+        if not isinstance(confirm_text, str) or confirm_text != "RESET":
+            raise VaultValidationError("invalid_confirmation", "confirm_text")
+        with self.paired_gate() as state:
+            base_dir = Path(os.path.abspath(self.secrets_path)).parent
+            resumed_name = self._finish_pending_reset_locked(
+                base_dir, paired=state == "paired_encrypted"
+            )
+            if resumed_name is not None:
+                self._reset_clear_state_locked()
+                return {"reset": True, "archive_name": resumed_name}
+
+            if not self.is_paired_on_disk() and state in (
+                "fresh_install",
+                "plaintext_totp_only",
+                "encrypted_totp_only",
+            ):
+                raise VaultConflictError("Vault is not initialized", code="needs_setup")
+
+            candidates: list[tuple[str, Path]] = [
+                ("secrets", Path(os.path.abspath(self.secrets_path))),
+                ("totp", Path(os.path.abspath(self.totp_path))),
+                ("marker", Path(os.path.abspath(self.marker_path))),
+            ]
+            jpath = Path(os.path.abspath(self.journal_path))
+            if _lstat_optional(jpath) is not None:
+                if not os.path.islink(jpath):
+                    with contextlib.suppress(VaultCorruptionError):
+                        parsed = _parse_and_validate_tx_journal(
+                            journal_path=jpath,
+                            secrets_path=self.secrets_path,
+                            totp_path=self.totp_path,
+                            marker_path=self.marker_path,
+                        )
+                        if parsed is not None:
+                            _txid, parsed_targets, _inv_sha = parsed
+                            for pt in parsed_targets:
+                                s_path = pt["stage_path"]
+                                if (
+                                    os.path.lexists(s_path)
+                                    and not os.path.islink(s_path)
+                                    and _sha256_regular_nofollow(s_path) == pt["new_sha256"]
+                                ):
+                                    candidates.append((f"stage_{pt['role']}", s_path))
+                candidates.append(("journal", jpath))
+
+            existing_candidates = [
+                (role, src) for role, src in candidates if _lstat_optional(src) is not None
+            ]
+            base_dir.mkdir(parents=True, exist_ok=True)
+            archive_name = f"vault-archived-{time.strftime('%Y%m%d-%H%M%S')}-{secrets.token_hex(4)}"
+            archive_dir = base_dir / archive_name
+            pending_path = base_dir / RESET_PENDING_NAME
+            _ensure_private_archive_dir(archive_dir)
+
+            # Phase 1: copy & verify EVERY file privately before removing ANY live original.
+            manifest_entries: list[dict[str, Any]] = []
+            used_names: set[str] = set()
+            pending_published = False
+            try:
+                for role, src in existing_candidates:
+                    dst_name = src.name if src.name not in used_names else f"{role}_{src.name}"
+                    used_names.add(dst_name)
+                    dst = archive_dir / dst_name
+                    if os.path.islink(src):
+                        link_target = os.readlink(src)
+                        os.symlink(link_target, dst)
+                        manifest_entries.append(
+                            {
+                                "role": role,
+                                "src": str(src),
+                                "dst_name": dst_name,
+                                "is_symlink": True,
+                                "link_target": link_target,
+                            }
+                        )
+                    else:
+                        digest = _copy_file_private_verified(src, dst)
+                        manifest_entries.append(
+                            {
+                                "role": role,
+                                "src": str(src),
+                                "dst_name": dst_name,
+                                "is_symlink": False,
+                                "sha256": digest,
+                            }
+                        )
+                fsync_dir(archive_dir)
+                fsync_dir(base_dir)
+                pending_payload = {
+                    "format": RESET_PENDING_FORMAT,
+                    "version": FORMAT_VERSION,
+                    "archive_name": archive_name,
+                    "entries": manifest_entries,
+                }
+                pending_published = True
+                atomic_write_bytes(
+                    pending_path,
+                    json.dumps(pending_payload, indent=2, ensure_ascii=False).encode("utf-8"),
+                    prefix=".ronc_reset_",
+                )
+            except Exception:
+                # A directory sync may fail after publication. Keep any referenced archive.
+                if not pending_published or _lstat_optional(pending_path) is None:
+                    shutil.rmtree(archive_dir, ignore_errors=True)
+                with contextlib.suppress(OSError):
+                    fsync_dir(base_dir)
+                raise
+
+            self._finish_pending_reset_locked(base_dir, expected=pending_payload)
+            self._reset_clear_state_locked()
+            return {"reset": True, "archive_name": archive_name}
 
     # --- Protected Vault Operations (require valid X-Vault-Session) -------
 
@@ -2770,12 +3670,14 @@ class VaultCoordinator:
                     self.secrets_vault._master_kdf,
                     auto_lock_minutes=self.secrets_vault._auto_lock_minutes,
                     now=now,
+                    recovery_block=self.secrets_vault._recovery_block,
                 )
                 t_bytes = self.totp_vault._build_encrypted_bytes(
                     new_totp,
                     self.totp_vault._master_key,
                     self.totp_vault._master_kdf,
                     now=now,
+                    recovery_block=self.totp_vault._recovery_block,
                 )
                 inv_marker_sha = sha256_file(self.marker_path)
                 commit_tx_targets(
@@ -2795,6 +3697,7 @@ class VaultCoordinator:
                     new_totp,
                     self.totp_vault._master_key,
                     self.totp_vault._master_kdf,
+                    recovery_block=self.totp_vault._recovery_block,
                 )
                 self.secrets_vault._apply_committed_encrypted_locked(
                     self.secrets_path,
@@ -2804,6 +3707,7 @@ class VaultCoordinator:
                     self.secrets_vault._auto_lock_minutes,
                     self.secrets_vault._master_key,
                     self.secrets_vault._master_kdf,
+                    recovery_block=self.secrets_vault._recovery_block,
                 )
             elif changed_secrets:
                 s_bytes = self.secrets_vault._build_encrypted_bytes(
@@ -2813,6 +3717,7 @@ class VaultCoordinator:
                     self.secrets_vault._master_kdf,
                     auto_lock_minutes=self.secrets_vault._auto_lock_minutes,
                     now=now,
+                    recovery_block=self.secrets_vault._recovery_block,
                 )
                 atomic_write_bytes(self.secrets_path, s_bytes, prefix=".secrets_vault_")
                 self.secrets_vault._apply_committed_encrypted_locked(
@@ -2823,6 +3728,7 @@ class VaultCoordinator:
                     self.secrets_vault._auto_lock_minutes,
                     self.secrets_vault._master_key,
                     self.secrets_vault._master_kdf,
+                    recovery_block=self.secrets_vault._recovery_block,
                 )
             else:
                 assert self.totp_vault._master_key is not None
@@ -2832,6 +3738,7 @@ class VaultCoordinator:
                     self.totp_vault._master_key,
                     self.totp_vault._master_kdf,
                     now=now,
+                    recovery_block=self.totp_vault._recovery_block,
                 )
                 atomic_write_bytes(self.totp_path, t_bytes, prefix=".totp_vault_")
                 self.totp_vault._apply_committed_encrypted_locked(
@@ -2840,6 +3747,7 @@ class VaultCoordinator:
                     new_totp,
                     self.totp_vault._master_key,
                     self.totp_vault._master_kdf,
+                    recovery_block=self.totp_vault._recovery_block,
                 )
             return {**summary, "wrote_disk": True}
 
@@ -3378,6 +4286,7 @@ class VaultCoordinator:
                 self.secrets_vault._master_kdf,
                 auto_lock_minutes=self.secrets_vault._auto_lock_minutes,
                 now=ts_now,
+                recovery_block=self.secrets_vault._recovery_block,
             )
             if include_totp and changed_totp:
                 assert self.totp_vault._master_key is not None
@@ -3387,6 +4296,7 @@ class VaultCoordinator:
                     self.totp_vault._master_key,
                     self.totp_vault._master_kdf,
                     now=ts_now,
+                    recovery_block=self.totp_vault._recovery_block,
                 )
                 inv_marker_sha = sha256_file(self.marker_path)
                 commit_tx_targets(
@@ -3406,6 +4316,7 @@ class VaultCoordinator:
                     new_totp,
                     self.totp_vault._master_key,
                     self.totp_vault._master_kdf,
+                    recovery_block=self.totp_vault._recovery_block,
                 )
             else:
                 # Secrets-only change (never recreates missing totp_vault.json).
@@ -3421,6 +4332,7 @@ class VaultCoordinator:
                 self.secrets_vault._auto_lock_minutes,
                 self.secrets_vault._master_key,
                 self.secrets_vault._master_kdf,
+                recovery_block=self.secrets_vault._recovery_block,
             )
             for iid in dropped_expired:
                 self.secrets_vault._drop_item_score_locked(iid)

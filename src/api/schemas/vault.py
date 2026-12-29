@@ -30,6 +30,19 @@ class VaultResyncTotpRequest(_StrictModel):
     old_totp_password: str = Field(..., min_length=1, max_length=512)
 
 
+class VaultRecoveryKeyGenerateRequest(_StrictModel):
+    current_password: str = Field(..., min_length=1, max_length=512)
+
+
+class VaultRecoverRequest(_StrictModel):
+    recovery_key: str = Field(..., min_length=1, max_length=128)
+    new_password: str = Field(..., min_length=1, max_length=512)
+
+
+class VaultResetRequest(_StrictModel):
+    confirm_text: str = Field(..., min_length=1, max_length=32)
+
+
 class VaultSettingsPatchRequest(_StrictModel):
     auto_lock_minutes: Literal[0, 5, 15, 30, 60]
 

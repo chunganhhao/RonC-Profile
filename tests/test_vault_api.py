@@ -9165,3 +9165,563 @@ def test_r21_settings_order_precedes_sync_dependencies(tmp_path, monkeypatch, ve
     unlocked = client.post(root + "/unlock", json={"password": MASTER_PW}).json()
     status = client.get(root + "/status", headers={"X-Vault-Session": unlocked["session_token"]})
     assert status.json()["auto_lock_minutes"] == 5
+
+
+def test_vault_recovery_key_and_reset_api(tmp_path, monkeypatch):
+    _container, _vc, client, sf, tf = _make_env(tmp_path, monkeypatch)
+    setup_resp = client.post("/api/v1/vault/setup", json={"master_password": MASTER_PW})
+    assert setup_resp.status_code == 200
+    _assert_no_store(setup_resp)
+    sdata = setup_resp.json()
+    tok = sdata["session_token"]
+    rk = sdata["recovery_key"]
+    assert sdata["has_recovery_key"] is True
+    hdr = {"X-Vault-Session": tok}
+
+    # Unauthenticated /vault/recovery-key fails 423 session_required
+    r_unauth = client.post("/api/v1/vault/recovery-key", json={"current_password": MASTER_PW})
+    assert r_unauth.status_code == 423
+    _assert_no_store(r_unauth)
+
+    # Wrong password returns 403
+    r_bad_pw = client.post(
+        "/api/v1/vault/recovery-key", headers=hdr, json={"current_password": "wrong"}
+    )
+    assert r_bad_pw.status_code == 403
+    _assert_no_store(r_bad_pw)
+
+    # Create item then lock
+    created = client.post(
+        "/api/v1/vault/items",
+        headers=hdr,
+        json={"type": "note", "title": "SecretNote", "content": "keep-me"},
+    )
+    assert created.status_code == 201
+    item_id = created.json()["id"]
+    assert client.post("/api/v1/vault/lock").status_code == 200
+
+    # Unauthenticated locked status MUST remain exact 5-key dict (no has_recovery_key leak)
+    locked_status = client.get("/api/v1/vault/status")
+    _assert_no_store(locked_status)
+    assert locked_status.json() == {
+        "encrypted": True,
+        "paired": True,
+        "locked": True,
+        "unlocked_for_client": False,
+        "corrupted": False,
+    }
+
+    # Malformed recovery key returns redacted 422 with zero echo of input
+    bad_rk = "RONC-AAAA-BBBB-CCCC-DDDD-EEEE-FFFF-GGGG-HHHH"
+    r_422 = client.post(
+        "/api/v1/vault/recover",
+        json={"recovery_key": bad_rk, "new_password": "NewRecovered!1"},
+    )
+    assert r_422.status_code == 422
+    _assert_no_store(r_422)
+    assert bad_rk not in r_422.text
+    assert r_422.json()["detail"] == [{"code": "invalid_recovery_key", "field": "recovery_key"}]
+
+    # Valid recovery key resets password and keeps item intact
+    r_rec = client.post(
+        "/api/v1/vault/recover",
+        json={"recovery_key": rk, "new_password": "NewRecovered!1"},
+    )
+    assert r_rec.status_code == 200
+    _assert_no_store(r_rec)
+    assert r_rec.json()["recovered"] is True and r_rec.json()["totp_recovered"] is True
+    assert r_rec.json()["locked"] is True
+
+    # Old session rejected; new password unlocks and sees SecretNote
+    assert client.get(f"/api/v1/vault/items/{item_id}", headers=hdr).status_code == 423
+    u2 = client.post("/api/v1/vault/unlock", json={"password": "NewRecovered!1"})
+    assert u2.status_code == 200
+    tok2 = u2.json()["session_token"]
+    got = client.get(f"/api/v1/vault/items/{item_id}", headers={"X-Vault-Session": tok2})
+    assert got.status_code == 200 and got.json()["content"] == "keep-me"
+
+    # Rotate recovery key keeps caller session alive and invalidates previous key
+    r_rot = client.post(
+        "/api/v1/vault/recovery-key",
+        headers={"X-Vault-Session": tok2},
+        json={"current_password": "NewRecovered!1"},
+    )
+    assert r_rot.status_code == 200
+    _assert_no_store(r_rot)
+    assert r_rot.json()["recovery_key"] != rk
+    assert (
+        client.get("/api/v1/vault/status", headers={"X-Vault-Session": tok2}).json()["locked"]
+        is False
+    )
+
+    # Reset rejects wrong confirm text without echoing input
+    r_rst_bad = client.post("/api/v1/vault/reset", json={"confirm_text": "SECRET_TYPO"})
+    assert r_rst_bad.status_code == 422
+    assert "SECRET_TYPO" not in r_rst_bad.text
+    assert r_rst_bad.json()["detail"] == [{"code": "invalid_confirmation", "field": "confirm_text"}]
+
+    # Safe Archive Reset archives old files and returns to needs_setup
+    r_rst = client.post("/api/v1/vault/reset", json={"confirm_text": "RESET"})
+    assert r_rst.status_code == 200
+    _assert_no_store(r_rst)
+    body = r_rst.json()
+    assert body["reset"] is True and body["needs_setup"] is True
+    assert not sf.exists() and not tf.exists()
+    arch = tmp_path / body["archive_name"]
+    assert arch.is_dir() and (arch / sf.name).is_file() and (arch / tf.name).is_file()
+
+
+def test_vault_reset_api_symlink_journal_archived_without_read(tmp_path, monkeypatch):
+    import builtins
+    import io
+    import os
+
+    _container, vc, client, sf, _tf = _make_env(tmp_path, monkeypatch)
+    r_setup = client.post("/api/v1/vault/setup", json={"master_password": MASTER_PW})
+    assert r_setup.status_code == 200
+    target = tmp_path / "external_canary.json"
+    target.write_text('{"canary":"never-read"}', encoding="utf-8")
+    jpath = Path(vc.journal_path)
+    os.symlink(target, jpath)
+
+    reads = {"n": 0}
+    real_open = os.open
+    real_builtin_open = builtins.open
+    real_io_open = io.open
+
+    def _is_watched(path) -> bool:
+        try:
+            return Path(path) in (jpath, target)
+        except TypeError:
+            return False
+
+    def _spy_os_open(path, flags, *args, **kwargs):
+        if _is_watched(path):
+            reads["n"] += 1
+        return real_open(path, flags, *args, **kwargs)
+
+    def _spy_py_open(path, *args, **kwargs):
+        if _is_watched(path):
+            reads["n"] += 1
+        return real_builtin_open(path, *args, **kwargs)
+
+    def _spy_io_open(path, *args, **kwargs):
+        if _is_watched(path):
+            reads["n"] += 1
+        return real_io_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", _spy_os_open)
+    monkeypatch.setattr(builtins, "open", _spy_py_open)
+    monkeypatch.setattr(io, "open", _spy_io_open)
+    r_rst = client.post("/api/v1/vault/reset", json={"confirm_text": "RESET"})
+    monkeypatch.setattr(os, "open", real_open)
+    monkeypatch.setattr(builtins, "open", real_builtin_open)
+    monkeypatch.setattr(io, "open", real_io_open)
+    assert r_rst.status_code == 200
+    _assert_no_store(r_rst)
+    body = r_rst.json()
+    assert body["reset"] is True and body["needs_setup"] is True
+    assert reads["n"] == 0
+    assert not sf.exists()
+    arch = tmp_path / body["archive_name"]
+    assert os.path.islink(arch / jpath.name)
+    assert target.is_file()
+
+
+def test_reset_retry_requires_verified_archive_and_fresh_disk(tmp_path, monkeypatch):
+    _, vc, client, s, t = _make_env(tmp_path, monkeypatch)
+    vc.setup("TestMaster!92")
+    old_s, old_t = s.read_bytes(), t.read_bytes()
+    rename = os.rename
+    pending = tmp_path / coord_mod.RESET_PENDING_NAME
+
+    def interrupt(path, *args, **kwargs):
+        if Path(path) == t and not s.exists():
+            raise OSError("interrupted reset")
+        rename(path, *args, **kwargs)
+
+    def reset(status):
+        resp = client.post("/api/v1/vault/reset", json={"confirm_text": "RESET"})
+        _assert_no_store(resp)
+        assert resp.status_code == status
+        if status != 200:
+            assert not resp.json().get("reset")
+            assert pending.is_file() and t.read_bytes() == old_t and Path(vc.marker_path).exists()
+            assert len(list(tmp_path.glob("vault-archived-*"))) == (
+                0 if (tmp_path / "offline").exists() else 1
+            )
+        return resp.json()
+
+    with monkeypatch.context() as mp:
+        mp.setattr(os, "rename", interrupt)
+        reset(503)
+    assert not s.exists()
+    archive = next(tmp_path.glob("vault-archived-*"))
+    copy = archive / s.name
+    _, vc, client, _, _ = _make_env(tmp_path, monkeypatch)
+    read = coord_mod._read_regular_nofollow
+    for failed_path, which in [(pending, 1), (copy, 1), (t, 2)]:
+        hits = 0
+
+        def fail_read(path, failed_path=failed_path, which=which):
+            nonlocal hits
+            if path == failed_path:
+                hits += 1
+                if hits == which:
+                    raise OSError("temporary read error")
+            return read(path)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(coord_mod, "_read_regular_nofollow", fail_read)
+            reset(503)
+        assert hits == which
+    if os.name != "nt":
+        archive.chmod(0o755)
+        reset(409)
+        archive.chmod(0o700)
+    moved = archive.with_name("offline")
+    archive.rename(moved)
+    reset(409)
+    moved.rename(archive)
+    copy.unlink()
+    reset(409)
+    copy.write_bytes(b"damaged")
+    reset(409)
+    copy.write_bytes(old_s)
+    result = reset(200)
+    assert result["reset"] and result["setup_state"] == "fresh"
+    assert result["archive_name"] == archive.name and not pending.exists()
+    assert not t.exists() and (archive / t.name).read_bytes() == old_t
+
+
+def test_vps_middleware_blocks_remote_totp_during_incomplete_markerless_reset(
+    tmp_path, monkeypatch
+):
+    from src.api import app as app_mod
+
+    monkeypatch.setattr(app_mod, "API_TOKEN", API_TOKEN)
+    _container, vc, local_client, sf, tf = _make_env(tmp_path, monkeypatch, token=API_TOKEN)
+    vc.setup("InitialPass!42")
+    sf.write_bytes(b"{")
+    Path(vc.marker_path).unlink()
+    claim = coord_mod._rename_claim_file
+
+    def interrupt(src, dst):
+        claim(src, dst)
+        raise OSError("stop after moving secrets")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(coord_mod, "_rename_claim_file", interrupt)
+        with pytest.raises(OSError, match="stop after moving secrets"):
+            vc.reset_archive("RESET")
+
+    assert tf.exists() and (tmp_path / coord_mod.RESET_PENDING_NAME).exists()
+    assert vc.is_paired_on_disk() is True
+
+    remote_client = TestClient(
+        local_client.app,
+        client=("192.0.2.10", 50000),
+        base_url="http://vps.example.test",
+        raise_server_exceptions=False,
+        headers={"Authorization": f"Bearer {API_TOKEN}"},
+    )
+    for method, path, payload in (
+        ("GET", "/api/v1/vault/status", None),
+        ("GET", "/api/v1/totp/status", None),
+        ("POST", "/api/v1/totp/decode-qr", {"image_base64": "AAAA"}),
+        ("POST", "/api/v1/totp/unlock", {"password": "InitialPass!42"}),
+    ):
+        resp = remote_client.request(method, path, json=payload)
+        _assert_no_store(resp)
+        assert resp.status_code == 403, (method, path, resp.status_code, resp.text)
+        assert resp.json()["detail"] == "Vault access is restricted to loopback clients"
+
+    st_resp = local_client.get("/api/v1/totp/status")
+    _assert_no_store(st_resp)
+    st = st_resp.json()
+    assert st_resp.status_code == 200
+    assert st["paired"] is True and st["locked"] is True and st["corrupted"] is True
+    assert "error" not in st
+
+    qr_resp = local_client.post("/api/v1/totp/decode-qr", json={"image_base64": "AAAA"})
+    _assert_no_store(qr_resp)
+    assert qr_resp.status_code == 423 and qr_resp.json()["detail"] == "session_required"
+
+    unlock_resp = local_client.post("/api/v1/totp/unlock", json={"password": "InitialPass!42"})
+    _assert_no_store(unlock_resp)
+    assert unlock_resp.status_code == 409 and unlock_resp.json()["detail"] == "vault_corrupted"
+
+
+def test_api_last_claim_standalone_totp_write_and_op_tracking(tmp_path, monkeypatch):
+    _container, vc, client, sf, tf = _make_env(tmp_path, monkeypatch)
+    vc.setup("InitialPass!42")
+    saved_s = sf.read_bytes()
+    tf.unlink()
+    Path(vc.marker_path).unlink()
+    claim = coord_mod._rename_claim_file
+
+    def interrupt(src, dst):
+        claim(src, dst)
+        raise OSError("stop after last claim")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(coord_mod, "_rename_claim_file", interrupt)
+        with pytest.raises(OSError, match="stop after last claim"):
+            vc.reset_archive("RESET")
+
+    (archive,) = tmp_path.glob("vault-archived-*")
+    pending = tmp_path / coord_mod.RESET_PENDING_NAME
+    (archive / sf.name).write_bytes(b"damaged")
+    r_bad = client.post(
+        "/api/v1/totp/entries",
+        json={"issuer": "Acme", "account": "u@example.com", "secret": "JBSWY3DPEHPK3PXP"},
+    )
+    _assert_no_store(r_bad)
+    assert r_bad.status_code == 409 and r_bad.json()["detail"] == "reset_unverified"
+    assert not tf.exists() and pending.exists()
+
+    (archive / sf.name).write_bytes(saved_s)
+    r_add = client.post(
+        "/api/v1/totp/entries",
+        json={"issuer": "Acme", "account": "u@example.com", "secret": "JBSWY3DPEHPK3PXP"},
+    )
+    _assert_no_store(r_add)
+    assert r_add.status_code == 201 and not pending.exists() and tf.exists()
+
+    r_list = client.get("/api/v1/totp/entries")
+    _assert_no_store(r_list)
+    assert r_list.status_code == 200 and r_list.json()["total"] == 1
+
+    # Re-stage a fresh last-claim crash (no public totp) to verify X-Totp-Password-Op tracking
+    # both rejects cleanly on damaged archive and commits once repaired.
+    vc.setup("SecondPass!42")
+    saved_s2 = sf.read_bytes()
+    tf.unlink()
+    Path(vc.marker_path).unlink()
+    with monkeypatch.context() as mp:
+        mp.setattr(coord_mod, "_rename_claim_file", interrupt)
+        with pytest.raises(OSError, match="stop after last claim"):
+            vc.reset_archive("RESET")
+    (archive2,) = (p for p in tmp_path.glob("vault-archived-*") if p != archive)
+    (archive2 / sf.name).write_bytes(b"damaged")
+    bad_op_id = "op-last-claim-bad1"
+    r_pw_bad = client.post(
+        "/api/v1/totp/password",
+        headers={"X-Totp-Password-Op": bad_op_id},
+        json={"new_password": "StandalonePw!99"},
+    )
+    _assert_no_store(r_pw_bad)
+    assert r_pw_bad.status_code == 409 and r_pw_bad.json()["detail"] == "reset_unverified"
+    r_bad_st = client.get("/api/v1/totp/status", headers={"X-Totp-Password-Op": bad_op_id})
+    _assert_no_store(r_bad_st)
+    assert r_bad_st.json()["totp_password_op_state"] == "rejected"
+    assert not tf.exists()
+
+    (archive2 / sf.name).write_bytes(saved_s2)
+    op_id = "op-last-claim-0001"
+    r_pw = client.post(
+        "/api/v1/totp/password",
+        headers={"X-Totp-Password-Op": op_id},
+        json={"new_password": "StandalonePw!99"},
+    )
+    _assert_no_store(r_pw)
+    assert r_pw.status_code == 200 and r_pw.json()["totp_password_op_state"] == "committed"
+    assert (archive2 / sf.name).read_bytes() == saved_s2
+
+    r_setup = client.post(
+        "/api/v1/vault/setup",
+        json={"master_password": "ThirdPass!42", "current_totp_password": "StandalonePw!99"},
+    )
+    _assert_no_store(r_setup)
+    assert r_setup.status_code == 200
+    assert "reset_pending" not in r_setup.json()
+    r_reset = client.post("/api/v1/vault/reset", json={"confirm_text": "RESET"})
+    _assert_no_store(r_reset)
+    assert r_reset.status_code == 200 and r_reset.json()["setup_state"] == "fresh"
+    assert r_reset.json()["reset_pending"] is False
+
+
+@pytest.mark.parametrize("fixture_kind", ["corrupt_secrets", "invalid_marker"])
+def test_api_warm_empty_2fa_after_corrupt_last_claim_and_503_reset_header(
+    tmp_path, monkeypatch, fixture_kind
+):
+    _container, vc, client, sf, tf = _make_env(tmp_path, monkeypatch)
+    target = sf if fixture_kind == "corrupt_secrets" else Path(vc.marker_path)
+    target.write_bytes(b"{" if fixture_kind == "corrupt_secrets" else b"{}")
+    v_init = client.get("/api/v1/vault/status")
+    t_init = client.get("/api/v1/totp/status")
+    _assert_no_store(v_init)
+    _assert_no_store(t_init)
+    assert v_init.json()["corrupted"] is True and t_init.json()["corrupted"] is True
+
+    claim = coord_mod._rename_claim_file
+
+    def interrupt(src, dst):
+        claim(src, dst)
+        raise OSError("stop after last claim")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(coord_mod, "_rename_claim_file", interrupt)
+        r_rst = client.post("/api/v1/vault/reset", json={"confirm_text": "RESET"})
+    _assert_no_store(r_rst)
+    assert r_rst.status_code == 503
+    assert r_rst.json()["detail"] == "reset_unverified"
+    assert r_rst.headers.get("X-Vault-Reason") == "reset_unverified"
+
+    v_after = client.get("/api/v1/vault/status")
+    _assert_no_store(v_after)
+    assert v_after.json()["setup_state"] == "fresh"
+    assert v_after.json()["reset_pending"] is True
+    for _ in range(2):
+        t_after = client.get("/api/v1/totp/status")
+        _assert_no_store(t_after)
+        tj = t_after.json()
+        assert tj["paired"] is False and tj["encrypted"] is False and tj["locked"] is False
+    r_list = client.get("/api/v1/totp/entries")
+    _assert_no_store(r_list)
+    assert r_list.status_code == 200 and r_list.json()["total"] == 0
+
+    (archive,) = tmp_path.glob("vault-archived-*")
+    saved_bytes = (archive / target.name).read_bytes()
+    (archive / target.name).write_bytes(b"damaged")
+    r_add_bad = client.post(
+        "/api/v1/totp/entries",
+        json={"issuer": "Acme", "account": "u@example.com", "secret": "JBSWY3DPEHPK3PXP"},
+    )
+    _assert_no_store(r_add_bad)
+    assert r_add_bad.status_code == 409
+    assert r_add_bad.json()["detail"] == "reset_unverified"
+    assert r_add_bad.headers.get("X-Vault-Reason") == "reset_unverified"
+    bad_op = "op-warm-503-bad"
+    r_pw_bad = client.post(
+        "/api/v1/totp/password",
+        headers={"X-Totp-Password-Op": bad_op},
+        json={"new_password": "StandalonePw!99"},
+    )
+    _assert_no_store(r_pw_bad)
+    assert r_pw_bad.status_code == 409 and r_pw_bad.json()["detail"] == "reset_unverified"
+    r_bad_st = client.get("/api/v1/totp/status", headers={"X-Totp-Password-Op": bad_op})
+    _assert_no_store(r_bad_st)
+    assert r_bad_st.json()["totp_password_op_state"] == "rejected"
+    assert not tf.exists()
+
+    (archive / target.name).write_bytes(saved_bytes)
+    r_add = client.post(
+        "/api/v1/totp/entries",
+        json={"issuer": "Acme", "account": "u@example.com", "secret": "JBSWY3DPEHPK3PXP"},
+    )
+    _assert_no_store(r_add)
+    assert r_add.status_code == 201
+    assert client.get("/api/v1/vault/status").json()["reset_pending"] is False
+    good_op = "op-warm-503-good"
+    r_pw = client.post(
+        "/api/v1/totp/password",
+        headers={"X-Totp-Password-Op": good_op},
+        json={"new_password": "StandalonePw!99"},
+    )
+    _assert_no_store(r_pw)
+    assert r_pw.status_code == 200 and r_pw.json()["totp_password_op_state"] == "committed"
+    r_lock = client.post("/api/v1/totp/lock")
+    _assert_no_store(r_lock)
+    assert r_lock.status_code == 200
+    t_locked = client.get("/api/v1/totp/status")
+    _assert_no_store(t_locked)
+    assert t_locked.json()["encrypted"] is True and t_locked.json()["locked"] is True
+
+
+def test_api_status_reset_pending_clears_on_empty_sync_and_omitted_when_paired(
+    tmp_path, monkeypatch
+):
+    _container, vc, client, sf, tf = _make_env(tmp_path, monkeypatch)
+    sf.write_bytes(b"{")
+    claim = coord_mod._rename_claim_file
+
+    def interrupt(src, dst):
+        claim(src, dst)
+        raise OSError("stop after last claim")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(coord_mod, "_rename_claim_file", interrupt)
+        r_rst = client.post("/api/v1/vault/reset", json={"confirm_text": "RESET"})
+    _assert_no_store(r_rst)
+    assert r_rst.status_code == 503
+    v_pending = client.get("/api/v1/vault/status")
+    _assert_no_store(v_pending)
+    assert v_pending.json()["setup_state"] == "fresh"
+    assert v_pending.json()["reset_pending"] is True
+
+    r_sync = client.post("/api/v1/totp/import-profiles")
+    _assert_no_store(r_sync)
+    assert r_sync.status_code == 200 and r_sync.json()["imported"] == 0
+    v_cleared = client.get("/api/v1/vault/status")
+    _assert_no_store(v_cleared)
+    assert v_cleared.json()["setup_state"] == "fresh"
+    assert v_cleared.json()["reset_pending"] is False
+
+    r_setup = client.post("/api/v1/vault/setup", json={"master_password": "StrongPass!123"})
+    _assert_no_store(r_setup)
+    assert r_setup.status_code == 200
+    assert "reset_pending" not in r_setup.json()
+    client.post("/api/v1/vault/lock")
+    v_locked = client.get("/api/v1/vault/status")
+    _assert_no_store(v_locked)
+    assert v_locked.json()["locked"] is True and "reset_pending" not in v_locked.json()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX symlink regression")
+@pytest.mark.parametrize("role", ["secrets", "totp", "marker"])
+def test_api_rejects_dangling_vault_and_sole_totp_links(tmp_path, monkeypatch, role):
+    missing = tmp_path / "missing-api-target"
+    _container, vc, client, sf, tf = _make_env(tmp_path, monkeypatch)
+    # Remove any default fixture files so each role starts in an otherwise empty store.
+    sf.unlink(missing_ok=True)
+    tf.unlink(missing_ok=True)
+    Path(vc.marker_path).unlink(missing_ok=True)
+    target = sf if role == "secrets" else (tf if role == "totp" else Path(vc.marker_path))
+    os.symlink(missing, target)
+
+    v_st = client.get("/api/v1/vault/status")
+    _assert_no_store(v_st)
+    assert v_st.status_code == 200 and v_st.json()["corrupted"] is True
+    r_setup = client.post("/api/v1/vault/setup", json={"master_password": "StrongPass!123"})
+    _assert_no_store(r_setup)
+    assert r_setup.status_code == 409
+    assert target.is_symlink() and os.readlink(target) == str(missing)
+    for other in (sf, tf, Path(vc.marker_path)):
+        if other != target:
+            assert not os.path.lexists(other)
+
+    # Sole dangling totp link also blocks standalone POST /api/v1/totp/entries.
+    if role == "totp":
+        t_st = client.get("/api/v1/totp/status")
+        _assert_no_store(t_st)
+        assert t_st.json()["corrupted"] is True
+        r_add = client.post(
+            "/api/v1/totp/entries",
+            json={"issuer": "Acme", "account": "u@example.com", "secret": "JBSWY3DPEHPK3PXP"},
+        )
+        _assert_no_store(r_add)
+        assert r_add.status_code == 400
+        assert "Unreadable 2FA vault entry" in r_add.json()["detail"]
+        assert target.is_symlink() and os.readlink(target) == str(missing)
+
+    # Unlink -> setup succeeds cleanly.
+    target.unlink()
+    r_ok = client.post("/api/v1/vault/setup", json={"master_password": "StrongPass!123"})
+    _assert_no_store(r_ok)
+    assert r_ok.status_code == 200
+
+    # Valid encrypted pair + dangling marker link: GET /vault/status never replaces marker.
+    if role == "marker":
+        mpath = Path(vc.marker_path)
+        mpath.unlink()
+        os.symlink(missing, mpath)
+        v_bad = client.get("/api/v1/vault/status")
+        _assert_no_store(v_bad)
+        assert v_bad.status_code == 200 and v_bad.json()["corrupted"] is True
+        assert mpath.is_symlink() and os.readlink(mpath) == str(missing)
+        mpath.unlink()
+        v_good = client.get("/api/v1/vault/status")
+        _assert_no_store(v_good)
+        assert v_good.status_code == 200 and v_good.json()["corrupted"] is False
+        assert mpath.is_file() and not mpath.is_symlink()

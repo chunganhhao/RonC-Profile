@@ -1053,11 +1053,14 @@ def test_cores_api_unmounted_external_volume_get_200_and_stage_409(tmp_path, mon
 
     monkeypatch.setattr(pm_mod, "PROFILES_FILE", str(tmp_path / "profiles.json"))
     monkeypatch.setattr(pm_mod, "DATA_DIR", str(tmp_path / "data"))
-    monkeypatch.setenv("FOXPROFILE_CHROME_HOME", "/Volumes/NONEXISTENT_CODEX_S8_TEST_VOL/chrome")
-    monkeypatch.setenv("FOXPROFILE_CORE_HOME", "/Volumes/NONEXISTENT_CODEX_S8_TEST_VOL/camoufox")
+    missing = Path("/Volumes/NONEXISTENT_CODEX_S8_TEST_VOL")
+    monkeypatch.setenv("FOXPROFILE_CHROME_HOME", str(missing / "chrome"))
+    monkeypatch.setenv("FOXPROFILE_CORE_HOME", str(missing / "camoufox"))
     monkeypatch.setattr(app_config.sys, "platform", "darwin")
     monkeypatch.setattr(chrome_release.platform, "machine", lambda: "arm64")
-    monkeypatch.setattr(app_config.os.path, "ismount", lambda _p: False)
+    # The test's own profile data can live on another mounted /Volumes disk.
+    ismount = app_config.os.path.ismount
+    monkeypatch.setattr(app_config.os.path, "ismount", lambda p: Path(p) != missing and ismount(p))
 
     container = Container()
     with TestClient(create_app(container), base_url="http://127.0.0.1") as client:

@@ -19,7 +19,7 @@ from pathlib import Path
 from playwright.sync_api import expect, sync_playwright
 
 ROOT = Path(__file__).resolve().parents[2]
-OUT = ROOT / "artifacts" / "core-manager-2026-11-09"
+SENTINEL_BYTES = b"synthetic private state must remain unchanged"
 
 
 def fixture_service():
@@ -54,19 +54,26 @@ def fixture_service():
     fetch.installed_executable = lambda *_: old
 
 
-def main(hold=False):
-    OUT.mkdir(parents=True, exist_ok=True)
+def main(hold=False, out_dir: Path | None = None):
     with tempfile.TemporaryDirectory(prefix="ronc-core-qa-") as directory:
         temp = Path(directory)
+        out = Path(out_dir) if out_dir is not None else temp / "artifacts"
+        out.mkdir(parents=True, exist_ok=True)
         archive = temp / "fixture.zip"
         with zipfile.ZipFile(archive, "w") as z:
             z.writestr("chrome", b"installer fixture only, not an executable browser")
         env = os.environ.copy()
         env["PYTHONPATH"] = str(ROOT)
+        env["FOXPROFILE_IGNORE_DOTENV"] = "1"
         for name in [
             "PROFILES_FILE",
             "PROXY_POOL_FILE",
             "WARMING_FILE",
+            "EXTENSIONS_FILE",
+            "EXTENSIONS_DIR",
+            "TOTP_VAULT_FILE",
+            "SECRETS_VAULT_FILE",
+            "PREFERENCES_FILE",
             "DATA_DIR",
             "LOG_DIR",
             "CORE_HOME",
@@ -80,14 +87,11 @@ def main(hold=False):
         env["FOXPROFILE_HEADLESS"] = "true"
         env["FOXPROFILE_RESTORE_TABS"] = "false"
         sentinel = temp / "data_dir" / "core-qa" / "session.fixture"
-        sentinel.parent.mkdir(parents=True)
-        sentinel.write_bytes(b"synthetic private state must remain unchanged")
-        before = sentinel.read_bytes()
         with socket.socket() as s:
             s.bind(("127.0.0.1", 0))
             port = s.getsockname()[1]
         origin = f"http://127.0.0.1:{port}"
-        with (OUT / "server.log").open("w") as log:
+        with (out / "server.log").open("w") as log:
             proc = subprocess.Popen(
                 [sys.executable, str(Path(__file__).resolve()), "--serve", str(port)],
                 env=env,
@@ -106,6 +110,9 @@ def main(hold=False):
                         time.sleep(0.1)
                 else:
                     raise RuntimeError("server unavailable")
+                assert sentinel.is_file(), "fixture sentinel was not created after add_profile"
+                before = sentinel.read_bytes()
+                assert before == SENTINEL_BYTES
                 with sync_playwright() as pw:
                     browser = pw.chromium.launch(
                         executable_path="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
@@ -189,7 +196,7 @@ def main(hold=False):
                         assert not (temp / "chrome_home").exists()
                         assert (temp / "core_home/chrome/999.0.0.1/.installed").exists()
                         page.screenshot(
-                            path=str(OUT / "panel-en.png"), full_page=True, animations="disabled"
+                            path=str(out / "panel-en.png"), full_page=True, animations="disabled"
                         )
                         dialog.locator(".modal-foot").get_by_role(
                             "button", name="Close", exact=True
@@ -203,7 +210,7 @@ def main(hold=False):
                             "Quản lý core"
                         )
                         page.screenshot(
-                            path=str(OUT / "panel-vi.png"), full_page=True, animations="disabled"
+                            path=str(out / "panel-vi.png"), full_page=True, animations="disabled"
                         )
                         result = {
                             "passed": True,
@@ -220,12 +227,12 @@ def main(hold=False):
                             "vi_en": True,
                             "browser": browser.version,
                         }
-                        (OUT / "result.json").write_text(json.dumps(result, indent=2))
+                        (out / "result.json").write_text(json.dumps(result, indent=2))
                         print(json.dumps(result), flush=True)
                         if hold:
                             print("HOLD", origin, flush=True)
                             until = time.monotonic() + 180
-                            while time.monotonic() < until and not (OUT / "stop").exists():
+                            while time.monotonic() < until and not (out / "stop").exists():
                                 time.sleep(1)
                     finally:
                         browser.close()
@@ -243,6 +250,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--serve", type=int)
     parser.add_argument("--hold", action="store_true")
+    parser.add_argument("--out-dir", type=Path)
     args = parser.parse_args()
     if args.serve:
         fixture_service()
@@ -252,7 +260,12 @@ if __name__ == "__main__":
         from src.core.container import Container
 
         container = Container()
-        container.profile_manager.add_profile("core-qa", "None", "macos", engine="chrome")
+        created = container.profile_manager.add_profile("core-qa", "None", "macos", engine="chrome")
+        if not created:
+            raise RuntimeError("Failed to create synthetic core-qa profile")
+        sentinel = Path(os.environ["FOXPROFILE_DATA_DIR"]) / "core-qa" / "session.fixture"
+        sentinel.parent.mkdir(parents=True, exist_ok=True)
+        sentinel.write_bytes(SENTINEL_BYTES)
         uvicorn.run(create_app(container), host="127.0.0.1", port=args.serve, log_level="warning")
     else:
-        main(args.hold)
+        main(args.hold, out_dir=args.out_dir)

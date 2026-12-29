@@ -418,6 +418,34 @@ main { min-width: 0; padding: 22px 26px 36px; }
 .pool-acts { display: flex; align-items: center; gap: 6px; flex: none; }
 .viewer-badge { display: inline-flex; align-items: center; gap: 5px; height: 22px; padding: 0 8px; border-radius: 999px; border: 1px solid var(--green-bdr); background: var(--green-bg); color: var(--green-ink); font-family: var(--data); font-size: 10.5px; font-weight: 600; white-space: nowrap; }
 .viewer-badge.poll { border-color: var(--rule); background: var(--paper-sunk); color: var(--ink-2); }
+.core-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; margin-bottom: 10px; }
+@media (max-width: 600px) { .core-grid { grid-template-columns: minmax(0, 1fr); } }
+.core-stat-card { padding: 12px 14px; border-radius: 10px; border: 1px solid var(--rule); background: var(--paper-sunk); display: flex; flex-direction: column; gap: 6px; min-width: 0; box-shadow: var(--shadow-2xs); }
+.core-stat-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-width: 0; }
+.core-stat-name { font-size: 13px; font-weight: 600; color: var(--ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.core-pill { display: inline-flex; align-items: center; gap: 4px; padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 600; white-space: nowrap; flex: none; border: 1px solid var(--rule); background: var(--paper-raised); color: var(--ink-2); }
+.core-pill.ok { border-color: var(--green-bdr); background: var(--green-bg); color: var(--green-ink); }
+.core-pill.missing { border-color: var(--warn); background: var(--warn-tint); color: var(--warn-ink); }
+.core-stat-ver { font-family: var(--data); font-size: 12px; color: var(--ink-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.core-stat-err { font-size: 11.5px; color: var(--err-ink); overflow-wrap: anywhere; }
+.core-meta-bar { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; padding: 8px 12px; border-radius: 8px; border: 1px solid var(--rule); background: var(--paper-raised); font-size: 11.5px; color: var(--ink-3); margin-bottom: 12px; }
+.core-path { flex: 1 1 200px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--data); color: var(--ink-2); }
+.core-free { flex: none; font-family: var(--data); color: var(--ink-2); white-space: nowrap; }
+.core-section { padding: 14px 16px; border-radius: 12px; border: 1px solid var(--rule); background: var(--paper-raised); margin-top: 10px; display: flex; flex-direction: column; gap: 10px; box-shadow: var(--shadow-2xs); }
+.core-section.muted { background: var(--paper-sunk); }
+.core-sec-head { display: flex; align-items: center; gap: 8px; }
+.core-step-badge { width: 20px; height: 20px; border-radius: 999px; background: var(--paper-sunk); border: 1px solid var(--rule-strong); font: 600 11px/1 var(--data); display: inline-grid; place-items: center; color: var(--ink); flex: none; }
+.core-sec-title { font-size: 13.5px; font-weight: 600; color: var(--ink); }
+.core-sec-sub { font-size: 12px; color: var(--ink-3); margin: -4px 0 0; line-height: 1.45; }
+.core-section .check { margin-top: 2px; }
+.core-section .note { margin-top: 2px; }
+.core-act-row { display: flex; align-items: center; justify-content: flex-end; gap: 8px; flex-wrap: wrap; margin-top: 2px; }
+.core-result-box { margin: 12px 0 0; padding: 10px 12px; border-radius: 8px; border: 1px solid var(--rule); background: var(--paper-sunk); font-size: 12.5px; color: var(--ink); overflow-wrap: anywhere; }
+.core-result-box:empty { display: none; }
+.core-onboard-acts { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 6px; }
+.core-cli-code { font-family: var(--data); font-size: 11.5px; padding: 2px 7px; border-radius: 5px; background: var(--paper-raised); border: 1px solid var(--rule); color: var(--ink); }
+.core-onboard-btn { height: 28px; padding: 0 10px; font-size: 12px; }
+.core-footer-acts { display: flex; align-items: center; justify-content: space-between; width: 100%; gap: 8px; flex-wrap: wrap; }
 @media (max-width: 820px) { .editor-grid { grid-template-columns: 1fr; } }
 .modal-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; padding: 20px 24px 0; }
 .modal-head h2 { margin: 0; font-size: 18px; font-weight: 600; letter-spacing: -.02em; }
@@ -712,10 +740,18 @@ input.ext-switch:checked::after { transform: translateX(16px); background: var(-
 .vault-pill.warn { border-color: var(--warn); background: var(--warn-tint); color: var(--warn-ink); }
 .vault-pill.err { border-color: var(--err); background: var(--err-tint); color: var(--err-ink); }
 .vault-pill.accent { border-color: var(--chrome-border); background: var(--chrome-bg); color: var(--chrome-ink); }
-.vault-banner { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 9px 16px; font-size: 12.5px; border-bottom: 1px solid var(--rule); flex: none; }
+.vault-banners { display: flex; flex-direction: column; flex: none; }
+.vault-banner { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 9px 16px; font-size: 12.5px; border-bottom: 1px solid var(--rule); flex: none; flex-wrap: wrap; }
 .vault-banner.warn { background: var(--warn-tint); color: var(--warn-ink); border-color: var(--warn); }
 .vault-banner.err { background: var(--err-tint); color: var(--err-ink); border-color: var(--err); }
+.vault-banner.ok { background: var(--green-bg); color: var(--green-ink); border-color: var(--green-bdr); }
 .vault-banner-msg { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.vault-banner-acts { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.vault-rec-key-box { font-family: var(--data); font-size: 12.5px; font-weight: 600; letter-spacing: .04em; padding: 7px 11px; border-radius: 8px; border: 1px solid var(--green-bdr); background: var(--paper-raised); color: var(--ink); word-break: break-all; user-select: all; }
+.vault-rec-card { margin-top: 10px; padding: 12px; border-radius: 10px; border: 1px solid var(--green-bdr); background: var(--green-bg); color: var(--green-ink); display: flex; flex-direction: column; gap: 8px; }
+.vault-rec-pill { display: inline-flex; align-items: center; gap: 4px; padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 600; border: 1px solid var(--rule); background: var(--paper-sunk); color: var(--ink-2); }
+.vault-rec-pill.ok { border-color: var(--green-bdr); background: var(--green-bg); color: var(--green-ink); }
+.vault-rec-pill.warn { border-color: var(--warn); background: var(--warn-tint); color: var(--warn-ink); }
 .vault-panes { display: grid; grid-template-columns: 224px 310px minmax(0, 1fr); flex: 1 1 auto; min-height: 0; min-width: 0; overflow: hidden; }
 .vault-rail { display: flex; flex-direction: column; gap: 2px; padding: 12px 10px; background: var(--cover); border-right: 1px solid var(--cover-line); overflow-y: auto; min-height: 0; }
 .vault-rail-sec { font-size: 11px; font-weight: 600; letter-spacing: .04em; text-transform: uppercase; color: var(--cover-muted); padding: 10px 10px 4px; display: flex; align-items: center; justify-content: space-between; }
@@ -1029,6 +1065,28 @@ const I18N = {
     "core_prune_btn": "Dọn bản backup / core cũ không dùng",
     "core_pruning": "Đang quét và dọn dẹp core/backup cũ không dùng…",
     "core_pruned": "Đã dọn {cores} core cũ và {backups} bản backup cũ.",
+    "core_engine_camoufox": "Camoufox (Firefox)",
+    "core_engine_chrome": "Chrome (Fury / Chromium)",
+    "core_free_space": "Còn trống {size}",
+    "core_tag_default": "Mặc định",
+    "core_tag_preview": "Thử nghiệm",
+    "core_tag_legacy": "Bản cũ",
+    "core_active_not_staged": "Đang dùng · Chưa staging",
+    "core_step_stage_title": "Tải core vào vùng staging",
+    "core_step_stage_sub": "Tải có kiểm checksum. Core đang dùng và các profile hiện tại giữ nguyên.",
+    "core_step_apply_title": "Áp dụng core đã tải cho 1 profile",
+    "core_step_apply_sub": "Tạo bản backup cục bộ cho profile đã dừng rồi mới gán core cho lần mở sau.",
+    "core_step_prune_title": "Dọn dẹp dung lượng",
+    "core_engine_mismatch": "Profile đang chọn dùng engine {pEngine}, không khớp với {cEngine}.",
+    "core_preview_friendly": "Bản thử nghiệm: chỉ cho tải trước vào staging, chưa mở kích hoạt cho profile.",
+    "core_no_stopped_profiles": "Không có profile nào đang dừng",
+    "onboard_camoufox_missing": "Chưa cài core Camoufox — profile Camoufox sẽ chưa thể mở cho đến khi cài core.",
+    "onboard_camoufox_ready": "Core Camoufox {ver} đã cài và sẵn sàng.",
+    "onboard_chrome_ready": "Core Chrome {ver} đã cài và sẵn sàng. Nên chọn đúng OS của máy để tránh lộ font.",
+    "onboard_chrome_missing": "Chưa cài core Chrome — app sẽ tự động tải (~150 MB) ngay sau khi tạo profile. Nên chọn đúng OS của máy để tránh lộ font.",
+    "onboard_open_cores": "Mở Quản lý core",
+    "onboard_cli_hint": "Hoặc cài qua terminal:",
+    "onboard_cli_copied": "Đã sao chép lệnh",
     "theme_dark": "Tối", "theme_light": "Sáng",
 
 
@@ -1114,6 +1172,28 @@ const I18N = {
     "core_prune_btn": "Prune unused cores & old backups",
     "core_pruning": "Scanning and pruning unused staged cores and older backups…",
     "core_pruned": "Pruned {cores} unused core(s) and {backups} old backup(s).",
+    "core_engine_camoufox": "Camoufox (Firefox)",
+    "core_engine_chrome": "Chrome (Fury / Chromium)",
+    "core_free_space": "{size} free",
+    "core_tag_default": "Default",
+    "core_tag_preview": "Preview",
+    "core_tag_legacy": "Legacy",
+    "core_active_not_staged": "Active · Not staged",
+    "core_step_stage_title": "Download core to staging",
+    "core_step_stage_sub": "Checksum-verified download. Active cores and existing profiles stay unchanged.",
+    "core_step_apply_title": "Apply staged core to a profile",
+    "core_step_apply_sub": "Backs up the selected stopped profile locally before binding the new core for its next launch.",
+    "core_step_prune_title": "Disk cleanup",
+    "core_engine_mismatch": "Selected profile uses {pEngine}, which does not match {cEngine}.",
+    "core_preview_friendly": "Preview build: available for staging download, per-profile activation is not unlocked yet.",
+    "core_no_stopped_profiles": "No stopped profiles available",
+    "onboard_camoufox_missing": "Camoufox core is not installed yet — profiles using Camoufox cannot launch until it is installed.",
+    "onboard_camoufox_ready": "Camoufox {ver} is installed and ready.",
+    "onboard_chrome_ready": "Chrome {ver} is installed and ready. Match OS to this machine to avoid font leaks.",
+    "onboard_chrome_missing": "Chrome core is not installed yet — it will auto-download (~150 MB) right after creating this profile. Match OS to this machine to avoid font leaks.",
+    "onboard_open_cores": "Open Browser cores",
+    "onboard_cli_hint": "Or install via terminal:",
+    "onboard_cli_copied": "Copied command",
     "theme_dark": "Dark", "theme_light": "Light",
 
 
@@ -1392,6 +1472,49 @@ Object.assign(I18N.en, {
   vlt_unlock_title: "Vault Locked",
   vlt_unlock_hint: "Enter your Master Password to unlock passwords, API keys, notes, and 2FA codes.",
   vlt_unlock_err: "Incorrect Master Password.",
+  vlt_forgot_btn: "Forgot Master Password?",
+  vlt_rec_banner_title: "Save your Emergency Recovery Key now (shown once):",
+  vlt_rec_banner_hint: "Store it offline. It is the only way to recover your Vault if you forget your Master Password.",
+  vlt_rec_download_kit: "Download Emergency Kit (.txt)",
+  vlt_rec_saved_btn: "I saved it",
+  vlt_rec_missing_banner: "No Recovery Key configured for this Vault. Create one in Settings so you never lose access.",
+  vlt_rec_setup_cta: "Create Recovery Key",
+  vlt_rec_title: "Recover or Reset Vault",
+  vlt_rec_tab_recover: "Recovery Key",
+  vlt_rec_tab_reset: "Reset Vault",
+  vlt_rec_hint: "Enter your Emergency Recovery Key (RONC-XXXX-...) and choose a new Master Password. All vault items and 2FA codes stay intact.",
+  vlt_rec_key_lbl: "Recovery Key",
+  vlt_rec_key_ph: "RONC-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX",
+  vlt_rec_new_pw: "New Master Password (min 8 characters)",
+  vlt_rec_conf_pw: "Confirm New Master Password",
+  vlt_rec_submit: "Reset Master Password",
+  vlt_rec_ok: "Master Password reset.",
+  vlt_rec_changed: "The vault has changed. Check its current state before continuing.",
+  vlt_rec_missing: "The previous recovery attempt could not find the Secrets file (secrets_missing).",
+  vlt_rec_ok_partial: "Secrets Vault recovered. 2FA vault needs resync after unlock.",
+  vlt_rec_bad_key: "Invalid Recovery Key format or checksum.",
+  vlt_rec_wrong_key: "Recovery Key does not match this Vault.",
+  vlt_reset_safe_note: "Your browser profiles, cookies, proxies, and extensions are NOT affected by resetting the Vault.",
+  vlt_reset_backup_hint: "If you have an encrypted backup (.roncvault.json), reset the Vault first, create a new Master Password, then restore via Backup → Restore.",
+  vlt_reset_archive_hint: "Existing Vault files will be moved to a local vault-archived-* folder (never permanently deleted). Type RESET below to confirm.",
+  vlt_reset_confirm_lbl: "Type RESET to confirm",
+  vlt_reset_btn: "Archive & Reset Vault",
+  vlt_reset_unknown: "The vault is ready for setup, but the archive folder name could not be confirmed. Check vault-archived-* before continuing.",
+  vlt_reset_incomplete: "Reset could not be verified. Keep the original files and archive together. Check storage before retrying.",
+  vlt_recover_unknown: "Password change not confirmed. Try unlocking with the new password before attempting recovery again.",
+  vlt_check_failed: "The result and current vault status could not be verified. Check again before continuing.",
+  vlt_rec_hidden: "No replacement key was issued. The previous key is hidden. Generate another key if you did not save it.",
+  vlt_reset_done: "Vault reset complete. Old files archived to {dir}.",
+  vlt_set_rec_title: "Recovery Key & Emergency Kit",
+  vlt_set_rec_hint: "Create or rotate your offline Recovery Key. Rotating invalidates any previous Recovery Key and locks other tabs.",
+  vlt_set_rec_active: "Active",
+  vlt_set_rec_missing: "Not configured",
+  vlt_set_rec_cur_pw: "Current Master Password",
+  vlt_set_rec_gen_btn: "Generate new Recovery Key",
+  vlt_set_rec_created: "New Recovery Key generated (shown once while this dialog is open).",
+  vlt_set_rec_unconfirmed: "Recovery Key change could not be shown or confirmed. Your previous key may be invalidated — generate a new Recovery Key now.",
+  vlt_load_err: "Vault unlocked, but failed to load items. Click Retry to refresh without repeating setup.",
+  vlt_kit_downloaded: "Emergency Kit saved: {name}",
   vlt_throttle_err: "Too many attempts. Retry in {s}s.",
   vlt_corrupt_title: "Vault File Error",
   vlt_corrupt_hint: "On-disk files were left untouched. Repair or restore before modifying data.",
@@ -1829,6 +1952,49 @@ Object.assign(I18N.vi, {
   vlt_unlock_title: "Kho đang khóa",
   vlt_unlock_hint: "Nhập Master Password để mở khóa mật khẩu, API key, ghi chú và mã 2FA.",
   vlt_unlock_err: "Master Password không đúng.",
+  vlt_forgot_btn: "Quên Master Password?",
+  vlt_rec_banner_title: "Lưu ngay Recovery Key khẩn cấp (chỉ hiện 1 lần):",
+  vlt_rec_banner_hint: "Cất ở nơi an toàn ngoài máy. Đây là cách duy nhất để khôi phục Kho nếu bạn quên Master Password.",
+  vlt_rec_download_kit: "Tải Emergency Kit (.txt)",
+  vlt_rec_saved_btn: "Tôi đã lưu",
+  vlt_rec_missing_banner: "Kho này chưa có Recovery Key. Hãy tạo ngay trong Cài đặt để tránh mất quyền truy cập.",
+  vlt_rec_setup_cta: "Tạo Recovery Key",
+  vlt_rec_title: "Khôi phục hoặc Đặt lại Kho",
+  vlt_rec_tab_recover: "Recovery Key",
+  vlt_rec_tab_reset: "Đặt lại Kho",
+  vlt_rec_hint: "Nhập Recovery Key (RONC-XXXX-...) và đặt Master Password mới. Toàn bộ mật khẩu và mã 2FA được giữ nguyên.",
+  vlt_rec_key_lbl: "Recovery Key",
+  vlt_rec_key_ph: "RONC-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX",
+  vlt_rec_new_pw: "Master Password mới (tối thiểu 8 ký tự)",
+  vlt_rec_conf_pw: "Xác nhận Master Password mới",
+  vlt_rec_submit: "Đặt lại Master Password",
+  vlt_rec_ok: "Đã đặt lại Master Password.",
+  vlt_rec_changed: "Kho đã thay đổi. Hãy kiểm tra trạng thái hiện tại trước khi tiếp tục.",
+  vlt_rec_missing: "Lần khôi phục trước không tìm thấy tệp Secrets (secrets_missing).",
+  vlt_rec_ok_partial: "Đã khôi phục Kho Mật khẩu. Kho 2FA cần đồng bộ lại sau khi mở khóa.",
+  vlt_rec_bad_key: "Recovery Key sai định dạng hoặc sai checksum.",
+  vlt_rec_wrong_key: "Recovery Key không khớp với Kho này.",
+  vlt_reset_safe_note: "Các Browser Profile, cookies, proxy và extensions KHÔNG bị ảnh hưởng khi đặt lại Kho.",
+  vlt_reset_backup_hint: "Nếu bạn còn file sao lưu (.roncvault.json), hãy đặt lại Kho trước, tạo Master Password mới rồi vào Sao lưu → Khôi phục.",
+  vlt_reset_archive_hint: "File Kho cũ sẽ được dời vào thư mục cục bộ vault-archived-* (không xóa vĩnh viễn). Gõ RESET để xác nhận.",
+  vlt_reset_confirm_lbl: "Gõ RESET để xác nhận",
+  vlt_reset_btn: "Lưu trữ & Đặt lại Kho",
+  vlt_reset_unknown: "Kho đã sẵn sàng để thiết lập nhưng chưa xác nhận được tên thư mục lưu trữ. Hãy kiểm tra vault-archived-* trước khi tiếp tục.",
+  vlt_reset_incomplete: "Chưa xác nhận được việc đặt lại Kho. Hãy giữ cả tệp gốc và bản lưu trữ, kiểm tra ổ đĩa trước khi thử lại.",
+  vlt_recover_unknown: "Chưa xác nhận được việc đổi mật khẩu. Hãy thử mở Kho bằng mật khẩu mới trước khi khôi phục lại.",
+  vlt_check_failed: "Chưa xác nhận được kết quả và trạng thái Kho. Hãy kiểm tra lại trước khi tiếp tục.",
+  vlt_rec_hidden: "Không có khóa thay thế nào được cấp. Khóa trước đã bị ẩn. Nếu chưa lưu, hãy tạo khóa khác.",
+  vlt_reset_done: "Đã đặt lại Kho. File cũ được giữ trong {dir}.",
+  vlt_set_rec_title: "Recovery Key & Emergency Kit",
+  vlt_set_rec_hint: "Tạo hoặc xoay Recovery Key ngoại tuyến. Khóa cũ sẽ hết hiệu lực và các tab khác sẽ bị khóa.",
+  vlt_set_rec_active: "Đang bật",
+  vlt_set_rec_missing: "Chưa tạo",
+  vlt_set_rec_cur_pw: "Master Password hiện tại",
+  vlt_set_rec_gen_btn: "Tạo Recovery Key mới",
+  vlt_set_rec_created: "Đã tạo Recovery Key mới (chỉ hiện 1 lần khi hộp thoại này còn mở).",
+  vlt_set_rec_unconfirmed: "Không thể hiển thị hoặc xác nhận Recovery Key mới. Khóa cũ có thể đã hết hiệu lực — hãy tạo Recovery Key mới ngay.",
+  vlt_load_err: "Kho đã mở khóa nhưng không tải được dữ liệu. Bấm Thử lại để tải lại mà không cần khởi tạo lại.",
+  vlt_kit_downloaded: "Đã lưu Emergency Kit: {name}",
   vlt_throttle_err: "Thử sai quá nhiều lần. Thử lại sau {s} giây.",
   vlt_corrupt_title: "Lỗi file Kho",
   vlt_corrupt_hint: "File trên đĩa được giữ nguyên. Hãy sửa hoặc khôi phục trước khi chỉnh sửa.",
@@ -3301,7 +3467,23 @@ function openEditor(p) {
     const engine = h("select", { id: "f-engine", disabled: !!p },
       [["camoufox", t("engine_camoufox")], ["chrome", t("engine_chrome")]].map(([v, label]) =>
         h("option", { value: v, selected: (p ? p.engine : "camoufox") === v }, label)));
-    const engineNote = h("div", { class: "note" }, icon("alert", true), h("span", {}, t("engine_note")));
+    const engineNote = h("div", { class: "note hidden", id: "f-core-hint", role: "status" });
+    let coreStatusState = null; // null = loading/unavailable, else { cores: Map, camoufoxCanStage: bool }
+    const reloadCoreStatus = () => {
+      if (p) return;
+      const reqEpoch = authEpoch;
+      api("GET", "/cores").then((res) => {
+        if (!editorAlive || reqEpoch !== authEpoch || !engineNote.isConnected) return;
+        const map = new Map((res?.cores || []).map((row) => [row.engine, row]));
+        const camoufoxCanStage = (res?.candidates || []).some((c) => c.engine === "camoufox" && c.can_stage);
+        coreStatusState = { cores: map, camoufoxCanStage };
+        renderHwNote();
+      }).catch(() => {
+        if (!editorAlive || reqEpoch !== authEpoch || !engineNote.isConnected) return;
+        coreStatusState = null;
+        renderHwNote();
+      });
+    };
 
     const existingFp = p?.fingerprint;
     const needsDraftSeed = p && engine.value === "chrome" && (os.value === "macos" || os.value === "windows") && !existingFp?.seed;
@@ -3378,7 +3560,83 @@ function openEditor(p) {
 
     const fpSummaryBox = h("div", { class: "fp-summary-card", id: "f-fp-summary" });
     const renderHwNote = () => {
-      engineNote.style.display = !p && engine.value === "chrome" ? "" : "none";
+      if (p) {
+        engineNote.className = "note hidden";
+        engineNote.removeAttribute("data-core-missing");
+        engineNote.replaceChildren();
+      } else if (engine.value === "camoufox") {
+        const info = coreStatusState?.cores?.get("camoufox");
+        if (!info) {
+          engineNote.className = "note hidden";
+          engineNote.removeAttribute("data-core-missing");
+          engineNote.replaceChildren();
+        } else if (info.installed) {
+          engineNote.className = "note calm";
+          engineNote.removeAttribute("data-core-missing");
+          engineNote.replaceChildren(
+            icon("check-circle", true),
+            h("span", {}, t("onboard_camoufox_ready", { ver: info.selected_version || "" }).replace(/\s+/g, " ").trim()),
+          );
+        } else {
+          const cliCmd = "python -m camoucat fetch";
+          const copyBtn = h("button", {
+            type: "button",
+            class: "btn btn-line core-onboard-btn",
+            id: "f-copy-camoucat-cmd",
+            onclick: async () => {
+              try {
+                await navigator.clipboard.writeText(cliCmd);
+                toast(t("onboard_cli_copied"));
+              } catch {
+                toast(cliCmd);
+              }
+            },
+          }, icon("copy", true), t("mcp_copy"));
+          const acts = h("div", { class: "core-onboard-acts" },
+            coreStatusState?.camoufoxCanStage
+              ? h("button", {
+                  type: "button",
+                  class: "btn btn-act core-onboard-btn",
+                  id: "f-open-cores-btn",
+                  onclick: () => openCoresWithCallback(reloadCoreStatus),
+                }, icon("download", true), t("onboard_open_cores"))
+              : null,
+            h("span", { style: "font-size:11.5px;color:var(--warn-ink)" }, t("onboard_cli_hint")),
+            h("code", { class: "core-cli-code" }, cliCmd),
+            copyBtn,
+          );
+          engineNote.className = "note";
+          engineNote.setAttribute("data-core-missing", "camoufox");
+          engineNote.replaceChildren(
+            icon("alert", true),
+            h("div", { style: "min-width:0;flex:1" },
+              h("div", {}, t("onboard_camoufox_missing")),
+              acts,
+            ),
+          );
+        }
+      } else {
+        const info = coreStatusState?.cores?.get("chrome");
+        if (!info) {
+          engineNote.className = "note hidden";
+          engineNote.removeAttribute("data-core-missing");
+          engineNote.replaceChildren();
+        } else if (info.installed) {
+          engineNote.className = "note calm";
+          engineNote.removeAttribute("data-core-missing");
+          engineNote.replaceChildren(
+            icon("check-circle", true),
+            h("span", {}, t("onboard_chrome_ready", { ver: info.selected_version || chromeDefaultMajor })),
+          );
+        } else {
+          engineNote.className = "note";
+          engineNote.setAttribute("data-core-missing", "chrome");
+          engineNote.replaceChildren(
+            icon("alert", true),
+            h("span", {}, t("onboard_chrome_missing")),
+          );
+        }
+      }
       const isChrome = engine.value === "chrome";
       const seedTag = currentSeed != null
         ? `#SEED-${Number(currentSeed >>> 0).toString(16).toUpperCase().padStart(8, "0")}`
@@ -3784,8 +4042,9 @@ function openEditor(p) {
       check.disabled = false;
     } }, icon("plug", true), t("check_proxy"));
 
-    // Hydrate Pool, Fingerprint Options, and full Fingerprint summary asynchronously
+    // Hydrate Pool, Fingerprint Options, core status, and full Fingerprint summary asynchronously
     loadPoolSelect();
+    reloadCoreStatus();
     api("GET", "/fingerprint-options").then((res) => {
       if (!editorAlive) return;
       fpOptionsByOs = res.os_options || {};
@@ -5195,8 +5454,22 @@ $("login-form").onsubmit = async (e) => {
   }
 };
 $("logout-btn").onclick = () => { loginSeq += 1; token = ""; store.set("foxprofile.token", null); showLogin(); };
+let _openCoresOnClose = null;
+function openCoresWithCallback(onClose) {
+  _openCoresOnClose = typeof onClose === "function" ? onClose : null;
+  return openCores();
+}
+function formatDiskBytes(bytes) {
+  if (typeof bytes !== "number" || !Number.isFinite(bytes) || bytes < 0) return "";
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  let val = bytes, idx = 0;
+  while (val >= 1024 && idx < units.length - 1) { val /= 1024; idx += 1; }
+  return `${val >= 10 || idx === 0 ? val.toFixed(0) : val.toFixed(1)} ${units[idx]}`;
+}
 async function openCores() {
-  if (pendingModals.has("cores")) return;
+  if (pendingModals.has("cores")) { _openCoresOnClose = null; return; }
+  const onCloseCb = _openCoresOnClose;
+  _openCoresOnClose = null;
   const opener = document.activeElement;
   const parent = $("modal-root").lastElementChild;
   const epoch = authEpoch;
@@ -5208,83 +5481,261 @@ async function openCores() {
   finally { pendingModals.delete("cores"); }
   if (epoch !== authEpoch || parent !== $("modal-root").lastElementChild) return;
   modal((close) => {
-      const result = h("p", {role: "status", id: "core-result"});
-      const candidates = new Map(data.candidates.map(c => [c.engine + ":" + c.version, c]));
-      const optionLabel = (c) => {
-        const note = c.blocked_reason || c.activation_blocked_reason;
-        return `${c.engine} ${c.version} · ${t(c.staged ? "core_staged" : "core_not_staged")}${note ? " · " + note : ""}`;
+      const result = h("p", { role: "status", "aria-live": "polite", class: "core-result-box", id: "core-result" });
+      const cardsGrid = h("div", { class: "core-grid" });
+      const metaBar = h("div", { class: "core-meta-bar hidden" });
+      const candidateNote = h("div", { class: "note hidden", id: "core-candidate-note" });
+      const mismatchNote = h("div", { class: "note calm hidden", id: "core-mismatch-note" });
+      const policyNote = h("div", { class: "note calm", id: "core-policy-note" }, icon("shield", true), h("span", {}));
+      let candidates = new Map();
+      let installedByEngine = new Map();
+      const friendlyReason = (text) => {
+        if (!text) return "";
+        if (/wave\s*3|signoff/i.test(text)) return t("core_preview_friendly");
+        return text;
       };
-      const select = h("select", {id: "core-choice", "aria-label": t("core_candidate")},
-        h("option", {value: ""}, t("core_candidate")),
-        ...[...candidates].map(([key,c]) => h("option", {value: key, disabled: !c.can_stage}, optionLabel(c))));
+      const optionLabel = (c) => {
+        const engLabel = c.engine === "chrome" ? "Chrome" : "Camoufox";
+        const activeInfo = installedByEngine.get(c.engine);
+        const roleTag = activeInfo?.selected_version === c.version
+          ? t("core_tag_default")
+          : ((c.activation_blocked_reason || (c.can_stage && c.can_activate === false))
+            ? t("core_tag_preview")
+            : ((c.engine === "chrome" && /^148\./.test(c.version)) ? t("core_tag_legacy") : ""));
+        const stateText = c.staged
+          ? t("core_staged")
+          : ((activeInfo?.installed && activeInfo?.selected_version === c.version)
+            ? t("core_active_not_staged")
+            : t("core_not_staged"));
+        return `${engLabel} ${c.version}${roleTag ? ` (${roleTag})` : ""} · ${stateText}`;
+      };
+      const select = h("select", { id: "core-choice", "aria-label": t("core_candidate") });
+      const profileSelect = h("select", { id: "core-profile", "aria-label": t("core_profile") });
+      const confirm = h("input", { type: "checkbox", id: "core-confirm" });
+      const backup = h("input", { type: "checkbox", id: "core-backup" });
+      const applyAck = h("input", { type: "checkbox", id: "core-apply-ack" });
+      const pruneAck = h("input", { type: "checkbox", id: "core-prune-ack" });
+      const download = h("button", { type: "button", class: "btn btn-act", id: "core-stage", disabled: true }, icon("download", true), t("core_stage"));
+      const apply = h("button", { type: "button", class: "btn btn-line", id: "core-apply", disabled: true }, t("core_apply"));
+      const pruneBtn = h("button", { type: "button", class: "btn btn-line", id: "core-prune", disabled: true }, t("core_prune_btn"));
+      const refreshBtn = h("button", { type: "button", class: "btn btn-ghost", id: "core-refresh" }, icon("reload", true), t("core_refresh"));
+      let working = false;
       const syncOptions = () => {
         for (const opt of select.options) {
           if (opt.value && candidates.has(opt.value)) opt.textContent = optionLabel(candidates.get(opt.value));
         }
       };
-      const profileSelect = h("select", {id: "core-profile", "aria-label": t("core_profile")},
-        h("option", {value: ""}, t("core_profile")),
-        ...list.profiles.filter(p => !p.is_running).map(p => h("option", {value:p.name}, p.name)));
-      const confirm = h("input", {type: "checkbox", id: "core-confirm"});
-      const backup = h("input", {type: "checkbox", id: "core-backup"});
-      const applyAck = h("input", {type: "checkbox", id: "core-apply-ack"});
-      const pruneAck = h("input", {type: "checkbox", id: "core-prune-ack"});
-      const download = h("button", {class: "btn btn-act", id: "core-stage", disabled: true}, t("core_stage"));
-      const apply = h("button", {class: "btn btn-line", id: "core-apply", disabled: true}, t("core_apply"));
-      const pruneBtn = h("button", {class: "btn btn-line", id: "core-prune", disabled: true}, t("core_prune_btn"));
-      let working = false;
+      const renderCandidateNote = () => {
+        const c = candidates.get(select.value);
+        const noteText = c ? (c.blocked_reason || friendlyReason(c.activation_blocked_reason)) : "";
+        if (!noteText) {
+          candidateNote.className = "note hidden";
+          candidateNote.replaceChildren();
+          return;
+        }
+        candidateNote.className = "note";
+        candidateNote.replaceChildren(icon("alert", true), h("span", {}, noteText));
+      };
+      const renderMismatchNote = () => {
+        const c = candidates.get(select.value);
+        const p = (list.profiles || []).find((row) => row.name === profileSelect.value);
+        if (c && p && p.engine !== c.engine) {
+          mismatchNote.className = "note";
+          mismatchNote.replaceChildren(
+            icon("alert", true),
+            h("span", {}, t("core_engine_mismatch", { pEngine: p.engine, cEngine: c.engine })),
+          );
+          return;
+        }
+        mismatchNote.className = "note calm hidden";
+        mismatchNote.replaceChildren();
+      };
+      const renderMeta = () => {
+        cardsGrid.replaceChildren(...(data.cores || []).map((c) => {
+          const engTitle = c.engine === "chrome" ? t("core_engine_chrome") : t("core_engine_camoufox");
+          return h("div", { class: "core-stat-card", "data-core": c.engine },
+            h("div", { class: "core-stat-top" },
+              h("span", { class: "core-stat-name" }, engTitle),
+              h("span", { class: "core-pill " + (c.installed ? "ok" : "missing") },
+                c.installed ? icon("check-circle", true) : icon("alert-circle", true),
+                t(c.installed ? "core_installed" : "core_missing"),
+              ),
+            ),
+            h("div", { class: "core-stat-ver", title: c.selected_version || "—" }, c.selected_version || "—"),
+            c.error ? h("div", { class: "core-stat-err" }, c.error) : null,
+          );
+        }));
+        const parts = [];
+        if (data.storage_home) {
+          parts.push(h("span", { class: "core-path", title: data.storage_home }, t("core_storage_info", { path: data.storage_home })));
+        }
+        const freeLabel = formatDiskBytes(data.free_bytes);
+        if (freeLabel) {
+          parts.push(h("span", { class: "core-free" }, t("core_free_space", { size: freeLabel })));
+        }
+        if (parts.length) {
+          metaBar.className = "core-meta-bar";
+          metaBar.replaceChildren(...parts);
+        } else {
+          metaBar.className = "core-meta-bar hidden";
+          metaBar.replaceChildren();
+        }
+        policyNote.replaceChildren(
+          icon("shield", true),
+          h("span", {}, data.activation_blocked_reason || t("core_apply_blocked")),
+        );
+      };
+      const hydrate = (nextData, nextList) => {
+        data = nextData;
+        list = nextList;
+        installedByEngine = new Map((data.cores || []).map((c) => [c.engine, c]));
+        candidates = new Map((data.candidates || []).map((c) => [c.engine + ":" + c.version, c]));
+        const prevCore = select.value;
+        const prevProf = profileSelect.value;
+        select.replaceChildren(
+          h("option", { value: "" }, t("core_candidate")),
+          ...[...candidates].map(([key, c]) => h("option", { value: key, disabled: !c.can_stage }, optionLabel(c))),
+        );
+        if (prevCore && candidates.has(prevCore)) select.value = prevCore;
+        const stopped = (list.profiles || []).filter((p) => !p.is_running);
+        profileSelect.replaceChildren(
+          h("option", { value: "" }, stopped.length ? t("core_profile") : t("core_no_stopped_profiles")),
+          ...stopped.map((p) => h("option", { value: p.name }, `${p.name} · ${p.engine}`)),
+        );
+        if (prevProf && stopped.some((p) => p.name === prevProf)) profileSelect.value = prevProf;
+        renderMeta();
+        renderCandidateNote();
+        renderMismatchNote();
+      };
       const changed = () => {
         download.disabled = working || !select.value || !confirm.checked;
-        const c = candidates.get(select.value), p = list.profiles.find(p => p.name === profileSelect.value);
+        const c = candidates.get(select.value);
+        const p = (list.profiles || []).find((row) => row.name === profileSelect.value);
         apply.disabled = working || !data.activation_allowed || !c?.staged || !c?.can_stage || c?.can_activate === false || !p || p.is_running || p.engine !== c.engine || !backup.checked || !applyAck.checked;
         pruneBtn.disabled = working || !data.activation_allowed || !pruneAck.checked;
+        renderCandidateNote();
+        renderMismatchNote();
       };
-      select.onchange = profileSelect.onchange = () => { confirm.checked = backup.checked = applyAck.checked = pruneAck.checked = false; result.textContent = candidates.get(select.value)?.activation_blocked_reason || ""; changed(); };
+      select.onchange = profileSelect.onchange = () => {
+        confirm.checked = backup.checked = applyAck.checked = pruneAck.checked = false;
+        result.textContent = "";
+        changed();
+      };
       confirm.onchange = backup.onchange = applyAck.onchange = pruneAck.onchange = changed;
+      const setControlsDisabled = (flag) => {
+        for (const el of [select, profileSelect, confirm, backup, applyAck, pruneAck, refreshBtn]) el.disabled = flag;
+      };
+      refreshBtn.onclick = async () => {
+        if (working) return;
+        working = true;
+        setControlsDisabled(true);
+        changed();
+        try {
+          const [nextData, nextList] = await Promise.all([api("GET", "/cores"), api("GET", "/profiles")]);
+          if (!select.isConnected || epoch !== authEpoch) return;
+          hydrate(nextData, nextList);
+        } catch (e) {
+          if (select.isConnected && epoch === authEpoch) result.textContent = e.message;
+        } finally {
+          working = false;
+          if (select.isConnected && epoch === authEpoch) {
+            setControlsDisabled(false);
+            changed();
+          }
+        }
+      };
       const perform = async (mode) => {
         if (mode === "apply" ? apply.disabled : (mode === "prune" ? pruneBtn.disabled : download.disabled)) return;
-        working = true; changed();
-        for (const el of [select,profileSelect,confirm,backup,applyAck,pruneAck]) el.disabled = true;
+        working = true;
+        changed();
+        setControlsDisabled(true);
         result.textContent = t(mode === "prune" ? "core_pruning" : (mode === "apply" ? "core_applying" : "core_downloading"));
         try {
           if (mode === "prune") {
-            const response = await api("POST", "/cores/prune", {confirm_prune: pruneAck.checked});
+            const response = await api("POST", "/cores/prune", { confirm_prune: pruneAck.checked });
+            if (!select.isConnected || epoch !== authEpoch) return;
             for (const key of (response.removed_cores || [])) {
               if (candidates.has(key)) candidates.get(key).staged = false;
             }
             syncOptions();
-            result.textContent = t("core_pruned", {cores: (response.removed_cores || []).length, backups: response.removed_backups || 0});
+            result.textContent = t("core_pruned", { cores: (response.removed_cores || []).length, backups: response.removed_backups || 0 });
           } else {
             const [engine, version] = select.value.split(":");
             if (mode === "apply") {
-              const response = await api("POST", "/cores/activate", {name:profileSelect.value,engine,version,confirm_backup:backup.checked,confirm_apply:applyAck.checked});
-              result.textContent = t("core_applied",{path:response.backup_path || response.reason || ""});
+              const response = await api("POST", "/cores/activate", { name: profileSelect.value, engine, version, confirm_backup: backup.checked, confirm_apply: applyAck.checked });
+              if (!select.isConnected || epoch !== authEpoch) return;
+              result.textContent = t("core_applied", { path: response.backup_path || response.reason || "" });
             } else {
-              await api("POST", "/cores/stage", {engine,version,confirm_download:confirm.checked});
+              await api("POST", "/cores/stage", { engine, version, confirm_download: confirm.checked });
+              if (!select.isConnected || epoch !== authEpoch) return;
               candidates.get(select.value).staged = true;
               syncOptions();
               result.textContent = t("core_stage_done");
             }
           }
-        } catch (e) { result.textContent = e.message; }
+        } catch (e) {
+          if (select.isConnected && epoch === authEpoch) result.textContent = e.message;
+        }
         finally {
-          working = false; confirm.checked = backup.checked = applyAck.checked = pruneAck.checked = false;
-          for (const el of [select,profileSelect,confirm,backup,applyAck,pruneAck]) el.disabled = false;
-          changed();
+          working = false;
+          if (select.isConnected && epoch === authEpoch) {
+            confirm.checked = backup.checked = applyAck.checked = pruneAck.checked = false;
+            setControlsDisabled(false);
+            changed();
+          }
         }
       };
-      download.onclick = () => perform("stage"); apply.onclick = () => perform("apply"); pruneBtn.onclick = () => perform("prune");
-      return h("div", {}, modalHead(t("core_manager"), t("core_safety"), close),
-        h("div", {class: "modal-body"},
-          ...data.cores.map(c => h("p", {"data-core": c.engine}, `${c.engine}: ${c.selected_version || "—"} · ${t(c.installed ? "core_installed" : "core_missing")}${c.error ? " · " + c.error : ""}`)),
-          data.storage_home ? h("p", {class: "muted data"}, t("core_storage_info", {path: data.storage_home})) : null,
-          select, h("label", {class: "check"}, confirm, t("core_confirm")), download,
-          profileSelect, h("label", {class:"check"}, backup, t("core_backup_confirm")),
-          h("label", {class:"check"}, applyAck, t("core_apply_confirm")), apply,
-          h("label", {class:"check"}, pruneAck, t("core_prune_confirm")), pruneBtn,
-          h("p", {}, data.activation_blocked_reason || t("core_apply_blocked")),result),
-        h("div", {class: "modal-foot"}, h("button", {class: "btn btn-line", onclick: close}, t("close"))));
-  }, { opener });
+      download.onclick = () => perform("stage");
+      apply.onclick = () => perform("apply");
+      pruneBtn.onclick = () => perform("prune");
+      hydrate(data, list);
+      changed();
+      return h("div", {},
+        modalHead(t("core_manager"), t("core_safety"), close),
+        h("div", { class: "modal-body" },
+          cardsGrid,
+          metaBar,
+          h("div", { class: "core-section" },
+            h("div", { class: "core-sec-head" },
+              h("span", { class: "core-step-badge" }, "1"),
+              h("div", { class: "core-sec-title" }, t("core_step_stage_title")),
+            ),
+            h("p", { class: "core-sec-sub" }, t("core_step_stage_sub")),
+            select,
+            candidateNote,
+            h("label", { class: "check" }, confirm, h("span", {}, t("core_confirm"))),
+            h("div", { class: "core-act-row" }, download),
+          ),
+          h("div", { class: "core-section" },
+            h("div", { class: "core-sec-head" },
+              h("span", { class: "core-step-badge" }, "2"),
+              h("div", { class: "core-sec-title" }, t("core_step_apply_title")),
+            ),
+            h("p", { class: "core-sec-sub" }, t("core_step_apply_sub")),
+            profileSelect,
+            mismatchNote,
+            h("label", { class: "check" }, backup, h("span", {}, t("core_backup_confirm"))),
+            h("label", { class: "check" }, applyAck, h("span", {}, t("core_apply_confirm"))),
+            policyNote,
+            h("div", { class: "core-act-row" }, apply),
+          ),
+          h("div", { class: "core-section muted" },
+            h("div", { class: "core-sec-head" },
+              h("div", { class: "core-sec-title" }, t("core_step_prune_title")),
+            ),
+            h("label", { class: "check" }, pruneAck, h("span", {}, t("core_prune_confirm"))),
+            h("div", { class: "core-act-row" }, pruneBtn),
+          ),
+          result,
+        ),
+        h("div", { class: "modal-foot" },
+          h("div", { class: "core-footer-acts" },
+            refreshBtn,
+            h("button", { type: "button", class: "btn btn-line", onclick: close }, t("close")),
+          ),
+        ),
+      );
+  }, { opener, wide: true, onClose: onCloseCb });
 }
 function openExtensionSettingsModal(extEntry, onSaved) {
   modal((close) => {
@@ -6359,6 +6810,8 @@ let totpUnlockInFlight = false;
 let totpUnlockPromise = null;
 let totpLockPromise = null;
 let totpPasswordInFlight = false;
+let totpManualSaveInFlight = false;
+let totpManualSaveSeq = 0;
 let totpPasswordPromise = null;
 let totpPasswordInFlightKind = null; // null | "set_first" | "change" | "remove"
 let totpPasswordStartLockGen = 0;
@@ -6695,6 +7148,57 @@ async function settleStandaloneTotpLockBeforePaired({ retryIfFailed = false } = 
 function openTotpVaultModal() {
   if (pendingModals.has("totp")) return;
   pendingModals.add("totp");
+  const openedAuthEpoch = typeof authEpoch !== "undefined" ? authEpoch : 0;
+  const openedVaultGen = typeof vaultUiGeneration !== "undefined" ? vaultUiGeneration : 0;
+  const openedSetupHook = typeof vaultSetupGateHook !== "undefined" ? vaultSetupGateHook : null;
+  const getSameSetupHook = () => (
+    openedSetupHook
+    && (typeof authEpoch === "undefined" || authEpoch === openedAuthEpoch)
+    && (typeof vaultOverlayOpen === "undefined" || vaultOverlayOpen)
+    && (typeof vaultUiGeneration === "undefined" || vaultUiGeneration === openedVaultGen)
+    && typeof vaultSetupGateHook !== "undefined"
+    && vaultSetupGateHook === openedSetupHook
+      ? openedSetupHook
+      : null
+  );
+  const isResetUnverified = (err) => (
+    typeof isResetUnverifiedError === "function"
+      ? isResetUnverifiedError(err)
+      : Boolean(
+        (err?.status === 409 || err?.status === 503)
+        && (err.vaultReason === "reset_unverified" || err.message === "reset_unverified")
+      )
+  );
+  // Escape destroys the dialog, not requests already sent by this Setup.
+  const writes = openedSetupHook?.totpWrites ?? { repairVersion: 0 };
+  const refreshSetupAfterResetWrite = async ({ password = false, emptyRepair = false } = {}) => {
+    const setupHook = getSameSetupHook();
+    if (openedSetupHook && !setupHook) return;
+    ++writes.repairVersion;
+    if (
+      closed
+      && totpLockActiveModal
+      && (openedSetupHook ? totpLockActiveModal.writes === writes : (typeof authEpoch === "undefined" || authEpoch === openedAuthEpoch))
+    ) {
+      totpLockActiveModal.onRepair();
+    }
+    if (!setupHook) return;
+    if (typeof vaultUnresolvedResetReason === "undefined" || vaultUnresolvedResetReason !== "reset_unverified") return;
+    // Empty profile and backup merges verify the pending archive but write no 2FA file.
+    if (emptyRepair) writes.emptyRepair = true;
+    // Only submitTotpPassword already started a post-write read in its finally.
+    await setupHook.refreshFromServer(!password);
+  };
+  let showMsgRef = null;
+  const reportTotpError = (err, startedAt, fallbackMsg = null) => {
+    if (isResetUnverified(err)) {
+      if (startedAt !== writes.repairVersion) return;
+      if (!closed) getSameSetupHook()?.reportResetUnverified?.();
+      showMsgRef?.("err", t("vlt_reset_incomplete"));
+      return;
+    }
+    showMsgRef?.("err", fallbackMsg ?? err?.message ?? "Error");
+  };
   let tab = "codes";
   let scope = "all";
   let query = "";
@@ -6823,11 +7327,15 @@ function openTotpVaultModal() {
     const tabsBar = h("div", { class: "totp-tabs" });
     const bodyEl = h("div", { class: "modal-body" });
     const msgEl = h("div", { class: "msg", role: "status" });
+    let showingReset = false;
     const showMsg = (kind, text) => {
+      const display = kind === "err" && text === "reset_unverified" ? t("vlt_reset_incomplete") : (text || "");
+      showingReset = kind === "err" && display === t("vlt_reset_incomplete");
       msgEl.className = kind ? "msg " + (kind === "err" ? "err" : (kind === "info" ? "info" : "ok")) : "msg";
-      msgEl.textContent = text || "";
-      msgEl.style.display = text ? "block" : "none";
+      msgEl.textContent = display;
+      msgEl.style.display = display ? "block" : "none";
     };
+    showMsgRef = showMsg;
     const clearMsg = () => showMsg("", "");
 
     const parsePeriodVal = (raw) => {
@@ -6903,6 +7411,7 @@ function openTotpVaultModal() {
     const profSel = h("select", { id: "tv-profile" });
     const notesIn = h("textarea", { id: "tv-notes", rows: "2" });
     const importBox = h("textarea", { id: "tv-import", rows: "4", class: "data", placeholder: t("totp_import_ph") });
+    const manualSaveBtn = h("button", { type: "submit", class: "btn btn-act", disabled: totpManualSaveInFlight });
     const bkPwIn = h("input", { type: "password", id: "tv-bk-pw", autocomplete: "new-password" });
     const isPwBusy = () => totpPasswordInFlight || pwRefreshing || !!totpPendingOp?.cancelling;
     const curPwIn = h("input", { type: "password", id: "tv-pw-cur", autocomplete: "current-password", disabled: isPwBusy() });
@@ -7204,7 +7713,15 @@ function openTotpVaultModal() {
         loadState();
       }
     };
-    modalLockHook = { syncLockState: syncStandaloneLockUi, syncPwBusy, passwordChange };
+    modalLockHook = {
+      syncLockState: syncStandaloneLockUi, syncPwBusy, passwordChange,
+      writes,
+      syncManualSaveBusy() { manualSaveBtn.disabled = totpManualSaveInFlight; },
+      onRepair() {
+        if (showingReset) clearMsg();
+        if (!vaultStatus.locked && !vaultStatus.corrupted) loadState({ silent: true });
+      },
+    };
     totpLockActiveModal = modalLockHook;
 
     const renderInitLoadError = (errText) => {
@@ -7448,6 +7965,7 @@ function openTotpVaultModal() {
       const isJobValid = () => !closed && !vaultStatus.locked && !vaultStatus.corrupted && myLockSeq === totpLockSeq;
       const targetGroup = groupIn.value.trim();
       const targetProfile = profSel.value || null;
+      let startedAt;
       try {
         const all = [];
         for (const f of files) {
@@ -7458,11 +7976,15 @@ function openTotpVaultModal() {
         }
         if (!all.length) throw new Error("No QR code found");
         const raw = all.join("\n");
+        startedAt = writes.repairVersion;
         const imp = await totpApi("POST", "/totp/import", {
           text: raw,
           group: targetGroup,
           profile_name: targetProfile,
         });
+        if (closed && myLockSeq === totpLockSeq && (imp.imported > 0 || imp.skipped > 0)) {
+          return refreshSetupAfterResetWrite();
+        }
         if (!isJobValid()) return;
         if (imp.imported > 0 || imp.skipped > 0) {
           showMsg("ok", t("totp_import_done", { imp: imp.imported, skip: imp.skipped }));
@@ -7475,7 +7997,7 @@ function openTotpVaultModal() {
             verifyingCodes = true;
             drawShell();
           }
-          await loadState();
+          await Promise.all([loadState(), refreshSetupAfterResetWrite()]);
           if (isJobValid() && typeof refresh === "function") refresh();
         } else {
           importBox.value = (importBox.value.trim() ? importBox.value.trim() + "\n" : "") + raw;
@@ -7484,7 +8006,7 @@ function openTotpVaultModal() {
       } catch (e) {
         if (!isJobValid()) return;
         if (e?.status === 423) return enterLockedView();
-        showMsg("err", t("totp_qr_fail", { err: e.message }));
+        reportTotpError(e, startedAt, t("totp_qr_fail", { err: e.message }));
       }
     };
 
@@ -7832,14 +8354,16 @@ function openTotpVaultModal() {
         const syncBtn = h("button", {
           type: "button", class: "btn btn-line",
           onclick: async () => {
+            const startedAt = writes.repairVersion;
             try {
               const res = await totpApi("POST", "/totp/import-profiles");
               showMsg("ok", t("totp_synced", { imp: res.imported, skip: res.skipped }));
-              await loadState({ silent: true });
+              await Promise.all([loadState({ silent: true }), refreshSetupAfterResetWrite({ emptyRepair: res.imported === 0 })]);
               refresh();
             } catch (err) {
+              if (closed) return;
               if (err?.status === 423) return enterLockedView();
-              showMsg("err", err.message);
+              reportTotpError(err, startedAt);
             }
           }
         }, icon("reload", true), syncLbl);
@@ -7892,10 +8416,15 @@ function openTotpVaultModal() {
             )
           )
         );
+        manualSaveBtn.textContent = editId ? t("totp_update") : t("totp_save");
         const manualForm = h("form", {
           class: "totp-panel",
           onsubmit: async (e) => {
             e.preventDefault();
+            if (totpManualSaveInFlight) return;
+            const mySaveSeq = ++totpManualSaveSeq;
+            totpManualSaveInFlight = manualSaveBtn.disabled = true;
+            const startedAt = writes.repairVersion;
             try {
               const secretVal = secretIn.value.trim();
               const isUri = secretVal.toLowerCase().startsWith("otpauth://");
@@ -7934,11 +8463,18 @@ function openTotpVaultModal() {
               }
               resetForm();
               tab = "codes";
-              await loadState();
+              await Promise.all([loadState(), refreshSetupAfterResetWrite()]);
               refresh();
             } catch (err) {
+              if (closed) return;
               if (err?.status === 423) return enterLockedView();
-              showMsg("err", err.message);
+              reportTotpError(err, startedAt);
+            } finally {
+              if (totpManualSaveSeq === mySaveSeq) {
+                totpManualSaveInFlight = false;
+                totpLockActiveModal?.syncManualSaveBusy?.();
+              }
+              manualSaveBtn.disabled = false;
             }
           }
         },
@@ -7950,7 +8486,7 @@ function openTotpVaultModal() {
           field(t("totp_notes"), notesIn),
           advDetailsEl,
           h("div", { style: "display:flex;gap:8px;margin-top:14px" },
-            h("button", { type: "submit", class: "btn btn-act" }, editId ? t("totp_update") : t("totp_save")),
+            manualSaveBtn,
             editId ? h("button", { type: "button", class: "btn btn-line", onclick: () => { resetForm(); drawShell(); } }, t("totp_cancel_edit")) : null
           )
         );
@@ -7993,6 +8529,7 @@ function openTotpVaultModal() {
             h("button", {
               type: "button", class: "btn btn-act",
               onclick: async () => {
+                const startedAt = writes.repairVersion;
                 try {
                   const res = await totpApi("POST", "/totp/import", {
                     text: importBox.value,
@@ -8003,11 +8540,12 @@ function openTotpVaultModal() {
                   importBox.value = "";
                   showMsg("ok", t("totp_import_done", { imp: res.imported, skip: res.skipped }));
                   tab = "codes";
-                  await loadState();
+                  await Promise.all([loadState(), refreshSetupAfterResetWrite()]);
                   refresh();
                 } catch (err) {
+                  if (closed) return;
                   if (err?.status === 423) return enterLockedView();
-                  showMsg("err", err.message);
+                  reportTotpError(err, startedAt);
                 }
               }
             }, t("totp_import_btn")),
@@ -8029,19 +8567,23 @@ function openTotpVaultModal() {
             const mySeq = ++totpBkSeq;
             const passphrase = bkPwIn.value;
             setTotpBkBusy(true);
+            let startedAt;
             try {
               const text = await f.text();
               if (closed || vaultStatus.locked || myLockSeq !== totpLockSeq) return;
+              startedAt = writes.repairVersion;
               const res = await totpApi("POST", "/totp/backup/import", { backup: text, passphrase });
-              if (closed || vaultStatus.locked || myLockSeq !== totpLockSeq) return;
+              if (vaultStatus.locked || myLockSeq !== totpLockSeq) return;
+              const repair = refreshSetupAfterResetWrite({ emptyRepair: res.imported === 0 });
+              if (closed) return repair;
               bkPwIn.value = "";
               showMsg("ok", t("totp_bk_imported", { imp: res.imported, skip: res.skipped }));
-              await loadState();
+              await Promise.all([loadState(), repair]);
               if (!closed && myLockSeq === totpLockSeq && typeof refresh === "function") refresh();
             } catch (err) {
               if (closed || myLockSeq !== totpLockSeq) return;
               if (err?.status === 423) return enterLockedView();
-              showMsg("err", err.message);
+              reportTotpError(err, startedAt);
             } finally {
               if (mySeq === totpBkSeq) setTotpBkBusy(false);
             }
@@ -8056,11 +8598,13 @@ function openTotpVaultModal() {
             if (newPwIn.value !== confPwIn.value) return showMsg("err", t("totp_pw_mismatch"));
             const myLockSeq = totpLockSeq;
             const startLockGen = totpLockGen;
+            const startedAt = writes.repairVersion;
             try {
               const outcome = await submitTotpPassword({
                 current_password: vaultStatus.encrypted ? curPwIn.value : null,
                 new_password: newPwIn.value,
               }, modalLockHook);
+              if (closed && outcome?.ok) return refreshSetupAfterResetWrite({ password: true });
               if (
                 closed || outcome?.skipped || outcome?.stale
                 || myLockSeq !== totpLockSeq || startLockGen !== totpLockGen
@@ -8072,6 +8616,7 @@ function openTotpVaultModal() {
                 curPwIn.value = newPwIn.value = confPwIn.value = "";
                 showMsg("ok", t("totp_pw_saved"));
               }
+              await refreshSetupAfterResetWrite({ password: true });
               if (typeof outcome?.res?.encrypted !== "boolean") {
                 await loadState({ silent: true, refreshPw: true });
               }
@@ -8083,7 +8628,7 @@ function openTotpVaultModal() {
               ) return;
               if (err?.status === 423) return enterLockedView(null, { keepChangeNotice: !!changeNotice.textContent });
               passwordChange(null);
-              showMsg("err", err.message);
+              reportTotpError(err, startedAt);
             }
           }
         }, icon("lock", true), t("totp_sec_save"));
@@ -8092,8 +8637,10 @@ function openTotpVaultModal() {
           onclick: async () => {
             const myLockSeq = totpLockSeq;
             const startLockGen = totpLockGen;
+            const startedAt = writes.repairVersion;
             try {
               const outcome = await submitTotpPassword({ current_password: curPwIn.value, remove: true }, modalLockHook);
+              if (closed && outcome?.ok) return refreshSetupAfterResetWrite({ password: true });
               if (
                 closed || outcome?.skipped || outcome?.stale
                 || myLockSeq !== totpLockSeq || startLockGen !== totpLockGen
@@ -8101,6 +8648,7 @@ function openTotpVaultModal() {
               ) return;
               curPwIn.value = "";
               showMsg("ok", t("totp_pw_removed"));
+              await refreshSetupAfterResetWrite({ password: true });
               if (typeof outcome?.res?.encrypted !== "boolean") {
                 await loadState({ silent: true, refreshPw: true });
               }
@@ -8111,7 +8659,7 @@ function openTotpVaultModal() {
                 || (!vaultSessionToken && totpLockStatus !== "idle")
               ) return;
               if (err?.status === 423) return enterLockedView();
-              showMsg("err", err.message);
+              reportTotpError(err, startedAt);
             }
           }
         }, t("totp_sec_remove"));
@@ -8316,6 +8864,13 @@ let vaultRotationInFlight = false;
 let vaultRotationId = 0;
 let vaultRotationLockGen = null;
 let vaultPendingRotationOutcome = null;
+let vaultRecGenInFlight = false;
+let vaultRecGenSeq = 0;
+let vaultRecGenUnconfirmed = false;
+let vaultRecKeyHidden = false;
+let vaultRecoveryOp = null;
+let vaultUnresolvedResetReason = null;
+let vaultLoadError = "";
 let vaultGateMsgHook = null;
 let vaultStatusState = { needs_setup: false, locked: true, corrupted: false };
 let vaultSection = "all"; // all | favorites | watchtower | api_key | login | note | totp | archive | trash | vault:<id> | tag:<tag>
@@ -8330,8 +8885,71 @@ let vaultTotpEntries = [];
 let vaultRunningProfs = [];
 let vaultEditing = null; // null | { mode: "create"|"edit", type, item }
 let vaultNeedsRepairBanner = false;
+let vaultPendingRecoveryKey = null;
+let vaultNoRecoveryDismissed = false;
 let vaultPermDelConfirmId = null;
 let vaultRevealedFields = new Set();
+
+function sanitizeVaultStatus(st) {
+  if (!st || typeof st !== "object") return { needs_setup: false, locked: true, corrupted: false };
+  const { session_token: _tok, recovery_key: _rk, ...safe } = st;
+  return safe;
+}
+
+function isResetUnverifiedError(err) {
+  return Boolean(
+    (err?.status === 409 || err?.status === 503)
+    && (err.vaultReason === "reset_unverified" || err.message === "reset_unverified")
+  );
+}
+
+function pwFieldWithEye(inputEl, idPrefix = "") {
+  const eyeBtn = h("button", {
+    type: "button",
+    class: "pw-eye",
+    id: idPrefix ? `${idPrefix}-eye` : undefined,
+    onclick: () => {
+      inputEl.type = inputEl.type === "text" ? "password" : "text";
+      sync();
+    },
+  });
+  const sync = () => {
+    const shown = inputEl.type === "text";
+    const lbl = t(shown ? "acct_pw_hide" : "acct_pw_show");
+    eyeBtn.title = lbl;
+    eyeBtn.setAttribute?.("aria-label", lbl);
+    eyeBtn.replaceChildren?.(icon(shown ? "eye-off" : "eye", true));
+  };
+  sync();
+  return h("div", { class: "pw-wrap" }, inputEl, eyeBtn);
+}
+
+function buildEmergencyKitText(recoveryKey) {
+  const created = new Date().toISOString();
+  return [
+    "================================================================",
+    "  RONC PROFILE — VAULT EMERGENCY RECOVERY KIT",
+    "================================================================",
+    `Created: ${created}`,
+    "",
+    "YOUR RECOVERY KEY (KEEP PRIVATE & OFFLINE):",
+    "",
+    `    ${recoveryKey}`,
+    "",
+    "HOW TO RECOVER IF YOU FORGET YOUR MASTER PASSWORD:",
+    "1. Open RonC Profile -> Secrets Vault.",
+    "2. Click 'Forgot Master Password?' on the Vault Locked screen.",
+    "3. Paste the Recovery Key above and set a new Master Password.",
+    "4. All saved logins, API keys, notes, and 2FA codes stay intact.",
+    "",
+    "WARNING:",
+    "- Never upload this file to public cloud storage or share it.",
+    "- Generating a new Recovery Key in Vault Settings invalidates",
+    "  this key immediately.",
+    "================================================================",
+    "",
+  ].join("\n");
+}
 
 function isSafeHttpUrl(raw) {
   if (typeof raw !== "string" || !raw.trim()) return false;
@@ -8480,6 +9098,10 @@ function resetVaultSettingsSaveState() {
   vaultSettingsPendingTarget = null;
   vaultSettingsRecheckInFlight = false;
   vaultSettingsRecheckSeq += 1;
+  vaultRecGenInFlight = false;
+  vaultRecGenSeq += 1;
+  vaultRecGenUnconfirmed = false;
+  vaultRecKeyHidden = false;
 }
 function bumpVaultGeneration() {
   vaultUiGeneration += 1;
@@ -8517,8 +9139,17 @@ function wipeVaultDomAndDrafts() {
   vaultPermDelConfirmId = null;
   vaultRevealedFields.clear();
   vaultNeedsRepairBanner = false;
+  vaultPendingRecoveryKey = null;
+  vaultNoRecoveryDismissed = false;
+  vaultLoadError = "";
 }
 function resetVaultSessionState({ closeOverlay = false } = {}) {
+  vaultRecoveryOp = null;
+  vaultUnresolvedResetReason = null;
+  if (typeof totpManualSaveInFlight !== "undefined") {
+    totpManualSaveInFlight = false;
+    ++totpManualSaveSeq;
+  }
   vaultSessionToken = null;
   totpSessionToken = null;
   resetVaultSettingsSaveState();
@@ -8531,7 +9162,7 @@ function resetVaultSessionState({ closeOverlay = false } = {}) {
   clearVaultClipboardIfMatches({ silent: true, teardown: true });
   if (typeof closeAllModals === "function") closeAllModals();
   wipeVaultDomAndDrafts();
-  vaultStatusState = { ...(vaultStatusState || {}), locked: true, unlocked_for_client: false };
+  vaultStatusState = sanitizeVaultStatus({ ...(vaultStatusState || {}), locked: true, unlocked_for_client: false });
   if (closeOverlay) {
     vaultOverlayOpen = false;
     const ov = $("vault-overlay");
@@ -8546,7 +9177,21 @@ function enterVaultLockedState(nextStatus = null, { msg = "", isErr = false } = 
   clearVaultClipboardIfMatches({ silent: true, teardown: true });
   if (typeof closeAllModals === "function") closeAllModals();
   wipeVaultDomAndDrafts();
-  vaultStatusState = { ...(nextStatus || vaultStatusState || {}), locked: true, unlocked_for_client: false };
+  vaultStatusState = sanitizeVaultStatus({ ...(nextStatus || vaultStatusState || {}), locked: true, unlocked_for_client: false });
+  const keepUnresolvedReset = (
+    vaultUnresolvedResetReason === "reset_unverified"
+    && (
+      vaultStatusState.corrupted
+      || (
+        vaultStatusState.needs_setup
+        && vaultStatusState.setup_state === "fresh"
+        && vaultStatusState.reset_pending !== false
+      )
+    )
+  );
+  if (nextStatus && !keepUnresolvedReset) {
+    vaultUnresolvedResetReason = null;
+  }
   const trackRot = vaultRotationInFlight && !vaultStatusState.corrupted && !vaultStatusState.needs_setup;
   vaultRotationLockGen = trackRot ? vaultUiGeneration : null;
   let gateMsg = trackRot ? t("working") : msg;
@@ -8561,6 +9206,10 @@ function enterVaultLockedState(nextStatus = null, { msg = "", isErr = false } = 
     gateMsg = vaultPendingRotationOutcome.msg;
     gateIsErr = vaultPendingRotationOutcome.isErr;
     vaultPendingRotationOutcome = null;
+  }
+  if (vaultOverlayOpen && !trackRot && !gateMsg && keepUnresolvedReset) {
+    gateMsg = t("vlt_reset_incomplete");
+    gateIsErr = true;
   }
   const cnt = $("vault-count");
   if (cnt) cnt.textContent = vaultStatusState.corrupted ? "!" : "🔒";
@@ -8611,11 +9260,16 @@ function handleVaultError(err, msgCb = null) {
   }
   if (err.status === 409 && (err.vaultReason === "local_id_requires_repair" || err.message === "local_id_requires_repair")) {
     vaultNeedsRepairBanner = true;
-    if (vaultOverlayOpen && !vaultStatusState.locked && !vaultEditing) renderVaultWorkspace();
+    if (vaultOverlayOpen && !vaultStatusState.locked) {
+      if ($("vlt-banners")) syncVaultBanners();
+      else if (!vaultEditing) renderVaultWorkspace();
+    }
   }
   const text = err.status === 429 && err.retryAfter
     ? t("vlt_throttle_err", { s: err.retryAfter })
-    : (err.status === 403 && err.vaultReason === "invalid_passphrase" ? t("vlt_unlock_err") : (err.message || "Error"));
+    : (err.status === 403 && err.vaultReason === "invalid_passphrase" ? t("vlt_unlock_err")
+    : (isResetUnverifiedError(err) ? t("vlt_reset_incomplete")
+    : (err.message || "Error")));
   if (msgCb) msgCb(text);
   else toast(text, true);
   return false;
@@ -8704,19 +9358,40 @@ function renderVaultGate({ msg = "", isErr = false } = {}) {
   if (!ov) return;
   const msgEl = h("div", { class: "msg" + (msg ? (isErr === "info" ? " info" : (isErr ? " err" : " ok")) : ""), role: "alert", style: msg ? "display:block" : "display:none" }, msg);
   let setupWaitBannerActive = false;
-  const showMsg = (txt, err = true, { fromWait = false } = {}) => {
+  const totpWrites = { repairVersion: 0, emptyRepair: false };
+  let setupResetNoticeActive = Boolean(
+    msg && isErr === true && vaultUnresolvedResetReason === "reset_unverified" && msg === t("vlt_reset_incomplete")
+  );
+  const showMsg = (txt, err = true, { fromWait = false, fromReset = false } = {}) => {
     setupWaitBannerActive = Boolean(txt && fromWait);
+    setupResetNoticeActive = Boolean(txt && fromReset);
+    if (fromReset) totpWrites.emptyRepair = false;
     msgEl.className = "msg " + (err === "info" ? "info" : (err ? "err" : "ok"));
     msgEl.textContent = txt;
     msgEl.style.display = txt ? "block" : "none";
   };
   const s = vaultStatusState || {};
   let card;
-  if (s.corrupted) {
+  if (vaultRecoveryOp) {
+    const op = vaultRecoveryOp;
+    card = h("div", { class: "vault-gate-card", id: "vlt-recovery-pending" },
+      h("p", { role: "status" }, t(op.retry ? "vlt_check_failed" : "working")),
+      op.retry ? h("button", {
+        type: "button", class: "btn btn-line", id: "vlt-recovery-recheck",
+        onclick: () => { if (op === vaultRecoveryOp && op.retry) checkRecoveryOutcome(op); },
+      }, t("vlt_setup_retry_check")) : null,
+    );
+  } else if (s.corrupted) {
     card = h("div", { class: "vault-gate-card", id: "vlt-corrupt-card" },
       h("div", { style: "color:var(--err-ink);display:flex;align-items:center;gap:8px" }, icon("alert"), h("h2", {}, t("vlt_corrupt_title"))),
       h("p", {}, t("vlt_corrupt_hint")),
-      msgEl
+      msgEl,
+      h("button", {
+        type: "button",
+        class: "btn btn-line",
+        id: "vlt-corrupt-reset-btn",
+        onclick: () => openVaultRecoveryModal({ defaultTab: "reset" }),
+      }, icon("archive", true), t("vlt_rec_tab_reset")),
     );
   } else if (s.needs_setup) {
     const gateGen = vaultUiGeneration;
@@ -8726,13 +9401,13 @@ function renderVaultGate({ msg = "", isErr = false } = {}) {
     let editedDuringOp = null;
     curTotpIn.oninput = () => { editedDuringOp = totpPendingOp?.opId; };
     const reuseCb = h("input", { id: "vlt-setup-reuse", type: "checkbox" });
-    const curTotpWrap = field(t("vlt_setup_cur_totp"), curTotpIn);
+    const curTotpWrap = field(t("vlt_setup_cur_totp"), pwFieldWithEye(curTotpIn, "vlt-setup-cur-totp"));
     const reuseWrap = h("label", { class: "check", style: "font-size:12.5px" }, reuseCb, h("span", {}, t("vlt_setup_reuse_totp")));
     const stateBSlot = h("div", { style: "display:contents" });
     const pwIn = h("input", { id: "vlt-setup-pw", type: "password", autocomplete: "new-password", placeholder: t("vlt_setup_pw") });
     const confIn = h("input", { id: "vlt-setup-conf", type: "password", autocomplete: "new-password", placeholder: t("vlt_setup_conf") });
-    const pwWrap = field(t("vlt_setup_pw"), pwIn);
-    const confWrap = field(t("vlt_setup_conf"), confIn);
+    const pwWrap = field(t("vlt_setup_pw"), pwFieldWithEye(pwIn, "vlt-setup-pw"));
+    const confWrap = field(t("vlt_setup_conf"), pwFieldWithEye(confIn, "vlt-setup-conf"));
     const syncReuse = () => {
       const use = isStateB && reuseCb.checked;
       pwWrap.classList.toggle("hidden", use);
@@ -8802,6 +9477,7 @@ function renderVaultGate({ msg = "", isErr = false } = {}) {
       activeSetupRetryBtn = null;
       const btns = [];
       if (retryOnly) {
+        const resetOnly = setupResetNoticeActive;
         activeSetupRetryBtn = h("button", {
           type: "button",
           class: "btn btn-line",
@@ -8812,7 +9488,7 @@ function renderVaultGate({ msg = "", isErr = false } = {}) {
             clearSetupActions();
             const r = await refreshFromServer();
             if (gateGen !== vaultUiGeneration || !vaultOverlayOpen) return;
-            handleSetupRecheckResult(r, 1);
+            handleSetupRecheckResult(r, 1, resetOnly);
           },
         }, icon("reload", true), t("vlt_setup_retry_check"));
         btns.push(activeSetupRetryBtn);
@@ -8862,16 +9538,19 @@ function renderVaultGate({ msg = "", isErr = false } = {}) {
       }
       setupActionSlot.replaceChildren(...btns);
     };
-    const handleSetupRecheckResult = (r, errCount = 0) => {
+    const handleSetupRecheckResult = (r, errCount = 0, resetOnly = false) => {
       if (gateGen !== vaultUiGeneration || !vaultOverlayOpen) return;
       if (!r || r.stale) return;
+      // Only a verified repair can dismiss a reset notice. Never clear
+      // a newer validation error or replace the notice with a wait banner.
+      if (resetOnly && (!setupResetNoticeActive || r.ok)) return;
       if (!r.ok) {
         if (errCount < 1) {
-          scheduleSetupPendingRecheck(errCount + 1);
+          scheduleSetupPendingRecheck(errCount + 1, resetOnly);
           return;
         }
         stopSetupAutoRetry();
-        showMsg(t("vlt_setup_recheck_failed"), true, { fromWait: true });
+        if (!resetOnly) showMsg(t("vlt_setup_recheck_failed"), true, { fromWait: true });
         showSetupWaitActions({ canCancel: false, retryOnly: true });
         return;
       }
@@ -8886,17 +9565,18 @@ function renderVaultGate({ msg = "", isErr = false } = {}) {
         if (r.changed && isStateB && !totpLockActiveModal) curTotpIn.focus();
       }
     };
-    const scheduleSetupPendingRecheck = (errCount = 0) => {
+    const scheduleSetupPendingRecheck = (errCount = 0, resetOnly = false) => {
       stopSetupAutoRetry();
       setupAutoRetryTimer = setTimeout(async () => {
         setupAutoRetryTimer = null;
         if (gateGen !== vaultUiGeneration || !vaultOverlayOpen) return;
+        if (resetOnly && !setupResetNoticeActive) return;
         if (setupSubmitting || setupRefreshing || (typeof totpPasswordInFlight !== "undefined" && totpPasswordInFlight)) {
-          scheduleSetupPendingRecheck(errCount);
+          scheduleSetupPendingRecheck(errCount, resetOnly);
           return;
         }
         const r = await refreshFromServer();
-        handleSetupRecheckResult(r, errCount);
+        handleSetupRecheckResult(r, errCount, resetOnly);
       }, 500);
     };
     const refreshFromServer = (retried = false, targetStateB = null) => {
@@ -8931,7 +9611,7 @@ function renderVaultGate({ msg = "", isErr = false } = {}) {
             return { ok: false, stale: true };
           }
           if (st && typeof st.needs_setup === "boolean") {
-            vaultStatusState = st;
+            vaultStatusState = sanitizeVaultStatus(st);
             if (st.corrupted || !st.needs_setup) {
               const wasUnknown = totpStatusUnknown;
               if (typeof vaultSetupVerifiedEpoch !== "undefined") vaultSetupVerifiedEpoch = startEpoch;
@@ -8955,6 +9635,19 @@ function renderVaultGate({ msg = "", isErr = false } = {}) {
               return { ok: true, changed: true, st };
             }
             const nextStateB = st.setup_state === "state_b";
+            if (setupResetNoticeActive) {
+              clearSetupActions();
+              stopSetupAutoRetry();
+            }
+            const resetResolved = st.setup_state !== "fresh"
+              || (typeof st.reset_pending === "boolean" ? !st.reset_pending : totpWrites.emptyRepair);
+            if (resetResolved) {
+              totpWrites.emptyRepair = false;
+              vaultUnresolvedResetReason = null;
+              if (setupResetNoticeActive) showMsg("");
+            } else if (st.reset_pending === true) {
+              totpWrites.emptyRepair = false;
+            }
             let formChanged = false;
             if (nextStateB !== isStateB) {
               isStateB = nextStateB;
@@ -9042,10 +9735,12 @@ function renderVaultGate({ msg = "", isErr = false } = {}) {
       const p = refreshFromServer(retried, targetStateB);
       p.then((r) => {
         if (setupWaitBannerActive) handleSetupRecheckResult(r, 0);
+        else if (setupResetNoticeActive && !r.ok) handleSetupRecheckResult(r, 0, true);
       });
       return p;
     };
     vaultSetupGateHook = {
+      totpWrites,
       passwordChange(state, opId) {
         if (state === "committed" && editedDuringOp !== opId) curTotpIn.value = "";
         changeNotice = state ? t("totp_change_" + state) + " " : "";
@@ -9059,7 +9754,19 @@ function renderVaultGate({ msg = "", isErr = false } = {}) {
         && setupRefreshEpoch === (typeof totpWriteEpoch !== "undefined" ? totpWriteEpoch : 0)
         && (setupRefreshTarget === null || setupRefreshTarget === targetStateB)
       ),
-      dispose: stopSetupAutoRetry,
+      reportResetUnverified() {
+        if (gateGen !== vaultUiGeneration || !vaultOverlayOpen) return;
+        if (!vaultStatusState?.needs_setup || vaultStatusState.setup_state !== "fresh") return;
+        vaultUnresolvedResetReason = "reset_unverified";
+        showMsg(t("vlt_reset_incomplete"), true, { fromReset: true });
+      },
+      dispose() {
+        stopSetupAutoRetry();
+        if (totpWrites.emptyRepair && vaultUnresolvedResetReason === "reset_unverified") {
+          totpWrites.emptyRepair = false;
+          vaultUnresolvedResetReason = null;
+        }
+      },
     };
     syncSetupBusy();
     if (
@@ -9083,6 +9790,10 @@ function renderVaultGate({ msg = "", isErr = false } = {}) {
       onsubmit: async (e) => {
         e.preventDefault();
         if (setupSubmitting || setupRefreshing || (typeof totpPasswordInFlight !== "undefined" && totpPasswordInFlight)) return;
+        if (setupResetNoticeActive) {
+          stopSetupAutoRetry();
+          clearSetupActions();
+        }
         if (
           (typeof vaultSetupAmbiguous !== "undefined" && vaultSetupAmbiguous)
           || (typeof totpPendingOp !== "undefined" && !!totpPendingOp)
@@ -9127,8 +9838,8 @@ function renderVaultGate({ msg = "", isErr = false } = {}) {
         const body = { master_password: masterPw };
         if (isStateB) body.current_totp_password = curTotpIn.value;
         setSetupBusy(true);
+        const gen = vaultUiGeneration;
         try {
-          const gen = vaultUiGeneration;
           if (typeof settleStandaloneTotpLockBeforePaired === "function") {
             if (typeof totpLockStatus !== "undefined" && (totpLockStatus === "pending" || (isStateB && totpLockStatus === "failed"))) {
               showMsg(t("working"), "info");
@@ -9142,6 +9853,7 @@ function renderVaultGate({ msg = "", isErr = false } = {}) {
           }
           const res = await api("POST", "/vault/setup", body);
           if (gen !== vaultUiGeneration || !vaultOverlayOpen) return;
+          vaultUnresolvedResetReason = null;
           vaultSessionToken = res.session_token;
           totpSessionToken = null;
           resetVaultSettingsSaveState();
@@ -9162,11 +9874,20 @@ function renderVaultGate({ msg = "", isErr = false } = {}) {
           vaultSetupAmbiguous = false;
           _clearTotpPendingOp?.();
           stopSetupAutoRetry();
-          vaultStatusState = res;
+          vaultStatusState = sanitizeVaultStatus(res);
+          if (typeof res?.recovery_key === "string" && res.recovery_key) {
+            vaultPendingRecoveryKey = res.recovery_key;
+            vaultNoRecoveryDismissed = false;
+          }
           curTotpIn.value = pwIn.value = confIn.value = "";
           await loadVaultData();
         } catch (err) {
-          handleVaultError(err, (m) => showMsg(m, true));
+          if (gen !== vaultUiGeneration || !vaultOverlayOpen) return;
+          const isResetUnverified = isResetUnverifiedError(err);
+          if (isResetUnverified) {
+            vaultUnresolvedResetReason = "reset_unverified";
+          }
+          handleVaultError(err, (m) => showMsg(m, true, { fromReset: isResetUnverified }));
         } finally {
           setSetupBusy(false);
         }
@@ -9214,6 +9935,7 @@ function renderVaultGate({ msg = "", isErr = false } = {}) {
           }
           const res = await api("POST", "/vault/unlock", { password: pwIn.value });
           if (gen !== vaultUiGeneration || !vaultOverlayOpen) return;
+          vaultUnresolvedResetReason = null;
           vaultSessionToken = res.session_token;
           totpSessionToken = null;
           resetVaultSettingsSaveState();
@@ -9233,7 +9955,7 @@ function renderVaultGate({ msg = "", isErr = false } = {}) {
           }
           vaultSetupAmbiguous = false;
           _clearTotpPendingOp?.();
-          vaultStatusState = res;
+          vaultStatusState = sanitizeVaultStatus(res);
           pwIn.value = "";
           await loadVaultData();
         } catch (err) {
@@ -9245,9 +9967,15 @@ function renderVaultGate({ msg = "", isErr = false } = {}) {
     },
       h("div", { style: "display:flex;align-items:center;gap:8px" }, icon("lock"), h("h2", {}, t("vlt_unlock_title"))),
       h("p", {}, t("vlt_unlock_hint")),
-      pwIn,
+      pwFieldWithEye(pwIn, "vlt-unlock-pw"),
       msgEl,
       unlockSubmitBtn,
+      h("button", {
+        type: "button",
+        class: "btn btn-ghost",
+        id: "vlt-forgot-btn",
+        onclick: () => openVaultRecoveryModal(),
+      }, icon("key", true), t("vlt_forgot_btn")),
     );
   }
   ov.replaceChildren(vaultTopBar({ unlocked: false }), h("div", { class: "vault-gate-wrap" }, card));
@@ -9255,8 +9983,90 @@ function renderVaultGate({ msg = "", isErr = false } = {}) {
   if (focusEl) focusEl.focus();
 }
 
+function syncVaultBanners() {
+  const ov = $("vault-overlay");
+  const banners = renderVaultBanners();
+  let host = $("vlt-banners");
+  if (!banners.length) {
+    if (host) {
+      if (typeof host.remove === "function") host.remove();
+      else if (ov && Array.isArray(ov.children)) {
+        const i = ov.children.indexOf(host);
+        if (i >= 0) ov.children.splice(i, 1);
+      }
+    }
+    return;
+  }
+  if (!host) {
+    const panes = ov && ov.children ? [...ov.children].find((c) => (c.className || "").includes("vault-panes")) : null;
+    if (!ov || !panes || typeof ov.insertBefore !== "function") return;
+    host = h("div", { id: "vlt-banners", class: "vault-banners" });
+    ov.insertBefore(host, panes);
+  }
+  host.replaceChildren(...banners);
+}
+
 function renderVaultBanners() {
   const out = [];
+  if (vaultLoadError) {
+    out.push(h("div", { class: "vault-banner err", id: "vlt-load-retry-banner" },
+      h("div", { class: "vault-banner-msg" }, icon("alert", true), h("span", {}, t("vlt_load_err"))),
+      h("div", { class: "vault-banner-acts" },
+        h("button", {
+          type: "button", class: "btn btn-line", id: "vlt-load-retry-btn",
+          onclick: () => loadVaultData(),
+        }, icon("refresh", true), t("retry")),
+      ),
+    ));
+  }
+  if (vaultPendingRecoveryKey) {
+    const recKey = vaultPendingRecoveryKey;
+    out.push(h("div", { class: "vault-banner ok", id: "vlt-recovery-banner" },
+      h("div", { class: "vault-banner-msg", style: "flex-wrap:wrap" },
+        icon("key", true),
+        h("strong", {}, t("vlt_rec_banner_title")),
+        h("code", { class: "vault-rec-key-box", id: "vlt-rec-banner-key" }, recKey),
+        h("span", { style: "font-size:11.5px;opacity:.9" }, t("vlt_rec_banner_hint")),
+      ),
+      h("div", { class: "vault-banner-acts" },
+        h("button", {
+          type: "button", class: "btn btn-line", id: "vlt-rec-copy-btn",
+          onclick: () => copyVaultSecret(recKey, t("vlt_rec_key_lbl")),
+        }, icon("copy", true), t("vlt_copy")),
+        h("button", {
+          type: "button", class: "btn btn-line", id: "vlt-rec-dl-btn",
+          onclick: async () => {
+            const stamp = new Date().toISOString().slice(0, 10);
+            const saved = await download(`ronc-vault-emergency-kit-${stamp}.txt`, buildEmergencyKitText(recKey), "text/plain");
+            if (saved?.saved) toast(t("vlt_kit_downloaded", { name: saved.filename || "Emergency Kit" }));
+            else if (saved && !saved.cancelled) toast(saved.error || "Save failed", true);
+          },
+        }, icon("download", true), t("vlt_rec_download_kit")),
+        h("button", {
+          type: "button", class: "btn btn-act", id: "vlt-rec-dismiss-btn",
+          onclick: () => { vaultPendingRecoveryKey = null; syncVaultBanners(); },
+        }, icon("check", true), t("vlt_rec_saved_btn")),
+      ),
+    ));
+  } else if (vaultRecGenUnconfirmed || vaultRecKeyHidden) {
+    out.push(h("div", { class: "vault-banner err", id: "vlt-rec-unconfirmed-banner" },
+      h("div", { class: "vault-banner-msg" }, icon("alert", true), h("span", {}, t(vaultRecGenUnconfirmed ? "vlt_set_rec_unconfirmed" : "vlt_rec_hidden"))),
+      h("div", { class: "vault-banner-acts" },
+        h("button", { type: "button", class: "btn btn-line", id: "vlt-rec-regen-btn", onclick: openVaultSettingsModal }, icon("key", true), t("vlt_set_rec_gen_btn")),
+      ),
+    ));
+  } else if (vaultStatusState.has_recovery_key === false && !vaultNoRecoveryDismissed) {
+    out.push(h("div", { class: "vault-banner warn", id: "vlt-no-recovery-banner" },
+      h("div", { class: "vault-banner-msg" }, icon("alert", true), h("span", {}, t("vlt_rec_missing_banner"))),
+      h("div", { class: "vault-banner-acts" },
+        h("button", { type: "button", class: "btn btn-line", id: "vlt-setup-rec-btn", onclick: openVaultSettingsModal }, icon("key", true), t("vlt_rec_setup_cta")),
+        h("button", {
+          type: "button", class: "icon-btn", "aria-label": t("close"),
+          onclick: () => { vaultNoRecoveryDismissed = true; syncVaultBanners(); },
+        }, icon("x", true)),
+      ),
+    ));
+  }
   if (vaultStatusState.totp_password_mismatch) {
     out.push(h("div", { class: "vault-banner warn", id: "vlt-mismatch-banner" },
       h("div", { class: "vault-banner-msg" }, icon("alert", true), h("span", {}, t("vlt_mismatch_banner"))),
@@ -10141,9 +10951,10 @@ function renderVaultWorkspace() {
   if (!vaultOverlayOpen || vaultStatusState.locked || vaultStatusState.corrupted || vaultStatusState.needs_setup) return;
   const ov = $("vault-overlay");
   if (!ov) return;
+  const banners = renderVaultBanners();
   ov.replaceChildren(
     vaultTopBar({ unlocked: true }),
-    ...renderVaultBanners(),
+    ...(banners.length ? [h("div", { id: "vlt-banners", class: "vault-banners" }, ...banners)] : []),
     h("div", { class: "vault-panes" },
       h("aside", { class: "vault-rail", id: "vlt-rail" }),
       h("section", { class: "vault-list-pane", id: "vlt-list-pane" }),
@@ -10176,7 +10987,7 @@ async function checkVaultLockStatus() {
       vaultSetupAmbiguous = true;
     }
     if (st.corrupted || st.needs_setup || st.locked) {
-      vaultStatusState = st;
+      vaultStatusState = sanitizeVaultStatus(st);
       enterVaultLockedState(st);
       return;
     }
@@ -10323,10 +11134,11 @@ async function loadVaultData({ silent = false, fromPoll = false } = {}) {
       vaultSetupAmbiguous = true;
     }
     if (st.corrupted || st.needs_setup || st.locked) {
-      vaultStatusState = st;
+      vaultStatusState = sanitizeVaultStatus(st);
       enterVaultLockedState(st);
       return;
     }
+    vaultUnresolvedResetReason = null;
     if (isStaleList()) return;
     applyVaultStatusPolicy(st, policyRead);
     const qs = new URLSearchParams();
@@ -10380,10 +11192,13 @@ async function loadVaultData({ silent = false, fromPoll = false } = {}) {
       }
     }
     if (isStaleList() || vaultStatusState.locked || vaultStatusState.corrupted || vaultStatusState.needs_setup) return;
+    const hadLoadErr = Boolean(vaultLoadError);
+    vaultLoadError = "";
     const cnt = $("vault-count");
     if (cnt) cnt.textContent = String(st.item_count || 0);
     if ((!silent && !vaultEditing) || !$("vlt-rail")) renderVaultWorkspace();
     else {
+      if (hadLoadErr) syncVaultBanners();
       renderVaultRail();
       renderVaultList({ preserveScroll: fromPoll || !!vaultEditing });
       if (vaultEditing) syncVaultEditorFolderSelect();
@@ -10391,6 +11206,14 @@ async function loadVaultData({ silent = false, fromPoll = false } = {}) {
     }
   } catch (err) {
     if (gen !== vaultUiGeneration || isStaleList()) return;
+    if (err?.status === 423) { handleVaultError(err); return; }
+    if (err?.name === "AbortError" && vaultAbortCtrl?.signal?.aborted) return;
+    if (vaultSessionToken && !vaultStatusState.locked && !vaultStatusState.needs_setup && !vaultStatusState.corrupted) {
+      vaultLoadError = (err && err.message) || t("vlt_load_err");
+      if (!$("vlt-rail")) renderVaultWorkspace();
+      else syncVaultBanners();
+      return;
+    }
     handleVaultError(err);
   }
 }
@@ -10404,6 +11227,10 @@ async function openVaultOverlay() {
     ov.classList.remove("hidden");
   }
   bumpVaultGeneration();
+  if (vaultRecoveryOp) {
+    if (vaultRecoveryOp.deferred) return checkRecoveryOutcome(vaultRecoveryOp);
+    return renderVaultGate();
+  }
   await loadVaultData();
 }
 
@@ -10501,7 +11328,7 @@ function openVaultResyncModal() {
         try {
           const res = await vaultApi("POST", "/vault/resync-totp", { master_password: mIn.value, old_totp_password: oIn.value });
           if (gen !== vaultUiGeneration) return;
-          vaultStatusState = res;
+          vaultStatusState = sanitizeVaultStatus(res);
           mIn.value = oIn.value = "";
           toast(t("vlt_resync_ok"));
           close();
@@ -10776,12 +11603,12 @@ function applyVaultStatusPolicy(st, read) {
   const byVersion = typeof version === "number" && vaultSettingsVersion !== null && version !== vaultSettingsVersion;
   const newer = byVersion ? version > vaultSettingsVersion : read > vaultPolicyAppliedSeq;
   if (read <= vaultPolicyReadCutoff || !newer) {
-    vaultStatusState = { ...st, auto_lock_minutes: vaultStatusState.auto_lock_minutes, settings_version: vaultSettingsVersion };
+    vaultStatusState = sanitizeVaultStatus({ ...st, auto_lock_minutes: vaultStatusState.auto_lock_minutes, settings_version: vaultSettingsVersion });
     return;
   }
   vaultPolicyAppliedSeq = Math.max(read, vaultPolicyAppliedSeq);
   if (typeof version === "number") vaultSettingsVersion = version;
-  vaultStatusState = st;
+  vaultStatusState = sanitizeVaultStatus(st);
   const wasUnconfirmed = vaultSettingsSaveUnconfirmed;
   const intended = vaultSettingsPendingTarget;
   if (wasUnconfirmed) {
@@ -10850,6 +11677,196 @@ async function recheckVaultSettingsPolicy(startToken, expectedSeq) {
   }
 }
 
+// Recovery and Reset share a single operation across modal and overlay lifetimes.
+// Keep the receipt separate from the current form, never the submitted key or password.
+async function checkRecoveryOutcome(op) {
+  if (op !== vaultRecoveryOp) return;
+  const gen = vaultUiGeneration;
+  const firstCheck = !op.deferred && !op.retry;
+  op.retry = false;
+  // Reopening while this GET is in flight must start a new read, never another POST.
+  op.deferred = true;
+  if (!vaultOverlayOpen) return;
+  renderVaultGate();
+  try {
+    const st = await api("GET", "/vault/status");
+    if (op !== vaultRecoveryOp || gen !== vaultUiGeneration || !vaultOverlayOpen) return;
+    if (st?.locked !== true) throw new Error("Invalid vault status");
+
+    let msg;
+    if (op.archiveName) {
+      msg = t("vlt_reset_done", { dir: op.archiveName });
+    } else if (op.kind === "reset") {
+      msg = op.reason === "reset_unverified"
+        ? t("vlt_reset_incomplete")
+        : (op.error || t(st.needs_setup && st.setup_state === "fresh" ? "vlt_reset_unknown" : "vlt_reset_incomplete"));
+    } else if (st.corrupted || st.needs_setup) {
+      msg = op.recovered ? t("vlt_rec_ok") + " " + t("vlt_rec_changed")
+        : t(st.corrupted ? "vlt_corrupt_title" : "vlt_rec_changed");
+    } else if (op.recovered) {
+      msg = t(op.partial ? "vlt_rec_ok_partial" : "vlt_rec_ok");
+    } else if (op.conflict) {
+      msg = t(firstCheck && op.conflict === "secrets_missing" ? "vlt_rec_missing" : "vlt_rec_changed");
+    } else {
+      msg = op.error || t("vlt_recover_unknown");
+    }
+    if (
+      op.kind === "reset"
+      && op.reason === "reset_unverified"
+      && (st.corrupted || (st.needs_setup && st.setup_state === "fresh"))
+    ) {
+      vaultUnresolvedResetReason = "reset_unverified";
+    } else {
+      vaultUnresolvedResetReason = null;
+    }
+    vaultRecoveryOp = null;
+    if (!vaultSessionToken) enterVaultLockedState(st, { msg, isErr: !op.archiveName && !op.recovered });
+  } catch {
+    if (op !== vaultRecoveryOp || gen !== vaultUiGeneration || !vaultOverlayOpen) return;
+    op.deferred = false;
+    op.retry = true;
+    renderVaultGate();
+  }
+}
+
+function openVaultRecoveryModal({ defaultTab = "recover" } = {}) {
+  if (vaultRecoveryOp) return;
+  let clearRefs = null;
+  let modalClosed = false;
+  let closingFromSubmit = false;
+  modal((close) => {
+    const closeFromSubmit = () => { if (!modalClosed) { closingFromSubmit = true; close(); } };
+    let tab = defaultTab === "reset" ? "reset" : "recover";
+    const keyIn = h("input", { id: "vr-key", type: "text", class: "data", autocomplete: "off", spellcheck: "false", placeholder: t("vlt_rec_key_ph") });
+    const newPw = h("input", { id: "vr-new-pw", type: "password", autocomplete: "new-password", placeholder: t("vlt_rec_new_pw") });
+    const confPw = h("input", { id: "vr-conf-pw", type: "password", autocomplete: "new-password", placeholder: t("vlt_rec_conf_pw") });
+    const resetIn = h("input", { id: "vr-reset-confirm", type: "text", class: "data", autocomplete: "off", spellcheck: "false", placeholder: "RESET" });
+    const msgEl = h("div", { class: "msg", id: "vr-msg", role: "alert", style: "display:none" });
+    const say = (cls, txt) => { msgEl.className = "msg " + cls; msgEl.textContent = txt; msgEl.style.display = txt ? "block" : "none"; };
+    clearRefs = () => {
+      keyIn.value = "";
+      newPw.value = "";
+      confPw.value = "";
+      newPw.type = "password";
+      confPw.type = "password";
+      resetIn.value = "";
+    };
+    const body = h("div", { class: "modal-body" });
+    let busy = false;
+    let recTabBtn;
+    let rstTabBtn;
+    let recoverBtn;
+    let resetBtn;
+    const setBusy = (next) => {
+      busy = next;
+      if (recTabBtn) recTabBtn.disabled = next;
+      if (rstTabBtn) rstTabBtn.disabled = next;
+      if (recoverBtn) recoverBtn.disabled = next;
+      if (resetBtn) resetBtn.disabled = next || resetIn.value !== "RESET";
+      keyIn.disabled = next;
+      newPw.disabled = next;
+      confPw.disabled = next;
+      resetIn.disabled = next;
+    };
+    const submit = async (kind) => {
+      if (busy || vaultRecoveryOp || modalClosed) return;
+      const reset = kind === "reset";
+      if (reset) {
+        if (resetIn.value !== "RESET") return;
+      } else {
+        if (!keyIn.value.trim()) return say("err", t("vlt_rec_bad_key"));
+        if (newPw.value.length < 8) return say("err", t("vlt_setup_short"));
+        if (newPw.value !== confPw.value) return say("err", t("vlt_setup_mismatch"));
+      }
+      const op = { kind };
+      vaultRecoveryOp = op;
+      setBusy(true);
+      say("info", t("working"));
+      let res;
+      try {
+        res = reset
+          ? await api("POST", "/vault/reset", { confirm_text: "RESET" })
+          : await api("POST", "/vault/recover", { recovery_key: keyIn.value.trim(), new_password: newPw.value });
+        if (reset ? !res?.reset || res.setup_state !== "fresh" || !res.archive_name : !res?.recovered) {
+          throw new Error("Invalid recovery response");
+        }
+      } catch (err) {
+        if (op !== vaultRecoveryOp) return;
+        if (!err?.status || err.status >= 500 || err.status === 408 || err.status === 409) {
+          if (err?.status === 409 && !reset) {
+            op.conflict = err.message === "secrets_missing" ? "secrets_missing" : "changed";
+          } else if (reset && isResetUnverifiedError(err)) {
+            op.reason = "reset_unverified";
+          }
+          closeFromSubmit();
+          return checkRecoveryOutcome(op);
+        }
+        const msg = err.status === 422 ? t("vlt_rec_bad_key")
+          : err.status === 403 ? t("vlt_rec_wrong_key")
+          : err.status === 429 && err.retryAfter ? t("vlt_throttle_err", { s: err.retryAfter })
+          : err.message || "Error";
+        if (modalClosed) { op.error = msg; return checkRecoveryOutcome(op); }
+        vaultRecoveryOp = null;
+        setBusy(false);
+        say("err", msg);
+        return;
+      }
+      if (op !== vaultRecoveryOp) return;
+      if (reset) op.archiveName = res.archive_name;
+      else { op.recovered = true; op.partial = res.totp_recovered === false; }
+      closeFromSubmit();
+      return checkRecoveryOutcome(op);
+    };
+    recoverBtn = h("button", {
+      type: "button", class: "btn btn-act", id: "vr-recover-btn", onclick: () => submit("recover"),
+    }, icon("key", true), t("vlt_rec_submit"));
+    resetBtn = h("button", {
+      type: "button", class: "btn btn-danger", id: "vr-reset-btn", disabled: true, onclick: () => submit("reset"),
+    }, icon("archive", true), t("vlt_reset_btn"));
+    resetIn.oninput = () => { resetBtn.disabled = busy || resetIn.value !== "RESET"; };
+    const draw = () => {
+      say("", "");
+      newPw.type = "password";
+      confPw.type = "password";
+      if (tab === "recover") {
+        body.replaceChildren(
+          h("p", { style: "margin:0 0 10px;font-size:12.5px;color:var(--ink-2)" }, t("vlt_rec_hint")),
+          field(t("vlt_rec_key_lbl"), keyIn),
+          field(t("vlt_rec_new_pw"), pwFieldWithEye(newPw, "vr-new-pw")),
+          field(t("vlt_rec_conf_pw"), pwFieldWithEye(confPw, "vr-conf-pw")),
+          msgEl,
+          h("div", { class: "core-act-row", style: "margin-top:12px" }, recoverBtn),
+        );
+      } else {
+        body.replaceChildren(
+          h("div", { class: "note calm" }, icon("shield", true), h("span", {}, t("vlt_reset_safe_note"))),
+          h("p", { style: "margin:10px 0 0;font-size:12.5px;color:var(--ink-2)" }, t("vlt_reset_backup_hint")),
+          h("div", { class: "note", style: "margin-top:10px" }, icon("alert", true), h("span", {}, t("vlt_reset_archive_hint"))),
+          field(t("vlt_reset_confirm_lbl"), resetIn),
+          msgEl,
+          h("div", { class: "core-act-row", style: "margin-top:12px" }, resetBtn),
+        );
+      }
+    };
+    recTabBtn = h("button", { type: "button", class: "totp-tab" + (tab === "recover" ? " active" : ""), id: "vr-tab-recover" }, t("vlt_rec_tab_recover"));
+    rstTabBtn = h("button", { type: "button", class: "totp-tab" + (tab === "reset" ? " active" : ""), id: "vr-tab-reset" }, t("vlt_rec_tab_reset"));
+    recTabBtn.onclick = () => { if (busy || tab === "recover") return; tab = "recover"; recTabBtn.classList.add("active"); rstTabBtn.classList.remove("active"); draw(); };
+    rstTabBtn.onclick = () => { if (busy || tab === "reset") return; tab = "reset"; rstTabBtn.classList.add("active"); recTabBtn.classList.remove("active"); draw(); };
+    const tabs = h("div", { class: "totp-tabs", style: "margin:0 22px 10px" }, recTabBtn, rstTabBtn);
+    draw();
+    return h("div", {},
+      modalHead(t("vlt_rec_title"), "", close),
+      tabs,
+      body,
+      h("div", { class: "modal-foot" }, h("button", { type: "button", class: "btn btn-line", onclick: close }, t("close"))),
+    );
+  }, { onClose: () => {
+    modalClosed = true;
+    if (clearRefs) clearRefs();
+    if (!closingFromSubmit && vaultRecoveryOp && vaultOverlayOpen) renderVaultGate();
+  } });
+}
+
 function openVaultSettingsModal() {
   let clearPwRef = null;
   let myHook = null;
@@ -10875,26 +11892,71 @@ function openVaultSettingsModal() {
     );
     const curPw = h("input", { id: "vs-rot-cur", type: "password", autocomplete: "current-password" });
     const newPw = h("input", { id: "vs-rot-new", type: "password", autocomplete: "new-password" });
-    clearPwRef = () => { curPw.value = ""; newPw.value = ""; };
+    const recCurPw = h("input", { id: "vs-rec-cur-pw", type: "password", autocomplete: "current-password" });
+    let generatedRecKey = null;
+    const recCardSlot = h("div", {});
+    const recMsg = h("div", { id: "vs-rec-msg", role: "status", class: "msg", style: "display:none" });
+    const sayRec = (cls, txt) => { recMsg.className = "msg " + cls; recMsg.textContent = txt; recMsg.style.display = txt ? "block" : "none"; };
+    const recStatusPill = h("span", {
+      class: "vault-rec-pill " + (vaultStatusState.has_recovery_key ? "ok" : "warn"),
+      id: "vs-rec-status-pill",
+    }, vaultStatusState.has_recovery_key ? t("vlt_set_rec_active") : t("vlt_set_rec_missing"));
+    clearPwRef = () => {
+      curPw.value = "";
+      newPw.value = "";
+      recCurPw.value = "";
+      generatedRecKey = null;
+      recCardSlot.replaceChildren();
+    };
     const msgEl = h("div", { id: "vs-rotation-msg", role: "status", class: "msg", style: "display:none" });
     const say = (cls, txt) => { msgEl.className = "msg " + cls; msgEl.textContent = txt; msgEl.style.display = "block"; };
     let saveBtn;
     let recheckBtn;
     let rotBtn;
+    let recGenBtn;
+    const clearRecKeyCard = () => {
+      generatedRecKey = null;
+      recCardSlot.replaceChildren();
+    };
+    const setRecStatus = (hasKey) => {
+      recStatusPill.className = "vault-rec-pill " + (hasKey ? "ok" : "warn");
+      recStatusPill.textContent = hasKey ? t("vlt_set_rec_active") : t("vlt_set_rec_missing");
+    };
+    const showRecoveryKey = (k) => {
+      generatedRecKey = k;
+      recCardSlot.replaceChildren(h("div", { class: "vault-rec-card", id: "vs-rec-key-card" },
+        h("div", { style: "font-size:12px;font-weight:600" }, t("vlt_set_rec_created")),
+        h("code", { class: "vault-rec-key-box", id: "vs-rec-key-val" }, k),
+        h("div", { class: "vault-banner-acts" },
+          h("button", { type: "button", class: "btn btn-line", id: "vs-rec-copy-btn", onclick: () => copyVaultSecret(k, t("vlt_rec_key_lbl")) }, icon("copy", true), t("vlt_copy")),
+          h("button", {
+            type: "button", class: "btn btn-line", id: "vs-rec-dl-btn",
+            onclick: async () => {
+              const stamp = new Date().toISOString().slice(0, 10);
+              const saved = await download(`ronc-vault-emergency-kit-${stamp}.txt`, buildEmergencyKitText(k), "text/plain");
+              if (saved?.saved) toast(t("vlt_kit_downloaded", { name: saved.filename || "Emergency Kit" }));
+              else if (saved && !saved.cancelled) toast(saved.error || "Save failed", true);
+            },
+          }, icon("download", true), t("vlt_rec_download_kit")),
+        ),
+      ));
+    };
     const syncBusy = () => {
-      const busy = vaultSettingsSaveInFlight || vaultRotationInFlight;
+      const busy = vaultSettingsSaveInFlight || vaultRotationInFlight || vaultRecGenInFlight;
       if (saveBtn) saveBtn.disabled = busy;
       if (alSel) alSel.disabled = busy;
       if (rotBtn) rotBtn.disabled = busy;
       if (curPw) curPw.disabled = busy;
       if (newPw) newPw.disabled = busy;
+      if (recGenBtn) recGenBtn.disabled = busy;
+      if (recCurPw) recCurPw.disabled = busy;
       if (recheckBtn) {
         recheckBtn.style.display = (!busy && vaultSettingsSaveUnconfirmed) ? "" : "none";
         recheckBtn.disabled = busy || vaultSettingsRecheckInFlight;
       }
     };
     myHook = {
-      say, sayPolicy,
+      say, sayPolicy, sayRec, clearRecKeyCard, showRecoveryKey, setRecStatus,
       setAutoLock: (v, { force = false } = {}) => {
         if ((force || !dirtyAutoLock) && alSel) {
           alSel.value = String(v);
@@ -10916,7 +11978,7 @@ function openVaultSettingsModal() {
     saveBtn = h("button", {
       type: "button", class: "btn btn-line", id: "vs-save-btn", style: "margin-top:8px",
       onclick: async () => {
-        if (vaultSettingsSaveInFlight || vaultRotationInFlight || !vaultSessionToken) return;
+        if (vaultSettingsSaveInFlight || vaultRotationInFlight || vaultRecGenInFlight || !vaultSessionToken) return;
         const startToken = vaultSessionToken;
         const mySeq = ++vaultSettingsSaveSeq;
         const targetVal = Number(alSel.value);
@@ -10981,7 +12043,7 @@ function openVaultSettingsModal() {
     rotBtn = h("button", {
       type: "button", class: "btn btn-act", id: "vs-rot-btn", style: "margin-top:10px",
       onclick: async () => {
-        if (vaultRotationInFlight || vaultSettingsSaveInFlight) return;
+        if (vaultRotationInFlight || vaultSettingsSaveInFlight || vaultRecGenInFlight) return;
         if (newPw.value.length < 8) return say("err", t("vlt_setup_short"));
         const startToken = vaultSessionToken;
         const myRotId = ++vaultRotationId;
@@ -11064,6 +12126,87 @@ function openVaultSettingsModal() {
         }
       }
     }, t("vlt_rot_btn"));
+    recGenBtn = h("button", {
+      type: "button", class: "btn btn-line", id: "vs-rec-gen-btn", style: "margin-top:8px",
+      onclick: async () => {
+        if (vaultRotationInFlight || vaultSettingsSaveInFlight || vaultRecGenInFlight || !vaultSessionToken) return;
+        if (!recCurPw.value) return sayRec("err", t("vlt_unlock_err"));
+        const startToken = vaultSessionToken;
+        const mySeq = ++vaultRecGenSeq;
+        const curVal = recCurPw.value;
+        const wasUnconfirmed = vaultRecGenUnconfirmed;
+        const hidKey = Boolean(vaultRecKeyHidden || vaultPendingRecoveryKey || generatedRecKey);
+        vaultRecKeyHidden = false;
+        // Invalidate any previously displayed Recovery Key / setup banner before replacing it.
+        vaultPendingRecoveryKey = null;
+        vaultRecGenUnconfirmed = false;
+        syncVaultBanners();
+        myHook.clearRecKeyCard();
+        vaultRecGenInFlight = true;
+        vaultSettingsActiveHook?.syncBusy();
+        vaultSettingsActiveHook?.sayRec("info", t("working"));
+        try {
+          const res = await vaultApi("POST", "/vault/recovery-key", { current_password: curVal }, { signal: null });
+          if (mySeq !== vaultRecGenSeq || !vaultSessionToken || vaultSessionToken !== startToken) return;
+          vaultRecGenInFlight = false;
+          if (recCurPw.isConnected) recCurPw.value = "";
+          const hasKey = Boolean(res?.has_recovery_key);
+          vaultStatusState.has_recovery_key = hasKey;
+          vaultNoRecoveryDismissed = false;
+          const newKey = typeof res?.recovery_key === "string" && res.recovery_key ? res.recovery_key : null;
+          if (newKey && vaultSettingsActiveHook) {
+            vaultPendingRecoveryKey = null;
+            vaultRecGenUnconfirmed = false;
+            syncVaultBanners();
+            vaultSettingsActiveHook.setRecStatus(hasKey);
+            vaultSettingsActiveHook.showRecoveryKey(newKey);
+            vaultSettingsActiveHook.sayRec("ok", t("vlt_set_rec_active"));
+          } else if (newKey && vaultOverlayOpen && !vaultStatusState.locked) {
+            vaultPendingRecoveryKey = newKey;
+            vaultRecGenUnconfirmed = false;
+            syncVaultBanners();
+          } else {
+            vaultPendingRecoveryKey = null;
+            vaultRecGenUnconfirmed = true;
+            syncVaultBanners();
+            vaultSettingsActiveHook?.setRecStatus(hasKey);
+            vaultSettingsActiveHook?.sayRec("err", t("vlt_set_rec_unconfirmed"));
+          }
+        } catch (err) {
+          if (mySeq !== vaultRecGenSeq || !vaultSessionToken || vaultSessionToken !== startToken) return;
+          vaultRecGenInFlight = false;
+          const unconfirmed = !err?.status || err.status >= 500;
+          if (unconfirmed) {
+            vaultPendingRecoveryKey = null;
+            vaultRecGenUnconfirmed = true;
+            syncVaultBanners();
+            if (vaultSettingsActiveHook) {
+              vaultSettingsActiveHook.clearRecKeyCard();
+              vaultSettingsActiveHook.sayRec("err", t("vlt_set_rec_unconfirmed"));
+            } else if (vaultOverlayOpen) {
+              toast(t("vlt_set_rec_unconfirmed"), true);
+            }
+          } else {
+            if (err.status !== 423) {
+              vaultRecGenUnconfirmed = wasUnconfirmed;
+              vaultRecKeyHidden = hidKey;
+              syncVaultBanners();
+            }
+            const warning = wasUnconfirmed ? t("vlt_set_rec_unconfirmed") : hidKey ? t("vlt_rec_hidden") : "";
+            handleVaultError(err, (m) => {
+              const msg = warning ? m + " " + warning : m;
+              if (vaultSettingsActiveHook) vaultSettingsActiveHook.sayRec("err", msg);
+              else toast(msg, true);
+            });
+          }
+        } finally {
+          if (mySeq === vaultRecGenSeq) {
+            vaultRecGenInFlight = false;
+            vaultSettingsActiveHook?.syncBusy();
+          }
+        }
+      },
+    }, icon("key", true), t("vlt_set_rec_gen_btn"));
     const box = h("div", {},
       h("div", { class: "modal-head" }, h("div", {}, h("h2", {}, t("vlt_set_title")))),
       h("div", { class: "modal-body" },
@@ -11074,17 +12217,30 @@ function openVaultSettingsModal() {
         h("hr", { style: "border:0;border-top:1px solid var(--rule);margin:16px 0" }),
         h("h3", { style: "margin:0 0 6px;font-size:15px" }, t("vlt_rot_title")),
         h("p", { style: "margin:0 0 10px;font-size:12.5px;color:var(--ink-2)" }, t("vlt_rot_hint")),
-        field(t("vlt_rot_cur"), curPw),
-        field(t("vlt_rot_new"), newPw),
+        field(t("vlt_rot_cur"), pwFieldWithEye(curPw, "vs-rot-cur")),
+        field(t("vlt_rot_new"), pwFieldWithEye(newPw, "vs-rot-new")),
         rotBtn,
-        msgEl
+        msgEl,
+        h("hr", { style: "border:0;border-top:1px solid var(--rule);margin:16px 0" }),
+        h("div", { style: "display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px" },
+          h("h3", { style: "margin:0;font-size:15px" }, t("vlt_set_rec_title")),
+          recStatusPill,
+        ),
+        h("p", { style: "margin:0 0 10px;font-size:12.5px;color:var(--ink-2)" }, t("vlt_set_rec_hint")),
+        field(t("vlt_set_rec_cur_pw"), pwFieldWithEye(recCurPw, "vs-rec-cur-pw")),
+        recGenBtn,
+        recMsg,
+        recCardSlot,
       ),
       h("div", { class: "modal-foot" }, h("button", { type: "button", class: "btn btn-line", onclick: close }, t("close")))
     );
-    if (vaultSettingsSaveInFlight || vaultRotationInFlight) {
+    if (vaultSettingsSaveInFlight || vaultRotationInFlight || vaultRecGenInFlight) {
       syncBusy();
       if (vaultRotationInFlight) say("info", t("working"));
       if (vaultSettingsSaveInFlight) sayPolicy("info", t("working"));
+      if (vaultRecGenInFlight) sayRec("info", t("working"));
+    } else if (vaultRecGenUnconfirmed || vaultRecKeyHidden) {
+      sayRec("err", t(vaultRecGenUnconfirmed ? "vlt_set_rec_unconfirmed" : "vlt_rec_hidden"));
     }
     if (!vaultSettingsSaveInFlight && vaultSettingsSaveUnconfirmed) {
       syncBusy();

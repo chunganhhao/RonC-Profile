@@ -5,8 +5,10 @@ from __future__ import annotations
 import base64
 import contextlib
 import hashlib
+import hmac
 import json
 import os
+import re
 import sys
 import tempfile
 import time
@@ -14,7 +16,10 @@ from pathlib import Path
 from typing import Any
 
 from cryptography.exceptions import InvalidTag
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey, X25519PublicKey
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 from cryptography.hazmat.primitives.kdf.scrypt import Scrypt
 
 from ..browser.lease import replace_file
@@ -49,6 +54,16 @@ UNIFIED_BACKUP_MAX_DECODED_BYTES = 16 * 1024 * 1024
 UNIFIED_BACKUP_MAX_WIRE_BYTES = 24 * 1024 * 1024
 MAX_SECRETS_ITEMS = 20_000
 MAX_ROUTE_SEGMENT_ID_LEN = 64
+
+# Recovery Key (X25519 + HKDF-SHA256 + AES-256-GCM + key-bound HMAC)
+RECOVERY_KEY_SCHEME = "x25519-hkdf-aes256gcm"
+_RECOVERY_KEY_PREFIX = "RONC"
+_RECOVERY_SEED_BYTES = 18
+_RECOVERY_CHECKSUM_BYTES = 2
+_RECOVERY_KEY_B32_LEN = 32  # 20 bytes * 8 / 5 = 32 exact Base32 chars (zero padding)
+_RECOVERY_REQUIRED_KEYS = frozenset({"scheme", "pub", "eph_pub", "nonce", "wrapped_key", "mac"})
+_RECOVERY_NON_MAC_KEYS = frozenset({"scheme", "pub", "eph_pub", "nonce", "wrapped_key"})
+_RECOVERY_CLEAN_RE = re.compile(r"^[A-Z2-7]{32}$")
 
 
 def is_valid_route_segment_id(val: str) -> bool:
@@ -309,3 +324,176 @@ def check_backup_export_limits(
     ).encode("utf-8")
     if len(worst_case_body) > max_wire:
         raise VaultExportLimitError("backup_exceeds_restore_limit")
+
+
+# ---------------------------------------------------------------------------
+# Recovery Key (X25519 ECIES sealing + key-bound HMAC-SHA256)
+# ---------------------------------------------------------------------------
+
+
+def _derive_recovery_keypair(seed: bytes) -> tuple[X25519PrivateKey, bytes]:
+    if not isinstance(seed, (bytes, bytearray)) or len(seed) != _RECOVERY_SEED_BYTES:
+        raise VaultValidationError("invalid_recovery_key", "recovery_key")
+    priv_scalar = HKDF(
+        algorithm=hashes.SHA256(),
+        length=32,
+        salt=None,
+        info=b"ronc-vault-recovery-x25519-v1",
+    ).derive(bytes(seed))
+    priv = X25519PrivateKey.from_private_bytes(priv_scalar)
+    return priv, priv.public_key().public_bytes_raw()
+
+
+def generate_recovery_key() -> tuple[str, bytes]:
+    """Generate a CSPRNG 144-bit Recovery Key with 16-bit checksum and its X25519 public key."""
+    seed = os.urandom(_RECOVERY_SEED_BYTES)
+    checksum = hashlib.sha256(b"ronc-recovery-chk-v1|" + seed).digest()[:_RECOVERY_CHECKSUM_BYTES]
+    b32 = base64.b32encode(seed + checksum).decode("ascii")
+    assert len(b32) == _RECOVERY_KEY_B32_LEN
+    groups = [b32[i : i + 4] for i in range(0, _RECOVERY_KEY_B32_LEN, 4)]
+    formatted = f"{_RECOVERY_KEY_PREFIX}-" + "-".join(groups)
+    _priv, pub_bytes = _derive_recovery_keypair(seed)
+    return formatted, pub_bytes
+
+
+def normalize_recovery_key(raw: str) -> tuple[bytes, bytes, bytes]:
+    """Validate and decode a user-entered Recovery Key into (seed_18b, priv_raw_32b, pub_raw_32b)."""
+    if not isinstance(raw, str):
+        raise VaultValidationError("invalid_recovery_key", "recovery_key")
+    cleaned = re.sub(r"[\s-]+", "", raw.strip().upper())
+    if cleaned.startswith(_RECOVERY_KEY_PREFIX) and len(cleaned) == (
+        len(_RECOVERY_KEY_PREFIX) + _RECOVERY_KEY_B32_LEN
+    ):
+        cleaned = cleaned[len(_RECOVERY_KEY_PREFIX) :]
+    if not _RECOVERY_CLEAN_RE.fullmatch(cleaned):
+        raise VaultValidationError("invalid_recovery_key", "recovery_key")
+    try:
+        decoded = base64.b32decode(cleaned, casefold=False)
+    except Exception as exc:
+        raise VaultValidationError("invalid_recovery_key", "recovery_key") from exc
+    if len(decoded) != _RECOVERY_SEED_BYTES + _RECOVERY_CHECKSUM_BYTES:
+        raise VaultValidationError("invalid_recovery_key", "recovery_key")
+    seed = decoded[:_RECOVERY_SEED_BYTES]
+    chk = decoded[_RECOVERY_SEED_BYTES:]
+    expected_chk = hashlib.sha256(b"ronc-recovery-chk-v1|" + seed).digest()[
+        :_RECOVERY_CHECKSUM_BYTES
+    ]
+    if not hmac.compare_digest(chk, expected_chk):
+        raise VaultValidationError("invalid_recovery_key", "recovery_key")
+    priv, pub_bytes = _derive_recovery_keypair(seed)
+    return seed, priv.private_bytes_raw(), pub_bytes
+
+
+def _canonical_recovery_bytes(block: dict[str, Any]) -> bytes:
+    body = {k: block[k] for k in _RECOVERY_NON_MAC_KEYS}
+    return json.dumps(body, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+
+def compute_recovery_binding_mac(vault_key: bytes, block: dict[str, Any], *, aad: bytes) -> str:
+    mac_key = HKDF(
+        algorithm=hashes.SHA256(),
+        length=32,
+        salt=None,
+        info=b"ronc-vault-recovery-mac-v1|" + aad,
+    ).derive(vault_key)
+    tag = hmac.new(mac_key, _canonical_recovery_bytes(block), hashlib.sha256).digest()
+    return base64.b64encode(tag).decode("ascii")
+
+
+def validate_recovery_block(raw_block: Any) -> dict[str, str] | None:
+    """Strictly validate an optional envelope `recovery` header without raising on None."""
+    if raw_block is None:
+        return None
+    if not isinstance(raw_block, dict) or set(raw_block.keys()) != _RECOVERY_REQUIRED_KEYS:
+        raise VaultCorruptionError("Invalid vault recovery header")
+    if raw_block.get("scheme") != RECOVERY_KEY_SCHEME:
+        raise VaultCorruptionError("Unsupported vault recovery scheme")
+    expected_lens = {
+        "pub": 32,
+        "eph_pub": 32,
+        "nonce": 12,
+        "wrapped_key": 48,  # 32-byte AES-256 key + 16-byte GCM tag
+        "mac": 32,
+    }
+    normalized: dict[str, str] = {"scheme": RECOVERY_KEY_SCHEME}
+    for field, exp_len in expected_lens.items():
+        val = raw_block.get(field)
+        if not isinstance(val, str) or not val:
+            raise VaultCorruptionError("Malformed vault recovery header field")
+        try:
+            decoded = base64.b64decode(val, validate=True)
+        except Exception as exc:
+            raise VaultCorruptionError("Malformed vault recovery header encoding") from exc
+        if len(decoded) != exp_len:
+            raise VaultCorruptionError("Invalid vault recovery header field length")
+        normalized[field] = val
+    return normalized
+
+
+def verify_recovery_block_mac(vault_key: bytes, block: dict[str, str], *, aad: bytes) -> None:
+    expected = compute_recovery_binding_mac(vault_key, block, aad=aad)
+    presented = block.get("mac", "")
+    if not isinstance(presented, str) or not hmac.compare_digest(presented, expected):
+        raise VaultCorruptionError("Vault recovery metadata failed integrity check")
+
+
+def seal_vault_key_for_recovery(
+    vault_key: bytes, rec_pub_bytes: bytes, *, aad: bytes
+) -> dict[str, str]:
+    """Seal a 32-byte vault symmetric key to the recovery X25519 public key with a key-bound MAC."""
+    if len(vault_key) != 32 or len(rec_pub_bytes) != 32:
+        raise ValueError("vault_key and rec_pub_bytes must be 32 bytes")
+    eph_priv = X25519PrivateKey.generate()
+    eph_pub = eph_priv.public_key().public_bytes_raw()
+    shared = eph_priv.exchange(X25519PublicKey.from_public_bytes(rec_pub_bytes))
+    wrap_key = HKDF(
+        algorithm=hashes.SHA256(),
+        length=32,
+        salt=eph_pub + rec_pub_bytes,
+        info=b"ronc-vault-recovery-seal-v1|" + aad,
+    ).derive(shared)
+    nonce = os.urandom(12)
+    wrap_aad = b"ronc-vault-recovery-wrap-v1|" + aad + b"|" + eph_pub + rec_pub_bytes
+    wrapped_key = AESGCM(wrap_key).encrypt(nonce, vault_key, wrap_aad)
+    block: dict[str, str] = {
+        "scheme": RECOVERY_KEY_SCHEME,
+        "pub": base64.b64encode(rec_pub_bytes).decode("ascii"),
+        "eph_pub": base64.b64encode(eph_pub).decode("ascii"),
+        "nonce": base64.b64encode(nonce).decode("ascii"),
+        "wrapped_key": base64.b64encode(wrapped_key).decode("ascii"),
+    }
+    block["mac"] = compute_recovery_binding_mac(vault_key, block, aad=aad)
+    return block
+
+
+def unseal_vault_key_with_recovery(
+    block: dict[str, str], recovery_key_str: str, *, aad: bytes
+) -> tuple[bytes, bytes]:
+    """Unseal a 32-byte vault symmetric key using the user's Recovery Key."""
+    _seed, rec_priv_bytes, rec_pub_bytes = normalize_recovery_key(recovery_key_str)
+    stored_pub = base64.b64decode(block["pub"], validate=True)
+    if not hmac.compare_digest(stored_pub, rec_pub_bytes):
+        raise VaultPassphraseError("Incorrect recovery key")
+    eph_pub = base64.b64decode(block["eph_pub"], validate=True)
+    nonce = base64.b64decode(block["nonce"], validate=True)
+    wrapped_key = base64.b64decode(block["wrapped_key"], validate=True)
+    rec_priv = X25519PrivateKey.from_private_bytes(rec_priv_bytes)
+    try:
+        shared = rec_priv.exchange(X25519PublicKey.from_public_bytes(eph_pub))
+    except ValueError as exc:
+        raise VaultCorruptionError("Invalid ephemeral recovery public key") from exc
+    wrap_key = HKDF(
+        algorithm=hashes.SHA256(),
+        length=32,
+        salt=eph_pub + rec_pub_bytes,
+        info=b"ronc-vault-recovery-seal-v1|" + aad,
+    ).derive(shared)
+    wrap_aad = b"ronc-vault-recovery-wrap-v1|" + aad + b"|" + eph_pub + rec_pub_bytes
+    try:
+        vault_key = AESGCM(wrap_key).decrypt(nonce, wrapped_key, wrap_aad)
+    except InvalidTag as exc:
+        raise VaultPassphraseError("Incorrect recovery key") from exc
+    if len(vault_key) != 32:
+        raise VaultCorruptionError("Unsealed vault key has invalid length")
+    verify_recovery_block_mac(vault_key, block, aad=aad)
+    return vault_key, rec_pub_bytes

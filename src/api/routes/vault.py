@@ -30,6 +30,9 @@ from ..schemas.vault import (
     VaultItemCreateRequest,
     VaultItemUpdateRequest,
     VaultPasswordChangeRequest,
+    VaultRecoverRequest,
+    VaultRecoveryKeyGenerateRequest,
+    VaultResetRequest,
     VaultResyncTotpRequest,
     VaultSettingsPatchRequest,
     VaultSetupRequest,
@@ -207,6 +210,68 @@ def vault_resync_totp(
         raise _handle_vault_error(exc) from exc
     eb.emit()
     return {**vc.get_vault_status(session_token), **res}
+
+
+@router.post("/recovery-key")
+def vault_generate_recovery_key(
+    body: VaultRecoveryKeyGenerateRequest,
+    session_token: str | None = Depends(_vault_session),
+    vc: VaultCoordinator = Depends(get_vault_coordinator),
+    eb: EventBus = Depends(get_event_bus),
+) -> dict:
+    payload = body.model_dump()
+    require_encodable(payload)
+    try:
+        res = vc.generate_recovery_key_for_vault(session_token, body.current_password)
+    except Exception as exc:
+        raise _handle_vault_error(exc) from exc
+    eb.emit()
+    return res
+
+
+@router.post("/recover")
+def vault_recover(
+    body: VaultRecoverRequest,
+    vc: VaultCoordinator = Depends(get_vault_coordinator),
+    eb: EventBus = Depends(get_event_bus),
+) -> dict:
+    payload = body.model_dump()
+    require_encodable(payload)
+    try:
+        res = vc.recover_with_recovery_key(body.recovery_key, body.new_password)
+    except Exception as exc:
+        raise _handle_vault_error(exc) from exc
+    eb.emit()
+    return {**vc.get_vault_status(None), **res}
+
+
+@router.post("/reset")
+def vault_reset(
+    body: VaultResetRequest,
+    vc: VaultCoordinator = Depends(get_vault_coordinator),
+    eb: EventBus = Depends(get_event_bus),
+) -> dict:
+    payload = body.model_dump()
+    require_encodable(payload)
+    try:
+        res = vc.reset_archive(body.confirm_text)
+    except OSError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail="reset_unverified",
+            headers={"X-Vault-Reason": "reset_unverified"},
+        ) from exc
+    except Exception as exc:
+        raise _handle_vault_error(exc) from exc
+    eb.emit()
+    status = vc.get_vault_status(None)
+    if status.get("setup_state") != "fresh":
+        raise HTTPException(
+            status_code=409,
+            detail="reset_unverified",
+            headers={"X-Vault-Reason": "reset_unverified"},
+        )
+    return {**status, **res}
 
 
 def _parse_optional_int_header(raw_header: str | None, *, min_val: int, code: str) -> int | None:
