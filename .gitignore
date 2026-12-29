@@ -189,6 +189,13 @@ secrets_vault.json
 *.roncvault.json
 .ronc_vault_tx.json
 .ronc_vault_paired.json
+.ronc_vault_reset_pending.json
+vault-archived-*/
+.ronc-vault-archived-*/
+.ronc_reset_*.tmp
+.ronc_tmp_*.tmp
+.totp_vault_*.tmp
+.proxies_*.tmp
 .tx-*.tmp
 preferences.json
 logs/
@@ -210,6 +217,10 @@ HANDOFF_CODEX_*.md
 # Core staging and credential-bearing recovery snapshots (never commit)
 core-staging/
 core-backups/
+
+# Local Docker Compose file and optional bind-mounted /data directory
+docker-compose.yml
+/data/
 
 # Local UI test tooling
 node_modules/

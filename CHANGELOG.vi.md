@@ -6,6 +6,11 @@
 
 ## Unreleased
 
+### Thêm
+
+- Thêm Docker Compose cho Linux amd64. Chỉ đưa mã và tài nguyên cần thiết vào image; giữ seccomp/AppArmor mặc định. Một container giữ khóa trên volume riêng, dọn symlink khóa cũ và kiểm tra Camoucat, fpgen, GeoIP trước khi mở API. Xem [hướng dẫn](docs/DEPLOY.vi.md).
+- CI kiểm tra từng layer, chạy thử API và nạp lại image đã lưu trên PR. Chạy thủ công không phát hành. Chỉ commit hiện tại của main cập nhật `:main` và `:latest` trên GHCR; bản ổn định `vX.Y.Z` chỉ phát hành `:X.Y.Z`, không cập nhật tag chung cho cả dòng minor. Đồng tác giả với `@haiphamhoang` (PR #102).
+
 ## 2.6.1 - 2026-12-28
 
 ### Thay đổi

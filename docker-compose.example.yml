@@ -1,0 +1,44 @@
+# Example Docker Compose setup for a VPS. Copy to docker-compose.yml and create
+# .env with FOXPROFILE_API_TOKEN before `docker compose up -d --build`.
+# Port 8000 is published on loopback only; put nginx/Caddy in front for HTTPS.
+services:
+  ronc-profile:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: ronc-profile:latest
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${FOXPROFILE_PORT:-8000}:8000"
+    environment:
+      FOXPROFILE_API_HOST: 0.0.0.0
+      FOXPROFILE_API_PORT: "8000"
+      FOXPROFILE_API_TOKEN: "${FOXPROFILE_API_TOKEN:?Set FOXPROFILE_API_TOKEN in .env (at least 24 characters)}"
+      FOXPROFILE_HEADLESS: "${FOXPROFILE_HEADLESS:-virtual}"
+    volumes:
+      # Single owner only: the entrypoint locks the profile data root and removes
+      # stale browser locks at startup. Do not run replicas sharing ronc-data.
+      - ronc-data:/data
+    # Chromium/Firefox need more than Docker's default 64 MB /dev/shm.
+    shm_size: "1gb"
+    security_opt:
+      - no-new-privileges:true
+      # Docker's default seccomp and AppArmor profiles stay enabled by default.
+      # If you opt into the Chrome/Chromium engine on a host that blocks
+      # unprivileged user namespaces, see docs/DEPLOY.md for sandbox options.
+    stop_grace_period: 30s
+    healthcheck:
+      test:
+        - CMD
+        - /app/.venv/bin/python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/v1/health', timeout=3)"
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      # The first start downloads the pinned Camoucat browser (~1.3 GB),
+      # fpgen model, and GeoIP database into /data.
+      start_period: 15m
+
+volumes:
+  ronc-data:

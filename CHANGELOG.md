@@ -6,6 +6,11 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); version
 
 ## Unreleased
 
+### Added
+
+- Added Docker Compose for Linux amd64 with an allowlisted build context and default seccomp/AppArmor. One container locks its private volume, cleans stale lock symlinks and checks Camoucat, fpgen and GeoIP before API startup. See the [deployment guide](docs/DEPLOY.md).
+- CI checks image layers, smoke-tests the API and reloads the saved image on PRs. Manual runs never publish. Only the current main tip updates GHCR `:main` and `:latest`; stable `vX.Y.Z` releases publish only `:X.Y.Z`, not floating minor tags. Co-authored with `@haiphamhoang` (PR #102).
+
 ## 2.6.1 - 2026-12-28
 
 ### Changed
