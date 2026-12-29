@@ -166,7 +166,7 @@ Open `http://<host>:8000/` for the full Obra Nova web panel—create, edit, laun
 python -c "import secrets; print(secrets.token_urlsafe(32))"
 ```
 
-Put the server behind an HTTPS reverse proxy (Caddy, Nginx) on any VPS so tokens never travel in plain text. On display-less Linux hosts, `FOXPROFILE_HEADLESS=virtual` (with `xvfb`) runs browsers on a virtual display instead of plain headless. Full guide (Ubuntu, systemd, nginx, HTTPS, Linux GTK/token notes): [docs/DEPLOY.md](docs/DEPLOY.md).
+Put the server behind an HTTPS reverse proxy (Caddy, Nginx) on any VPS so tokens never travel in plain text. On display-less Linux hosts, `FOXPROFILE_HEADLESS=virtual` (with `xvfb`) runs browsers on a virtual display instead of plain headless. Full guide (Docker Compose, Ubuntu, systemd, nginx, HTTPS, Linux GTK/token notes): [docs/DEPLOY.md](docs/DEPLOY.md).
 
 ## MCP: let AI agents drive the browser
 

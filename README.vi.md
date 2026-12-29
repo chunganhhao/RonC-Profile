@@ -166,7 +166,7 @@ Truy cập `http://<địa-chỉ>:8000/` để dùng đầy đủ web panel Obra
 python -c "import secrets; print(secrets.token_urlsafe(32))"
 ```
 
-Khi chạy VPS, hãy đặt sau reverse proxy HTTPS (Caddy, Nginx) để không gửi token dạng chữ thường. Trên Linux không màn hình, đặt `FOXPROFILE_HEADLESS=virtual` (cần `xvfb`) để chạy trên màn hình ảo thay cho headless thường. Hướng dẫn đầy đủ (Ubuntu, systemd, nginx, HTTPS, lưu ý GTK/token trên Linux): [docs/DEPLOY.vi.md](docs/DEPLOY.vi.md).
+Khi chạy VPS, hãy đặt sau reverse proxy HTTPS (Caddy, Nginx) để không gửi token dạng chữ thường. Trên Linux không màn hình, đặt `FOXPROFILE_HEADLESS=virtual` (cần `xvfb`) để chạy trên màn hình ảo thay cho headless thường. Hướng dẫn đầy đủ (Docker Compose, Ubuntu, systemd, nginx, HTTPS, lưu ý GTK/token trên Linux): [docs/DEPLOY.vi.md](docs/DEPLOY.vi.md).
 
 ## MCP: cho AI điều khiển trình duyệt
 

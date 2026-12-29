@@ -6,6 +6,11 @@
 
 ## Unreleased
 
+### Thêm
+
+- Bổ sung hỗ trợ triển khai bằng Docker: `Dockerfile` nền Debian 13 slim (UID 1000, `tini`, `util-linux`, Xvfb), `.dockerignore` (loại `data/`, file Vault và artifact local), `docker-compose.example.yml` (giữ nguyên `seccomp`/`AppArmor` mặc định của Docker), lưu bền vững trong `/data` cho file Vault, core staging/backups, Camoucat cố định, cơ sở dữ liệu GeoIP và model `fpgen`, cùng cơ chế khởi động tự giữ `flock` độc quyền để dọn symlink khóa trình duyệt cũ (`deploy/docker-entrypoint.sh` + `deploy/clean-profile-locks.sh`). Cập nhật `docs/DEPLOY.md` / `docs/DEPLOY.vi.md` (gồm `GITHUB_TOKEN`, cập nhật bằng `docker compose pull` và lưu ý Vault loopback).
+- Bổ sung workflow GitHub Actions `Docker image` (`.github/workflows/docker-publish.yml`): PR chạy `build-and-smoke` không cấp `packages: write` (kiểm tra cấu trúc image, health, dọn lock cũ và chặn Vault qua bridge), và push lên `main` hoặc tag `vX.Y.Z` phát hành lên GHCR (`ghcr.io/chunganhhao/ronc-profile`) với `:latest` chỉ thuộc về `main` (`flavor: latest=false`). Đồng tác giả với `@haiphamhoang` (PR #102).
+
 ## 2.6.1 - 2026-12-28
 
 ### Thay đổi

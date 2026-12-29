@@ -1,0 +1,214 @@
+name: Docker image
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    paths:
+      - "Dockerfile"
+      - ".dockerignore"
+      - "docker-compose.example.yml"
+      - "deploy/docker-entrypoint.sh"
+      - "deploy/clean-profile-locks.sh"
+      - "requirements.txt"
+      - "src/server.py"
+      - "src/core/config.py"
+      - "src/api/guard.py"
+      - "src/api/routes/vault.py"
+      - ".github/workflows/docker-publish.yml"
+  workflow_dispatch:
+    inputs:
+      push:
+        description: "Push the built image to GHCR"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: docker-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: docker/setup-buildx-action@v3
+
+      # The image targets x86_64 Linux (see docs/DEPLOY.md).
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64
+          load: true
+          push: false
+          tags: ronc-profile:smoke
+          cache-from: type=gha
+          cache-to: ${{ github.event_name == 'push' && 'type=gha,mode=max' || '' }}
+
+      - name: Smoke test image layout, entrypoint, health, and Vault loopback guard
+        run: |
+          set -euo pipefail
+
+          # 1. Inspect runtime user, tools, .dockerignore exclusions, fpgen symlink, and /data defaults.
+          docker run --rm --entrypoint /bin/sh ronc-profile:smoke -c '
+            set -eu
+            test "$(id -u)" = "1000"
+            command -v tini >/dev/null
+            command -v flock >/dev/null
+            command -v xvfb-run >/dev/null
+            for forbidden in /app/.git /app/tests /app/data /app/README.md; do
+              if [ -e "$forbidden" ]; then
+                echo "ERROR: $forbidden should be excluded by .dockerignore" >&2
+                exit 1
+              fi
+            done
+            test -f /app/src/assets/icon.png
+            /app/.venv/bin/python -c "
+          from pathlib import Path
+          import src.server
+          import src.api.app
+          from src.core import config
+          from camoucore.fpgen_model import fpgen_data_dir
+
+          fp = fpgen_data_dir()
+          assert fp.is_symlink() and str(fp.readlink()) == \"/data/.cache/fpgen\", fp
+          assert config.TOTP_VAULT_FILE.startswith(\"/data/\"), config.TOTP_VAULT_FILE
+          assert config.SECRETS_VAULT_FILE.startswith(\"/data/\"), config.SECRETS_VAULT_FILE
+          print(\"INSPECT_OK\")
+          "
+          '
+
+          # 2. Boot container with a fresh volume, stale lock symlinks, and offline readiness stub.
+          SMOKE_DATA=$(mktemp -d)
+          cleanup() {
+            docker rm -f ronc-smoke >/dev/null 2>&1 || true
+            [ -n "${SMOKE_DATA:-}" ] && sudo rm -rf -- "$SMOKE_DATA" || true
+          }
+          trap cleanup EXIT
+
+          mkdir -p "$SMOKE_DATA/camoufox_data/smoke-prof"
+          ln -s old-host-12345 "$SMOKE_DATA/camoufox_data/smoke-prof/SingletonLock"
+          ln -s old-host:+12345 "$SMOKE_DATA/camoufox_data/smoke-prof/lock"
+          sudo chown -R 1000:1000 "$SMOKE_DATA"
+
+          docker run -d --name ronc-smoke \
+            -p 127.0.0.1:18000:8000 \
+            -v "$SMOKE_DATA:/data" \
+            -e FOXPROFILE_API_TOKEN=smoke-test-token-at-least-24-chars \
+            -e RONC_PROFILE_PYTHON=/bin/true \
+            ronc-profile:smoke >/dev/null
+
+          ready=0
+          for _ in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:18000/api/v1/health >/dev/null 2>&1; then
+              ready=1
+              break
+            fi
+            sleep 1
+          done
+          if [ "$ready" -ne 1 ]; then
+            docker logs ronc-smoke >&2 || true
+            echo "ERROR: container did not become healthy within 30s" >&2
+            exit 1
+          fi
+
+          # 3. Verify server info and Vault strict loopback enforcement.
+          INFO_JSON=$(curl -fsS http://127.0.0.1:18000/api/v1/info)
+          python3 -c '
+          import json, sys
+          data = json.loads(sys.argv[1])
+          assert data["auth_required"] is True, data
+          assert data["headless"] == "virtual", data
+          print("INFO_OK", data["version"])
+          ' "$INFO_JSON"
+
+          BRIDGE_STATUS=$(curl -s -o /dev/null -w '%{http_code}' \
+            -H 'Authorization: Bearer smoke-test-token-at-least-24-chars' \
+            http://127.0.0.1:18000/api/v1/vault/status)
+          test "$BRIDGE_STATUS" = "403" || {
+            echo "ERROR: expected 403 over Docker bridge for /api/v1/vault/status, got $BRIDGE_STATUS" >&2
+            exit 1
+          }
+
+          docker exec ronc-smoke /app/.venv/bin/python -c '
+          import urllib.request
+          req = urllib.request.Request(
+              "http://127.0.0.1:8000/api/v1/vault/status",
+              headers={"Authorization": "Bearer smoke-test-token-at-least-24-chars"},
+          )
+          with urllib.request.urlopen(req, timeout=5) as resp:
+              assert resp.status == 200, resp.status
+              cc = resp.headers.get("Cache-Control", "")
+              assert "no-store" in cc.lower(), cc
+          print("LOOPBACK_VAULT_OK")
+          '
+
+          # 4. Verify stale symlinks were cleared and persistent fpgen cache dir exists.
+          # Use sudo because $SMOKE_DATA is mode 0700 and owned by UID 1000 (runner is UID 1001).
+          sudo test -d "$SMOKE_DATA/camoufox_data/smoke-prof"
+          sudo test ! -L "$SMOKE_DATA/camoufox_data/smoke-prof/SingletonLock"
+          sudo test ! -L "$SMOKE_DATA/camoufox_data/smoke-prof/lock"
+          sudo test -d "$SMOKE_DATA/.cache/fpgen"
+          echo "SMOKE_TEST_PASSED"
+
+  publish:
+    needs: build-and-smoke
+    if: ${{ github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.push == true) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      # GHCR image names must be lowercase; the repository name is not.
+      - name: Compute image name
+        id: image
+        run: echo "name=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # Only the default branch (main) owns :latest; vX.Y.Z tags publish
+      # version tags without overwriting :latest.
+      - id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ steps.image.outputs.name }}
+          flavor: |
+            latest=false
+          tags: |
+            type=ref,event=branch
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=raw,value=latest,enable={{is_default_branch}}
+            type=sha
+
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
