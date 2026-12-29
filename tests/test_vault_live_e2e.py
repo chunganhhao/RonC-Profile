@@ -2882,7 +2882,7 @@ def test_live_vault_recovery_key_eye_toggle_and_safe_reset(tmp_path, monkeypatch
 
 
 @asynccontextmanager
-async def _hold_vault_post(page, env, action, *, drop=False, timeout=10.0):
+async def _hold_vault_response(page, env, action, *, drop=False, timeout=10.0):
     pattern = f"**/api/v1/vault/{action}"
     gate = _RouteGate(timeout)
     done = asyncio.Event()
@@ -2892,7 +2892,7 @@ async def _hold_vault_post(page, env, action, *, drop=False, timeout=10.0):
         nonlocal triggered
         triggered = True
         try:
-            assert route.request.method == "POST"
+            assert route.request.method == ("GET" if action == "status" else "POST")
             response = await _fetch_tracked(route, env, timeout_ms=int(timeout * 1000))
             assert response.status == 200
             gate.started.set()
@@ -2901,6 +2901,9 @@ async def _hold_vault_post(page, env, action, *, drop=False, timeout=10.0):
                 await route.abort("failed")
             else:
                 await route.fulfill(response=response)
+        except asyncio.CancelledError as exc:
+            gate.fail(exc)
+            raise
         except Exception as exc:
             gate.fail(exc)
             with suppress(Exception):
@@ -2908,19 +2911,24 @@ async def _hold_vault_post(page, env, action, *, drop=False, timeout=10.0):
         finally:
             done.set()
 
-    await page.route(pattern, hold)
+    await page.route(pattern, hold, times=1)
+    succeeded = False
     try:
         yield gate
         gate.close()
         await asyncio.wait_for(done.wait(), timeout)
         gate.raise_if_failed()
+        succeeded = True
     finally:
         gate.close()
         if triggered and not done.is_set():
             with suppress(Exception):
                 await asyncio.wait_for(done.wait(), min(timeout, 2.0))
-        with suppress(Exception):
+        try:
             await page.unroute(pattern, hold)
+        except Exception:
+            if succeeded:
+                raise
 
 
 def test_live_vault_codex_r1_recovery_and_reset_regressions(tmp_path, monkeypatch, live_browser):
@@ -2967,7 +2975,7 @@ def test_live_vault_codex_r1_recovery_and_reset_regressions(tmp_path, monkeypatc
 
                 # 3. Hold real /vault/recovery-key response -> old banner vanishes immediately on dispatch,
                 #    Escape + reopen Settings keeps mutex held -> new key shown & kit bytes valid
-                async with _hold_vault_post(page, env, "recovery-key") as gate:
+                async with _hold_vault_response(page, env, "recovery-key") as gate:
                     await page.click("#vlt-settings-btn")
                     await page.wait_for_selector("#vs-rec-cur-pw")
                     await page.fill("#vs-rec-cur-pw", "LiveR1Pass!99")
@@ -3003,7 +3011,7 @@ def test_live_vault_codex_r1_recovery_and_reset_regressions(tmp_path, monkeypatc
 
                 # 3b. Close Settings WITHOUT reopening during held key gen -> key delivered to banner,
                 #     and dismissing banner preserves unsaved editor drafts (#2, #5)
-                async with _hold_vault_post(page, env, "recovery-key") as gate:
+                async with _hold_vault_response(page, env, "recovery-key") as gate:
                     await page.click("#vlt-settings-btn")
                     await page.wait_for_selector("#vs-rec-cur-pw")
                     await page.fill("#vs-rec-cur-pw", "LiveR1Pass!99")
@@ -3060,7 +3068,7 @@ def test_live_vault_codex_r1_recovery_and_reset_regressions(tmp_path, monkeypatc
                 assert await page.locator("#vr-new-pw").get_attribute("type") == "text"
 
                 # 5. #6: Hold real /vault/reset -> tabs frozen while busy -> completes to setup
-                async with _hold_vault_post(page, env, "reset") as gate:
+                async with _hold_vault_response(page, env, "reset") as gate:
                     await page.click("#vr-tab-reset")
                     await page.fill("#vr-reset-confirm", "RESET")
                     await page.click("#vr-reset-btn")
@@ -3101,14 +3109,14 @@ def test_recovery_route_gate_bounds_missing_dispatch_and_fetch_error():
     async def run():
         page = AsyncMock()
         with pytest.raises(AssertionError, match="Timed out"):
-            async with _hold_vault_post(page, None, "reset", timeout=0.03) as gate:
+            async with _hold_vault_response(page, None, "reset", timeout=0.03) as gate:
                 await gate.wait_started()
         assert gate.release.is_set()
         route = AsyncMock()
         route.request.method = "POST"
         route.fetch.side_effect = OSError("fetch failed")
         with pytest.raises(OSError, match="fetch failed"):
-            async with _hold_vault_post(page, None, "reset", timeout=0.1) as gate:
+            async with _hold_vault_response(page, None, "reset", timeout=0.1) as gate:
                 await page.route.call_args.args[1](route)
                 await gate.wait_started()
         assert gate.release.is_set()
@@ -3136,7 +3144,7 @@ def test_recovery_route_gate_bounds_missing_dispatch_and_fetch_error():
         page_teardown.unroute.side_effect = _record_unroute
         task = None
         with pytest.raises(RuntimeError, match="body failed"):
-            async with _hold_vault_post(page_teardown, env, "reset", timeout=1.0) as gate_slow:
+            async with _hold_vault_response(page_teardown, env, "reset", timeout=1.0) as gate_slow:
                 task = asyncio.create_task(page_teardown.route.call_args.args[1](route_slow))
                 await gate_slow.wait_started()
                 raise RuntimeError("body failed")
@@ -3151,11 +3159,76 @@ def test_recovery_route_gate_bounds_missing_dispatch_and_fetch_error():
         route_abort.fetch.side_effect = RuntimeError("origin fetch error")
         route_abort.abort.side_effect = RuntimeError("TargetClosedError")
         with pytest.raises(RuntimeError, match="origin fetch error"):
-            async with _hold_vault_post(page_abort, env, "reset", timeout=0.5) as gate_abort:
+            async with _hold_vault_response(page_abort, env, "reset", timeout=0.5) as gate_abort:
                 await page_abort.route.call_args.args[1](route_abort)
                 await gate_abort.wait_started()
 
+        # A cancelled handler is done but has not delivered its response.
+        page_cancel = AsyncMock()
+        route_cancel = AsyncMock()
+        route_cancel.request.method = "POST"
+        route_cancel.fetch.return_value = resp
+        with pytest.raises(asyncio.CancelledError):
+            async with _hold_vault_response(page_cancel, env, "reset", timeout=1) as gate_cancel:
+                handler = page_cancel.route.call_args.args[1]
+                task = asyncio.create_task(handler(route_cancel))
+                await gate_cancel.wait_started()
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+        route_cancel.fulfill.assert_not_awaited()
+        page_cancel.unroute.assert_awaited_once()
+
     asyncio.run(run())
+
+
+def test_route_gate_preserves_first_failure():
+    from unittest.mock import AsyncMock, MagicMock
+
+    async def run():
+        page = AsyncMock()
+        page.unroute.side_effect = RuntimeError("cleanup")
+        with pytest.raises(RuntimeError, match="body"):
+            async with _hold_vault_response(page, None, "reset"):
+                raise RuntimeError("body")
+        route = AsyncMock()
+        route.request.method = "POST"
+        response = MagicMock()
+        response.status = 200
+        response.headers = {"cache-control": "no-store"}
+        route.fetch.return_value = response
+        with pytest.raises(RuntimeError, match="cleanup"):
+            async with _hold_vault_response(page, MagicMock(), "reset", timeout=1) as gate:
+                gate.close()
+                await page.route.call_args.args[1](route)
+
+    asyncio.run(run())
+
+
+async def _prepare_recovery_form(page, action):
+    await page.click("#vault-btn")
+    await page.fill("#vlt-setup-pw", "InitialPass!42")
+    await page.fill("#vlt-setup-conf", "InitialPass!42")
+    await page.click("#vlt-setup-submit")
+    key = await page.locator("#vlt-rec-banner-key").inner_text()
+    await page.click("#vlt-lock-btn")
+    await page.click("#vlt-forgot-btn")
+    if action == "reset":
+        await page.click("#vr-tab-reset")
+        await page.fill("#vr-reset-confirm", "RESET")
+    else:
+        await page.fill("#vr-key", key)
+        await page.fill("#vr-new-pw", "RecoveredPass!42")
+        await page.fill("#vr-conf-pw", "RecoveredPass!42")
+    posts = []
+    page.on(
+        "request",
+        lambda r: (
+            posts.append(r.url.split("/")[-1])
+            if r.method == "POST" and "/vault/" in r.url
+            else None
+        ),
+    )
+    return posts
 
 
 @pytest.mark.parametrize(
@@ -3178,30 +3251,8 @@ def test_live_recovery_single_flight_and_lost_response(
     async def run():
         with LiveVaultServer(tmp_path, encrypted_pw=None) as env:
             async with _open_app_page(browser, env, pause_clock=True) as page:
-                await page.click("#vault-btn")
-                await page.fill("#vlt-setup-pw", "InitialPass!42")
-                await page.fill("#vlt-setup-conf", "InitialPass!42")
-                await page.click("#vlt-setup-submit")
-                key = await page.locator("#vlt-rec-banner-key").inner_text()
-                await page.click("#vlt-lock-btn")
-                await page.click("#vlt-forgot-btn")
-                if action == "reset":
-                    await page.click("#vr-tab-reset")
-                    await page.fill("#vr-reset-confirm", "RESET")
-                else:
-                    await page.fill("#vr-key", key)
-                    await page.fill("#vr-new-pw", "RecoveredPass!42")
-                    await page.fill("#vr-conf-pw", "RecoveredPass!42")
-                posts = []
-                page.on(
-                    "request",
-                    lambda r: (
-                        posts.append(r.url.split("/")[-1])
-                        if r.method == "POST" and "/vault/" in r.url
-                        else None
-                    ),
-                )
-                async with _hold_vault_post(page, env, action, drop=drop) as gate:
+                posts = await _prepare_recovery_form(page, action)
+                async with _hold_vault_response(page, env, action, drop=drop) as gate:
                     await page.click(f"#vr-{action}-btn")
                     await gate.wait_started(action)
                     if not drop:
@@ -3256,7 +3307,7 @@ def test_live_rejected_generation_warns_without_restoring_key(tmp_path, monkeypa
                 await page.click("#vlt-settings-btn")
                 for previous_uncertain in [False, True]:
                     if previous_uncertain:
-                        async with _hold_vault_post(page, env, "recovery-key", drop=True) as gate:
+                        async with _hold_vault_response(page, env, "recovery-key", drop=True) as gate:
                             await page.fill("#vs-rec-cur-pw", "InitialPass!42")
                             await page.click("#vs-rec-gen-btn")
                             await gate.wait_started()
@@ -3274,7 +3325,16 @@ def test_live_rejected_generation_warns_without_restoring_key(tmp_path, monkeypa
     loop.run_until_complete(run())
 
 
-@pytest.mark.parametrize("case", ["corrupted", "other_tab_reset", "missing_secrets_partner"])
+@pytest.mark.parametrize(
+    "case",
+    [
+        "corrupted",
+        "other_tab_reset",
+        "missing_secrets_partner",
+        "reset_before_recheck",
+        "setup_before_recheck",
+    ],
+)
 def test_live_recover_409_does_not_claim_password_change_unconfirmed(
     tmp_path, monkeypatch, live_browser, case
 ):
@@ -3303,15 +3363,120 @@ def test_live_recover_409_does_not_claim_password_change_unconfirmed(
                 else:
                     (tmp_path / "secrets_vault.json").unlink()
                     expected_selector = "#vlt-unlock-pw"
+                if case.endswith("_before_recheck"):
+                    await page.route(
+                        "**/api/v1/vault/status", lambda route: route.abort("failed"), times=1
+                    )
                 async with page.expect_response("**/api/v1/vault/recover") as resp_info:
                     await page.click("#vr-recover-btn")
                 resp = await resp_info.value
                 assert resp.status == 409
+                if case.endswith("_before_recheck"):
+                    await page.wait_for_selector("#vlt-recovery-recheck")
+                    env.vc.reset_archive("RESET")
+                    if case == "setup_before_recheck":
+                        env.vc.setup("OtherClient!42")
+                    else:
+                        expected_selector = "#vlt-setup-pw"
+                    await page.click("#vlt-recovery-recheck")
                 await page.wait_for_selector(expected_selector)
                 msg = await page.locator(".vault-gate-card .msg").first.inner_text()
                 assert "Password change not confirmed" not in msg
                 assert "Try unlocking with the new password" not in msg
                 if case == "missing_secrets_partner":
                     assert "secrets_missing" in msg
+                elif case.endswith("_before_recheck"):
+                    assert "secrets_missing" not in msg
+
+    loop.run_until_complete(run())
+
+
+@pytest.mark.parametrize("action", ["recover", "reset"])
+@pytest.mark.parametrize("reopen", ["never", "after_post", "during_status"])
+def test_live_delayed_recovery_uses_latest_gate(
+    tmp_path, monkeypatch, live_browser, action, reopen
+):
+    _forbid_real_pm(monkeypatch)
+    loop, browser = live_browser
+
+    async def run():
+        with LiveVaultServer(tmp_path, encrypted_pw=None) as env:
+            async with _open_app_page(browser, env, pause_clock=True) as page:
+                posts = await _prepare_recovery_form(page, action)
+                during_status = reopen == "during_status"
+                endpoint = "status" if during_status else action
+                async with _hold_vault_response(page, env, endpoint) as gate:
+                    await page.click(f"#vr-{action}-btn")
+                    await gate.wait_started()
+                    if reopen == "after_post":
+                        await page.keyboard.press("Escape")
+                    if reopen != "never":
+                        await page.wait_for_selector("#vlt-recovery-pending")
+                        await page.keyboard.press("Escape")
+                        await page.wait_for_selector("#vault-overlay", state="hidden")
+                    if action == "reset":
+                        env.vc.setup("OtherClient!42")
+                    else:
+                        env.vc.reset_archive("RESET")
+                    if during_status:
+                        await page.click("#vault-btn")
+                if reopen == "after_post":
+                    await page.wait_for_function(
+                        "() => Boolean(vaultRecoveryOp?.deferred)", timeout=5000
+                    )
+                    await page.click("#vault-btn")
+                await page.wait_for_selector(
+                    "#vlt-unlock-pw" if action == "reset" else "#vlt-setup-pw", timeout=5000
+                )
+                msg = await page.locator(".vault-gate-card .msg").first.inner_text()
+                if action == "reset":
+                    (archive,) = tmp_path.glob("vault-archived-*")
+                    assert archive.name in msg and "Set a new Master Password" not in msg
+                else:
+                    assert "Unlock with your new password" not in msg
+                assert posts == [action]
+
+    loop.run_until_complete(run())
+
+
+@pytest.mark.parametrize("encrypted", [False, True])
+def test_live_resume_markerless_reset_with_remaining_totp(
+    tmp_path, monkeypatch, live_browser, encrypted
+):
+    from src.services.vault import coordinator as c
+
+    _forbid_real_pm(monkeypatch)
+    loop, browser = live_browser
+    claim = c._rename_claim_file
+
+    def interrupt(src, dst):
+        claim(src, dst)
+        raise OSError("stop after moving Secrets")
+
+    async def run():
+        with LiveVaultServer(tmp_path, encrypted_pw="OldTotp!42" if encrypted else None) as env:
+            Path(env.secrets_path).write_bytes(b"{")
+            totp = Path(env.totp_path)
+            original = totp.read_bytes()
+            async with _open_app_page(browser, env) as page:
+                await page.click("#vault-btn")
+                for status in (503, 200):
+                    await page.click("#vlt-corrupt-reset-btn", timeout=4000)
+                    assert await page.is_disabled("#vr-reset-btn")
+                    await page.fill("#vr-reset-confirm", "RESET")
+                    with monkeypatch.context() as mp:
+                        if status == 503:
+                            mp.setattr(c, "_rename_claim_file", interrupt)
+                        async with page.expect_response("**/api/v1/vault/reset") as req:
+                            await page.click("#vr-reset-btn")
+                        assert (await req.value).status == status
+                    if status == 503:
+                        assert totp.read_bytes() == original
+                        await page.reload()
+                        await page.click("#vault-btn")
+                await page.wait_for_selector("#vlt-setup-pw")
+                (archive,) = tmp_path.glob("vault-archived-*")
+                assert (archive / totp.name).read_bytes() == original
+                assert not totp.exists() and not (tmp_path / c.RESET_PENDING_NAME).exists()
 
     loop.run_until_complete(run())

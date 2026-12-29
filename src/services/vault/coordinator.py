@@ -1077,12 +1077,19 @@ class VaultCoordinator:
             self._confirmed_corrupt_files.pop(role, None)
 
         self._corrupt_error = None
-        if s_kind == "absent" and t_kind == "absent" and not marker_valid:
-            return "fresh_install"
-        if s_kind == "absent" and t_kind == "plain" and not marker_valid:
-            return "plaintext_totp_only"
-        if s_kind == "absent" and t_kind == "encrypted" and not marker_valid:
-            return "encrypted_totp_only"
+        if s_kind == "absent" and not marker_valid:
+            if t_kind == "absent":
+                return "fresh_install"
+            # A partially claimed pair is not a standalone 2FA store. Keep it
+            # read-only and offer confirmed Reset, not Setup or standalone edits.
+            pending = Path(self.secrets_path).parent / RESET_PENDING_NAME
+            if _lstat_optional(pending) is not None:
+                self._corrupt_error = "Vault reset is incomplete"
+                return "corrupted_or_unreadable"
+            if t_kind == "plain":
+                return "plaintext_totp_only"
+            if t_kind == "encrypted":
+                return "encrypted_totp_only"
         if s_kind == "encrypted" and t_kind == "encrypted":
             if not marker_valid:
                 # Auto-create paired marker atomically strictly inside paired_gate (§14.1)
@@ -1459,6 +1466,16 @@ class VaultCoordinator:
                     raise VaultConflictError("totp_missing", code="totp_missing")
                 if state == "paired_encrypted":
                     raise VaultConflictError("Vault is already initialized", code="already_setup")
+
+                # A crash after the final move can look like an unused vault.
+                # Setup must never finish a reset by moving a still-public file.
+                base_dir = Path(os.path.abspath(self.secrets_path)).parent
+                try:
+                    self._finish_pending_reset_locked(base_dir, before_setup=True)
+                except OSError as exc:
+                    raise VaultConflictError(
+                        "Cannot verify pending reset", code="reset_unverified"
+                    ) from exc
 
                 now = time.time()
                 existing_totp_entries: dict[str, TotpEntry] = {}
@@ -2646,7 +2663,12 @@ class VaultCoordinator:
         self._throttle.reset(self._throttle_key())
 
     def _finish_pending_reset_locked(
-        self, base_dir: Path, *, expected: dict[str, Any] | None = None, paired: bool = False
+        self,
+        base_dir: Path,
+        *,
+        expected: dict[str, Any] | None = None,
+        paired: bool = False,
+        before_setup: bool = False,
     ) -> str | None:
         """Only absence or a stale record beside a replacement pair permits a new archive."""
         pending_path = base_dir / RESET_PENDING_NAME
@@ -2737,6 +2759,24 @@ class VaultCoordinator:
         def identity(st: os.stat_result) -> tuple[int, ...]:
             return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
 
+        def verify_archive(records) -> None:
+            ast = _lstat_optional(archive_dir)
+            if (
+                ast is None
+                or not stat.S_ISDIR(ast.st_mode)
+                or (os.name != "nt" and ast.st_mode & 0o077)
+            ):
+                raise conflict
+            for record in records:
+                dst = archive_dir / record["dst_name"]
+                dst_stat = _lstat_optional(dst)
+                if dst_stat is None or not matches(dst, record, dst_stat):
+                    raise conflict
+
+        def verify_pending() -> None:
+            if identity(os.lstat(pending_path)) != identity(pending_stat):
+                raise conflict
+
         # A private slot beside each source works even when 2FA lives on another volume.
         # Its deterministic name also makes a crash after rename resumable.
         slots = {
@@ -2765,56 +2805,30 @@ class VaultCoordinator:
                     if not matches(slot, rec, held):
                         raise conflict
                     claimed.add(role)
-                    if st is not None:
-                        # A recreated public path must never be disposed as the old claim.
-                        changed.add(role)
-                else:
-                    empty_slot_dirs.append(slot.parent)
             if st is not None:
                 if not matches(src, rec, st):
                     changed.add(role)
-                snapshots[role] = identity(st)
-        if changed:
-            # Never call a single restored partner or partial reset a fresh pair.
-            if (
-                expected is None
-                and paired
-                and {"secrets", "totp"} <= changed
-                and claimed <= {"marker"}
-            ):
-                # A crash after claiming the last marker (or before unlinking pending_path)
-                # leaves a fresh disk. Retire only the verified private marker copy, empty
-                # slot dirs, and stale pending manifest so a later reset works even if the
-                # old archive folder was moved/removed and Phase 1 rollback stays clean.
-                if "marker" in claimed:
-                    marker_slot = slots["marker"]
-                    os.unlink(marker_slot)
-                    os.rmdir(marker_slot.parent)
-                    fsync_dir(sources["marker"].parent)
-                for slot_dir in empty_slot_dirs:
-                    with contextlib.suppress(FileNotFoundError):
-                        os.rmdir(slot_dir)
-                if identity(os.lstat(pending_path)) != identity(pending_stat):
+                elif role in claimed and role != "marker":
+                    # A restored copy of an old partner is not a distinct new pair.
                     raise conflict
-                os.unlink(pending_path)
-                fsync_dir(base_dir)
-                return None
-            raise conflict
+                snapshots[role] = identity(st)
+            if parent is not None and role not in claimed:
+                empty_slot_dirs.append(slot.parent)
 
-        ast = _lstat_optional(archive_dir)
-        if (
-            ast is None
-            or not stat.S_ISDIR(ast.st_mode)
-            or (os.name != "nt" and ast.st_mode & 0o077)
-        ):
+        if before_setup and (snapshots or changed):
             raise conflict
-        for rec in entries:
-            dst = archive_dir / rec["dst_name"]
-            dst_stat = _lstat_optional(dst)
-            if dst_stat is None or not matches(dst, rec, dst_stat):
-                raise conflict
+        # Only a distinct replacement pair can retire a previous reset. A
+        # marker is reproducible; any old data claim still needs a verified copy.
+        stale = expected is None and paired and {"secrets", "totp"} <= changed
+        if changed and not stale:
+            raise conflict
+        require_archive = not stale or bool(claimed - {"marker"})
+        if require_archive:
+            verify_archive(entries)
+        verify_pending()
         for slot_dir in empty_slot_dirs:
             os.rmdir(slot_dir)
+            fsync_dir(slot_dir.parent)
 
         def priority(rec: dict[str, Any]) -> int:
             role = rec["role"]
@@ -2826,16 +2840,14 @@ class VaultCoordinator:
             if any(_lstat_optional(path) is not None for path in paths):
                 raise conflict
 
-        for rec in sorted(entries, key=priority):
+        ordered = sorted(entries, key=priority)
+        for rec in () if stale else ordered:
             role = rec["role"]
             if role == "marker":
                 check_absent([exact_core_paths["secrets"], exact_core_paths["totp"]])
             if role not in snapshots and role not in claimed:
                 continue
             src, slot = sources[role], slots[role]
-            dst = archive_dir / rec["dst_name"]
-            if not matches(dst, rec, os.lstat(dst)):
-                raise conflict
             if role not in claimed:
                 cur_st = os.lstat(src)
                 if not matches(src, rec, cur_st) or identity(cur_st) != snapshots[role]:
@@ -2858,16 +2870,37 @@ class VaultCoordinator:
                         fsync_dir(src.parent)
                 raise conflict
             check_absent([src])
+            if role not in claimed:
+                verify_archive([rec])
+                claimed.add(role)
+
+        # Keep every original until the last (possibly retried) rename has
+        # finished. A previous destination may have changed during that wait.
+        public_paths = set(exact_core_paths.values()) | set(sources.values())
+        if not stale:
+            check_absent(public_paths)
+            verify_archive(entries)
+        verify_pending()
+        for rec in ordered:
+            role = rec["role"]
+            if role not in claimed:
+                continue
+            slot = slots[role]
+            if not matches(slot, rec, os.lstat(slot)):
+                raise conflict
+            if require_archive:
+                verify_archive([rec])
             os.unlink(slot)
             os.rmdir(slot.parent)
-        for directory in {src.parent for src in sources.values()}:
-            fsync_dir(directory)
-        check_absent(set(exact_core_paths.values()) | set(sources.values()))
-        if identity(os.lstat(pending_path)) != identity(pending_stat):
-            raise conflict
+            fsync_dir(slot.parent.parent)
+        if require_archive:
+            verify_archive(entries)
+        if not stale:
+            check_absent(public_paths)
+        verify_pending()
         os.unlink(pending_path)
         fsync_dir(base_dir)
-        return archive_name
+        return None if stale else archive_name
 
     def reset_archive(self, confirm_text: str) -> dict[str, Any]:
         """Archive paired vault files into a private 0700 directory before removing originals."""

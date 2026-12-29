@@ -10313,25 +10313,32 @@ def test_vault_recovery_key_and_reset_ui():
         let holdRecGen = null;
         let failRecGen = null;
         let holdReset = null;
+        let lockedStatus = null;
         let failNextStatus = false;
         let nextRecKey = 'RONC-AAAA-BBBB-CCCC-DDDD-EEEE-FFFF-2222';
         const api = async (method, path, body) => {{
           calls.push({{ method, path, body }});
           if (path === '/vault/status') {{
             if (failNextStatus) {{ failNextStatus = false; throw Object.assign(new Error('offline'), {{ status: 503 }}); }}
+            if (lockedStatus) return lockedStatus;
             return {{ needs_setup: false, locked: false, corrupted: false, has_recovery_key: true, auto_lock_minutes: 15, item_count: 0 }};
           }}
           if (path === '/vault/setup') {{
+            lockedStatus = null;
             return {{ session_token: 'stok1', recovery_key: 'RONC-0000-1111-2222-3333-4444-5555-6666', needs_setup: false, locked: false, corrupted: false, has_recovery_key: true, auto_lock_minutes: 15 }};
           }}
           if (path === '/vault/vaults') return {{ vaults: [] }};
           if (path.startsWith('/vault/items')) return {{ items: [] }};
           if (path.startsWith('/vault/watchtower')) return {{}};
           if (path === '/totp/entries') return {{ entries: [], running_profiles: [] }};
-          if (path === '/vault/recover') return {{ needs_setup: false, locked: true, encrypted: true, paired: true, recovered: true, totp_recovered: true }};
+          if (path === '/vault/recover') {{
+            lockedStatus = {{ locked: true, encrypted: true, paired: true }};
+            return {{ ...lockedStatus, recovered: true, totp_recovered: true }};
+          }}
           if (path === '/vault/reset') {{
             if (holdReset) await holdReset();
-            return {{ needs_setup: true, setup_state: 'fresh', locked: true, reset: true, archive_name: 'vault-archived-20261229-test' }};
+            lockedStatus = {{ needs_setup: true, setup_state: 'fresh', locked: true }};
+            return {{ ...lockedStatus, reset: true, archive_name: 'vault-archived-20261229-test' }};
           }}
           if (path === '/vault/recovery-key') {{
             if (holdRecGen) await holdRecGen();

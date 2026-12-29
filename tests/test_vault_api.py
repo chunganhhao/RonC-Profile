@@ -9347,7 +9347,9 @@ def test_reset_retry_requires_verified_archive_and_fresh_disk(tmp_path, monkeypa
         if status != 200:
             assert not resp.json().get("reset")
             assert pending.is_file() and t.read_bytes() == old_t and Path(vc.marker_path).exists()
-            assert len(list(tmp_path.glob("vault-archived-*"))) == 1
+            assert len(list(tmp_path.glob("vault-archived-*"))) == (
+                0 if (tmp_path / "offline").exists() else 1
+            )
         return resp.json()
 
     with monkeypatch.context() as mp:
@@ -9377,6 +9379,12 @@ def test_reset_retry_requires_verified_archive_and_fresh_disk(tmp_path, monkeypa
         archive.chmod(0o755)
         reset(409)
         archive.chmod(0o700)
+    moved = archive.with_name("offline")
+    archive.rename(moved)
+    reset(409)
+    moved.rename(archive)
+    copy.unlink()
+    reset(409)
     copy.write_bytes(b"damaged")
     reset(409)
     copy.write_bytes(old_s)

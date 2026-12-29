@@ -2517,3 +2517,108 @@ def test_reset_archive_windows_rename_retry_and_eopnotsupp_link_fallback(tmp_pat
     (slot,) = smb_dir.glob(".ronc-vault-archived-*-secrets/original")
     assert slot.read_bytes() == latest_bytes
     assert (smb_dir / coord_mod.RESET_PENDING_NAME).exists()
+
+
+@pytest.mark.parametrize("role", ["secrets", "totp"])
+@pytest.mark.parametrize("timing", ["retry", "after_move", "after_last_move"])
+def test_reset_rechecks_archive_before_disposal(tmp_path, monkeypatch, role, timing):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from src.services.vault import coordinator as c
+
+    vc, sv, tv = _make_pair(tmp_path)
+    vc.setup("InitialPass!42")
+    target = Path(sv.file_path if role == "secrets" else tv.file_path)
+    original = target.read_bytes()
+    claim = c._rename_claim_file
+
+    def interrupt(src, dst):
+        trigger = Path(vc.marker_path) if timing == "after_last_move" else target
+        if src != trigger:
+            return claim(src, dst)
+        copy = next(tmp_path.glob("vault-archived-*")) / target.name
+        if timing == "retry":
+            # Simulate one Windows sharing violation without changing pathlib globally.
+            move = Mock(side_effect=[PermissionError(), None])
+
+            def retry(a, b):
+                move(a, b)
+                os.rename(a, b)
+
+            with monkeypatch.context() as mp:
+                mp.setattr(c, "os", SimpleNamespace(name="nt", rename=retry))
+                mp.setattr(c, "time", SimpleNamespace(sleep=lambda _: copy.write_bytes(b"")))
+                claim(src, dst)
+            assert move.call_count == 2
+        else:
+            claim(src, dst)
+            copy.write_bytes(b"")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(c, "_rename_claim_file", interrupt)
+        with pytest.raises(VaultConflictError):
+            vc.reset_archive("RESET")
+    (archive,) = tmp_path.glob("vault-archived-*")
+    (slot,) = tmp_path.glob(f".ronc-vault-archived-*-{role}/original")
+    assert slot.read_bytes() == original
+    assert (tmp_path / c.RESET_PENDING_NAME).exists()
+    (archive / target.name).write_bytes(original)
+    restarted, _, _ = _make_pair(tmp_path)
+    assert restarted.reset_archive("RESET")["archive_name"] == archive.name
+    assert not slot.exists() and not (tmp_path / c.RESET_PENDING_NAME).exists()
+
+
+@pytest.mark.parametrize("legacy_setup", [False, True])
+@pytest.mark.parametrize("corrupt", [False, True])
+def test_reset_markerless_last_claim(tmp_path, monkeypatch, legacy_setup, corrupt):
+    from src.services.vault import coordinator as c
+
+    vc, sv, tv = _make_pair(tmp_path)
+    vc.setup("InitialPass!42")
+    s, t = Path(sv.file_path), Path(tv.file_path)
+    t.unlink()
+    Path(vc.marker_path).unlink()
+    if corrupt:
+        s.write_bytes(b"{")
+    original = s.read_bytes()
+    claim = c._rename_claim_file
+
+    def interrupt(src, dst):
+        claim(src, dst)
+        raise OSError("stop after last claim")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(c, "_rename_claim_file", interrupt)
+        with pytest.raises(OSError, match="stop after last claim"):
+            vc.reset_archive("RESET")
+    pending = tmp_path / c.RESET_PENDING_NAME
+    (archive,) = tmp_path.glob("vault-archived-*")
+    (slot,) = tmp_path.glob(".ronc-vault-archived-*-secrets/original")
+    restarted, _, _ = _make_pair(tmp_path)
+    assert restarted.get_vault_status(None)["setup_state"] == "fresh"
+    if legacy_setup:
+        # A previous version already initialized a replacement beside the pending reset.
+        other, _, _ = _make_pair(tmp_path / "new")
+        other.setup("NewMaster!42")
+        for dst in (s, t, Path(vc.marker_path)):
+            (tmp_path / "new" / dst.name).replace(dst)
+        before = s.read_bytes(), t.read_bytes()
+    else:
+        assert not s.exists()
+    (archive / s.name).write_bytes(b"damaged")
+    with pytest.raises(VaultConflictError):
+        if legacy_setup:
+            restarted.reset_archive("RESET")
+        else:
+            restarted.setup("NewMaster!42")
+    assert slot.read_bytes() == original and pending.exists()
+    (archive / s.name).write_bytes(original)
+    if not legacy_setup:
+        restarted.setup("NewMaster!42")
+        assert not pending.exists() and not slot.exists()
+        before = s.read_bytes(), t.read_bytes()
+    new = tmp_path / restarted.reset_archive("RESET")["archive_name"]
+    assert new != archive and (archive / s.name).read_bytes() == original
+    assert ((new / s.name).read_bytes(), (new / t.name).read_bytes()) == before
+    assert not pending.exists() and not slot.exists()
