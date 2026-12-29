@@ -1203,7 +1203,8 @@ class VaultCoordinator:
                 t_raw = self.totp_vault._read_raw(self.totp_path)
                 prev_t_key = self.totp_vault._last_store_key
                 if (self.totp_path, t_raw) != prev_t_key or (
-                    prev_state == "corrupted_or_unreadable" and state == "plaintext_totp_only"
+                    prev_state == "corrupted_or_unreadable"
+                    and state in ("fresh_install", "plaintext_totp_only")
                 ):
                     prev_t_kdf = self.totp_vault._master_kdf
                     self.totp_vault._apply_raw_locked(self.totp_path, t_raw, strict=False)

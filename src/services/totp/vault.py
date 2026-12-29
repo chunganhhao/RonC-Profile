@@ -482,10 +482,10 @@ class TotpVaultService:
         pending_path = str(Path(secrets_path).parent / _RESET_PENDING_NAME)
         if os.path.lexists(pending_path):
             raise VaultCorruptionError("Vault reset is incomplete")
-        secrets_exists = os.path.exists(secrets_path)
-        marker_exists = os.path.exists(marker_path)
+        secrets_exists = os.path.lexists(secrets_path)
+        marker_exists = os.path.lexists(marker_path)
         totp_exists = raw is not None or os.path.exists(self.file_path)
-        journal_exists = os.path.exists(journal_path)
+        journal_exists = os.path.lexists(journal_path)
         paired_any = secrets_exists or marker_exists or journal_exists
         if journal_exists:
             raise VaultCorruptionError("Pending paired vault transaction must be recovered first")

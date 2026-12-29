@@ -3599,3 +3599,114 @@ def test_live_last_claim_standalone_2fa_and_reset_unverified_ui(
                 assert msg2.strip() != "reset_unverified"
 
     loop.run_until_complete(run())
+
+
+def test_live_warm_empty_2fa_and_503_reset_unverified_ui(tmp_path, monkeypatch, live_browser):
+    from src.services.vault import coordinator as c
+
+    _forbid_real_pm(monkeypatch)
+    loop, browser = live_browser
+    claim = c._rename_claim_file
+
+    def interrupt(src, dst):
+        claim(src, dst)
+        raise OSError("stop after last claim")
+
+    async def run():
+        with LiveVaultServer(tmp_path, encrypted_pw=None) as env:
+            Path(env.totp_path).unlink(missing_ok=True)
+            Path(env.vc.marker_path).unlink(missing_ok=True)
+            Path(env.secrets_path).write_bytes(b"{")
+            assert not Path(env.totp_path).exists() and not Path(env.vc.marker_path).exists()
+            reset_posts = []
+            async with await browser.new_context() as ctx:
+                page = await ctx.new_page()
+                page.on("response", env.track_response)
+                page.on(
+                    "request",
+                    lambda r: (
+                        reset_posts.append(r.url)
+                        if r.method == "POST" and r.url.endswith("/api/v1/vault/reset")
+                        else None
+                    ),
+                )
+                await _pause_poll_clock(page)
+                async with page.expect_response("**/api/v1/vault/status") as boot_vault:
+                    await page.goto(env.base_url, wait_until="domcontentloaded")
+                boot_vs = await (await boot_vault.value).json()
+                assert boot_vs["paired"] is True and boot_vs["corrupted"] is True
+                boot_ts = await page.evaluate("() => api('GET', '/totp/status')")
+                assert boot_ts["paired"] is True and boot_ts["corrupted"] is True
+                await page.click("#vault-btn")
+                await page.click("#vlt-corrupt-reset-btn")
+                await page.fill("#vr-reset-confirm", "RESET")
+                await page.route(
+                    "**/api/v1/vault/status", lambda route: route.abort("failed"), times=1
+                )
+                with monkeypatch.context() as mp:
+                    mp.setattr(c, "_rename_claim_file", interrupt)
+                    async with page.expect_response("**/api/v1/vault/reset") as r_info:
+                        await page.click("#vr-reset-btn")
+                    r = await r_info.value
+                    assert r.status == 503
+                    assert r.headers.get("x-vault-reason") == "reset_unverified"
+                    assert (await r.json())["detail"] == "reset_unverified"
+                await page.wait_for_selector("#vlt-recovery-recheck")
+                await page.click("#vlt-back-btn")
+                await page.wait_for_selector("#vault-overlay", state="hidden")
+                await page.click("#vault-btn")
+                await page.wait_for_selector("#vlt-recovery-recheck")
+                await page.click("#vlt-recovery-recheck")
+                await page.wait_for_selector("#vlt-setup-pw")
+                gate_msg = await page.locator(".vault-gate-card .msg").first.inner_text()
+                assert "Reset could not be verified" in gate_msg
+                assert "ready for setup" not in gate_msg
+                assert gate_msg.strip() != "reset_unverified"
+                assert len(reset_posts) == 1
+
+                # Same warm server: Standalone 2FA is unlocked (200 empty list), no unlock form
+                await page.click("#vlt-open-2fa-btn")
+                await page.wait_for_function(
+                    "() => Array.from(document.querySelectorAll('button')).some((b) => b.textContent.includes('Add / Import'))"
+                )
+                assert await page.locator("#tv-unlock-pw").count() == 0
+                assert await page.get_by_role("button", name="Add / Import").count() == 1
+                (arch,) = tmp_path.glob("vault-archived-*")
+                saved_s = (arch / "secrets_vault.json").read_bytes()
+                (arch / "secrets_vault.json").write_bytes(b"")
+                await page.get_by_role("button", name="Add / Import").click()
+                await page.fill("#tv-issuer", "Acme")
+                await page.fill("#tv-account", "u@example.com")
+                await page.fill("#tv-secret", "JBSWY3DPEHPK3PXP")
+                async with page.expect_response("**/api/v1/totp/entries") as bad_add:
+                    await page.get_by_role("button", name="Save Entry").click()
+                assert (await bad_add.value).status == 409
+                await page.wait_for_function(
+                    "() => document.body.innerText.includes('Reset could not be verified')"
+                )
+                assert not Path(env.totp_path).exists()
+                await page.keyboard.press("Escape")
+                await page.wait_for_selector("#vlt-setup-pw")
+                await page.fill("#vlt-setup-pw", "NewMaster!42")
+                await page.fill("#vlt-setup-conf", "NewMaster!42")
+                async with page.expect_response("**/api/v1/vault/setup") as bad_setup:
+                    await page.click("#vlt-setup-submit")
+                assert (await bad_setup.value).status == 409
+                setup_msg = await page.locator(".vault-gate-card .msg").first.inner_text()
+                assert "Reset could not be verified" in setup_msg
+
+                # Repair archive -> Add Entry succeeds (201), pending cleared, zero corruption banner
+                (arch / "secrets_vault.json").write_bytes(saved_s)
+                await page.click("#vlt-open-2fa-btn")
+                await page.get_by_role("button", name="Add / Import").click()
+                await page.fill("#tv-issuer", "Acme")
+                await page.fill("#tv-account", "u@example.com")
+                await page.fill("#tv-secret", "JBSWY3DPEHPK3PXP")
+                async with page.expect_response("**/api/v1/totp/entries") as good_add:
+                    await page.get_by_role("button", name="Save Entry").click()
+                assert (await good_add.value).status == 201
+                await page.wait_for_function("() => document.body.innerText.includes('Acme')")
+                assert "2FA Vault File Corrupted" not in await page.locator("body").inner_text()
+                assert not (tmp_path / c.RESET_PENDING_NAME).exists()
+
+    loop.run_until_complete(run())

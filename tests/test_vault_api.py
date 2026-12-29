@@ -9537,3 +9537,89 @@ def test_api_last_claim_standalone_totp_write_and_op_tracking(tmp_path, monkeypa
     r_reset = client.post("/api/v1/vault/reset", json={"confirm_text": "RESET"})
     _assert_no_store(r_reset)
     assert r_reset.status_code == 200 and r_reset.json()["setup_state"] == "fresh"
+
+
+@pytest.mark.parametrize("fixture_kind", ["corrupt_secrets", "invalid_marker"])
+def test_api_warm_empty_2fa_after_corrupt_last_claim_and_503_reset_header(
+    tmp_path, monkeypatch, fixture_kind
+):
+    _container, vc, client, sf, tf = _make_env(tmp_path, monkeypatch)
+    target = sf if fixture_kind == "corrupt_secrets" else Path(vc.marker_path)
+    target.write_bytes(b"{" if fixture_kind == "corrupt_secrets" else b"{}")
+    v_init = client.get("/api/v1/vault/status")
+    t_init = client.get("/api/v1/totp/status")
+    _assert_no_store(v_init)
+    _assert_no_store(t_init)
+    assert v_init.json()["corrupted"] is True and t_init.json()["corrupted"] is True
+
+    claim = coord_mod._rename_claim_file
+
+    def interrupt(src, dst):
+        claim(src, dst)
+        raise OSError("stop after last claim")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(coord_mod, "_rename_claim_file", interrupt)
+        r_rst = client.post("/api/v1/vault/reset", json={"confirm_text": "RESET"})
+    _assert_no_store(r_rst)
+    assert r_rst.status_code == 503
+    assert r_rst.json()["detail"] == "reset_unverified"
+    assert r_rst.headers.get("X-Vault-Reason") == "reset_unverified"
+
+    v_after = client.get("/api/v1/vault/status")
+    _assert_no_store(v_after)
+    assert v_after.json()["setup_state"] == "fresh"
+    for _ in range(2):
+        t_after = client.get("/api/v1/totp/status")
+        _assert_no_store(t_after)
+        tj = t_after.json()
+        assert tj["paired"] is False and tj["encrypted"] is False and tj["locked"] is False
+    r_list = client.get("/api/v1/totp/entries")
+    _assert_no_store(r_list)
+    assert r_list.status_code == 200 and r_list.json()["total"] == 0
+
+    (archive,) = tmp_path.glob("vault-archived-*")
+    saved_bytes = (archive / target.name).read_bytes()
+    (archive / target.name).write_bytes(b"damaged")
+    r_add_bad = client.post(
+        "/api/v1/totp/entries",
+        json={"issuer": "Acme", "account": "u@example.com", "secret": "JBSWY3DPEHPK3PXP"},
+    )
+    _assert_no_store(r_add_bad)
+    assert r_add_bad.status_code == 409
+    assert r_add_bad.json()["detail"] == "reset_unverified"
+    assert r_add_bad.headers.get("X-Vault-Reason") == "reset_unverified"
+    bad_op = "op-warm-503-bad"
+    r_pw_bad = client.post(
+        "/api/v1/totp/password",
+        headers={"X-Totp-Password-Op": bad_op},
+        json={"new_password": "StandalonePw!99"},
+    )
+    _assert_no_store(r_pw_bad)
+    assert r_pw_bad.status_code == 409 and r_pw_bad.json()["detail"] == "reset_unverified"
+    r_bad_st = client.get("/api/v1/totp/status", headers={"X-Totp-Password-Op": bad_op})
+    _assert_no_store(r_bad_st)
+    assert r_bad_st.json()["totp_password_op_state"] == "rejected"
+    assert not tf.exists()
+
+    (archive / target.name).write_bytes(saved_bytes)
+    r_add = client.post(
+        "/api/v1/totp/entries",
+        json={"issuer": "Acme", "account": "u@example.com", "secret": "JBSWY3DPEHPK3PXP"},
+    )
+    _assert_no_store(r_add)
+    assert r_add.status_code == 201
+    good_op = "op-warm-503-good"
+    r_pw = client.post(
+        "/api/v1/totp/password",
+        headers={"X-Totp-Password-Op": good_op},
+        json={"new_password": "StandalonePw!99"},
+    )
+    _assert_no_store(r_pw)
+    assert r_pw.status_code == 200 and r_pw.json()["totp_password_op_state"] == "committed"
+    r_lock = client.post("/api/v1/totp/lock")
+    _assert_no_store(r_lock)
+    assert r_lock.status_code == 200
+    t_locked = client.get("/api/v1/totp/status")
+    _assert_no_store(t_locked)
+    assert t_locked.json()["encrypted"] is True and t_locked.json()["locked"] is True

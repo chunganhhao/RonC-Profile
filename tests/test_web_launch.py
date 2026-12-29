@@ -10293,6 +10293,7 @@ def test_vault_recovery_key_and_reset_ui():
         const modalHead = (title) => makeEl('div', {{ class: 'modal-head' }}, makeEl('h2', {{}}, title));
         const enc = encodeURIComponent;
         const toast = () => {{}};
+        const refreshTotpCount = () => {{}};
         const window = {{ addEventListener() {{}}, pywebview: null }};
         const document = {{ addEventListener() {{}}, querySelector: () => null, getElementById: $ }};
         const navigator = {{ clipboard: {{ writeText: async () => {{}}, readText: async () => '' }} }};
@@ -10529,6 +10530,43 @@ def test_vault_recovery_key_and_reset_ui():
           const setupMsgAfter409 = findGateMsg();
           const setup409UsesIncomplete = setupMsgAfter409 === t('vlt_reset_incomplete');
 
+          // 7b. 503 reset_unverified preserves incomplete warning across Retry Check & close/reopen without replaying Reset
+          const resetPostsBefore503 = calls.filter((c) => c.path === '/vault/reset').length;
+          lockedStatus = {{ needs_setup: true, setup_state: 'fresh', locked: true }};
+          enterVaultLockedState({{ needs_setup: false, locked: true, encrypted: true, paired: true, corrupted: true }});
+          byId['vlt-corrupt-reset-btn'].onclick();
+          byId['vr-reset-confirm'].value = 'RESET';
+          byId['vr-reset-confirm'].oninput();
+          failNextStatus = true;
+          failReset = Object.assign(new Error('reset_unverified'), {{ status: 503, vaultReason: 'reset_unverified' }});
+          await byId['vr-reset-btn'].onclick();
+          await flush();
+          const recheckVisibleAfter503 = Boolean(byId['vlt-recovery-recheck']);
+          closeVaultOverlay();
+          await openVaultOverlay();
+          await flush();
+          const recheckVisibleAfterReopen = Boolean(byId['vlt-recovery-recheck']);
+          await byId['vlt-recovery-recheck'].onclick();
+          await flush();
+          const resetMsgAfter503 = findGateMsg();
+          const reset503UsesIncomplete = (
+            resetMsgAfter503 === t('vlt_reset_incomplete')
+            && resetMsgAfter503 !== t('vlt_reset_unknown')
+            && resetMsgAfter503 !== 'reset_unverified'
+          );
+          const reset503NoReplay = calls.filter((c) => c.path === '/vault/reset').length === resetPostsBefore503 + 1;
+
+          // 7c. Distinct lost-reply control: generic 503 without reset_unverified keeps vlt_reset_unknown
+          lockedStatus = {{ needs_setup: true, setup_state: 'fresh', locked: true }};
+          enterVaultLockedState({{ needs_setup: false, locked: true, encrypted: true, paired: true, corrupted: true }});
+          byId['vlt-corrupt-reset-btn'].onclick();
+          byId['vr-reset-confirm'].value = 'RESET';
+          byId['vr-reset-confirm'].oninput();
+          failReset = Object.assign(new Error('offline'), {{ status: 503 }});
+          await byId['vr-reset-btn'].onclick();
+          await flush();
+          const generic503UsesUnknown = findGateMsg() === t('vlt_reset_unknown');
+
           console.log(JSON.stringify({{
             hasBanner,
             kitOk,
@@ -10561,6 +10599,11 @@ def test_vault_recovery_key_and_reset_ui():
             resetCompletedAfterClose,
             reset409UsesIncomplete,
             setup409UsesIncomplete,
+            recheckVisibleAfter503,
+            recheckVisibleAfterReopen,
+            reset503UsesIncomplete,
+            reset503NoReplay,
+            generic503UsesUnknown,
           }}));
         }})();
         """
@@ -10597,4 +10640,9 @@ def test_vault_recovery_key_and_reset_ui():
         "resetCompletedAfterClose": True,
         "reset409UsesIncomplete": True,
         "setup409UsesIncomplete": True,
+        "recheckVisibleAfter503": True,
+        "recheckVisibleAfterReopen": True,
+        "reset503UsesIncomplete": True,
+        "reset503NoReplay": True,
+        "generic503UsesUnknown": True,
     }

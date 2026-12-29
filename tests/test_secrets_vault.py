@@ -2744,3 +2744,118 @@ def test_coordinatorless_totp_reload_flags_pending_reset_with_paired_artifacts(t
     standalone.reload()
     assert not standalone.status().get("corrupted")
     assert Path(sv.file_path).exists()
+
+
+@pytest.mark.parametrize("fixture_kind", ["corrupt_secrets", "invalid_marker"])
+def test_warm_empty_2fa_unlocked_after_corrupt_last_claim(tmp_path, monkeypatch, fixture_kind):
+    from src.services.vault import coordinator as c
+
+    d = tmp_path / "main"
+    d.mkdir()
+    vc, sv, tv = _make_pair(d)
+    target = Path(sv.file_path) if fixture_kind == "corrupt_secrets" else Path(vc.marker_path)
+    target.write_bytes(b"{" if fixture_kind == "corrupt_secrets" else b"{}")
+    assert vc.get_vault_status(None)["corrupted"] is True
+    assert vc.get_totp_status(None)["corrupted"] is True
+
+    claim = c._rename_claim_file
+
+    def interrupt(src, dst):
+        claim(src, dst)
+        raise OSError("stop after last claim")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(c, "_rename_claim_file", interrupt)
+        with pytest.raises(OSError, match="stop after last claim"):
+            vc.reset_archive("RESET")
+
+    pending = d / c.RESET_PENDING_NAME
+    (archive,) = d.glob("vault-archived-*")
+    assert pending.exists() and not target.exists() and not Path(tv.file_path).exists()
+
+    assert vc.get_vault_status(None)["needs_setup"] is True
+    assert vc.get_vault_status(None)["setup_state"] == "fresh"
+    for _ in range(2):
+        st = vc.get_totp_status(None)
+        assert st["paired"] is False and st["encrypted"] is False
+        assert st["locked"] is False and not st.get("corrupted")
+    with vc.authorized_totp_op(None, None) as paired:
+        assert paired is False
+        assert tv.list_entries() == []
+
+    cold_vc, _, cold_tv = _make_pair(d)
+    cold_st = cold_vc.get_totp_status(None)
+    assert cold_st["paired"] is False and cold_st["encrypted"] is False
+    assert cold_st["locked"] is False and cold_tv.list_entries() == []
+
+    saved_bytes = (archive / target.name).read_bytes()
+    (archive / target.name).write_bytes(b"damaged")
+    with pytest.raises(VaultConflictError) as exc_info:
+        tv.add_entry(issuer="Acme", account="u@example.com", secret="JBSWY3DPEHPK3PXP")
+    assert exc_info.value.code == "reset_unverified"
+    assert not Path(tv.file_path).exists() and pending.exists()
+
+    (archive / target.name).write_bytes(saved_bytes)
+    tv.add_entry(issuer="Acme", account="u@example.com", secret="JBSWY3DPEHPK3PXP")
+    assert not pending.exists() and len(tv.list_entries()) == 1
+    assert not list(d.glob(".ronc-vault-archived-*"))
+
+    # Public pending partner control: standalone access must stay locked/corrupted.
+    pub = tmp_path / "public_partner"
+    pub.mkdir()
+    pub_vc, pub_sv, pub_tv = _make_pair(pub)
+    pub_tv.add_entry(issuer="Keep", account="k@example.com", secret="JBSWY3DPEHPK3PXP")
+    Path(pub_sv.file_path).write_bytes(b"{")
+    with monkeypatch.context() as mp:
+        mp.setattr(c, "_rename_claim_file", interrupt)
+        with pytest.raises(OSError, match="stop after last claim"):
+            pub_vc.reset_archive("RESET")
+    pub_st = pub_vc.get_totp_status(None)
+    assert pub_st["paired"] is True and pub_st["locked"] is True and pub_st["corrupted"] is True
+    with pytest.raises(VaultLockedError), pub_vc.authorized_totp_op(None, None):
+        pass
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX symlink regression")
+@pytest.mark.parametrize("sibling", ["secrets", "marker"])
+def test_coordinatorless_totp_blocks_dangling_paired_siblings(tmp_path, sibling):
+    missing = tmp_path / "missing-target"
+
+    def _link_name() -> str:
+        return "secrets_vault.json" if sibling == "secrets" else PAIRED_MARKER_NAME
+
+    # Case 1: add_entry blocked by dangling sibling, then works & reopens cleanly after removal.
+    d_add = tmp_path / "add_dir"
+    d_add.mkdir()
+    totp_add = d_add / "totp_vault.json"
+    link_add = d_add / _link_name()
+    os.symlink(missing, link_add)
+    svc = TotpVaultService(str(totp_add))
+    assert svc._paired_artifacts_exist() is True
+    with pytest.raises(VaultPairingError):
+        svc.add_entry(issuer="Acme", account="u@example.com", secret="JBSWY3DPEHPK3PXP")
+    assert not totp_add.exists()
+    with pytest.raises(VaultPairingError):
+        svc.set_master_password("StandalonePw!99")
+    assert not totp_add.exists()
+    link_add.unlink()
+    svc.add_entry(issuer="Acme", account="u@example.com", secret="JBSWY3DPEHPK3PXP")
+    reopened = TotpVaultService(str(totp_add))
+    assert not reopened.status().get("corrupted")
+    assert len(reopened.list_entries()) == 1
+
+    # Case 2: set_master_password blocked by dangling sibling, then works & unlocks after removal.
+    d_pw = tmp_path / "pw_dir"
+    d_pw.mkdir()
+    totp_pw = d_pw / "totp_vault.json"
+    link_pw = d_pw / _link_name()
+    os.symlink(missing, link_pw)
+    svc_pw = TotpVaultService(str(totp_pw))
+    with pytest.raises(VaultPairingError):
+        svc_pw.set_master_password("StandalonePw!99")
+    assert not totp_pw.exists()
+    link_pw.unlink()
+    svc_pw.set_master_password("StandalonePw!99")
+    reopened_pw = TotpVaultService(str(totp_pw))
+    assert not reopened_pw.status().get("corrupted")
+    assert reopened_pw.unlock("StandalonePw!99") == 0

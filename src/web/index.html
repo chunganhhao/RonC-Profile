@@ -9141,7 +9141,7 @@ function handleVaultError(err, msgCb = null) {
   const text = err.status === 429 && err.retryAfter
     ? t("vlt_throttle_err", { s: err.retryAfter })
     : (err.status === 403 && err.vaultReason === "invalid_passphrase" ? t("vlt_unlock_err")
-    : (err.status === 409 && (err.vaultReason === "reset_unverified" || err.message === "reset_unverified") ? t("vlt_reset_incomplete")
+    : ((err.status === 409 || err.status === 503) && (err.vaultReason === "reset_unverified" || err.message === "reset_unverified") ? t("vlt_reset_incomplete")
     : (err.message || "Error")));
   if (msgCb) msgCb(text);
   else toast(text, true);
@@ -11520,7 +11520,9 @@ async function checkRecoveryOutcome(op) {
     if (op.archiveName) {
       msg = t("vlt_reset_done", { dir: op.archiveName });
     } else if (op.kind === "reset") {
-      msg = op.error || t(st.needs_setup && st.setup_state === "fresh" ? "vlt_reset_unknown" : "vlt_reset_incomplete");
+      msg = op.reason === "reset_unverified"
+        ? t("vlt_reset_incomplete")
+        : (op.error || t(st.needs_setup && st.setup_state === "fresh" ? "vlt_reset_unknown" : "vlt_reset_incomplete"));
     } else if (st.corrupted || st.needs_setup) {
       msg = op.recovered ? t("vlt_rec_ok") + " " + t("vlt_rec_changed")
         : t(st.corrupted ? "vlt_corrupt_title" : "vlt_rec_changed");
@@ -11605,11 +11607,14 @@ function openVaultRecoveryModal({ defaultTab = "recover" } = {}) {
       } catch (err) {
         if (op !== vaultRecoveryOp) return;
         if (!err?.status || err.status >= 500 || err.status === 408 || err.status === 409) {
-          if (err?.status === 409) {
-            if (!reset) op.conflict = err.message === "secrets_missing" ? "secrets_missing" : "changed";
-            else if (err.vaultReason === "reset_unverified" || err.message === "reset_unverified") {
-              op.error = t("vlt_reset_incomplete");
-            }
+          if (err?.status === 409 && !reset) {
+            op.conflict = err.message === "secrets_missing" ? "secrets_missing" : "changed";
+          } else if (
+            reset
+            && (err?.status === 409 || err?.status === 503)
+            && (err.vaultReason === "reset_unverified" || err.message === "reset_unverified")
+          ) {
+            op.reason = "reset_unverified";
           }
           closeFromSubmit();
           return checkRecoveryOutcome(op);

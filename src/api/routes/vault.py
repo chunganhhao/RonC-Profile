@@ -256,13 +256,21 @@ def vault_reset(
     try:
         res = vc.reset_archive(body.confirm_text)
     except OSError as exc:
-        raise HTTPException(status_code=503, detail="reset_unverified") from exc
+        raise HTTPException(
+            status_code=503,
+            detail="reset_unverified",
+            headers={"X-Vault-Reason": "reset_unverified"},
+        ) from exc
     except Exception as exc:
         raise _handle_vault_error(exc) from exc
     eb.emit()
     status = vc.get_vault_status(None)
     if status.get("setup_state") != "fresh":
-        raise HTTPException(status_code=409, detail="reset_unverified")
+        raise HTTPException(
+            status_code=409,
+            detail="reset_unverified",
+            headers={"X-Vault-Reason": "reset_unverified"},
+        )
     return {**status, **res}
 
 
