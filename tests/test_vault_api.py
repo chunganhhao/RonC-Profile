@@ -9623,3 +9623,62 @@ def test_api_warm_empty_2fa_after_corrupt_last_claim_and_503_reset_header(
     t_locked = client.get("/api/v1/totp/status")
     _assert_no_store(t_locked)
     assert t_locked.json()["encrypted"] is True and t_locked.json()["locked"] is True
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX symlink regression")
+@pytest.mark.parametrize("role", ["secrets", "totp", "marker"])
+def test_api_rejects_dangling_vault_and_sole_totp_links(tmp_path, monkeypatch, role):
+    missing = tmp_path / "missing-api-target"
+    _container, vc, client, sf, tf = _make_env(tmp_path, monkeypatch)
+    # Remove any default fixture files so each role starts in an otherwise empty store.
+    sf.unlink(missing_ok=True)
+    tf.unlink(missing_ok=True)
+    Path(vc.marker_path).unlink(missing_ok=True)
+    target = sf if role == "secrets" else (tf if role == "totp" else Path(vc.marker_path))
+    os.symlink(missing, target)
+
+    v_st = client.get("/api/v1/vault/status")
+    _assert_no_store(v_st)
+    assert v_st.status_code == 200 and v_st.json()["corrupted"] is True
+    r_setup = client.post("/api/v1/vault/setup", json={"master_password": "StrongPass!123"})
+    _assert_no_store(r_setup)
+    assert r_setup.status_code == 409
+    assert target.is_symlink() and os.readlink(target) == str(missing)
+    for other in (sf, tf, Path(vc.marker_path)):
+        if other != target:
+            assert not os.path.lexists(other)
+
+    # Sole dangling totp link also blocks standalone POST /api/v1/totp/entries.
+    if role == "totp":
+        t_st = client.get("/api/v1/totp/status")
+        _assert_no_store(t_st)
+        assert t_st.json()["corrupted"] is True
+        r_add = client.post(
+            "/api/v1/totp/entries",
+            json={"issuer": "Acme", "account": "u@example.com", "secret": "JBSWY3DPEHPK3PXP"},
+        )
+        _assert_no_store(r_add)
+        assert r_add.status_code == 400
+        assert "Unreadable 2FA vault entry" in r_add.json()["detail"]
+        assert target.is_symlink() and os.readlink(target) == str(missing)
+
+    # Unlink -> setup succeeds cleanly.
+    target.unlink()
+    r_ok = client.post("/api/v1/vault/setup", json={"master_password": "StrongPass!123"})
+    _assert_no_store(r_ok)
+    assert r_ok.status_code == 200
+
+    # Valid encrypted pair + dangling marker link: GET /vault/status never replaces marker.
+    if role == "marker":
+        mpath = Path(vc.marker_path)
+        mpath.unlink()
+        os.symlink(missing, mpath)
+        v_bad = client.get("/api/v1/vault/status")
+        _assert_no_store(v_bad)
+        assert v_bad.status_code == 200 and v_bad.json()["corrupted"] is True
+        assert mpath.is_symlink() and os.readlink(mpath) == str(missing)
+        mpath.unlink()
+        v_good = client.get("/api/v1/vault/status")
+        _assert_no_store(v_good)
+        assert v_good.status_code == 200 and v_good.json()["corrupted"] is False
+        assert mpath.is_file() and not mpath.is_symlink()

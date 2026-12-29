@@ -8773,6 +8773,7 @@ let vaultRecGenSeq = 0;
 let vaultRecGenUnconfirmed = false;
 let vaultRecKeyHidden = false;
 let vaultRecoveryOp = null;
+let vaultUnresolvedResetReason = null;
 let vaultLoadError = "";
 let vaultGateMsgHook = null;
 let vaultStatusState = { needs_setup: false, locked: true, corrupted: false };
@@ -9041,6 +9042,7 @@ function wipeVaultDomAndDrafts() {
 }
 function resetVaultSessionState({ closeOverlay = false } = {}) {
   vaultRecoveryOp = null;
+  vaultUnresolvedResetReason = null;
   vaultSessionToken = null;
   totpSessionToken = null;
   resetVaultSettingsSaveState();
@@ -9069,6 +9071,13 @@ function enterVaultLockedState(nextStatus = null, { msg = "", isErr = false } = 
   if (typeof closeAllModals === "function") closeAllModals();
   wipeVaultDomAndDrafts();
   vaultStatusState = sanitizeVaultStatus({ ...(nextStatus || vaultStatusState || {}), locked: true, unlocked_for_client: false });
+  const keepUnresolvedReset = (
+    vaultUnresolvedResetReason === "reset_unverified"
+    && (vaultStatusState.corrupted || (vaultStatusState.needs_setup && vaultStatusState.setup_state === "fresh"))
+  );
+  if (nextStatus && !keepUnresolvedReset) {
+    vaultUnresolvedResetReason = null;
+  }
   const trackRot = vaultRotationInFlight && !vaultStatusState.corrupted && !vaultStatusState.needs_setup;
   vaultRotationLockGen = trackRot ? vaultUiGeneration : null;
   let gateMsg = trackRot ? t("working") : msg;
@@ -9083,6 +9092,10 @@ function enterVaultLockedState(nextStatus = null, { msg = "", isErr = false } = 
     gateMsg = vaultPendingRotationOutcome.msg;
     gateIsErr = vaultPendingRotationOutcome.isErr;
     vaultPendingRotationOutcome = null;
+  }
+  if (vaultOverlayOpen && !trackRot && !gateMsg && keepUnresolvedReset) {
+    gateMsg = t("vlt_reset_incomplete");
+    gateIsErr = true;
   }
   const cnt = $("vault-count");
   if (cnt) cnt.textContent = vaultStatusState.corrupted ? "!" : "🔒";
@@ -9497,6 +9510,9 @@ function renderVaultGate({ msg = "", isErr = false } = {}) {
               return { ok: true, changed: true, st };
             }
             const nextStateB = st.setup_state === "state_b";
+            if (st.setup_state !== "fresh") {
+              vaultUnresolvedResetReason = null;
+            }
             let formChanged = false;
             if (nextStateB !== isStateB) {
               isStateB = nextStateB;
@@ -9669,8 +9685,8 @@ function renderVaultGate({ msg = "", isErr = false } = {}) {
         const body = { master_password: masterPw };
         if (isStateB) body.current_totp_password = curTotpIn.value;
         setSetupBusy(true);
+        const gen = vaultUiGeneration;
         try {
-          const gen = vaultUiGeneration;
           if (typeof settleStandaloneTotpLockBeforePaired === "function") {
             if (typeof totpLockStatus !== "undefined" && (totpLockStatus === "pending" || (isStateB && totpLockStatus === "failed"))) {
               showMsg(t("working"), "info");
@@ -9684,6 +9700,7 @@ function renderVaultGate({ msg = "", isErr = false } = {}) {
           }
           const res = await api("POST", "/vault/setup", body);
           if (gen !== vaultUiGeneration || !vaultOverlayOpen) return;
+          vaultUnresolvedResetReason = null;
           vaultSessionToken = res.session_token;
           totpSessionToken = null;
           resetVaultSettingsSaveState();
@@ -9712,6 +9729,13 @@ function renderVaultGate({ msg = "", isErr = false } = {}) {
           curTotpIn.value = pwIn.value = confIn.value = "";
           await loadVaultData();
         } catch (err) {
+          if (gen !== vaultUiGeneration || !vaultOverlayOpen) return;
+          if (
+            (err?.status === 409 || err?.status === 503)
+            && (err.vaultReason === "reset_unverified" || err.message === "reset_unverified")
+          ) {
+            vaultUnresolvedResetReason = "reset_unverified";
+          }
           handleVaultError(err, (m) => showMsg(m, true));
         } finally {
           setSetupBusy(false);
@@ -9760,6 +9784,7 @@ function renderVaultGate({ msg = "", isErr = false } = {}) {
           }
           const res = await api("POST", "/vault/unlock", { password: pwIn.value });
           if (gen !== vaultUiGeneration || !vaultOverlayOpen) return;
+          vaultUnresolvedResetReason = null;
           vaultSessionToken = res.session_token;
           totpSessionToken = null;
           resetVaultSettingsSaveState();
@@ -10962,6 +10987,7 @@ async function loadVaultData({ silent = false, fromPoll = false } = {}) {
       enterVaultLockedState(st);
       return;
     }
+    vaultUnresolvedResetReason = null;
     if (isStaleList()) return;
     applyVaultStatusPolicy(st, policyRead);
     const qs = new URLSearchParams();
@@ -11532,6 +11558,15 @@ async function checkRecoveryOutcome(op) {
       msg = t(firstCheck && op.conflict === "secrets_missing" ? "vlt_rec_missing" : "vlt_rec_changed");
     } else {
       msg = op.error || t("vlt_recover_unknown");
+    }
+    if (
+      op.kind === "reset"
+      && op.reason === "reset_unverified"
+      && (st.corrupted || (st.needs_setup && st.setup_state === "fresh"))
+    ) {
+      vaultUnresolvedResetReason = "reset_unverified";
+    } else {
+      vaultUnresolvedResetReason = null;
     }
     vaultRecoveryOp = null;
     if (!vaultSessionToken) enterVaultLockedState(st, { msg, isErr: !op.archiveName && !op.recovered });

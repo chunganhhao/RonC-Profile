@@ -3710,3 +3710,190 @@ def test_live_warm_empty_2fa_and_503_reset_unverified_ui(tmp_path, monkeypatch, 
                 assert not (tmp_path / c.RESET_PENDING_NAME).exists()
 
     loop.run_until_complete(run())
+
+
+def test_live_dangling_links_and_reopen_after_reset_unverified_ui(
+    tmp_path, monkeypatch, live_browser
+):
+    from src.services.vault import coordinator as c
+
+    _forbid_real_pm(monkeypatch)
+    loop, browser = live_browser
+    claim = c._rename_claim_file
+
+    def interrupt(src, dst):
+        claim(src, dst)
+        raise OSError("stop after last claim")
+
+    async def run():
+        # Part 1 (POSIX): dangling Secrets/TOTP/marker links show corrupt card & preserve symlinks.
+        if os.name != "nt":
+            missing = tmp_path / "missing-live-target"
+            for idx, (role, fname) in enumerate(
+                [
+                    ("secrets", "secrets_vault.json"),
+                    ("totp", "totp_vault.json"),
+                    ("marker", c.PAIRED_MARKER_NAME),
+                ]
+            ):
+                d = tmp_path / f"dangling_{idx}_{role}"
+                d.mkdir()
+                with LiveVaultServer(d, encrypted_pw=None) as env:
+                    Path(env.secrets_path).unlink(missing_ok=True)
+                    Path(env.totp_path).unlink(missing_ok=True)
+                    Path(env.vc.marker_path).unlink(missing_ok=True)
+                    link = d / fname
+                    os.symlink(missing, link)
+                    async with await browser.new_context() as ctx:
+                        page = await ctx.new_page()
+                        page.on("response", env.track_response)
+                        await _pause_poll_clock(page)
+                        await page.goto(env.base_url, wait_until="domcontentloaded")
+                        await page.click("#vault-btn")
+                        await page.wait_for_selector("#vlt-corrupt-card")
+                        assert await page.locator("#vlt-setup-pw").count() == 0
+                    assert link.is_symlink() and os.readlink(link) == str(missing)
+
+        # Part 2: 503 reset_unverified — close BEFORE Retry Check AND close AFTER warning visible (EN + EN->VI).
+        d503 = tmp_path / "reset_503_reopen"
+        d503.mkdir()
+        with LiveVaultServer(d503, encrypted_pw=None) as env:
+            Path(env.totp_path).unlink(missing_ok=True)
+            Path(env.vc.marker_path).unlink(missing_ok=True)
+            Path(env.secrets_path).write_bytes(b"{")
+            reset_posts = []
+            async with await browser.new_context() as ctx:
+                page = await ctx.new_page()
+                page.on("response", env.track_response)
+                page.on(
+                    "request",
+                    lambda r: (
+                        reset_posts.append(r.url)
+                        if r.method == "POST" and r.url.endswith("/api/v1/vault/reset")
+                        else None
+                    ),
+                )
+                await _pause_poll_clock(page)
+                await page.goto(env.base_url, wait_until="domcontentloaded")
+                await page.click("#vault-btn")
+                await page.click("#vlt-corrupt-reset-btn")
+                await page.fill("#vr-reset-confirm", "RESET")
+                await page.route(
+                    "**/api/v1/vault/status", lambda route: route.abort("failed"), times=1
+                )
+                with monkeypatch.context() as mp:
+                    mp.setattr(c, "_rename_claim_file", interrupt)
+                    async with page.expect_response("**/api/v1/vault/reset") as r_info:
+                        await page.click("#vr-reset-btn")
+                    assert (await r_info.value).status == 503
+
+                # Timing A: close while Retry Check is pending -> reopen -> Retry Check completes.
+                await page.wait_for_selector("#vlt-recovery-recheck")
+                await page.click("#vlt-back-btn")
+                await page.wait_for_selector("#vault-overlay", state="hidden")
+                await page.click("#vault-btn")
+                await page.wait_for_selector("#vlt-recovery-recheck")
+                await page.click("#vlt-recovery-recheck")
+                await page.wait_for_selector("#vlt-setup-pw")
+                msg_en_1 = await page.locator(".vault-gate-card .msg").first.inner_text()
+                assert "Reset could not be verified" in msg_en_1
+                assert "reset_unverified" not in msg_en_1
+
+                # Timing B: close AFTER warning is visible -> reopen in EN.
+                await page.click("#vlt-back-btn")
+                await page.wait_for_selector("#vault-overlay", state="hidden")
+                await page.click("#vault-btn")
+                await page.wait_for_selector("#vlt-setup-pw")
+                msg_en_2 = await page.locator(".vault-gate-card .msg").first.inner_text()
+                assert "Reset could not be verified" in msg_en_2
+                assert "ready for setup" not in msg_en_2
+                assert "reset_unverified" not in msg_en_2
+
+                # Close -> switch EN -> VI -> reopen in VI.
+                await page.click("#vlt-back-btn")
+                await page.wait_for_selector("#vault-overlay", state="hidden")
+                await page.click("#prefs-btn")
+                await page.click("#lang-select-btn")
+                await page.click('[data-lang="vi"]')
+                await page.click("#vault-btn")
+                await page.wait_for_selector("#vlt-setup-pw")
+                msg_vi = await page.locator(".vault-gate-card .msg").first.inner_text()
+                assert "Chưa xác nhận được việc đặt lại Kho" in msg_vi
+                assert "reset_unverified" not in msg_vi
+                assert len(reset_posts) == 1
+
+                # Damage archive -> Setup 409; repair -> Setup 200 clears pending & warning.
+                (arch,) = d503.glob("vault-archived-*")
+                saved_s = (arch / "secrets_vault.json").read_bytes()
+                (arch / "secrets_vault.json").write_bytes(b"")
+                await page.fill("#vlt-setup-pw", "NewMaster!42")
+                await page.fill("#vlt-setup-conf", "NewMaster!42")
+                async with page.expect_response("**/api/v1/vault/setup") as bad_s:
+                    await page.click("#vlt-setup-submit")
+                assert (await bad_s.value).status == 409
+                (arch / "secrets_vault.json").write_bytes(saved_s)
+                async with page.expect_response("**/api/v1/vault/setup") as good_s:
+                    await page.click("#vlt-setup-submit")
+                assert (await good_s.value).status == 200
+                await page.wait_for_selector("#vlt-rail")
+                assert not (d503 / c.RESET_PENDING_NAME).exists()
+
+        # Part 3: 409 reset_unverified — close AFTER warning visible (EN + EN->VI), no replay.
+        d409 = tmp_path / "reset_409_reopen"
+        d409.mkdir()
+
+        def interrupt_and_damage(src, dst):
+            claim(src, dst)
+            (arch,) = d409.glob("vault-archived-*")
+            (arch / "secrets_vault.json").write_bytes(b"")
+
+        with LiveVaultServer(d409, encrypted_pw=None) as env:
+            Path(env.totp_path).unlink(missing_ok=True)
+            Path(env.vc.marker_path).unlink(missing_ok=True)
+            Path(env.secrets_path).write_bytes(b"{")
+            reset_posts_409 = []
+            async with await browser.new_context() as ctx:
+                page = await ctx.new_page()
+                page.on("response", env.track_response)
+                page.on(
+                    "request",
+                    lambda r: (
+                        reset_posts_409.append(r.url)
+                        if r.method == "POST" and r.url.endswith("/api/v1/vault/reset")
+                        else None
+                    ),
+                )
+                await _pause_poll_clock(page)
+                await page.goto(env.base_url, wait_until="domcontentloaded")
+                await page.click("#vault-btn")
+                await page.click("#vlt-corrupt-reset-btn")
+                await page.fill("#vr-reset-confirm", "RESET")
+                with monkeypatch.context() as mp:
+                    mp.setattr(c, "_rename_claim_file", interrupt_and_damage)
+                    async with page.expect_response("**/api/v1/vault/reset") as r_info:
+                        await page.click("#vr-reset-btn")
+                    assert (await r_info.value).status == 409
+                await page.wait_for_selector("#vlt-setup-pw")
+                assert "Reset could not be verified" in (
+                    await page.locator(".vault-gate-card .msg").first.inner_text()
+                )
+                await page.click("#vlt-back-btn")
+                await page.wait_for_selector("#vault-overlay", state="hidden")
+                await page.click("#vault-btn")
+                await page.wait_for_selector("#vlt-setup-pw")
+                assert "Reset could not be verified" in (
+                    await page.locator(".vault-gate-card .msg").first.inner_text()
+                )
+                await page.click("#vlt-back-btn")
+                await page.wait_for_selector("#vault-overlay", state="hidden")
+                await page.click("#prefs-btn")
+                await page.click("#lang-select-btn")
+                await page.click('[data-lang="vi"]')
+                await page.click("#vault-btn")
+                await page.wait_for_selector("#vlt-setup-pw")
+                msg_vi_409 = await page.locator(".vault-gate-card .msg").first.inner_text()
+                assert "Chưa xác nhận được việc đặt lại Kho" in msg_vi_409
+                assert "reset_unverified" not in msg_vi_409
+                assert len(reset_posts_409) == 1
+
+    loop.run_until_complete(run())

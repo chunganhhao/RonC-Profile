@@ -497,6 +497,8 @@ class TotpVaultService:
             raise VaultPairingError(
                 "Cannot modify or remove master password while paired with the Unified Secrets Vault"
             )
+        if raw is None and os.path.lexists(self.file_path):
+            raise VaultCorruptionError("Unreadable 2FA vault entry")
         if (secrets_exists or marker_exists) and not totp_exists:
             raise VaultPairingError("totp_missing")
         if marker_exists and not secrets_exists:
@@ -515,7 +517,7 @@ class TotpVaultService:
                 self._locked = True
                 self._clear_key_locked()
                 raise VaultCorruptionError(self._corrupt_error)
-        if self._corrupt_error:
+        if self._corrupt_error and (self.file_path, raw) == self._last_store_key:
             raise VaultCorruptionError(self._corrupt_error)
 
     @staticmethod
@@ -822,6 +824,9 @@ class TotpVaultService:
                         )
                         path = self.file_path
                         raw = self._read_raw(path)
+                        if raw is None and os.path.lexists(path):
+                            self._last_store_key = None
+                            raise VaultCorruptionError("Unreadable 2FA vault entry")
                         store_key = (path, raw)
                         if store_key == self._last_store_key:
                             return
@@ -850,6 +855,12 @@ class TotpVaultService:
                 raw = self._read_raw(path)
             except OSError as exc:
                 logger.error("Failed to read 2FA vault from %s: %s", path, exc)
+                return
+            if raw is None and os.path.lexists(path):
+                self._corrupt_error = "Unreadable 2FA vault entry"
+                self._locked = True
+                self._clear_key_locked()
+                self._last_store_key = None
                 return
             store_key = (path, raw)
             if store_key == self._last_store_key:
@@ -1601,6 +1612,8 @@ class TotpVaultService:
     def _verify_and_decrypt_locked(self, password: str) -> int:
         raw = self._read_raw(self.file_path)
         if raw is None:
+            if os.path.lexists(self.file_path):
+                raise VaultCorruptionError("Unreadable 2FA vault entry")
             self._encrypted = False
             self._locked = False
             self._clear_key_locked()
@@ -1652,9 +1665,9 @@ class TotpVaultService:
             return self._coordinator.unlock_totp_direct(password)
         self.reload()
         with self._lock:
+            if self._corrupt_error:
+                raise VaultCorruptionError(self._corrupt_error)
             if not self._encrypted:
-                if self._corrupt_error:
-                    raise VaultCorruptionError(self._corrupt_error)
                 return len(self._entries)
             return self._verify_and_decrypt_locked(password)
 

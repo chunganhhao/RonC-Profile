@@ -9961,7 +9961,11 @@ def test_core_manager_obra_nova_and_onboarding():
     editor_start = PANEL.index("function openEditor(p)")
     editor_end = PANEL.index("function geoLines(")
     editor_js = PANEL[editor_start:editor_end]
-    i18n_js = PANEL[PANEL.index("const I18N = {") : PANEL.index("let lang =")]
+    i18n_js = (
+        PANEL[PANEL.index("const I18N = {") : PANEL.index("let lang =")]
+        + "\n"
+        + PANEL[PANEL.index("Object.assign(I18N.en, {") : PANEL.index("const PAGE_SIZES =")]
+    )
     result = run_js(
         f"""
         {i18n_js}
@@ -10212,7 +10216,11 @@ def test_core_manager_obra_nova_and_onboarding():
 
 def test_vault_recovery_key_and_reset_ui():
     block = _extract_vault_block()
-    i18n_js = PANEL[PANEL.index("const I18N = {") : PANEL.index("let lang =")]
+    i18n_js = (
+        PANEL[PANEL.index("const I18N = {") : PANEL.index("let lang =")]
+        + "\n"
+        + PANEL[PANEL.index("Object.assign(I18N.en, {") : PANEL.index("const PAGE_SIZES =")]
+    )
     result = run_js(
         f"""
         {i18n_js}
@@ -10529,8 +10537,19 @@ def test_vault_recovery_key_and_reset_ui():
           await flush();
           const setupMsgAfter409 = findGateMsg();
           const setup409UsesIncomplete = setupMsgAfter409 === t('vlt_reset_incomplete');
+          // 7a. Closing AFTER 409 warning is visible still shows warning on reopen in EN and after EN->VI switch
+          closeVaultOverlay();
+          await openVaultOverlay();
+          await flush();
+          const reset409KeptOnReopenEn = findGateMsg() === t('vlt_reset_incomplete');
+          closeVaultOverlay();
+          lang = 'vi';
+          await openVaultOverlay();
+          await flush();
+          const reset409KeptOnReopenVi = findGateMsg() === t('vlt_reset_incomplete') && findGateMsg().includes('Chưa xác nhận được');
+          lang = 'en';
 
-          // 7b. 503 reset_unverified preserves incomplete warning across Retry Check & close/reopen without replaying Reset
+          // 7b. 503 reset_unverified preserves incomplete warning across Retry Check & BOTH close timings without replaying Reset
           const resetPostsBefore503 = calls.filter((c) => c.path === '/vault/reset').length;
           lockedStatus = {{ needs_setup: true, setup_state: 'fresh', locked: true }};
           enterVaultLockedState({{ needs_setup: false, locked: true, encrypted: true, paired: true, corrupted: true }});
@@ -10554,9 +10573,31 @@ def test_vault_recovery_key_and_reset_ui():
             && resetMsgAfter503 !== t('vlt_reset_unknown')
             && resetMsgAfter503 !== 'reset_unverified'
           );
+          closeVaultOverlay();
+          await openVaultOverlay();
+          await flush();
+          const reset503KeptOnReopenEn = findGateMsg() === t('vlt_reset_incomplete');
+          closeVaultOverlay();
+          lang = 'vi';
+          await openVaultOverlay();
+          await flush();
+          const reset503KeptOnReopenVi = findGateMsg() === t('vlt_reset_incomplete') && findGateMsg().includes('Chưa xác nhận được');
+          lang = 'en';
           const reset503NoReplay = calls.filter((c) => c.path === '/vault/reset').length === resetPostsBefore503 + 1;
 
-          // 7c. Distinct lost-reply control: generic 503 without reset_unverified keeps vlt_reset_unknown
+          // Successful setup clears unresolved reason so reopen shows no stale warning
+          byId['vlt-setup-pw'].value = 'SetupPass!9';
+          byId['vlt-setup-conf'].value = 'SetupPass!9';
+          failSetup = null;
+          await byId['vlt-setup-form'].onsubmit({{ preventDefault() {{}} }});
+          await flush();
+          const clearedAfterSetup = vaultUnresolvedResetReason === null;
+          closeVaultOverlay();
+          await openVaultOverlay();
+          await flush();
+          const noStaleAfterSetupReopen = findGateMsg() === '';
+
+          // 7c. Distinct lost-reply control: generic 503 without reset_unverified keeps vlt_reset_unknown & clears unresolved reason
           lockedStatus = {{ needs_setup: true, setup_state: 'fresh', locked: true }};
           enterVaultLockedState({{ needs_setup: false, locked: true, encrypted: true, paired: true, corrupted: true }});
           byId['vlt-corrupt-reset-btn'].onclick();
@@ -10599,10 +10640,16 @@ def test_vault_recovery_key_and_reset_ui():
             resetCompletedAfterClose,
             reset409UsesIncomplete,
             setup409UsesIncomplete,
+            reset409KeptOnReopenEn,
+            reset409KeptOnReopenVi,
             recheckVisibleAfter503,
             recheckVisibleAfterReopen,
             reset503UsesIncomplete,
+            reset503KeptOnReopenEn,
+            reset503KeptOnReopenVi,
             reset503NoReplay,
+            clearedAfterSetup,
+            noStaleAfterSetupReopen,
             generic503UsesUnknown,
           }}));
         }})();
@@ -10640,9 +10687,15 @@ def test_vault_recovery_key_and_reset_ui():
         "resetCompletedAfterClose": True,
         "reset409UsesIncomplete": True,
         "setup409UsesIncomplete": True,
+        "reset409KeptOnReopenEn": True,
+        "reset409KeptOnReopenVi": True,
         "recheckVisibleAfter503": True,
         "recheckVisibleAfterReopen": True,
         "reset503UsesIncomplete": True,
+        "reset503KeptOnReopenEn": True,
+        "reset503KeptOnReopenVi": True,
         "reset503NoReplay": True,
+        "clearedAfterSetup": True,
+        "noStaleAfterSetupReopen": True,
         "generic503UsesUnknown": True,
     }

@@ -632,7 +632,9 @@ def _inspect_totp_file_kind(path: str) -> tuple[str, int, str | None]:
     """Return ('absent' | 'plain' | 'encrypted' | 'corrupt', entry_count, error)."""
     try:
         raw = Path(path).read_bytes()
-    except FileNotFoundError:
+    except FileNotFoundError as exc:
+        if os.path.lexists(path):
+            return "corrupt", 0, f"Unreadable 2FA vault entry: {exc}"
         return "absent", 0, None
     except OSError as exc:
         return "corrupt", 0, str(exc)
@@ -663,7 +665,9 @@ def _inspect_secrets_file_kind(path: str) -> tuple[str, int, int, str | None]:
     """Return ('absent' | 'encrypted' | 'corrupt', item_count, vault_count, error)."""
     try:
         raw = Path(path).read_bytes()
-    except FileNotFoundError:
+    except FileNotFoundError as exc:
+        if os.path.lexists(path):
+            return "corrupt", 0, 0, f"Unreadable secrets vault entry: {exc}"
         return "absent", 0, 0, None
     except OSError as exc:
         return "corrupt", 0, 0, str(exc)
@@ -1043,7 +1047,7 @@ class VaultCoordinator:
     def _classify_disk_locked(self) -> str:
         s_kind, _s_ic, _s_vc, s_err = _inspect_secrets_file_kind(self.secrets_path)
         t_kind, _t_cnt, t_err = _inspect_totp_file_kind(self.totp_path)
-        marker_exists = os.path.exists(self.marker_path)
+        marker_exists = os.path.lexists(self.marker_path)
         marker_valid = False
         marker_err: str | None = None
         if marker_exists:

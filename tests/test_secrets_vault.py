@@ -2859,3 +2859,127 @@ def test_coordinatorless_totp_blocks_dangling_paired_siblings(tmp_path, sibling)
     reopened_pw = TotpVaultService(str(totp_pw))
     assert not reopened_pw.status().get("corrupted")
     assert reopened_pw.unlock("StandalonePw!99") == 0
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX symlink regression")
+@pytest.mark.parametrize("role", ["secrets", "totp", "marker"])
+def test_coordinator_rejects_dangling_vault_links_and_preserves_marker(tmp_path, role):
+    missing = tmp_path / "missing-target"
+
+    # Case 1: empty dir + single dangling link blocks status & setup without replacing link.
+    d = tmp_path / f"empty_{role}"
+    d.mkdir()
+    names = {
+        "secrets": "secrets_vault.json",
+        "totp": "totp_vault.json",
+        "marker": PAIRED_MARKER_NAME,
+    }
+    link = d / names[role]
+    os.symlink(missing, link)
+    vc = VaultCoordinator(
+        SecretsVaultService(str(d / "secrets_vault.json")),
+        TotpVaultService(str(d / "totp_vault.json")),
+    )
+    st = vc.get_vault_status(None)
+    assert st["corrupted"] is True and st["locked"] is True
+    with pytest.raises(VaultConflictError) as exc:
+        vc.setup("StrongPass!123")
+    assert exc.value.code == "vault_corrupted"
+    assert link.is_symlink() and os.readlink(link) == str(missing)
+    for other_name in names.values():
+        if other_name != names[role]:
+            assert not os.path.lexists(d / other_name)
+
+    # Deliberately removing the dangling link lets setup proceed normally.
+    link.unlink()
+    res = vc.setup("StrongPass!123")
+    assert res["paired"] is True
+    assert vc.get_vault_status(res["session_token"])["unlocked_for_client"] is True
+
+    # Case 2 (marker only): valid encrypted pair + dangling marker link preserves link on status read.
+    if role == "marker":
+        p = tmp_path / "pair_dangling_marker"
+        p.mkdir()
+        pvc, _psv, _ptv = _make_pair(p)
+        pvc.setup("StrongPass!123")
+        mpath = Path(pvc.marker_path)
+        mpath.unlink()
+        os.symlink(missing, mpath)
+        cold = VaultCoordinator(
+            SecretsVaultService(str(p / "secrets_vault.json")),
+            TotpVaultService(str(p / "totp_vault.json")),
+        )
+        cst = cold.get_vault_status(None)
+        assert cst["corrupted"] is True and cst["paired"] is True
+        assert mpath.is_symlink() and os.readlink(mpath) == str(missing)
+        # Truly absent marker beside valid encrypted pair still auto-creates cleanly.
+        mpath.unlink()
+        repaired_st = cold.get_vault_status(None)
+        assert repaired_st["corrupted"] is False and repaired_st["paired"] is True
+        assert mpath.is_file() and not mpath.is_symlink()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX symlink regression")
+def test_coordinatorless_totp_blocks_sole_dangling_totp_link(tmp_path):
+    missing = tmp_path / "missing-totp-target"
+
+    # Case 1: add_entry blocked with zero paired siblings (warm after status() too).
+    d_add = tmp_path / "solo_add"
+    d_add.mkdir()
+    tp_add = d_add / "totp_vault.json"
+    os.symlink(missing, tp_add)
+    svc_add = TotpVaultService(str(tp_add))
+    st_add = svc_add.status()
+    assert st_add.get("corrupted") is True
+    with pytest.raises(VaultCorruptionError):
+        svc_add.add_entry(issuer="Acme", account="u@example.com", secret="JBSWY3DPEHPK3PXP")
+    assert tp_add.is_symlink() and os.readlink(tp_add) == str(missing)
+    tp_add.unlink()
+    svc_add.add_entry(issuer="Acme", account="u@example.com", secret="JBSWY3DPEHPK3PXP")
+    reopened_add = TotpVaultService(str(tp_add))
+    assert not reopened_add.status().get("corrupted")
+    assert len(reopened_add.list_entries()) == 1
+
+    # Case 2: set_master_password blocked with zero paired siblings, succeeds after unlink.
+    d_pw = tmp_path / "solo_pw"
+    d_pw.mkdir()
+    tp_pw = d_pw / "totp_vault.json"
+    os.symlink(missing, tp_pw)
+    svc_pw = TotpVaultService(str(tp_pw))
+    with pytest.raises(VaultCorruptionError):
+        svc_pw.set_master_password("StandalonePw!99")
+    assert tp_pw.is_symlink() and os.readlink(tp_pw) == str(missing)
+    tp_pw.unlink()
+    svc_pw.set_master_password("StandalonePw!99")
+    reopened_pw = TotpVaultService(str(tp_pw))
+    assert not reopened_pw.status().get("corrupted")
+    assert reopened_pw.unlock("StandalonePw!99") == 0
+
+    # Case 3: encrypted standalone vault replaced by dangling symlink — unlock() fails closed.
+    d_enc = tmp_path / "solo_enc_unlock"
+    d_enc.mkdir()
+    tp_enc = d_enc / "totp_vault.json"
+    svc_enc = TotpVaultService(str(tp_enc))
+    svc_enc.set_master_password("StandalonePw!99")
+    svc_enc.add_entry(issuer="Acme", account="u@example.com", secret="JBSWY3DPEHPK3PXP")
+    saved_enc = tp_enc.read_bytes()
+    tp_enc.unlink()
+    os.symlink(missing, tp_enc)
+    with pytest.raises(VaultCorruptionError, match="Unreadable 2FA vault entry"):
+        svc_enc.unlock("StandalonePw!99")
+    assert tp_enc.is_symlink() and os.readlink(tp_enc) == str(missing)
+    assert svc_enc._encrypted is True
+    tp_enc.unlink()
+    tp_enc.write_bytes(saved_enc)
+    assert svc_enc.unlock("StandalonePw!99") == 1
+
+    # Case 4: paired sibling + dangling totp_vault.json raises VaultCorruptionError (matches reload/status).
+    d_sib = tmp_path / "paired_dangling_totp"
+    d_sib.mkdir()
+    tp_sib = d_sib / "totp_vault.json"
+    os.symlink(missing, tp_sib)
+    os.symlink(tmp_path / "missing-secrets-target", d_sib / "secrets_vault.json")
+    svc_sib = TotpVaultService(str(tp_sib))
+    with pytest.raises(VaultCorruptionError, match="Unreadable 2FA vault entry"):
+        svc_sib.add_entry(issuer="Acme", account="u@example.com", secret="JBSWY3DPEHPK3PXP")
+    assert tp_sib.is_symlink() and os.readlink(tp_sib) == str(missing)
