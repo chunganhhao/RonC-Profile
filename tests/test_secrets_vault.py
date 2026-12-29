@@ -2080,6 +2080,7 @@ def test_reset_archive_rejects_linked_journal_without_read_and_ignores_unverifie
     target.write_text('{"secret":"do-not-read"}', encoding="utf-8")
     jpath = Path(coord1.journal_path)
     os.symlink(target, jpath)
+    expected_link = os.readlink(jpath)
 
     reads = {"n": 0}
     real_open = os.open
@@ -2117,7 +2118,9 @@ def test_reset_archive_rejects_linked_journal_without_read_and_ignores_unverifie
     assert reads["n"] == 0
     arch1 = d1 / rst1["archive_name"]
     assert os.path.islink(arch1 / jpath.name)
-    assert os.readlink(arch1 / jpath.name) == str(target)
+    archived_link = os.readlink(arch1 / jpath.name)
+    assert archived_link == expected_link
+    assert Path(archived_link.removeprefix("\\\\?\\")) == target
     assert target.is_file()
 
     # 2. Malformed journal leaves matching .tx-*.tmp sentinel untouched while archiving journal.
