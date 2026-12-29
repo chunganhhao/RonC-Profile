@@ -255,10 +255,15 @@ def vault_reset(
     require_encodable(payload)
     try:
         res = vc.reset_archive(body.confirm_text)
+    except OSError as exc:
+        raise HTTPException(status_code=503, detail="reset_unverified") from exc
     except Exception as exc:
         raise _handle_vault_error(exc) from exc
     eb.emit()
-    return {**vc.get_vault_status(None), **res}
+    status = vc.get_vault_status(None)
+    if status.get("setup_state") != "fresh":
+        raise HTTPException(status_code=409, detail="reset_unverified")
+    return {**status, **res}
 
 
 def _parse_optional_int_header(raw_header: str | None, *, min_val: int, code: str) -> int | None:

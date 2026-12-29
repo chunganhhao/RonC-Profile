@@ -1497,6 +1497,11 @@ Object.assign(I18N.en, {
   vlt_reset_archive_hint: "Existing Vault files will be moved to a local vault-archived-* folder (never permanently deleted). Type RESET below to confirm.",
   vlt_reset_confirm_lbl: "Type RESET to confirm",
   vlt_reset_btn: "Archive & Reset Vault",
+  vlt_reset_unknown: "The vault is ready for setup, but the archive folder name could not be confirmed. Check vault-archived-* before continuing.",
+  vlt_reset_incomplete: "Reset could not be verified. Keep the original files and archive together. Check storage before retrying.",
+  vlt_recover_unknown: "Password change not confirmed. Try unlocking with the new password before attempting recovery again.",
+  vlt_check_failed: "The result and current vault status could not be verified. Check again before continuing.",
+  vlt_rec_hidden: "No replacement key was issued. The previous key is hidden. Generate another key if you did not save it.",
   vlt_reset_done: "Vault reset complete. Old files archived to {dir}. Set a new Master Password to continue.",
   vlt_set_rec_title: "Recovery Key & Emergency Kit",
   vlt_set_rec_hint: "Create or rotate your offline Recovery Key. Rotating invalidates any previous Recovery Key and locks other tabs.",
@@ -1970,6 +1975,11 @@ Object.assign(I18N.vi, {
   vlt_reset_archive_hint: "File Kho cũ sẽ được dời vào thư mục cục bộ vault-archived-* (không xóa vĩnh viễn). Gõ RESET để xác nhận.",
   vlt_reset_confirm_lbl: "Gõ RESET để xác nhận",
   vlt_reset_btn: "Lưu trữ & Đặt lại Kho",
+  vlt_reset_unknown: "Kho đã sẵn sàng để thiết lập nhưng chưa xác nhận được tên thư mục lưu trữ. Hãy kiểm tra vault-archived-* trước khi tiếp tục.",
+  vlt_reset_incomplete: "Chưa xác nhận được việc đặt lại Kho. Hãy giữ cả tệp gốc và bản lưu trữ, kiểm tra ổ đĩa trước khi thử lại.",
+  vlt_recover_unknown: "Chưa xác nhận được việc đổi mật khẩu. Hãy thử mở Kho bằng mật khẩu mới trước khi khôi phục lại.",
+  vlt_check_failed: "Chưa xác nhận được kết quả và trạng thái Kho. Hãy kiểm tra lại trước khi tiếp tục.",
+  vlt_rec_hidden: "Không có khóa thay thế nào được cấp. Khóa trước đã bị ẩn. Nếu chưa lưu, hãy tạo khóa khác.",
   vlt_reset_done: "Đã đặt lại Kho. File cũ được giữ trong {dir}. Hãy tạo Master Password mới.",
   vlt_set_rec_title: "Recovery Key & Emergency Kit",
   vlt_set_rec_hint: "Tạo hoặc xoay Recovery Key ngoại tuyến. Khóa cũ sẽ hết hiệu lực và các tab khác sẽ bị khóa.",
@@ -8756,6 +8766,8 @@ let vaultPendingRotationOutcome = null;
 let vaultRecGenInFlight = false;
 let vaultRecGenSeq = 0;
 let vaultRecGenUnconfirmed = false;
+let vaultRecKeyHidden = false;
+let vaultRecoveryOp = null;
 let vaultLoadError = "";
 let vaultGateMsgHook = null;
 let vaultStatusState = { needs_setup: false, locked: true, corrupted: false };
@@ -8980,6 +8992,7 @@ function resetVaultSettingsSaveState() {
   vaultRecGenInFlight = false;
   vaultRecGenSeq += 1;
   vaultRecGenUnconfirmed = false;
+  vaultRecKeyHidden = false;
 }
 function bumpVaultGeneration() {
   vaultUiGeneration += 1;
@@ -9022,6 +9035,7 @@ function wipeVaultDomAndDrafts() {
   vaultLoadError = "";
 }
 function resetVaultSessionState({ closeOverlay = false } = {}) {
+  vaultRecoveryOp = null;
   vaultSessionToken = null;
   totpSessionToken = null;
   resetVaultSettingsSaveState();
@@ -9218,7 +9232,16 @@ function renderVaultGate({ msg = "", isErr = false } = {}) {
   };
   const s = vaultStatusState || {};
   let card;
-  if (s.corrupted) {
+  if (vaultRecoveryOp) {
+    const op = vaultRecoveryOp;
+    card = h("div", { class: "vault-gate-card", id: "vlt-recovery-pending" },
+      h("p", { role: "status" }, t(op.retry ? "vlt_check_failed" : "working")),
+      op.retry ? h("button", {
+        type: "button", class: "btn btn-line", id: "vlt-recovery-recheck",
+        onclick: () => { if (op === vaultRecoveryOp && op.retry) checkRecoveryOutcome(op); },
+      }, t("vlt_setup_retry_check")) : null,
+    );
+  } else if (s.corrupted) {
     card = h("div", { class: "vault-gate-card", id: "vlt-corrupt-card" },
       h("div", { style: "color:var(--err-ink);display:flex;align-items:center;gap:8px" }, icon("alert"), h("h2", {}, t("vlt_corrupt_title"))),
       h("p", {}, t("vlt_corrupt_hint")),
@@ -9842,9 +9865,9 @@ function renderVaultBanners() {
         }, icon("check", true), t("vlt_rec_saved_btn")),
       ),
     ));
-  } else if (vaultRecGenUnconfirmed) {
+  } else if (vaultRecGenUnconfirmed || vaultRecKeyHidden) {
     out.push(h("div", { class: "vault-banner err", id: "vlt-rec-unconfirmed-banner" },
-      h("div", { class: "vault-banner-msg" }, icon("alert", true), h("span", {}, t("vlt_set_rec_unconfirmed"))),
+      h("div", { class: "vault-banner-msg" }, icon("alert", true), h("span", {}, t(vaultRecGenUnconfirmed ? "vlt_set_rec_unconfirmed" : "vlt_rec_hidden"))),
       h("div", { class: "vault-banner-acts" },
         h("button", { type: "button", class: "btn btn-line", id: "vlt-rec-regen-btn", onclick: openVaultSettingsModal }, icon("key", true), t("vlt_set_rec_gen_btn")),
       ),
@@ -11020,6 +11043,10 @@ async function openVaultOverlay() {
     ov.classList.remove("hidden");
   }
   bumpVaultGeneration();
+  if (vaultRecoveryOp) {
+    if (vaultRecoveryOp.deferred) return checkRecoveryOutcome(vaultRecoveryOp);
+    return renderVaultGate();
+  }
   await loadVaultData();
 }
 
@@ -11466,7 +11493,39 @@ async function recheckVaultSettingsPolicy(startToken, expectedSeq) {
   }
 }
 
+// Recovery and Reset share a single operation across modal and overlay lifetimes.
+// Keep only the action and notice, never a key or password, for a deferred status check.
+function finishVaultRecovery(op, status, msg, isErr = false) {
+  if (op !== vaultRecoveryOp) return;
+  if (!vaultOverlayOpen) {
+    op.notice = { msg, isErr };
+    op.deferred = true;
+    return;
+  }
+  vaultRecoveryOp = null;
+  if (!vaultSessionToken) enterVaultLockedState(status, { msg, isErr });
+}
+
+async function checkRecoveryOutcome(op) {
+  op.retry = false;
+  const notice = op.notice;
+  op.deferred = false;
+  if (vaultOverlayOpen) renderVaultGate();
+  try {
+    const st = await api("GET", "/vault/status");
+    if (st?.locked !== true) throw new Error("Invalid vault status");
+    const warning = op.kind === "recover" ? "vlt_recover_unknown"
+      : st.needs_setup && st.setup_state === "fresh" ? "vlt_reset_unknown" : "vlt_reset_incomplete";
+    finishVaultRecovery(op, st, notice?.msg || t(warning), notice?.isErr ?? true);
+  } catch {
+    if (op !== vaultRecoveryOp) return;
+    op.retry = true;
+    if (vaultOverlayOpen) renderVaultGate();
+  }
+}
+
 function openVaultRecoveryModal({ defaultTab = "recover" } = {}) {
+  if (vaultRecoveryOp) return;
   let clearRefs = null;
   let modalClosed = false;
   modal((close) => {
@@ -11502,65 +11561,55 @@ function openVaultRecoveryModal({ defaultTab = "recover" } = {}) {
       confPw.disabled = next;
       resetIn.disabled = next;
     };
-    recoverBtn = h("button", {
-      type: "button", class: "btn btn-act", id: "vr-recover-btn",
-      onclick: async () => {
-        if (busy) return;
-        const rk = keyIn.value.trim();
-        if (!rk) return say("err", t("vlt_rec_bad_key"));
+    const submit = async (kind) => {
+      if (busy || vaultRecoveryOp || modalClosed) return;
+      const reset = kind === "reset";
+      if (reset) {
+        if (resetIn.value !== "RESET") return;
+      } else {
+        if (!keyIn.value.trim()) return say("err", t("vlt_rec_bad_key"));
         if (newPw.value.length < 8) return say("err", t("vlt_setup_short"));
         if (newPw.value !== confPw.value) return say("err", t("vlt_setup_mismatch"));
-        const startEpoch = typeof authEpoch !== "undefined" ? authEpoch : 0;
-        const startGen = vaultUiGeneration;
-        setBusy(true);
-        say("info", t("working"));
-        try {
-          const res = await api("POST", "/vault/recover", { recovery_key: rk, new_password: newPw.value });
-          if ((typeof authEpoch !== "undefined" ? authEpoch : 0) !== startEpoch || startGen !== vaultUiGeneration) return;
-          if (!modalClosed) { clearRefs(); close(); }
-          if (vaultOverlayOpen && !vaultSessionToken) {
-            enterVaultLockedState(res, { msg: res?.totp_recovered === false ? t("vlt_rec_ok_partial") : t("vlt_rec_ok"), isErr: false });
-          }
-        } catch (err) {
-          if ((typeof authEpoch !== "undefined" ? authEpoch : 0) !== startEpoch || startGen !== vaultUiGeneration) return;
-          if (!modalClosed) {
-            if (err?.status === 422) say("err", t("vlt_rec_bad_key"));
-            else if (err?.status === 403) say("err", t("vlt_rec_wrong_key"));
-            else if (err?.status === 429 && err.retryAfter) say("err", t("vlt_throttle_err", { s: err.retryAfter }));
-            else say("err", err?.message || "Error");
-          } else if (vaultOverlayOpen && !vaultSessionToken) {
-            loadVaultData({ silent: true });
-          }
-        } finally {
-          if (!modalClosed) setBusy(false);
-          else busy = false;
+      }
+      const op = { kind };
+      vaultRecoveryOp = op;
+      setBusy(true);
+      say("info", t("working"));
+      let res;
+      try {
+        res = reset
+          ? await api("POST", "/vault/reset", { confirm_text: "RESET" })
+          : await api("POST", "/vault/recover", { recovery_key: keyIn.value.trim(), new_password: newPw.value });
+        if (reset ? !res?.reset || res.setup_state !== "fresh" || !res.archive_name : !res?.recovered) {
+          throw new Error("Invalid recovery response");
         }
-      },
+      } catch (err) {
+        if (op !== vaultRecoveryOp) return;
+        if (!err?.status || err.status >= 500 || err.status === 408 || err.status === 409) {
+          if (!modalClosed) close();
+          return checkRecoveryOutcome(op);
+        }
+        const msg = err.status === 422 ? t("vlt_rec_bad_key")
+          : err.status === 403 ? t("vlt_rec_wrong_key")
+          : err.status === 429 && err.retryAfter ? t("vlt_throttle_err", { s: err.retryAfter })
+          : err.message || "Error";
+        if (modalClosed) return finishVaultRecovery(op, null, msg, true);
+        vaultRecoveryOp = null;
+        setBusy(false);
+        say("err", msg);
+        return;
+      }
+      if (op !== vaultRecoveryOp) return;
+      if (!modalClosed) close();
+      finishVaultRecovery(op, res, reset
+        ? t("vlt_reset_done", { dir: res.archive_name })
+        : t(res.totp_recovered === false ? "vlt_rec_ok_partial" : "vlt_rec_ok"));
+    };
+    recoverBtn = h("button", {
+      type: "button", class: "btn btn-act", id: "vr-recover-btn", onclick: () => submit("recover"),
     }, icon("key", true), t("vlt_rec_submit"));
     resetBtn = h("button", {
-      type: "button", class: "btn btn-danger", id: "vr-reset-btn", disabled: true,
-      onclick: async () => {
-        if (busy || resetIn.value !== "RESET") return;
-        const startEpoch = typeof authEpoch !== "undefined" ? authEpoch : 0;
-        const startGen = vaultUiGeneration;
-        setBusy(true);
-        say("info", t("working"));
-        try {
-          const res = await api("POST", "/vault/reset", { confirm_text: "RESET" });
-          if ((typeof authEpoch !== "undefined" ? authEpoch : 0) !== startEpoch || startGen !== vaultUiGeneration) return;
-          if (!modalClosed) { clearRefs(); close(); }
-          if (vaultOverlayOpen && !vaultSessionToken) {
-            enterVaultLockedState(res, { msg: t("vlt_reset_done", { dir: res?.archive_name || "vault-archived" }), isErr: false });
-          }
-        } catch (err) {
-          if ((typeof authEpoch !== "undefined" ? authEpoch : 0) !== startEpoch || startGen !== vaultUiGeneration) return;
-          if (!modalClosed) say("err", err?.message || "Error");
-          else if (vaultOverlayOpen && !vaultSessionToken) loadVaultData({ silent: true });
-        } finally {
-          if (!modalClosed) setBusy(false);
-          else busy = false;
-        }
-      },
+      type: "button", class: "btn btn-danger", id: "vr-reset-btn", disabled: true, onclick: () => submit("reset"),
     }, icon("archive", true), t("vlt_reset_btn"));
     resetIn.oninput = () => { resetBtn.disabled = busy || resetIn.value !== "RESET"; };
     const draw = () => {
@@ -11599,7 +11648,11 @@ function openVaultRecoveryModal({ defaultTab = "recover" } = {}) {
       body,
       h("div", { class: "modal-foot" }, h("button", { type: "button", class: "btn btn-line", onclick: close }, t("close"))),
     );
-  }, { onClose: () => { modalClosed = true; if (clearRefs) clearRefs(); } });
+  }, { onClose: () => {
+    modalClosed = true;
+    if (clearRefs) clearRefs();
+    if (vaultRecoveryOp && vaultOverlayOpen) renderVaultGate();
+  } });
 }
 
 function openVaultSettingsModal() {
@@ -11869,6 +11922,9 @@ function openVaultSettingsModal() {
         const startToken = vaultSessionToken;
         const mySeq = ++vaultRecGenSeq;
         const curVal = recCurPw.value;
+        const wasUnconfirmed = vaultRecGenUnconfirmed;
+        const hidKey = Boolean(vaultRecKeyHidden || vaultPendingRecoveryKey || generatedRecKey);
+        vaultRecKeyHidden = false;
         // Invalidate any previously displayed Recovery Key / setup banner before replacing it.
         vaultPendingRecoveryKey = null;
         vaultRecGenUnconfirmed = false;
@@ -11919,7 +11975,17 @@ function openVaultSettingsModal() {
               toast(t("vlt_set_rec_unconfirmed"), true);
             }
           } else {
-            handleVaultError(err, vaultSettingsActiveHook ? (m) => vaultSettingsActiveHook.sayRec("err", m) : null);
+            if (err.status !== 423) {
+              vaultRecGenUnconfirmed = wasUnconfirmed;
+              vaultRecKeyHidden = hidKey;
+              syncVaultBanners();
+            }
+            const warning = wasUnconfirmed ? t("vlt_set_rec_unconfirmed") : hidKey ? t("vlt_rec_hidden") : "";
+            handleVaultError(err, (m) => {
+              const msg = warning ? m + " " + warning : m;
+              if (vaultSettingsActiveHook) vaultSettingsActiveHook.sayRec("err", msg);
+              else toast(msg, true);
+            });
           }
         } finally {
           if (mySeq === vaultRecGenSeq) {
@@ -11961,8 +12027,8 @@ function openVaultSettingsModal() {
       if (vaultRotationInFlight) say("info", t("working"));
       if (vaultSettingsSaveInFlight) sayPolicy("info", t("working"));
       if (vaultRecGenInFlight) sayRec("info", t("working"));
-    } else if (vaultRecGenUnconfirmed) {
-      sayRec("err", t("vlt_set_rec_unconfirmed"));
+    } else if (vaultRecGenUnconfirmed || vaultRecKeyHidden) {
+      sayRec("err", t(vaultRecGenUnconfirmed ? "vlt_set_rec_unconfirmed" : "vlt_rec_hidden"));
     }
     if (!vaultSettingsSaveInFlight && vaultSettingsSaveUnconfirmed) {
       syncBusy();

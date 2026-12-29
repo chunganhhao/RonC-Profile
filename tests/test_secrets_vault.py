@@ -1950,20 +1950,17 @@ def test_reset_archive_phase1_failure_preserves_pair_and_phase2_resumes_same_arc
 
     # Phase 2 failure after unlinking secrets -> restart coordinator -> resume SAME archive.
     monkeypatch.setattr(coord_mod, "_copy_file_private_verified", real_copy)
-    real_unlink = os.unlink
-    unlinked_secrets = {"hit": False}
+    real_rename = os.rename
 
-    def _fail_after_secrets_unlink(path):
-        if Path(path) == t_path and unlinked_secrets["hit"]:
-            raise OSError(errno.EIO, "Simulated interruption before totp unlink")
-        real_unlink(path)
-        if Path(path) == s_path:
-            unlinked_secrets["hit"] = True
+    def _fail_before_totp_claim(path, dst):
+        if Path(path) == t_path and not s_path.exists():
+            raise OSError(errno.EIO, "Simulated interruption before totp claim")
+        real_rename(path, dst)
 
-    monkeypatch.setattr(os, "unlink", _fail_after_secrets_unlink)
+    monkeypatch.setattr(os, "rename", _fail_before_totp_claim)
     with pytest.raises(OSError, match="Simulated interruption"):
         coord.reset_archive("RESET")
-    monkeypatch.setattr(os, "unlink", real_unlink)
+    monkeypatch.setattr(os, "rename", real_rename)
 
     archives_mid = list((tmp_path / "reset_atomic").glob("vault-archived-*"))
     assert len(archives_mid) == 1
@@ -2195,3 +2192,175 @@ def test_reset_archive_rejects_linked_journal_without_read_and_ignores_unverifie
     assert (arch3 / jpath3.name).is_file()
     assert t_stage.read_bytes() == b"wrong digest bytes"
     assert not (arch3 / t_stage.name).exists()
+
+
+def test_journal_stage_io_error_preserves_transaction(tmp_path, monkeypatch):
+    from src.services.vault import coordinator as c
+
+    s, t = tmp_path / "secrets_vault.json", tmp_path / "totp_vault.json"
+    j, m = tmp_path / TX_JOURNAL_NAME, tmp_path / PAIRED_MARKER_NAME
+    m.write_bytes(b'{"format":"ronc-vault-paired","version":1,"paired":true}')
+
+    def interrupt(point):
+        if point == "after_journal":
+            raise RuntimeError("stop")
+
+    with pytest.raises(RuntimeError, match="stop"):
+        commit_tx_targets(
+            op="test",
+            journal_path=j,
+            marker_path=m,
+            targets=[("secrets", s, b"new-s"), ("totp", t, b"new-t")],
+            invariant_marker_sha256=sha256_file(m),
+            fault_hook=interrupt,
+        )
+    paths = dict(journal_path=j, secrets_path=s, totp_path=t, marker_path=m)
+    stages = list(tmp_path.glob(".tx-*.tmp"))
+    assert len(stages) == 2
+    before = {path: path.read_bytes() for path in [j, *stages]}
+    read = c._read_regular_nofollow
+
+    def fail_stage(path):
+        if path in stages:
+            raise OSError("temporary read error")
+        return read(path)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(c, "_read_regular_nofollow", fail_stage)
+        with pytest.raises(OSError, match="temporary read"):
+            recover_pending_tx_on_disk(**paths)
+    assert all(path.read_bytes() == data for path, data in before.items())
+    assert recover_pending_tx_on_disk(**paths) == "committed"
+    assert (s.read_bytes(), t.read_bytes()) == (b"new-s", b"new-t")
+
+
+@pytest.mark.parametrize("role", ["secrets", "totp"])
+@pytest.mark.parametrize("boundary", ["publish", "rename"])
+def test_reset_archive_preserves_replacement(tmp_path, monkeypatch, role, boundary):
+    from src.services.vault import coordinator as c
+
+    coord, sv, tv = _make_pair(tmp_path)
+    tok = coord.setup("InitialPass!42")["session_token"]
+    s, t = Path(sv.file_path), Path(tv.file_path)
+    target = s if role == "secrets" else t
+    old = target.read_bytes()
+    if role == "secrets":
+        coord.create_item(tok, {"type": "login", "title": "new login", "password": "example"})
+    else:
+        tv.add_entry(secret="JBSWY3DPEHPK3PXP", issuer="Test", account="example")
+    latest = (s.read_bytes(), t.read_bytes())
+    replacement = tmp_path / "restored"
+    target.replace(replacement)
+    target.write_bytes(old)
+    publish = c.atomic_write_bytes
+
+    def replace_on_publish(path, *args, **kwargs):
+        publish(path, *args, **kwargs)
+        if Path(path).name == c.RESET_PENDING_NAME:
+            replacement.replace(target)
+
+    rename = os.rename
+
+    def replace_at_claim(path, dst):
+        if path == target:
+            replacement.replace(target)
+        rename(path, dst)
+
+    if boundary == "publish":
+        monkeypatch.setattr(c, "atomic_write_bytes", replace_on_publish)
+    else:
+        monkeypatch.setattr(os, "rename", replace_at_claim)
+    with pytest.raises(VaultConflictError):
+        coord.reset_archive("RESET")
+    if boundary == "publish":
+        assert (s.read_bytes(), t.read_bytes()) == latest
+    else:
+        (slot,) = tmp_path.glob(f".ronc-vault-archived-*-{role}/original")
+        assert slot.read_bytes() == latest[0 if role == "secrets" else 1]
+        restarted, _, _ = _make_pair(tmp_path)
+        with pytest.raises(VaultConflictError):
+            restarted.reset_archive("RESET")
+        assert slot.is_file()
+    assert (tmp_path / c.RESET_PENDING_NAME).exists()
+
+
+def test_reset_archive_resume_after_claim(tmp_path, monkeypatch):
+    from src.services.vault import coordinator as c
+
+    coord, sv, tv = _make_pair(tmp_path)
+    coord.setup("InitialPass!42")
+    s, t = Path(sv.file_path), Path(tv.file_path)
+    before = s.read_bytes(), t.read_bytes()
+    rename = os.rename
+
+    def stop_after_claim(path, dst):
+        rename(path, dst)
+        if path == s:
+            raise OSError("interrupted claim")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(os, "rename", stop_after_claim)
+        with pytest.raises(OSError, match="interrupted claim"):
+            coord.reset_archive("RESET")
+    assert not s.exists() and t.exists()
+    (archive,) = tmp_path.glob("vault-archived-*")
+    restarted, _, _ = _make_pair(tmp_path)
+    assert restarted.reset_archive("RESET")["archive_name"] == archive.name
+    assert ((archive / s.name).read_bytes(), (archive / t.name).read_bytes()) == before
+    assert not list(tmp_path.glob(".ronc-vault-archived-*"))
+    assert not (tmp_path / c.RESET_PENDING_NAME).exists()
+
+
+def test_reset_archive_includes_paired_marker_stage_after_partial_setup(tmp_path):
+    coord, sv, tv = _make_pair(tmp_path)
+    marker = Path(coord.marker_path)
+
+    def interrupt(point):
+        if point == "after_rename_1":
+            raise RuntimeError("interrupted setup")
+
+    with pytest.raises(RuntimeError, match="interrupted setup"):
+        commit_tx_targets(
+            op="setup",
+            journal_path=coord.journal_path,
+            marker_path=marker,
+            targets=[
+                ("secrets", Path(sv.file_path), b"s"),
+                ("totp", Path(tv.file_path), b"t"),
+                ("paired_marker", marker, b"marker"),
+            ],
+            invariant_marker_sha256=None,
+            fault_hook=interrupt,
+        )
+    (stage,) = tmp_path.glob(".tx-*-paired_marker.tmp")
+    (bad,) = tmp_path.glob(".tx-*-totp.tmp")
+    bad.write_bytes(b"changed")
+    archive = tmp_path / coord.reset_archive("RESET")["archive_name"]
+    assert (archive / stage.name).read_bytes() == b"marker"
+    assert not stage.exists() and bad.read_bytes() == b"changed"
+
+
+def test_reset_archive_after_marker_claim_and_new_setup(tmp_path, monkeypatch):
+    coord, sv, tv = _make_pair(tmp_path)
+    coord.setup("InitialPass!42")
+    rename = os.rename
+
+    def stop_after_marker(path, dst):
+        rename(path, dst)
+        if path == Path(coord.marker_path):
+            raise OSError("marker claimed")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(os, "rename", stop_after_marker)
+        with pytest.raises(OSError, match="marker claimed"):
+            coord.reset_archive("RESET")
+    (previous,) = tmp_path.glob("vault-archived-*")
+    restarted, _, _ = _make_pair(tmp_path)
+    assert restarted.get_vault_status(None)["setup_state"] == "fresh"
+    restarted.setup("NewMaster!42")
+    s, t = Path(sv.file_path), Path(tv.file_path)
+    before = s.read_bytes(), t.read_bytes()
+    archive = tmp_path / restarted.reset_archive("RESET")["archive_name"]
+    assert archive != previous and previous.is_dir()
+    assert ((archive / s.name).read_bytes(), (archive / t.name).read_bytes()) == before
+    assert not list(tmp_path.glob(".ronc-vault-archived-*"))

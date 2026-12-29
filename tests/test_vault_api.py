@@ -9326,3 +9326,61 @@ def test_vault_reset_api_symlink_journal_archived_without_read(tmp_path, monkeyp
     arch = tmp_path / body["archive_name"]
     assert os.path.islink(arch / jpath.name)
     assert target.is_file()
+
+
+def test_reset_retry_requires_verified_archive_and_fresh_disk(tmp_path, monkeypatch):
+    _, vc, client, s, t = _make_env(tmp_path, monkeypatch)
+    vc.setup("TestMaster!92")
+    old_s, old_t = s.read_bytes(), t.read_bytes()
+    rename = os.rename
+    pending = tmp_path / coord_mod.RESET_PENDING_NAME
+
+    def interrupt(path, *args, **kwargs):
+        if Path(path) == t and not s.exists():
+            raise OSError("interrupted reset")
+        rename(path, *args, **kwargs)
+
+    def reset(status):
+        resp = client.post("/api/v1/vault/reset", json={"confirm_text": "RESET"})
+        _assert_no_store(resp)
+        assert resp.status_code == status
+        if status != 200:
+            assert not resp.json().get("reset")
+            assert pending.is_file() and t.read_bytes() == old_t and Path(vc.marker_path).exists()
+            assert len(list(tmp_path.glob("vault-archived-*"))) == 1
+        return resp.json()
+
+    with monkeypatch.context() as mp:
+        mp.setattr(os, "rename", interrupt)
+        reset(503)
+    assert not s.exists()
+    archive = next(tmp_path.glob("vault-archived-*"))
+    copy = archive / s.name
+    _, vc, client, _, _ = _make_env(tmp_path, monkeypatch)
+    read = coord_mod._read_regular_nofollow
+    for failed_path, which in [(pending, 1), (copy, 1), (t, 2)]:
+        hits = 0
+
+        def fail_read(path, failed_path=failed_path, which=which):
+            nonlocal hits
+            if path == failed_path:
+                hits += 1
+                if hits == which:
+                    raise OSError("temporary read error")
+            return read(path)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(coord_mod, "_read_regular_nofollow", fail_read)
+            reset(503)
+        assert hits == which
+    if os.name != "nt":
+        archive.chmod(0o755)
+        reset(409)
+        archive.chmod(0o700)
+    copy.write_bytes(b"damaged")
+    reset(409)
+    copy.write_bytes(old_s)
+    result = reset(200)
+    assert result["reset"] and result["setup_state"] == "fresh"
+    assert result["archive_name"] == archive.name and not pending.exists()
+    assert not t.exists() and (archive / t.name).read_bytes() == old_t
