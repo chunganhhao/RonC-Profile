@@ -102,7 +102,9 @@ RUN groupadd --gid 1000 ronc \
 
 COPY deploy/docker-entrypoint.sh /usr/local/bin/ronc-profile-entrypoint
 COPY deploy/clean-profile-locks.sh /usr/local/bin/clean-profile-locks.sh
-RUN chmod 0755 /usr/local/bin/ronc-profile-entrypoint /usr/local/bin/clean-profile-locks.sh
+COPY deploy/check-browser-assets.py /usr/local/bin/check-browser-assets.py
+RUN chmod 0755 /usr/local/bin/ronc-profile-entrypoint /usr/local/bin/clean-profile-locks.sh \
+    && chmod 0644 /usr/local/bin/check-browser-assets.py
 
 # Persist fpgen's pinned model inside /data so container recreates reuse it
 # instead of re-downloading into /app/.venv on every upgrade.
@@ -110,12 +112,14 @@ RUN FP_GEN_DATA="$(/app/.venv/bin/python -c 'from camoucore.fpgen_model import f
     && rm -rf "$FP_GEN_DATA" \
     && ln -s /data/.cache/fpgen "$FP_GEN_DATA"
 
-USER ronc
+# Keep application files root-owned and world-readable (even if built from a
+# umask 077 checkout). Only /data and private temp space need writes by ronc.
+COPY LICENSE THIRD_PARTY_NOTICES.md ronc_profile_mcp.py ./
+COPY chrome_engine/ ./chrome_engine/
+COPY src/ ./src/
+RUN chmod -R a+rX /app/LICENSE /app/THIRD_PARTY_NOTICES.md /app/ronc_profile_mcp.py /app/chrome_engine /app/src
 
-# The entrypoint downloads the pinned Camoucat build, GeoIP data and fpgen model
-# into the writable /data volume on first start. Keeping the browser out of the
-# image makes builds fast and the image small; restarts reuse the volume.
-COPY . .
+USER ronc
 
 EXPOSE 8000
 VOLUME ["/data"]

@@ -9,8 +9,8 @@
 set -eu
 
 PYTHON_BIN="${RONC_PROFILE_PYTHON:-/app/.venv/bin/python}"
-PROFILE_ROOT="${FOXPROFILE_DATA_DIR:-/data/camoufox_data}"
-CACHE_ROOT="${XDG_CACHE_HOME:-/data/.cache}"
+PROFILE_ROOT="${FOXPROFILE_DATA_DIR-$HOME/camoufox_data}"
+export FOXPROFILE_DATA_DIR="$PROFILE_ROOT"
 SCRIPT_DIR=$(CDPATH= cd "$(dirname "$0")" && pwd -P)
 CLEAN_LOCKS="$SCRIPT_DIR/clean-profile-locks.sh"
 
@@ -18,27 +18,24 @@ log() {
     printf '[entrypoint] %s\n' "$*"
 }
 
-if ! mkdir -p "$PROFILE_ROOT"; then
-    log "ERROR: cannot create profile data directory $PROFILE_ROOT"
+# The image sets HOME=/data. Profiles must be its dedicated direct child:
+# don't create a directory, lock, or remove links via a redirected root.
+if [ -z "$HOME" ] || [ "$HOME" = "/" ] || [ ! -d "$HOME" ] ||
+   [ "$(CDPATH= cd -- "$HOME" && pwd -P)" != "$HOME" ]; then
+    log "ERROR: HOME must be the canonical absolute mount path"
     exit 1
 fi
-if ! PROFILE_ROOT=$(CDPATH= cd -- "$PROFILE_ROOT" && pwd -P); then
-    log "ERROR: cannot access profile data directory $PROFILE_ROOT"
+if [ "$PROFILE_ROOT" != "$HOME/camoufox_data" ] || [ -L "$PROFILE_ROOT" ]; then
+    log "ERROR: unsafe profile root; expected a non-symlink $HOME/camoufox_data"
+    exit 1
+fi
+if ! mkdir -p -- "$PROFILE_ROOT"; then
+    log "ERROR: cannot create profile data directory $PROFILE_ROOT"
     exit 1
 fi
 if [ ! -w "$PROFILE_ROOT" ]; then
     log "ERROR: $PROFILE_ROOT is not writable by uid $(id -u); fix volume ownership or the image user"
     exit 1
-fi
-
-if ! mkdir -p "$CACHE_ROOT/fpgen"; then
-    log "ERROR: cannot create cache directory $CACHE_ROOT/fpgen"
-    exit 1
-fi
-# Ensure the image's fpgen/data -> /data/.cache/fpgen symlink is never dangling
-# even on a fresh bind mount or when XDG_CACHE_HOME is overridden.
-if [ -d /data ] && [ -w /data ]; then
-    mkdir -p /data/.cache/fpgen
 fi
 
 OWNER_LOCK="$PROFILE_ROOT/.ronc-profile-owner.lock"
@@ -70,27 +67,21 @@ fi
 log "acquired profile data ownership: $PROFILE_ROOT"
 "$CLEAN_LOCKS" "$PROFILE_ROOT"
 
-# Fetch only when the pinned Camoucat binary, pinned fpgen model, or GeoIP
-# database is missing or invalid in /data (for example, first boot or an
-# interrupted previous download).
-# RONC_PROFILE_PYTHON is an internal override for offline tests/smoke checks.
-if ! "$PYTHON_BIN" -c '
-import sys
-from camoucat.pkgman import installed_verstr
-from camoucore.fpgen_model import is_pinned
-from camoucore.geolocation import ALLOW_GEOIP, get_mmdb_path, load_geoip_config
-
-installed_verstr()
-if not is_pinned():
-    sys.exit(1)
-if ALLOW_GEOIP:
-    cfg = load_geoip_config()
-    if not all(get_mmdb_path(v, cfg).is_file() for v in ("ipv4", "ipv6")):
-        sys.exit(1)
-' >/dev/null 2>&1; then
-    echo "Camoucat browser, fpgen model, or GeoIP data missing in /data; fetching pinned assets..." >&2
+# The image's fpgen/data link points here even with a custom XDG_CACHE_HOME.
+mkdir -p "$HOME/.cache/fpgen"
+# RONC_PROFILE_PYTHON is an internal override for offline smoke tests.
+probe="$SCRIPT_DIR/check-browser-assets.py"
+"$PYTHON_BIN" "$probe" || {
+    status=$?
+    [ "$status" -eq 3 ] || exit "$status"
+    log "Fetching missing or invalid browser assets..."
     "$PYTHON_BIN" -m camoucat fetch
-fi
+    "$PYTHON_BIN" "$probe" || {
+        log "ERROR: assets still invalid after fetch; refusing to start"
+        exit 1
+    }
+}
 
 # exec keeps the app as Tini's direct child and keeps the ownership lock open.
+unset GITHUB_TOKEN
 exec "$@"

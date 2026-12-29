@@ -11,46 +11,45 @@ if [ "$#" -ne 1 ]; then
     exit 2
 fi
 
-PROFILE_ROOT=$1
-if [ ! -d "$PROFILE_ROOT" ] || [ ! -w "$PROFILE_ROOT" ]; then
-    echo "profile-locks: profile root is missing or not writable: $PROFILE_ROOT" >&2
-    exit 2
-fi
-removed=0
+# Use the image's system Python: one process, exact casefold and no symlink
+# traversal when opening profile directories. Keep the shell CLI for operators.
+exec python3 -I - "$1" <<'PYTHON'
+import os
+import stat
+import sys
+from pathlib import Path
 
-for dir in "$PROFILE_ROOT"/* "$PROFILE_ROOT"/.[!.]* "$PROFILE_ROOT"/..?*; do
-    [ -d "$dir" ] || continue
-    # Never follow a symlinked profile directory.
-    if [ -L "$dir" ]; then
-        continue
-    fi
-    # Preserve interrupted delete/rename/import transactions for the app to
-    # resolve. These names are reserved by src/core/config.py.
-    case "${dir##*/}" in
-        .ronc-staged-deletes* | .deleting_* | .renaming_* | .importing_* | .import_*)
+root = Path(sys.argv[1])
+if (not root.is_dir() or not os.access(root, os.W_OK)
+        or str(root.resolve()) != sys.argv[1] or root == Path("/")):
+    print(f"profile-locks: profile root is missing or not writable or unsafe: {root}", file=sys.stderr)
+    sys.exit(2)
+
+# src/core/config.py:is_reserved_profile_name
+reserved = (".ronc-staged-deletes", ".deleting_", ".renaming_", ".importing_", ".import_")
+removed = 0
+flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+with os.scandir(root) as profiles:
+    for profile in profiles:
+        if profile.name.casefold().startswith(reserved) or not profile.is_dir(follow_symlinks=False):
             continue
-            ;;
-    esac
-
-    # Chromium's ProcessSingleton creates these root-level symlinks. Firefox
-    # creates the `lock` symlink. All are dangling/stale here: this container
-    # exclusively owns the profile data root and has not started the app yet.
-    # Firefox's `.parentlock` is deliberately kept: it is a persistent fcntl
-    # lock file, not a stale PID/hostname marker. Only unlink links; never
-    # follow them or touch profile data.
-    for name in SingletonLock SingletonCookie SingletonSocket lock; do
-        path="${dir%/}/$name"
-        if [ ! -L "$path" ]; then
-            if [ -e "$path" ]; then
-                printf '[profile-locks] WARN: leaving non-symlink %s\n' "$path" >&2
-            fi
-            continue
-        fi
-        target=$(readlink "$path" 2>/dev/null || printf '?')
-        rm -f -- "$path"
-        printf '[profile-locks] removed %s -> %s\n' "$path" "$target"
-        removed=$((removed + 1))
-    done
-done
-
-printf '[profile-locks] done (%s removed)\n' "$removed"
+        fd = os.open(profile.path, flags)
+        try:
+            # Keep Firefox's persistent .parentlock and all regular files.
+            for name in ("SingletonLock", "SingletonCookie", "SingletonSocket", "lock"):
+                try:
+                    info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                except FileNotFoundError:
+                    continue
+                path = os.path.join(profile.path, name)
+                if not stat.S_ISLNK(info.st_mode):
+                    print(f"[profile-locks] WARN: leaving non-symlink {path}", file=sys.stderr)
+                    continue
+                target = os.readlink(name, dir_fd=fd)
+                os.unlink(name, dir_fd=fd)
+                print(f"[profile-locks] removed {path} -> {target}")
+                removed += 1
+        finally:
+            os.close(fd)
+print(f"[profile-locks] done ({removed} removed)")
+PYTHON

@@ -8,8 +8,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); version
 
 ### Added
 
-- Added Docker deployment support: a `Dockerfile` on Debian 13 slim (UID 1000, `tini`, `util-linux`, Xvfb), `.dockerignore` (excluding `data/`, Vault files, and local artifacts), `docker-compose.example.yml` (keeping Docker's default `seccomp`/`AppArmor` profiles enabled), persistent `/data` storage for Vault files, core staging/backups, the pinned Camoucat binary, GeoIP database, and `fpgen` model, and startup recovery (`deploy/docker-entrypoint.sh` + `deploy/clean-profile-locks.sh`) holding an exclusive `flock` to clear stale browser lock symlinks safely. Updated `docs/DEPLOY.md` / `docs/DEPLOY.vi.md` (including `GITHUB_TOKEN`, GHCR pull updates, and Vault loopback notes).
-- Added the `Docker image` GitHub Actions workflow (`.github/workflows/docker-publish.yml`): PRs run `build-and-smoke` without `packages: write` (verifying layout, health, stale-lock cleanup, and Vault loopback enforcement), and pushes to `main` or `vX.Y.Z` tags publish to GHCR (`ghcr.io/chunganhhao/ronc-profile`) with `:latest` owned solely by `main` (`flavor: latest=false`). Co-authored with `@haiphamhoang` (PR #102).
+- Added Docker Compose for Linux amd64 with an allowlisted build context and default seccomp/AppArmor. One container locks its private volume, cleans stale lock symlinks and checks Camoucat, fpgen and GeoIP before API startup. See the [deployment guide](docs/DEPLOY.md).
+- CI checks image layers, smoke-tests the API and reloads the saved image on PRs. Manual runs never publish. Only the current main tip updates GHCR `:main` and `:latest`; stable `vX.Y.Z` releases publish only `:X.Y.Z`, not floating minor tags. Co-authored with `@haiphamhoang` (PR #102).
 
 ## 2.6.1 - 2026-12-28
 

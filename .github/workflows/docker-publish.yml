@@ -5,55 +5,92 @@ on:
     branches: [main]
     tags: ["v*"]
   pull_request:
-    paths:
-      - "Dockerfile"
-      - ".dockerignore"
-      - "docker-compose.example.yml"
-      - "deploy/docker-entrypoint.sh"
-      - "deploy/clean-profile-locks.sh"
-      - "requirements.txt"
-      - "src/server.py"
-      - "src/core/config.py"
-      - "src/api/guard.py"
-      - "src/api/routes/vault.py"
-      - ".github/workflows/docker-publish.yml"
   workflow_dispatch:
-    inputs:
-      push:
-        description: "Push the built image to GHCR"
-        type: boolean
-        default: false
 
 permissions:
   contents: read
 
 concurrency:
-  group: docker-${{ github.ref }}
-  cancel-in-progress: true
+  group: docker-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   build-and-smoke:
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    outputs:
+      tags: ${{ steps.release.outputs.tags }}
+      image_id: ${{ steps.save.outputs.image_id }}
+      config_digest: ${{ steps.save.outputs.config_digest }}
+      artifact: ${{ steps.upload.outputs.artifact-id }}
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - uses: docker/setup-buildx-action@v3
+      # Decide all tags before granting packages:write. Never use a branch name as a tag.
+      - id: release
+        shell: bash
+        env:
+          DELETED: ${{ github.event.deleted }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_EVENT_NAME" == push && "$DELETED" == false ]] || exit 0
+          stable='^refs/tags/v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+          if [[ "$GITHUB_REF" == refs/heads/main ]]; then
+            echo 'tags=main latest' >> "$GITHUB_OUTPUT"
+          elif [[ "$GITHUB_REF" =~ $stable ]]; then
+            version=${GITHUB_REF#refs/tags/v}
+            (( ${#version} <= 128 )) || exit 0
+            # Different patch refs finish independently; never share a mutable minor tag.
+            echo "tags=$version" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Check Compose ignores unrelated shell credentials
+        env:
+          GITHUB_TOKEN: ambient-sentinel
+          FOXPROFILE_API_TOKEN: compose-test-token-at-least-24-chars
+        run: |
+          set -euo pipefail
+          docker compose -f docker-compose.example.yml config --format json |
+            jq -e '.services["ronc-profile"].environment |
+              .FOXPROFILE_API_TOKEN == env.FOXPROFILE_API_TOKEN and
+              (has("GITHUB_TOKEN") | not) and (tostring | contains("ambient-sentinel") | not)'
+
+      - name: Seed synthetic build-context exclusions
+        run: python3 deploy/check-build-context.py seed
 
       # The image targets x86_64 Linux (see docs/DEPLOY.md).
-      - uses: docker/build-push-action@v6
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           platforms: linux/amd64
           load: true
+          provenance: false
           push: false
           tags: ronc-profile:smoke
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
           cache-from: type=gha
-          cache-to: ${{ github.event_name == 'push' && 'type=gha,mode=max' || '' }}
+          cache-to: ${{ steps.release.outputs.tags && 'type=gha,mode=max' || '' }}
+
+      - name: Check every saved layer, including files hidden by later layers
+        id: save
+        run: |
+          set -euo pipefail
+          docker save ronc-profile:smoke -o "$RUNNER_TEMP/ronc.tar"
+          python3 deploy/check-build-context.py check < "$RUNNER_TEMP/ronc.tar"
+          image_id=$(docker image inspect --format '{{.Id}}' ronc-profile:smoke)
+          echo "image_id=$image_id" >> "$GITHUB_OUTPUT"
+          # The containerd store can report a manifest ID, not the config digest.
+          config=$(tar -xOf "$RUNNER_TEMP/ronc.tar" manifest.json | jq -er '.[0].Config')
+          digest=$(tar -xOf "$RUNNER_TEMP/ronc.tar" "$config" | sha256sum)
+          echo "config_digest=sha256:${digest%% *}" >> "$GITHUB_OUTPUT"
 
       - name: Smoke test image layout, entrypoint, health, and Vault loopback guard
         run: |
@@ -73,8 +110,16 @@ jobs:
               fi
             done
             test -f /app/src/assets/icon.png
+            test -s /app/src/assets/vault/change_password_urls.json
+            test -s /app/src/web/index.html
+            test -s /app/ronc_profile_mcp.py
+            # Empty volume: the real offline probe must request a fetch, not crash or pass.
+            rc=0
+            /app/.venv/bin/python /usr/local/bin/check-browser-assets.py || rc=$?
+            test "$rc" = 3
             /app/.venv/bin/python -c "
-          from pathlib import Path
+          import zxingcpp
+          from PIL import Image
           import src.server
           import src.api.app
           from src.core import config
@@ -161,54 +206,91 @@ jobs:
           sudo test -d "$SMOKE_DATA/.cache/fpgen"
           echo "SMOKE_TEST_PASSED"
 
+      - name: Reload the tested archive without registry access
+        id: reload
+        env:
+          EXPECTED_ID: ${{ steps.save.outputs.image_id }}
+        run: |
+          set -euo pipefail
+          docker image rm ronc-profile:smoke
+          docker load -i "$RUNNER_TEMP/ronc.tar"
+          actual=$(docker image inspect --format '{{.Id}}' ronc-profile:smoke)
+          test -n "$EXPECTED_ID"
+          test "$actual" = "$EXPECTED_ID"
+          echo "RELOAD_OK $actual"
+
+      - id: upload
+        if: steps.release.outputs.tags != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ronc-image-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ronc.tar
+          retention-days: 1
+          compression-level: 0
+          if-no-files-found: error
+
   publish:
     needs: build-and-smoke
-    if: ${{ github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.push == true) }}
+    if: github.event_name == 'push' && needs.build-and-smoke.outputs.tags != '' && needs.build-and-smoke.outputs.artifact != ''
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
       contents: read
       packages: write
+    env:
+      EXPECTED_CONFIG: ${{ needs.build-and-smoke.outputs.config_digest }}
     steps:
-      - uses: actions/checkout@v7
+      # No checkout, build, or code from the image runs with package write access.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          persist-credentials: false
+          artifact-ids: ${{ needs.build-and-smoke.outputs.artifact }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/image
+          digest-mismatch: error
 
-      # GHCR image names must be lowercase; the repository name is not.
-      - name: Compute image name
-        id: image
-        run: echo "name=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
+      - name: Verify the loaded image before logging in
+        env:
+          EXPECTED_ID: ${{ needs.build-and-smoke.outputs.image_id }}
+        run: |
+          set -euo pipefail
+          [[ "$EXPECTED_CONFIG" =~ ^sha256:[0-9a-f]{64}$ ]] || exit 1
+          docker load -i "$RUNNER_TEMP/image/ronc.tar"
+          actual=$(docker image inspect --format '{{.Id}}' ronc-profile:smoke)
+          if [[ "$actual" != "$EXPECTED_ID" ]]; then
+            # Different Docker stores may report different manifest IDs for the same config.
+            docker save ronc-profile:smoke -o "$RUNNER_TEMP/reloaded.tar"
+            config=$(tar -xOf "$RUNNER_TEMP/reloaded.tar" manifest.json | jq -er '.[0].Config')
+            digest=$(tar -xOf "$RUNNER_TEMP/reloaded.tar" "$config" | sha256sum)
+            test "sha256:${digest%% *}" = "$EXPECTED_CONFIG"
+          fi
 
-      - uses: docker/setup-buildx-action@v3
-
-      - name: Log in to GitHub Container Registry
-        uses: docker/login-action@v3
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      # Only the default branch (main) owns :latest; vX.Y.Z tags publish
-      # version tags without overwriting :latest.
-      - id: meta
-        uses: docker/metadata-action@v5
-        with:
-          images: ${{ steps.image.outputs.name }}
-          flavor: |
-            latest=false
-          tags: |
-            type=ref,event=branch
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
-            type=raw,value=latest,enable={{is_default_branch}}
-            type=sha
-
-      - uses: docker/build-push-action@v6
-        with:
-          context: .
-          platforms: linux/amd64
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+      - name: Promote the tested linux/amd64 image and verify each registry config
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAGS: ${{ needs.build-and-smoke.outputs.tags }}
+        run: |
+          set -euo pipefail
+          # A rerun retains its original SHA. Check the fully qualified ref under the
+          # workflow lock, once for the whole tag set, so a stale run cannot roll it back.
+          tip=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_REF" --jq '.sha')
+          [[ "$tip" =~ ^[0-9a-f]{40}$ ]] || { echo "Invalid ref response" >&2; exit 1; }
+          if [[ "$tip" != "$GITHUB_SHA" ]]; then
+            echo "Skipping stale promotion: $GITHUB_REF moved to $tip"
+            exit 0
+          fi
+          unset GH_TOKEN
+          read -ra tags <<< "$RELEASE_TAGS"
+          repo=$(tr '[:upper:]' '[:lower:]' <<< "$GITHUB_REPOSITORY")
+          for tag in "${tags[@]}"; do
+            target="ghcr.io/$repo:$tag"
+            docker tag ronc-profile:smoke "$target"
+            docker push --platform linux/amd64 "$target"
+            remote=$(docker buildx imagetools inspect --raw "$target" | jq -er '.config.digest')
+            test "$remote" = "$EXPECTED_CONFIG"
+          done

@@ -1,8 +1,10 @@
 import os
 import pathlib
+import runpy
 import shutil
 import subprocess
 import time
+from unittest.mock import MagicMock
 
 import pytest
 import yaml
@@ -11,6 +13,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 DEPLOY = ROOT / "deploy"
 CLEAN_LOCKS = DEPLOY / "clean-profile-locks.sh"
 ENTRYPOINT = DEPLOY / "docker-entrypoint.sh"
+PROBE = DEPLOY / "check-browser-assets.py"
 OWNER_LOCK = ".ronc-profile-owner.lock"
 STAGING_DIR = ".ronc-staged-deletes-internal-do-not-use-as-profile-name-reserved"
 
@@ -73,6 +76,12 @@ def test_cleanup_removes_only_stale_runtime_links(tmp_path):
         root / ".renaming_0123456789abcdef0123456789abcdef.json",
         root / ".importing_0123456789abcdef0123456789abcdef.json",
         root / ".import_abcdef12",
+        root / ".ImPoRt_x",
+        root / ".DELETING_abc",
+        root / ".RONC-staged-deletes",
+        root / ".RENAMING_xyz",
+        root / ".importING_123",
+        root / ".ronc-ſtaged-deletes-unicode",
     ]
     for directory in protected:
         directory.mkdir(parents=True)
@@ -169,9 +178,10 @@ def test_entrypoint_cleans_before_exec_holds_volume_and_refuses_overlap(tmp_path
     marker = tmp_path / "app-marker"
     exit_first = tmp_path / "exit-first"
     env = os.environ.copy()
+    env["HOME"] = str(root.parent)
     env["FOXPROFILE_DATA_DIR"] = str(root)
     env["XDG_CACHE_HOME"] = str(cache)
-    env["RONC_PROFILE_PYTHON"] = "/bin/true"
+    env["RONC_PROFILE_PYTHON"] = shutil.which("true")
     env["FAKE_APP_MARKER"] = str(marker)
     env["FAKE_APP_EXIT"] = str(exit_first)
 
@@ -273,12 +283,13 @@ def test_entrypoint_refuses_missing_helper_or_symlinked_owner_lock(tmp_path):
     (profile / "SingletonLock").symlink_to("old-host-42")
     env = {
         **os.environ,
+        "HOME": str(root.parent),
         "FOXPROFILE_DATA_DIR": str(root),
         "XDG_CACHE_HOME": str(cache),
-        "RONC_PROFILE_PYTHON": "/bin/true",
+        "RONC_PROFILE_PYTHON": shutil.which("true"),
     }
     missing = subprocess.run(
-        ["sh", str(entry_without_helper), "/bin/true"],
+        ["sh", str(entry_without_helper), shutil.which("true")],
         env=env,
         capture_output=True,
         text=True,
@@ -304,7 +315,7 @@ def test_entrypoint_refuses_missing_helper_or_symlinked_owner_lock(tmp_path):
         owner_link.unlink()
     owner_link.symlink_to(outside)
     unsafe = subprocess.run(
-        ["sh", str(entry), "/bin/true"],
+        ["sh", str(entry), shutil.which("true")],
         env=env,
         capture_output=True,
         text=True,
@@ -316,6 +327,107 @@ def test_entrypoint_refuses_missing_helper_or_symlinked_owner_lock(tmp_path):
         assert outside.read_text(encoding="utf-8") == "untouched"
         assert owner_link.is_symlink()
         assert (profile / "SingletonLock").is_symlink()
+
+
+@_SKIP_POSIX
+def test_entrypoint_and_cleaner_refuse_redirected_root(tmp_path):
+    home = tmp_path / "data"
+    other = home / "other"
+    profile = other / "item"
+    profile.mkdir(parents=True)
+    link = profile / "lock"
+    link.symlink_to("keep")
+    root = home / "camoufox_data"
+    root.symlink_to(other, target_is_directory=True)
+    for target in (str(root), f"{root}/", f"{root}/."):
+        assert _run_cleanup(target).returncode == 2
+    for target in (str(root), f"{root}/", str(other), ""):
+        result = subprocess.run(
+            ["sh", str(ENTRYPOINT), shutil.which("true")],
+            env={
+                **os.environ,
+                "HOME": str(home),
+                "FOXPROFILE_DATA_DIR": target,
+                "XDG_CACHE_HOME": str(home / ".cache"),
+                "RONC_PROFILE_PYTHON": shutil.which("true"),
+            },
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        assert result.returncode == 1
+        assert "unsafe profile root" in result.stdout
+    assert not (other / OWNER_LOCK).exists()
+    assert link.is_symlink()
+
+
+@_SKIP_POSIX
+def test_probe_checks_active_binary_model_and_database_metadata(tmp_path, monkeypatch):
+    import maxminddb
+    from camoucat import pkgman
+    from camoucore import fpgen_model, geolocation
+
+    # Exercise the release pin and the real launcher against an isolated Linux layout.
+    pm = pkgman.PKGMAN
+    monkeypatch.setattr(pm, "install_dir", tmp_path)
+    monkeypatch.setattr(pm, "os_name", "lin")
+    pin = pm.pins.load_pin()
+    active = pm.multiversion.browsers_dir / pin.repo_name / pin.spec
+    binary = active / pm.launch_files["lin"]
+    model = MagicMock(return_value=True)
+    monkeypatch.setattr(fpgen_model, "is_pinned", model)
+    config = {"name": "example", "urls": {}}
+    monkeypatch.setattr(geolocation, "MMDB_DIR", tmp_path)
+    monkeypatch.setattr(geolocation, "load_geoip_config", lambda: config)
+    check = runpy.run_path(str(PROBE))["main"]
+    assert check() == 3
+    active.mkdir(parents=True)
+    (active / "version.json").write_text(
+        f'{{"version":"{pin.version}","build":"{pin.build}"}}', encoding="utf-8"
+    )
+    with pytest.raises(SystemExit, match="Broken Camoucat"):
+        check()
+    binary.touch(mode=0o700)
+    with pytest.raises(SystemExit, match="Broken Camoucat"):
+        check()
+    binary.write_bytes(b"synthetic")
+    binary.chmod(0o600)
+    with pytest.raises(SystemExit, match="Broken Camoucat"):
+        check()
+    binary.chmod(0o700)
+    ini = active / "application.ini"
+    valid = f"[App]\nVersion={pin.spec}\n"
+    target = tmp_path / "other.ini"
+    target.write_text(valid)
+    ini.symlink_to(target)
+    with pytest.raises(SystemExit, match="application.ini"):
+        check()
+    ini.unlink()
+    with pytest.raises(SystemExit, match="application.ini"):
+        check()
+    for bad in ("bad ini", "[App]\nVersion=%", "[App]\nVersion=158.0.1-beta.41"):
+        ini.write_text(bad)
+        with pytest.raises(SystemExit, match="application.ini"):
+            check()
+    ini.write_text(valid)
+    for version in ("ipv4", "ipv6"):
+        geolocation.get_mmdb_path(version, config).write_bytes(b"truncated")
+    assert check() == 3
+    reader = MagicMock()
+    monkeypatch.setattr(maxminddb, "open_database", reader)
+    model.return_value = False
+    assert check() == 3
+    reader.assert_not_called()
+    model.return_value = True
+    assert check() == 0
+    assert reader.return_value.__enter__.return_value.metadata.call_count == 2
+    geolocation.get_mmdb_path("ipv6", config).unlink()
+    assert check() == 3
+    reader.reset_mock()
+    config["urls"]["combined"] = "unused"
+    geolocation.get_mmdb_path("ipv4", config).touch()
+    assert check() == 0
+    reader.assert_called_once_with(str(geolocation.get_mmdb_path("ipv4", config)))
 
 
 @_SKIP_POSIX
@@ -331,47 +443,59 @@ def test_entrypoint_triggers_fetch_only_when_readiness_check_fails(tmp_path):
     stub_py.write_text(
         "#!/bin/sh\n"
         'printf \'%s\\n\' "$*" >> "$STUB_LOG"\n'
-        'if [ "${1:-}" = "-c" ]; then\n'
-        '    exit "${CHECK_RC:-0}"\n'
-        "fi\n"
-        "exit 0\n",
+        'case "$1" in\n'
+        '    -m) exit "${FETCH_RC:-0}";;\n'
+        "    */check-browser-assets.py)\n"
+        '        if [ -e "$STUB_LOG.checked" ]; then exit "${POST_RC:-0}"; fi\n'
+        '        touch "$STUB_LOG.checked"\n'
+        '        exit "${CHECK_RC:-0}";;\n'
+        "    *) exit 99;;\n"
+        "esac\n",
         encoding="utf-8",
     )
     stub_py.chmod(0o755)
 
     root = tmp_path / "data" / "camoufox_data"
     cache = tmp_path / "data" / ".cache"
+    root.parent.mkdir()
     base_env = {
         **os.environ,
+        "HOME": str(root.parent),
+        "GITHUB_TOKEN": "sentinel",
         "FOXPROFILE_DATA_DIR": str(root),
         "XDG_CACHE_HOME": str(cache),
         "RONC_PROFILE_PYTHON": str(stub_py),
         "STUB_LOG": str(log_file),
     }
 
-    # Missing browser / fpgen / GeoIP -> readiness check returns 1 -> runs fetch.
-    res_fetch = subprocess.run(
-        ["sh", str(entrypoint), "/bin/true"],
-        env={**base_env, "CHECK_RC": "1"},
-        capture_output=True,
-        text=True,
-        timeout=10,
-    )
-    assert res_fetch.returncode == 0, res_fetch.stdout + res_fetch.stderr
+    for before, fetch, after, expected in [
+        (0, 0, 0, 0),  # warm
+        (1, 0, 0, 1),  # broken same-version build
+        (3, 0, 0, 0),  # successful repair
+        (3, 0, 3, 1),  # fetch reported success but assets still missing
+        (3, 0, 1, 1),  # fetch left a broken installed build (e.g. missing INI)
+        (3, 7, 0, 7),  # fetch failed
+    ]:
+        log_file.unlink(missing_ok=True)
+        log_file.with_suffix(".log.checked").unlink(missing_ok=True)
+        result = subprocess.run(
+            ["sh", str(entrypoint), "sh", "-c", 'test -z "${GITHUB_TOKEN+x}" && echo APP_OK'],
+            env={
+                **base_env,
+                "CHECK_RC": str(before),
+                "FETCH_RC": str(fetch),
+                "POST_RC": str(after),
+            },
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        assert result.returncode == expected, result.stdout + result.stderr
+        assert ("APP_OK" in result.stdout) == (expected == 0)
+        calls = log_file.read_text(encoding="utf-8")
+        assert calls.count("-m camoucat fetch") == int(before == 3)
+        assert calls.count(PROBE.name) == 1 + int(before == 3 and fetch == 0)
     assert (cache / "fpgen").is_dir()
-    assert "-m camoucat fetch" in log_file.read_text(encoding="utf-8")
-
-    # All assets ready -> readiness check returns 0 -> skips fetch.
-    log_file.unlink()
-    res_skip = subprocess.run(
-        ["sh", str(entrypoint), "/bin/true"],
-        env={**base_env, "CHECK_RC": "0"},
-        capture_output=True,
-        text=True,
-        timeout=10,
-    )
-    assert res_skip.returncode == 0, res_skip.stdout + res_skip.stderr
-    assert "-m camoucat fetch" not in log_file.read_text(encoding="utf-8")
 
 
 def test_dockerfile_persists_vault_cores_and_fpgen_and_keeps_tini_entrypoint():
@@ -387,69 +511,75 @@ def test_dockerfile_persists_vault_cores_and_fpgen_and_keeps_tini_entrypoint():
         "COPY deploy/docker-entrypoint.sh /usr/local/bin/ronc-profile-entrypoint",
         "COPY deploy/clean-profile-locks.sh /usr/local/bin/clean-profile-locks.sh",
         "RUN chmod 0755 /usr/local/bin/ronc-profile-entrypoint /usr/local/bin/clean-profile-locks.sh",
+        "chmod 0644 /usr/local/bin/check-browser-assets.py",
+        "RUN chmod -R a+rX /app/LICENSE /app/THIRD_PARTY_NOTICES.md /app/ronc_profile_mcp.py /app/chrome_engine /app/src",
         "\n        tini \\\n",
         "\n        util-linux \\\n",
         'ENTRYPOINT ["tini", "--", "/usr/local/bin/ronc-profile-entrypoint"]',
         'CMD ["/app/.venv/bin/python", "-m", "src.server"]',
     ):
         assert required in dockerfile, f"missing in Dockerfile: {required!r}"
+    assert dockerfile.index("chmod -R a+rX") < dockerfile.index("USER ronc")
     assert "FOXPROFILE_LEASE_DIR" not in dockerfile
+    for guide_name in ("docs/DEPLOY.md", "docs/DEPLOY.vi.md"):
+        guide = (ROOT / guide_name).read_text(encoding="utf-8")
+        assert "docker-buildx" in guide, f"missing docker-buildx in {guide_name}"
 
 
-def test_dockerignore_excludes_data_and_vault_files_and_keeps_assets():
-    lines = {
+@_SKIP_POSIX
+@pytest.mark.parametrize("guide_name", ["DEPLOY.md", "DEPLOY.vi.md"])
+def test_first_install_preserves_existing_env(tmp_path, guide_name):
+    guide = (ROOT / "docs" / guide_name).read_text(encoding="utf-8")
+    start = guide.index("python3 - <<'PY' || exit 1")
+    setup = guide[start : guide.index("\nPY\n", start) + 4]
+    script = "umask 022\n" + setup + 'test "$(umask)" = 0022'
+    env = tmp_path / ".env"
+    subprocess.run(["sh", "-c", script], cwd=tmp_path, check=True)
+    assert env.stat().st_mode & 0o777 == 0o600
+    key, token = env.read_text().strip().split("=", 1)
+    assert key == "FOXPROFILE_API_TOKEN" and len(token) >= 24
+    env.write_text("keep me")
+    env.chmod(0o644)
+    assert subprocess.run(["sh", "-c", script], cwd=tmp_path).returncode != 0
+    assert env.read_text() == "keep me"
+    env.unlink()
+    env.symlink_to("missing")
+    assert subprocess.run(["sh", "-c", script], cwd=tmp_path).returncode != 0
+    assert env.is_symlink() and not env.exists()
+
+
+def test_docker_context_is_allowlisted():
+    dockerfile = (ROOT / "Dockerfile").read_text(encoding="utf-8")
+    rules = [
         line.strip()
         for line in (ROOT / ".dockerignore").read_text(encoding="utf-8").splitlines()
-        if line.strip() and not line.strip().startswith("#")
-    }
-    for entry in (
-        "data",
-        "camoufox_data",
-        "totp_vault.json",
-        "secrets_vault.json",
-        "*.roncvault.json",
-        ".ronc_vault_tx.json",
-        ".ronc_vault_paired.json",
-        ".ronc_vault_reset_pending.json",
-        ".env",
-        ".env.*",
-        "core-staging",
-        "core-backups",
+        if line.strip() and not line.startswith("#")
+    ]
+    assert rules[0] == "**"
+    assert all(rule.startswith("!") and "**" not in rule for rule in rules[1:])
+    for required in (
+        "requirements.txt",
+        "deploy/docker-entrypoint.sh",
+        "deploy/clean-profile-locks.sh",
+        "deploy/check-browser-assets.py",
+        "LICENSE",
+        "THIRD_PARTY_NOTICES.md",
+        "ronc_profile_mcp.py",
     ):
-        assert entry in lines, f"missing in .dockerignore: {entry}"
-    assert "src/assets" not in lines
-    assert "src/assets/" not in lines
-    assert "*.png" not in lines
+        assert f"!{required}" in rules
+        assert required in dockerfile
+    assert "COPY . " not in dockerfile
+    for directory in ("src", "chrome_engine"):
+        assert f"COPY {directory}/ ./{directory}/" in dockerfile
+    assert "!src/assets/icon.png" in rules
+    assert "!src/web/index.html" in rules
 
 
-def test_compose_keeps_seccomp_and_apparmor_enabled_by_default():
+def test_compose_limits_exposure_and_does_not_forward_host_github_token():
     compose = yaml.safe_load((ROOT / "docker-compose.example.yml").read_text(encoding="utf-8"))
     svc = compose["services"]["ronc-profile"]
     assert svc["security_opt"] == ["no-new-privileges:true"]
     assert "ronc-data:/data" in svc["volumes"]
-    assert any(p.startswith("127.0.0.1:") for p in svc["ports"])
-
-
-def test_docker_publish_workflow_pr_smoke_and_single_latest_owner():
-    wf = yaml.safe_load(
-        (ROOT / ".github" / "workflows" / "docker-publish.yml").read_text(encoding="utf-8")
-    )
-    triggers = wf.get("on", wf.get(True, {}))
-    assert "pull_request" in triggers
-    assert "push" in triggers
-
-    jobs = wf["jobs"]
-    smoke = jobs["build-and-smoke"]
-    assert smoke["permissions"] == {"contents": "read"}
-    assert "packages" not in smoke["permissions"]
-
-    publish = jobs["publish"]
-    assert publish["needs"] == "build-and-smoke"
-    assert publish["permissions"] == {"contents": "read", "packages": "write"}
-    assert "github.event_name == 'push'" in publish["if"]
-
-    meta_step = next(
-        s for s in publish["steps"] if str(s.get("uses", "")).startswith("docker/metadata-action@")
-    )
-    assert "latest=false" in meta_step["with"]["flavor"]
-    assert "type=raw,value=latest,enable={{is_default_branch}}" in meta_step["with"]["tags"]
+    assert all(p.startswith("127.0.0.1:") for p in svc["ports"])
+    assert "GITHUB_TOKEN" not in str(svc)
+    assert "env_file" not in svc

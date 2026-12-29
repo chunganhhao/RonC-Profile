@@ -189,6 +189,13 @@ secrets_vault.json
 *.roncvault.json
 .ronc_vault_tx.json
 .ronc_vault_paired.json
+.ronc_vault_reset_pending.json
+vault-archived-*/
+.ronc-vault-archived-*/
+.ronc_reset_*.tmp
+.ronc_tmp_*.tmp
+.totp_vault_*.tmp
+.proxies_*.tmp
 .tx-*.tmp
 preferences.json
 logs/

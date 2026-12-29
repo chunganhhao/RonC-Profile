@@ -8,8 +8,8 @@
 
 ### Thêm
 
-- Bổ sung hỗ trợ triển khai bằng Docker: `Dockerfile` nền Debian 13 slim (UID 1000, `tini`, `util-linux`, Xvfb), `.dockerignore` (loại `data/`, file Vault và artifact local), `docker-compose.example.yml` (giữ nguyên `seccomp`/`AppArmor` mặc định của Docker), lưu bền vững trong `/data` cho file Vault, core staging/backups, Camoucat cố định, cơ sở dữ liệu GeoIP và model `fpgen`, cùng cơ chế khởi động tự giữ `flock` độc quyền để dọn symlink khóa trình duyệt cũ (`deploy/docker-entrypoint.sh` + `deploy/clean-profile-locks.sh`). Cập nhật `docs/DEPLOY.md` / `docs/DEPLOY.vi.md` (gồm `GITHUB_TOKEN`, cập nhật bằng `docker compose pull` và lưu ý Vault loopback).
-- Bổ sung workflow GitHub Actions `Docker image` (`.github/workflows/docker-publish.yml`): PR chạy `build-and-smoke` không cấp `packages: write` (kiểm tra cấu trúc image, health, dọn lock cũ và chặn Vault qua bridge), và push lên `main` hoặc tag `vX.Y.Z` phát hành lên GHCR (`ghcr.io/chunganhhao/ronc-profile`) với `:latest` chỉ thuộc về `main` (`flavor: latest=false`). Đồng tác giả với `@haiphamhoang` (PR #102).
+- Thêm Docker Compose cho Linux amd64. Chỉ đưa mã và tài nguyên cần thiết vào image; giữ seccomp/AppArmor mặc định. Một container giữ khóa trên volume riêng, dọn symlink khóa cũ và kiểm tra Camoucat, fpgen, GeoIP trước khi mở API. Xem [hướng dẫn](docs/DEPLOY.vi.md).
+- CI kiểm tra từng layer, chạy thử API và nạp lại image đã lưu trên PR. Chạy thủ công không phát hành. Chỉ commit hiện tại của main cập nhật `:main` và `:latest` trên GHCR; bản ổn định `vX.Y.Z` chỉ phát hành `:X.Y.Z`, không cập nhật tag chung cho cả dòng minor. Đồng tác giả với `@haiphamhoang` (PR #102).
 
 ## 2.6.1 - 2026-12-28
 
