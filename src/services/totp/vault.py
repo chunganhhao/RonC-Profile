@@ -117,6 +117,7 @@ _FORMAT_VERSION = 1
 _ROW_VERSION_KEY = secrets.token_bytes(32)
 _PAIRED_MARKER_NAME = ".ronc_vault_paired.json"
 _TX_JOURNAL_NAME = ".ronc_vault_tx.json"
+_RESET_PENDING_NAME = ".ronc_vault_reset_pending.json"
 _SECRETS_SIBLING_NAME = "secrets_vault.json"
 
 __all__ = [
@@ -469,12 +470,18 @@ class TotpVaultService:
 
     def _paired_artifacts_exist(self) -> bool:
         secrets_path, marker_path, journal_path = self._sibling_paired_paths()
-        return any(os.path.exists(p) for p in (secrets_path, marker_path, journal_path))
+        pending_path = str(Path(secrets_path).parent / _RESET_PENDING_NAME)
+        return any(
+            os.path.lexists(p) for p in (secrets_path, marker_path, journal_path, pending_path)
+        )
 
     def _check_paired_write_allowed_locked(
         self, raw: bytes | None = None, *, disallow_when_paired: bool = False
     ) -> None:
         secrets_path, marker_path, journal_path = self._sibling_paired_paths()
+        pending_path = str(Path(secrets_path).parent / _RESET_PENDING_NAME)
+        if os.path.lexists(pending_path):
+            raise VaultCorruptionError("Vault reset is incomplete")
         secrets_exists = os.path.exists(secrets_path)
         marker_exists = os.path.exists(marker_path)
         totp_exists = raw is not None or os.path.exists(self.file_path)
@@ -795,11 +802,14 @@ class TotpVaultService:
                 return
         with self._lock:
             secrets_path, marker_path, journal_path = self._sibling_paired_paths()
-            if (
-                os.path.exists(secrets_path)
-                or os.path.exists(marker_path)
-                or os.path.exists(journal_path)
-            ):
+            pending_path = str(Path(secrets_path).parent / _RESET_PENDING_NAME)
+            if os.path.lexists(pending_path) and os.path.lexists(self.file_path):
+                self._corrupt_error = "Vault reset is incomplete"
+                self._locked = True
+                self._clear_key_locked()
+                self._last_store_key = None
+                return
+            if any(os.path.lexists(p) for p in (secrets_path, marker_path, journal_path)):
                 try:
                     with multi_store_lease([secrets_path, self.file_path]):
                         from ..vault.coordinator import recover_pending_tx_on_disk
@@ -866,11 +876,7 @@ class TotpVaultService:
             return
         secrets_path, marker_path, journal_path = self._sibling_paired_paths()
         with self._lock, multi_store_lease([secrets_path, self.file_path]):
-            if (
-                os.path.exists(secrets_path)
-                or os.path.exists(marker_path)
-                or os.path.exists(journal_path)
-            ):
+            if any(os.path.lexists(p) for p in (secrets_path, marker_path, journal_path)):
                 from ..vault.coordinator import recover_pending_tx_on_disk
 
                 recover_pending_tx_on_disk(
@@ -884,6 +890,8 @@ class TotpVaultService:
 
     @contextlib.contextmanager
     def _run_write_tx_locked(self, *, disallow_when_paired: bool = False):
+        if self._coordinator is not None and self._coordinator._disk_state == "fresh_install":
+            self._coordinator._finish_pending_reset_before_fresh_write_locked()
         prev_entries = dict(self._entries)
         prev_enc = self._encrypted
         prev_locked = self._locked
@@ -1309,7 +1317,7 @@ class TotpVaultService:
                     raise VaultPairingError("totp_missing")
                 if state == "missing_secrets_partner":
                     raise VaultPairingError("secrets_missing")
-                paired = self._coordinator.is_paired_on_disk()
+                paired = state == "paired_encrypted"
                 return self._coordinator._delete_totp_entry_locked(
                     entry_id,
                     paired=paired,
@@ -1979,7 +1987,7 @@ class TotpVaultService:
                     raise VaultPairingError("totp_missing")
                 if state == "missing_secrets_partner":
                     raise VaultPairingError("secrets_missing")
-                paired = self._coordinator.is_paired_on_disk()
+                paired = state == "paired_encrypted"
                 return self._coordinator._merge_totp_backup_locked(incoming, paired=paired)
         with self._write_transaction():
             paired_on_disk = self._paired_artifacts_exist()

@@ -7275,9 +7275,10 @@ function openTotpVaultModal() {
     const bodyEl = h("div", { class: "modal-body" });
     const msgEl = h("div", { class: "msg", role: "status" });
     const showMsg = (kind, text) => {
+      const display = kind === "err" && text === "reset_unverified" ? t("vlt_reset_incomplete") : (text || "");
       msgEl.className = kind ? "msg " + (kind === "err" ? "err" : (kind === "info" ? "info" : "ok")) : "msg";
-      msgEl.textContent = text || "";
-      msgEl.style.display = text ? "block" : "none";
+      msgEl.textContent = display;
+      msgEl.style.display = display ? "block" : "none";
     };
     const clearMsg = () => showMsg("", "");
 
@@ -9139,7 +9140,9 @@ function handleVaultError(err, msgCb = null) {
   }
   const text = err.status === 429 && err.retryAfter
     ? t("vlt_throttle_err", { s: err.retryAfter })
-    : (err.status === 403 && err.vaultReason === "invalid_passphrase" ? t("vlt_unlock_err") : (err.message || "Error"));
+    : (err.status === 403 && err.vaultReason === "invalid_passphrase" ? t("vlt_unlock_err")
+    : (err.status === 409 && (err.vaultReason === "reset_unverified" || err.message === "reset_unverified") ? t("vlt_reset_incomplete")
+    : (err.message || "Error")));
   if (msgCb) msgCb(text);
   else toast(text, true);
   return false;
@@ -11602,8 +11605,11 @@ function openVaultRecoveryModal({ defaultTab = "recover" } = {}) {
       } catch (err) {
         if (op !== vaultRecoveryOp) return;
         if (!err?.status || err.status >= 500 || err.status === 408 || err.status === 409) {
-          if (!reset && err?.status === 409) {
-            op.conflict = err.message === "secrets_missing" ? "secrets_missing" : "changed";
+          if (err?.status === 409) {
+            if (!reset) op.conflict = err.message === "secrets_missing" ? "secrets_missing" : "changed";
+            else if (err.vaultReason === "reset_unverified" || err.message === "reset_unverified") {
+              op.error = t("vlt_reset_incomplete");
+            }
           }
           closeFromSubmit();
           return checkRecoveryOutcome(op);

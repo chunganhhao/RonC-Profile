@@ -3307,7 +3307,9 @@ def test_live_rejected_generation_warns_without_restoring_key(tmp_path, monkeypa
                 await page.click("#vlt-settings-btn")
                 for previous_uncertain in [False, True]:
                     if previous_uncertain:
-                        async with _hold_vault_response(page, env, "recovery-key", drop=True) as gate:
+                        async with _hold_vault_response(
+                            page, env, "recovery-key", drop=True
+                        ) as gate:
                             await page.fill("#vs-rec-cur-pw", "InitialPass!42")
                             await page.click("#vs-rec-gen-btn")
                             await gate.wait_started()
@@ -3478,5 +3480,122 @@ def test_live_resume_markerless_reset_with_remaining_totp(
                 (archive,) = tmp_path.glob("vault-archived-*")
                 assert (archive / totp.name).read_bytes() == original
                 assert not totp.exists() and not (tmp_path / c.RESET_PENDING_NAME).exists()
+
+    loop.run_until_complete(run())
+
+
+def test_live_last_claim_standalone_2fa_and_reset_unverified_ui(
+    tmp_path, monkeypatch, live_browser
+):
+    from src.services.vault import coordinator as c
+
+    _forbid_real_pm(monkeypatch)
+    loop, browser = live_browser
+    claim = c._rename_claim_file
+
+    def interrupt(src, dst):
+        claim(src, dst)
+        raise OSError("stop after last claim")
+
+    async def run():
+        # Case 1: crash after last claim -> Setup -> Open Standalone 2FA -> add entry -> no brick -> Setup -> Reset
+        case1 = tmp_path / "case1"
+        case1.mkdir()
+        with LiveVaultServer(case1, encrypted_pw=None) as env:
+            env.vc.setup("InitialPass!42")
+            Path(env.totp_path).unlink()
+            Path(env.vc.marker_path).unlink()
+            with monkeypatch.context() as mp:
+                mp.setattr(c, "_rename_claim_file", interrupt)
+                with pytest.raises(OSError, match="stop after last claim"):
+                    env.vc.reset_archive("RESET")
+            assert (case1 / c.RESET_PENDING_NAME).exists()
+            (arch1,) = case1.glob("vault-archived-*")
+            saved_s1 = (arch1 / "secrets_vault.json").read_bytes()
+            async with await browser.new_context() as ctx:
+                page = await ctx.new_page()
+                page.on("response", env.track_response)
+                await _pause_poll_clock(page)
+                async with page.expect_response("**/api/v1/totp/status") as boot_totp:
+                    await page.goto(env.base_url, wait_until="domcontentloaded")
+                boot_st = await (await boot_totp.value).json()
+                assert boot_st["encrypted"] is False and boot_st["locked"] is False
+                assert boot_st["paired"] is False
+                await page.click("#vault-btn")
+                await page.wait_for_selector("#vlt-open-2fa-btn")
+                await page.click("#vlt-open-2fa-btn")
+                await page.get_by_role("button", name="Add / Import").click()
+                await page.fill("#tv-issuer", "Acme")
+                await page.fill("#tv-account", "u@example.com")
+                await page.fill("#tv-secret", "JBSWY3DPEHPK3PXP")
+                # Damaged archive -> standalone 2FA modal shows friendly vlt_reset_incomplete, not raw code
+                (arch1 / "secrets_vault.json").write_bytes(b"")
+                async with page.expect_response("**/api/v1/totp/entries") as bad_add:
+                    await page.get_by_role("button", name="Save Entry").click()
+                assert (await bad_add.value).status == 409
+                await page.wait_for_function(
+                    "() => document.body.innerText.includes('Reset could not be verified')"
+                )
+                assert (case1 / c.RESET_PENDING_NAME).exists()
+                assert not Path(env.totp_path).exists()
+                # Repair archive -> retry succeeds cleanly with zero corruption banner
+                (arch1 / "secrets_vault.json").write_bytes(saved_s1)
+                async with page.expect_response("**/api/v1/totp/entries") as add_resp:
+                    await page.get_by_role("button", name="Save Entry").click()
+                assert (await add_resp.value).status == 201
+                await page.wait_for_timeout(150)
+                assert "2FA Vault File Corrupted" not in await page.locator("body").inner_text()
+                assert not (case1 / c.RESET_PENDING_NAME).exists()
+                await page.keyboard.press("Escape")
+                await page.wait_for_selector("#vlt-setup-pw")
+                await page.fill("#vlt-setup-pw", "NewMaster!42")
+                await page.fill("#vlt-setup-conf", "NewMaster!42")
+                async with page.expect_response("**/api/v1/vault/setup") as setup_resp:
+                    await page.click("#vlt-setup-submit")
+                assert (await setup_resp.value).status == 200
+                await page.click("#vlt-lock-btn")
+                await page.click("#vlt-forgot-btn")
+                await page.click("#vr-tab-reset")
+                await page.fill("#vr-reset-confirm", "RESET")
+                async with page.expect_response("**/api/v1/vault/reset") as reset_resp:
+                    await page.click("#vr-reset-btn")
+                assert (await reset_resp.value).status == 200
+                await page.wait_for_selector("#vlt-setup-pw")
+
+        # Case 2: damaged archive after last claim -> Reset 409 & Setup 409 both show vlt_reset_incomplete
+        case2 = tmp_path / "case2"
+        case2.mkdir()
+        with LiveVaultServer(case2, encrypted_pw=None) as env2:
+            env2.vc.setup("InitialPass!42")
+            Path(env2.totp_path).unlink()
+            Path(env2.vc.marker_path).unlink()
+            Path(env2.secrets_path).write_bytes(b"{")
+
+            def interrupt_and_damage(src, dst):
+                claim(src, dst)
+                (arch,) = case2.glob("vault-archived-*")
+                (arch / "secrets_vault.json").write_bytes(b"")
+
+            async with _open_app_page(browser, env2, pause_clock=True) as page:
+                await page.click("#vault-btn")
+                await page.click("#vlt-corrupt-reset-btn")
+                await page.fill("#vr-reset-confirm", "RESET")
+                with monkeypatch.context() as mp:
+                    mp.setattr(c, "_rename_claim_file", interrupt_and_damage)
+                    async with page.expect_response("**/api/v1/vault/reset") as r_info:
+                        await page.click("#vr-reset-btn")
+                    assert (await r_info.value).status == 409
+                await page.wait_for_selector("#vlt-setup-pw")
+                msg = await page.locator(".vault-gate-card .msg").first.inner_text()
+                assert "Reset could not be verified" in msg
+                assert "ready for setup" not in msg
+                await page.fill("#vlt-setup-pw", "NewMaster!42")
+                await page.fill("#vlt-setup-conf", "NewMaster!42")
+                async with page.expect_response("**/api/v1/vault/setup") as s_info:
+                    await page.click("#vlt-setup-submit")
+                assert (await s_info.value).status == 409
+                msg2 = await page.locator(".vault-gate-card .msg").first.inner_text()
+                assert "Reset could not be verified" in msg2
+                assert msg2.strip() != "reset_unverified"
 
     loop.run_until_complete(run())

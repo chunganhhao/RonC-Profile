@@ -1060,9 +1060,7 @@ def test_cores_api_unmounted_external_volume_get_200_and_stage_409(tmp_path, mon
     monkeypatch.setattr(chrome_release.platform, "machine", lambda: "arm64")
     # The test's own profile data can live on another mounted /Volumes disk.
     ismount = app_config.os.path.ismount
-    monkeypatch.setattr(
-        app_config.os.path, "ismount", lambda p: Path(p) != missing and ismount(p)
-    )
+    monkeypatch.setattr(app_config.os.path, "ismount", lambda p: Path(p) != missing and ismount(p))
 
     container = Container()
     with TestClient(create_app(container), base_url="http://127.0.0.1") as client:

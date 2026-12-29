@@ -2622,3 +2622,125 @@ def test_reset_markerless_last_claim(tmp_path, monkeypatch, legacy_setup, corrup
     assert new != archive and (archive / s.name).read_bytes() == original
     assert ((new / s.name).read_bytes(), (new / t.name).read_bytes()) == before
     assert not pending.exists() and not slot.exists()
+
+
+@pytest.mark.parametrize("markerless", [False, True])
+@pytest.mark.parametrize("action", ["add_entry", "set_master_password", "import_backup"])
+def test_standalone_totp_write_finishes_or_blocks_pending_reset_after_last_claim(
+    tmp_path, monkeypatch, markerless, action
+):
+    from src.services.vault import coordinator as c
+
+    vc, sv, tv = _make_pair(tmp_path)
+    vc.setup("InitialPass!42")
+    s, t, m = Path(sv.file_path), Path(tv.file_path), Path(vc.marker_path)
+    backup = None
+    if action == "import_backup":
+        donor_dir = tmp_path / "donor"
+        donor_dir.mkdir()
+        donor_tv = TotpVaultService(str(donor_dir / "totp_vault.json"))
+        donor_tv.add_entry(issuer="BackupCo", account="b@example.com", secret="JBSWY3DPEHPK3PXP")
+        backup = donor_tv.export_encrypted_backup("BackupPass!123")
+    if markerless:
+        t.unlink()
+        m.unlink()
+        last_src = s
+    else:
+        last_src = m
+    saved_s = s.read_bytes()
+    claim = c._rename_claim_file
+
+    def interrupt(src, dst):
+        claim(src, dst)
+        if src == last_src:
+            raise OSError("stop after last claim")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(c, "_rename_claim_file", interrupt)
+        with pytest.raises(OSError, match="stop after last claim"):
+            vc.reset_archive("RESET")
+
+    pending = tmp_path / c.RESET_PENDING_NAME
+    (archive,) = tmp_path.glob("vault-archived-*")
+    (slot,) = tmp_path.glob(".ronc-vault-archived-*-secrets/original")
+    assert pending.exists() and not t.exists() and not s.exists() and not m.exists()
+
+    def _run_action(svc: TotpVaultService) -> None:
+        if action == "add_entry":
+            svc.add_entry(issuer="Acme", account="u@example.com", secret="JBSWY3DPEHPK3PXP")
+        elif action == "set_master_password":
+            svc.set_master_password("StandalonePw!99")
+        else:
+            svc.import_encrypted_backup(backup, "BackupPass!123")
+
+    restarted, _, restarted_tv = _make_pair(tmp_path)
+    (archive / s.name).write_bytes(b"damaged")
+    with pytest.raises(VaultConflictError) as exc_info:
+        _run_action(restarted_tv)
+    assert exc_info.value.code == "reset_unverified"
+    assert not t.exists() and pending.exists() and slot.read_bytes() == saved_s
+
+    (archive / s.name).write_bytes(saved_s)
+    _run_action(restarted_tv)
+    assert not pending.exists() and not slot.exists() and t.exists()
+    assert restarted.get_vault_status(None)["needs_setup"] is True
+    if action == "set_master_password":
+        restarted.setup("FinalMaster!42", current_totp_password="StandalonePw!99")
+    else:
+        assert len(restarted_tv.list_entries()) == 1
+        restarted.setup("FinalMaster!42")
+    new_arch = tmp_path / restarted.reset_archive("RESET")["archive_name"]
+    assert new_arch != archive and (new_arch / s.name).is_file() and (new_arch / t.name).is_file()
+
+
+def test_coordinatorless_totp_blocks_incomplete_markerless_reset(tmp_path, monkeypatch):
+    from src.services.vault import coordinator as c
+
+    vc, sv, tv = _make_pair(tmp_path)
+    vc.setup("InitialPass!42")
+    Path(sv.file_path).write_bytes(b"{")
+    t = Path(tv.file_path)
+    orig_t = t.read_bytes()
+    Path(vc.marker_path).unlink()
+    claim = c._rename_claim_file
+
+    def interrupt(src, dst):
+        claim(src, dst)
+        raise OSError("stop after moving secrets")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(c, "_rename_claim_file", interrupt)
+        with pytest.raises(OSError, match="stop after moving secrets"):
+            vc.reset_archive("RESET")
+
+    standalone = TotpVaultService(str(t))
+    standalone.reload()
+    assert standalone.status()["corrupted"] is True
+    assert "Vault reset is incomplete" in (standalone.status()["error"] or "")
+    with pytest.raises(VaultCorruptionError, match="Vault reset is incomplete"):
+        standalone.add_entry(issuer="Acme", account="u@example.com", secret="JBSWY3DPEHPK3PXP")
+    assert t.read_bytes() == orig_t
+    res = vc.reset_archive("RESET")
+    assert res["reset"] is True and not t.exists()
+    standalone.reload()
+    assert not standalone.status().get("corrupted")
+
+
+def test_coordinatorless_totp_reload_flags_pending_reset_with_paired_artifacts(tmp_path):
+    from src.services.vault import coordinator as c
+
+    vc, sv, tv = _make_pair(tmp_path)
+    vc.setup("InitialPass!42")
+    pending = tmp_path / c.RESET_PENDING_NAME
+    pending.write_text("{}", encoding="utf-8")
+    standalone = TotpVaultService(str(tv.file_path))
+    standalone.reload()
+    st = standalone.status()
+    assert st.get("corrupted") is True
+    assert "Vault reset is incomplete" in (st.get("error") or "")
+    with pytest.raises(VaultCorruptionError, match="Vault reset is incomplete"):
+        standalone.add_entry(issuer="Acme", account="u@example.com", secret="JBSWY3DPEHPK3PXP")
+    pending.unlink()
+    standalone.reload()
+    assert not standalone.status().get("corrupted")
+    assert Path(sv.file_path).exists()

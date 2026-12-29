@@ -10313,6 +10313,8 @@ def test_vault_recovery_key_and_reset_ui():
         let holdRecGen = null;
         let failRecGen = null;
         let holdReset = null;
+        let failReset = null;
+        let failSetup = null;
         let lockedStatus = null;
         let failNextStatus = false;
         let nextRecKey = 'RONC-AAAA-BBBB-CCCC-DDDD-EEEE-FFFF-2222';
@@ -10324,6 +10326,7 @@ def test_vault_recovery_key_and_reset_ui():
             return {{ needs_setup: false, locked: false, corrupted: false, has_recovery_key: true, auto_lock_minutes: 15, item_count: 0 }};
           }}
           if (path === '/vault/setup') {{
+            if (failSetup) {{ const err = failSetup; failSetup = null; throw err; }}
             lockedStatus = null;
             return {{ session_token: 'stok1', recovery_key: 'RONC-0000-1111-2222-3333-4444-5555-6666', needs_setup: false, locked: false, corrupted: false, has_recovery_key: true, auto_lock_minutes: 15 }};
           }}
@@ -10337,6 +10340,7 @@ def test_vault_recovery_key_and_reset_ui():
           }}
           if (path === '/vault/reset') {{
             if (holdReset) await holdReset();
+            if (failReset) {{ const err = failReset; failReset = null; throw err; }}
             lockedStatus = {{ needs_setup: true, setup_state: 'fresh', locked: true }};
             return {{ ...lockedStatus, reset: true, archive_name: 'vault-archived-20261229-test' }};
           }}
@@ -10494,6 +10498,37 @@ def test_vault_recovery_key_and_reset_ui():
           await flush();
           const resetCompletedAfterClose = Boolean(byId['vlt-setup-pw']);
 
+          // 7. 409 reset_unverified on reset (while status is fresh) and setup shows vlt_reset_incomplete
+          const findGateMsg = () => {{
+            const stack = [...(overlay.children || [])];
+            while (stack.length) {{
+              const n = stack.shift();
+              if (!n) continue;
+              if (n.id === 'vlt-setup-form') {{
+                return (n.children || []).find((c) => c.className?.includes?.('msg'))?.textContent || '';
+              }}
+              if (Array.isArray(n.children)) stack.push(...n.children);
+            }}
+            return '';
+          }};
+          lockedStatus = {{ needs_setup: true, setup_state: 'fresh', locked: true }};
+          enterVaultLockedState({{ needs_setup: false, locked: true, encrypted: true, paired: true, corrupted: true }});
+          byId['vlt-corrupt-reset-btn'].onclick();
+          byId['vr-reset-confirm'].value = 'RESET';
+          byId['vr-reset-confirm'].oninput();
+          failReset = Object.assign(new Error('reset_unverified'), {{ status: 409, vaultReason: 'reset_unverified' }});
+          await byId['vr-reset-btn'].onclick();
+          await flush();
+          const resetMsgAfter409 = findGateMsg();
+          const reset409UsesIncomplete = resetMsgAfter409 === t('vlt_reset_incomplete') && resetMsgAfter409 !== t('vlt_reset_unknown');
+          byId['vlt-setup-pw'].value = 'SetupPass!9';
+          byId['vlt-setup-conf'].value = 'SetupPass!9';
+          failSetup = Object.assign(new Error('reset_unverified'), {{ status: 409, vaultReason: 'reset_unverified' }});
+          await byId['vlt-setup-form'].onsubmit({{ preventDefault() {{}} }});
+          await flush();
+          const setupMsgAfter409 = findGateMsg();
+          const setup409UsesIncomplete = setupMsgAfter409 === t('vlt_reset_incomplete');
+
           console.log(JSON.stringify({{
             hasBanner,
             kitOk,
@@ -10524,6 +10559,8 @@ def test_vault_recovery_key_and_reset_ui():
             recEyeFirstClickWorks,
             tabsFrozenWhileBusy,
             resetCompletedAfterClose,
+            reset409UsesIncomplete,
+            setup409UsesIncomplete,
           }}));
         }})();
         """
@@ -10558,4 +10595,6 @@ def test_vault_recovery_key_and_reset_ui():
         "recEyeFirstClickWorks": True,
         "tabsFrozenWhileBusy": True,
         "resetCompletedAfterClose": True,
+        "reset409UsesIncomplete": True,
+        "setup409UsesIncomplete": True,
     }

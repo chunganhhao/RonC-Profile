@@ -9392,3 +9392,148 @@ def test_reset_retry_requires_verified_archive_and_fresh_disk(tmp_path, monkeypa
     assert result["reset"] and result["setup_state"] == "fresh"
     assert result["archive_name"] == archive.name and not pending.exists()
     assert not t.exists() and (archive / t.name).read_bytes() == old_t
+
+
+def test_vps_middleware_blocks_remote_totp_during_incomplete_markerless_reset(
+    tmp_path, monkeypatch
+):
+    from src.api import app as app_mod
+
+    monkeypatch.setattr(app_mod, "API_TOKEN", API_TOKEN)
+    _container, vc, local_client, sf, tf = _make_env(tmp_path, monkeypatch, token=API_TOKEN)
+    vc.setup("InitialPass!42")
+    sf.write_bytes(b"{")
+    Path(vc.marker_path).unlink()
+    claim = coord_mod._rename_claim_file
+
+    def interrupt(src, dst):
+        claim(src, dst)
+        raise OSError("stop after moving secrets")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(coord_mod, "_rename_claim_file", interrupt)
+        with pytest.raises(OSError, match="stop after moving secrets"):
+            vc.reset_archive("RESET")
+
+    assert tf.exists() and (tmp_path / coord_mod.RESET_PENDING_NAME).exists()
+    assert vc.is_paired_on_disk() is True
+
+    remote_client = TestClient(
+        local_client.app,
+        client=("192.0.2.10", 50000),
+        base_url="http://vps.example.test",
+        raise_server_exceptions=False,
+        headers={"Authorization": f"Bearer {API_TOKEN}"},
+    )
+    for method, path, payload in (
+        ("GET", "/api/v1/vault/status", None),
+        ("GET", "/api/v1/totp/status", None),
+        ("POST", "/api/v1/totp/decode-qr", {"image_base64": "AAAA"}),
+        ("POST", "/api/v1/totp/unlock", {"password": "InitialPass!42"}),
+    ):
+        resp = remote_client.request(method, path, json=payload)
+        _assert_no_store(resp)
+        assert resp.status_code == 403, (method, path, resp.status_code, resp.text)
+        assert resp.json()["detail"] == "Vault access is restricted to loopback clients"
+
+    st_resp = local_client.get("/api/v1/totp/status")
+    _assert_no_store(st_resp)
+    st = st_resp.json()
+    assert st_resp.status_code == 200
+    assert st["paired"] is True and st["locked"] is True and st["corrupted"] is True
+    assert "error" not in st
+
+    qr_resp = local_client.post("/api/v1/totp/decode-qr", json={"image_base64": "AAAA"})
+    _assert_no_store(qr_resp)
+    assert qr_resp.status_code == 423 and qr_resp.json()["detail"] == "session_required"
+
+    unlock_resp = local_client.post("/api/v1/totp/unlock", json={"password": "InitialPass!42"})
+    _assert_no_store(unlock_resp)
+    assert unlock_resp.status_code == 409 and unlock_resp.json()["detail"] == "vault_corrupted"
+
+
+def test_api_last_claim_standalone_totp_write_and_op_tracking(tmp_path, monkeypatch):
+    _container, vc, client, sf, tf = _make_env(tmp_path, monkeypatch)
+    vc.setup("InitialPass!42")
+    saved_s = sf.read_bytes()
+    tf.unlink()
+    Path(vc.marker_path).unlink()
+    claim = coord_mod._rename_claim_file
+
+    def interrupt(src, dst):
+        claim(src, dst)
+        raise OSError("stop after last claim")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(coord_mod, "_rename_claim_file", interrupt)
+        with pytest.raises(OSError, match="stop after last claim"):
+            vc.reset_archive("RESET")
+
+    (archive,) = tmp_path.glob("vault-archived-*")
+    pending = tmp_path / coord_mod.RESET_PENDING_NAME
+    (archive / sf.name).write_bytes(b"damaged")
+    r_bad = client.post(
+        "/api/v1/totp/entries",
+        json={"issuer": "Acme", "account": "u@example.com", "secret": "JBSWY3DPEHPK3PXP"},
+    )
+    _assert_no_store(r_bad)
+    assert r_bad.status_code == 409 and r_bad.json()["detail"] == "reset_unverified"
+    assert not tf.exists() and pending.exists()
+
+    (archive / sf.name).write_bytes(saved_s)
+    r_add = client.post(
+        "/api/v1/totp/entries",
+        json={"issuer": "Acme", "account": "u@example.com", "secret": "JBSWY3DPEHPK3PXP"},
+    )
+    _assert_no_store(r_add)
+    assert r_add.status_code == 201 and not pending.exists() and tf.exists()
+
+    r_list = client.get("/api/v1/totp/entries")
+    _assert_no_store(r_list)
+    assert r_list.status_code == 200 and r_list.json()["total"] == 1
+
+    # Re-stage a fresh last-claim crash (no public totp) to verify X-Totp-Password-Op tracking
+    # both rejects cleanly on damaged archive and commits once repaired.
+    vc.setup("SecondPass!42")
+    saved_s2 = sf.read_bytes()
+    tf.unlink()
+    Path(vc.marker_path).unlink()
+    with monkeypatch.context() as mp:
+        mp.setattr(coord_mod, "_rename_claim_file", interrupt)
+        with pytest.raises(OSError, match="stop after last claim"):
+            vc.reset_archive("RESET")
+    (archive2,) = (p for p in tmp_path.glob("vault-archived-*") if p != archive)
+    (archive2 / sf.name).write_bytes(b"damaged")
+    bad_op_id = "op-last-claim-bad1"
+    r_pw_bad = client.post(
+        "/api/v1/totp/password",
+        headers={"X-Totp-Password-Op": bad_op_id},
+        json={"new_password": "StandalonePw!99"},
+    )
+    _assert_no_store(r_pw_bad)
+    assert r_pw_bad.status_code == 409 and r_pw_bad.json()["detail"] == "reset_unverified"
+    r_bad_st = client.get("/api/v1/totp/status", headers={"X-Totp-Password-Op": bad_op_id})
+    _assert_no_store(r_bad_st)
+    assert r_bad_st.json()["totp_password_op_state"] == "rejected"
+    assert not tf.exists()
+
+    (archive2 / sf.name).write_bytes(saved_s2)
+    op_id = "op-last-claim-0001"
+    r_pw = client.post(
+        "/api/v1/totp/password",
+        headers={"X-Totp-Password-Op": op_id},
+        json={"new_password": "StandalonePw!99"},
+    )
+    _assert_no_store(r_pw)
+    assert r_pw.status_code == 200 and r_pw.json()["totp_password_op_state"] == "committed"
+    assert (archive2 / sf.name).read_bytes() == saved_s2
+
+    r_setup = client.post(
+        "/api/v1/vault/setup",
+        json={"master_password": "ThirdPass!42", "current_totp_password": "StandalonePw!99"},
+    )
+    _assert_no_store(r_setup)
+    assert r_setup.status_code == 200
+    r_reset = client.post("/api/v1/vault/reset", json={"confirm_text": "RESET"})
+    _assert_no_store(r_reset)
+    assert r_reset.status_code == 200 and r_reset.json()["setup_state"] == "fresh"

@@ -752,12 +752,26 @@ class VaultCoordinator:
     def journal_path(self) -> str:
         return str(Path(os.path.abspath(self.secrets_path)).parent / TX_JOURNAL_NAME)
 
+    @property
+    def reset_pending_path(self) -> str:
+        return str(Path(os.path.abspath(self.secrets_path)).parent / RESET_PENDING_NAME)
+
     def is_paired_on_disk(self) -> bool:
-        """True if any paired-vault artifact exists on disk (secrets, marker, or journal)."""
+        """True if any paired-vault artifact exists on disk (secrets, marker, journal, or pending reset)."""
         return (
-            os.path.exists(self.secrets_path)
-            or os.path.exists(self.marker_path)
-            or os.path.exists(self.journal_path)
+            os.path.lexists(self.secrets_path)
+            or os.path.lexists(self.marker_path)
+            or os.path.lexists(self.journal_path)
+            or os.path.lexists(self.reset_pending_path)
+        )
+
+    def _has_paired_or_pending_totp_on_disk(self) -> bool:
+        """True when paired artifacts exist, or a pending reset still has a public 2FA file."""
+        return (
+            os.path.lexists(self.secrets_path)
+            or os.path.lexists(self.marker_path)
+            or os.path.lexists(self.journal_path)
+            or (os.path.lexists(self.reset_pending_path) and os.path.lexists(self.totp_path))
         )
 
     def _throttle_key(self) -> str:
@@ -835,7 +849,7 @@ class VaultCoordinator:
     @contextlib.contextmanager
     def track_standalone_password_op(self, op_id: str | None = None):
         """Track non-secret settlement state of standalone password writes across Retry/reload."""
-        if self.is_paired_on_disk():
+        if self._has_paired_or_pending_totp_on_disk():
             yield
             return
         norm_id = self._normalize_password_op_id(op_id)
@@ -919,7 +933,7 @@ class VaultCoordinator:
         self.secrets_vault._clear_key_locked()
         # Preserve genuine unpaired plaintext 2FA store on emergency lock (R3 #4).
         if (
-            not self.is_paired_on_disk()
+            not self._has_paired_or_pending_totp_on_disk()
             and not self.totp_vault._encrypted
             and self.totp_vault._corrupt_error is None
         ):
@@ -1082,8 +1096,7 @@ class VaultCoordinator:
                 return "fresh_install"
             # A partially claimed pair is not a standalone 2FA store. Keep it
             # read-only and offer confirmed Reset, not Setup or standalone edits.
-            pending = Path(self.secrets_path).parent / RESET_PENDING_NAME
-            if _lstat_optional(pending) is not None:
+            if _lstat_optional(Path(self.reset_pending_path)) is not None:
                 self._corrupt_error = "Vault reset is incomplete"
                 return "corrupted_or_unreadable"
             if t_kind == "plain":
@@ -1469,13 +1482,7 @@ class VaultCoordinator:
 
                 # A crash after the final move can look like an unused vault.
                 # Setup must never finish a reset by moving a still-public file.
-                base_dir = Path(os.path.abspath(self.secrets_path)).parent
-                try:
-                    self._finish_pending_reset_locked(base_dir, before_setup=True)
-                except OSError as exc:
-                    raise VaultConflictError(
-                        "Cannot verify pending reset", code="reset_unverified"
-                    ) from exc
+                self._finish_pending_reset_before_fresh_write_locked()
 
                 now = time.time()
                 existing_totp_entries: dict[str, TotpEntry] = {}
@@ -1753,12 +1760,11 @@ class VaultCoordinator:
             try:
                 with self.paired_gate() as state:
                     paired_on_disk = self.is_paired_on_disk()
-                    if not paired_on_disk and state in (
+                    if state in (
                         "fresh_install",
                         "plaintext_totp_only",
                         "encrypted_totp_only",
-                        "corrupted_or_unreadable",
-                    ):
+                    ) or (state == "corrupted_or_unreadable" and not paired_on_disk):
                         if state == "corrupted_or_unreadable":
                             raise VaultCorruptionError(
                                 self.totp_vault._corrupt_error
@@ -1822,12 +1828,11 @@ class VaultCoordinator:
         """Hold paired_gate() across authorization and the actual TOTP read/write (#6, #19)."""
         with self.paired_gate() as state:
             paired_on_disk = self.is_paired_on_disk()
-            if not paired_on_disk and state in (
+            if state in (
                 "fresh_install",
                 "plaintext_totp_only",
                 "encrypted_totp_only",
-                "corrupted_or_unreadable",
-            ):
+            ) or (state == "corrupted_or_unreadable" and not paired_on_disk):
                 yield False
                 return
             active, _is_vault = self._resolve_totp_caller_locked(vault_session, totp_session)
@@ -2661,6 +2666,16 @@ class VaultCoordinator:
         self.secrets_vault._disk_vault_count = 0
         self.totp_vault._disk_entry_count = 0
         self._throttle.reset(self._throttle_key())
+
+    def _finish_pending_reset_before_fresh_write_locked(self) -> None:
+        """Finish a verified last-claim pending reset before writing a fresh vault or 2FA store."""
+        base_dir = Path(os.path.abspath(self.secrets_path)).parent
+        try:
+            self._finish_pending_reset_locked(base_dir, before_setup=True)
+        except OSError as exc:
+            raise VaultConflictError(
+                "Cannot verify pending reset", code="reset_unverified"
+            ) from exc
 
     def _finish_pending_reset_locked(
         self,
