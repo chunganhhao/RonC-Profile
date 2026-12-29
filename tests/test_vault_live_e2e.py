@@ -14,7 +14,7 @@ import sys
 import threading
 import time
 import uuid
-from contextlib import AsyncExitStack, asynccontextmanager, closing
+from contextlib import AsyncExitStack, asynccontextmanager, closing, suppress
 from pathlib import Path
 
 import httpx
@@ -2886,8 +2886,11 @@ async def _hold_vault_post(page, env, action, *, drop=False, timeout=10.0):
     pattern = f"**/api/v1/vault/{action}"
     gate = _RouteGate(timeout)
     done = asyncio.Event()
+    triggered = False
 
     async def hold(route):
+        nonlocal triggered
+        triggered = True
         try:
             assert route.request.method == "POST"
             response = await _fetch_tracked(route, env, timeout_ms=int(timeout * 1000))
@@ -2900,7 +2903,8 @@ async def _hold_vault_post(page, env, action, *, drop=False, timeout=10.0):
                 await route.fulfill(response=response)
         except Exception as exc:
             gate.fail(exc)
-            await route.abort("failed")
+            with suppress(Exception):
+                await route.abort("failed")
         finally:
             done.set()
 
@@ -2912,7 +2916,11 @@ async def _hold_vault_post(page, env, action, *, drop=False, timeout=10.0):
         gate.raise_if_failed()
     finally:
         gate.close()
-        await page.unroute(pattern, hold)
+        if triggered and not done.is_set():
+            with suppress(Exception):
+                await asyncio.wait_for(done.wait(), min(timeout, 2.0))
+        with suppress(Exception):
+            await page.unroute(pattern, hold)
 
 
 def test_live_vault_codex_r1_recovery_and_reset_regressions(tmp_path, monkeypatch, live_browser):
@@ -3088,7 +3096,7 @@ def test_live_vault_codex_r1_recovery_and_reset_regressions(tmp_path, monkeypatc
 
 
 def test_recovery_route_gate_bounds_missing_dispatch_and_fetch_error():
-    from unittest.mock import AsyncMock
+    from unittest.mock import AsyncMock, MagicMock
 
     async def run():
         page = AsyncMock()
@@ -3105,6 +3113,47 @@ def test_recovery_route_gate_bounds_missing_dispatch_and_fetch_error():
                 await gate.wait_started()
         assert gate.release.is_set()
         route.abort.assert_awaited_once()
+
+        # Body error after wait_started() must let active handler finish BEFORE unroute.
+        env = MagicMock()
+        page_teardown = AsyncMock()
+        route_slow = AsyncMock()
+        route_slow.request.method = "POST"
+        resp = MagicMock()
+        resp.status = 200
+        resp.headers = {"cache-control": "no-store"}
+        route_slow.fetch.return_value = resp
+        events: list[str] = []
+
+        async def _slow_fulfill(**_kwargs):
+            await asyncio.sleep(0.05)
+            events.append("fulfilled")
+
+        async def _record_unroute(*_args):
+            events.append("unrouted")
+
+        route_slow.fulfill.side_effect = _slow_fulfill
+        page_teardown.unroute.side_effect = _record_unroute
+        task = None
+        with pytest.raises(RuntimeError, match="body failed"):
+            async with _hold_vault_post(page_teardown, env, "reset", timeout=1.0) as gate_slow:
+                task = asyncio.create_task(page_teardown.route.call_args.args[1](route_slow))
+                await gate_slow.wait_started()
+                raise RuntimeError("body failed")
+        assert task is not None
+        await task
+        assert events == ["fulfilled", "unrouted"]
+
+        # Secondary TargetClosedError on route.abort() must not mask original fetch error.
+        page_abort = AsyncMock()
+        route_abort = AsyncMock()
+        route_abort.request.method = "POST"
+        route_abort.fetch.side_effect = RuntimeError("origin fetch error")
+        route_abort.abort.side_effect = RuntimeError("TargetClosedError")
+        with pytest.raises(RuntimeError, match="origin fetch error"):
+            async with _hold_vault_post(page_abort, env, "reset", timeout=0.5) as gate_abort:
+                await page_abort.route.call_args.args[1](route_abort)
+                await gate_abort.wait_started()
 
     asyncio.run(run())
 
@@ -3221,5 +3270,48 @@ def test_live_rejected_generation_warns_without_restoring_key(tmp_path, monkeypa
                     warning = "could not be shown" if previous_uncertain else "No replacement key"
                     assert warning in await page.locator("#vs-rec-msg").inner_text()
                     assert warning in await page.locator("#vlt-rec-unconfirmed-banner").inner_text()
+
+    loop.run_until_complete(run())
+
+
+@pytest.mark.parametrize("case", ["corrupted", "other_tab_reset", "missing_secrets_partner"])
+def test_live_recover_409_does_not_claim_password_change_unconfirmed(
+    tmp_path, monkeypatch, live_browser, case
+):
+    _forbid_real_pm(monkeypatch)
+    loop, browser = live_browser
+
+    async def run():
+        with LiveVaultServer(tmp_path, encrypted_pw=None) as env:
+            async with _open_app_page(browser, env, pause_clock=True) as page:
+                await page.click("#vault-btn")
+                await page.fill("#vlt-setup-pw", "InitialPass!42")
+                await page.fill("#vlt-setup-conf", "InitialPass!42")
+                await page.click("#vlt-setup-submit")
+                key = (await page.locator("#vlt-rec-banner-key").inner_text()).strip()
+                await page.click("#vlt-lock-btn")
+                await page.click("#vlt-forgot-btn")
+                await page.fill("#vr-key", key)
+                await page.fill("#vr-new-pw", "NewPass!9999")
+                await page.fill("#vr-conf-pw", "NewPass!9999")
+                if case == "corrupted":
+                    (tmp_path / "secrets_vault.json").write_text("{corrupt-json", encoding="utf-8")
+                    expected_selector = "#vlt-corrupt-card"
+                elif case == "other_tab_reset":
+                    env.vc.reset_archive("RESET")
+                    expected_selector = "#vlt-setup-pw"
+                else:
+                    (tmp_path / "secrets_vault.json").unlink()
+                    expected_selector = "#vlt-unlock-pw"
+                async with page.expect_response("**/api/v1/vault/recover") as resp_info:
+                    await page.click("#vr-recover-btn")
+                resp = await resp_info.value
+                assert resp.status == 409
+                await page.wait_for_selector(expected_selector)
+                msg = await page.locator(".vault-gate-card .msg").first.inner_text()
+                assert "Password change not confirmed" not in msg
+                assert "Try unlocking with the new password" not in msg
+                if case == "missing_secrets_partner":
+                    assert "secrets_missing" in msg
 
     loop.run_until_complete(run())

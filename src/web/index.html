@@ -11514,8 +11514,9 @@ async function checkRecoveryOutcome(op) {
   try {
     const st = await api("GET", "/vault/status");
     if (st?.locked !== true) throw new Error("Invalid vault status");
-    const warning = op.kind === "recover" ? "vlt_recover_unknown"
-      : st.needs_setup && st.setup_state === "fresh" ? "vlt_reset_unknown" : "vlt_reset_incomplete";
+    const warning = op.kind === "recover"
+      ? (st.corrupted ? "vlt_corrupt_title" : st.needs_setup ? "vlt_reset_unknown" : "vlt_recover_unknown")
+      : (st.needs_setup && st.setup_state === "fresh" ? "vlt_reset_unknown" : "vlt_reset_incomplete");
     finishVaultRecovery(op, st, notice?.msg || t(warning), notice?.isErr ?? true);
   } catch {
     if (op !== vaultRecoveryOp) return;
@@ -11528,7 +11529,9 @@ function openVaultRecoveryModal({ defaultTab = "recover" } = {}) {
   if (vaultRecoveryOp) return;
   let clearRefs = null;
   let modalClosed = false;
+  let closingFromSubmit = false;
   modal((close) => {
+    const closeFromSubmit = () => { if (!modalClosed) { closingFromSubmit = true; close(); } };
     let tab = defaultTab === "reset" ? "reset" : "recover";
     const keyIn = h("input", { id: "vr-key", type: "text", class: "data", autocomplete: "off", spellcheck: "false", placeholder: t("vlt_rec_key_ph") });
     const newPw = h("input", { id: "vr-new-pw", type: "password", autocomplete: "new-password", placeholder: t("vlt_rec_new_pw") });
@@ -11586,7 +11589,10 @@ function openVaultRecoveryModal({ defaultTab = "recover" } = {}) {
       } catch (err) {
         if (op !== vaultRecoveryOp) return;
         if (!err?.status || err.status >= 500 || err.status === 408 || err.status === 409) {
-          if (!modalClosed) close();
+          if (!reset && err?.status === 409) {
+            op.notice = { msg: err.message || t("vlt_corrupt_title"), isErr: true };
+          }
+          closeFromSubmit();
           return checkRecoveryOutcome(op);
         }
         const msg = err.status === 422 ? t("vlt_rec_bad_key")
@@ -11600,7 +11606,7 @@ function openVaultRecoveryModal({ defaultTab = "recover" } = {}) {
         return;
       }
       if (op !== vaultRecoveryOp) return;
-      if (!modalClosed) close();
+      closeFromSubmit();
       finishVaultRecovery(op, res, reset
         ? t("vlt_reset_done", { dir: res.archive_name })
         : t(res.totp_recovered === false ? "vlt_rec_ok_partial" : "vlt_rec_ok"));
@@ -11651,7 +11657,7 @@ function openVaultRecoveryModal({ defaultTab = "recover" } = {}) {
   }, { onClose: () => {
     modalClosed = true;
     if (clearRefs) clearRefs();
-    if (vaultRecoveryOp && vaultOverlayOpen) renderVaultGate();
+    if (!closingFromSubmit && vaultRecoveryOp && vaultOverlayOpen) renderVaultGate();
   } });
 }
 

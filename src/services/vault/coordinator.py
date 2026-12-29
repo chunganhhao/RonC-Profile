@@ -238,6 +238,19 @@ def _ensure_private_archive_dir(archive_dir: Path) -> None:
         raise
 
 
+def _rename_claim_file(src: Path, dst: Path, attempts: int = 10) -> None:
+    """Move src into a new private slot without clobbering dst; retry Windows AV locks."""
+    tries = attempts if os.name == "nt" else 1
+    for i in range(tries):
+        try:
+            os.rename(src, dst)
+            return
+        except PermissionError:
+            if i == tries - 1:
+                raise
+            time.sleep(0.02 * (i + 1))
+
+
 def _copy_file_private_verified(src: Path, dst: Path) -> str:
     """Copy a regular file without following symlinks into a new 0600 file and verify SHA-256."""
     rflags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
@@ -2665,9 +2678,6 @@ class VaultCoordinator:
         ):
             raise conflict
         archive_dir = base_dir / archive_name
-        ast = os.lstat(archive_dir)
-        if not stat.S_ISDIR(ast.st_mode) or (os.name != "nt" and ast.st_mode & 0o077):
-            raise conflict
 
         exact_core_paths = {
             "secrets": Path(os.path.abspath(self.secrets_path)),
@@ -2733,18 +2743,15 @@ class VaultCoordinator:
             role: src.parent / f".ronc-{archive_name}-{role}" / "original"
             for role, src in sources.items()
         }
-        claimed = set()
-        snapshots = {}
+        claimed: set[str] = set()
+        snapshots: dict[str, tuple[int, ...]] = {}
+        empty_slot_dirs: list[Path] = []
         changed = {
             role
             for role, path in exact_core_paths.items()
             if role not in sources and _lstat_optional(path) is not None
         }
         for rec in entries:
-            dst = archive_dir / rec["dst_name"]
-            dst_stat = os.lstat(dst)
-            if not matches(dst, rec, dst_stat):
-                raise conflict
             role = rec["role"]
             src = sources[role]
             st = _lstat_optional(src)
@@ -2762,24 +2769,52 @@ class VaultCoordinator:
                         # A recreated public path must never be disposed as the old claim.
                         changed.add(role)
                 else:
-                    # Interrupted before rename or after successful disposal.
-                    os.rmdir(slot.parent)
+                    empty_slot_dirs.append(slot.parent)
             if st is not None:
                 if not matches(src, rec, st):
                     changed.add(role)
                 snapshots[role] = identity(st)
         if changed:
             # Never call a single restored partner or partial reset a fresh pair.
-            if paired and {"secrets", "totp"} <= changed and claimed <= {"marker"}:
-                # A crash after claiming the last marker leaves a fresh disk. Setup may
-                # already have created a new pair; retire only the verified private copy.
+            if (
+                expected is None
+                and paired
+                and {"secrets", "totp"} <= changed
+                and claimed <= {"marker"}
+            ):
+                # A crash after claiming the last marker (or before unlinking pending_path)
+                # leaves a fresh disk. Retire only the verified private marker copy, empty
+                # slot dirs, and stale pending manifest so a later reset works even if the
+                # old archive folder was moved/removed and Phase 1 rollback stays clean.
                 if "marker" in claimed:
                     marker_slot = slots["marker"]
                     os.unlink(marker_slot)
                     os.rmdir(marker_slot.parent)
                     fsync_dir(sources["marker"].parent)
+                for slot_dir in empty_slot_dirs:
+                    with contextlib.suppress(FileNotFoundError):
+                        os.rmdir(slot_dir)
+                if identity(os.lstat(pending_path)) != identity(pending_stat):
+                    raise conflict
+                os.unlink(pending_path)
+                fsync_dir(base_dir)
                 return None
             raise conflict
+
+        ast = _lstat_optional(archive_dir)
+        if (
+            ast is None
+            or not stat.S_ISDIR(ast.st_mode)
+            or (os.name != "nt" and ast.st_mode & 0o077)
+        ):
+            raise conflict
+        for rec in entries:
+            dst = archive_dir / rec["dst_name"]
+            dst_stat = _lstat_optional(dst)
+            if dst_stat is None or not matches(dst, rec, dst_stat):
+                raise conflict
+        for slot_dir in empty_slot_dirs:
+            os.rmdir(slot_dir)
 
         def priority(rec: dict[str, Any]) -> int:
             role = rec["role"]
@@ -2802,13 +2837,11 @@ class VaultCoordinator:
             if not matches(dst, rec, os.lstat(dst)):
                 raise conflict
             if role not in claimed:
-                if (
-                    not matches(src, rec, os.lstat(src))
-                    or identity(os.lstat(src)) != snapshots[role]
-                ):
+                cur_st = os.lstat(src)
+                if not matches(src, rec, cur_st) or identity(cur_st) != snapshots[role]:
                     raise conflict
                 _ensure_private_archive_dir(slot.parent)
-                os.rename(src, slot)
+                _rename_claim_file(src, slot)
                 fsync_dir(slot.parent)
                 fsync_dir(src.parent)
             # Never unlink a public path after a check. Verify the instance we actually
@@ -2895,6 +2928,7 @@ class VaultCoordinator:
             # Phase 1: copy & verify EVERY file privately before removing ANY live original.
             manifest_entries: list[dict[str, Any]] = []
             used_names: set[str] = set()
+            pending_published = False
             try:
                 for role, src in existing_candidates:
                     dst_name = src.name if src.name not in used_names else f"{role}_{src.name}"
@@ -2931,6 +2965,7 @@ class VaultCoordinator:
                     "archive_name": archive_name,
                     "entries": manifest_entries,
                 }
+                pending_published = True
                 atomic_write_bytes(
                     pending_path,
                     json.dumps(pending_payload, indent=2, ensure_ascii=False).encode("utf-8"),
@@ -2938,7 +2973,7 @@ class VaultCoordinator:
                 )
             except Exception:
                 # A directory sync may fail after publication. Keep any referenced archive.
-                if _lstat_optional(pending_path) is None:
+                if not pending_published or _lstat_optional(pending_path) is None:
                     shutil.rmtree(archive_dir, ignore_errors=True)
                 with contextlib.suppress(OSError):
                     fsync_dir(base_dir)

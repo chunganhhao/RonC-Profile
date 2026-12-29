@@ -2364,3 +2364,156 @@ def test_reset_archive_after_marker_claim_and_new_setup(tmp_path, monkeypatch):
     assert archive != previous and previous.is_dir()
     assert ((archive / s.name).read_bytes(), (archive / t.name).read_bytes()) == before
     assert not list(tmp_path.glob(".ronc-vault-archived-*"))
+
+
+def test_reset_archive_stale_pending_works_when_old_archive_removed_and_cleans_failed_phase1(
+    tmp_path, monkeypatch
+):
+    import shutil
+
+    from src.services.vault import coordinator as coord_mod
+
+    def _crash_after_marker(base_dir: Path) -> tuple[VaultCoordinator, Path, Path, Path]:
+        coord, sv, tv = _make_pair(base_dir)
+        coord.setup("InitialPass!42")
+        real_rename = os.rename
+
+        def _stop_after_marker(src, dst):
+            real_rename(src, dst)
+            if Path(src) == Path(coord.marker_path):
+                raise OSError("crash after marker claim")
+
+        with monkeypatch.context() as mp:
+            mp.setattr(os, "rename", _stop_after_marker)
+            with pytest.raises(OSError, match="crash after marker claim"):
+                coord.reset_archive("RESET")
+        (old_arch,) = list(base_dir.glob("vault-archived-*"))
+        restarted, _, _ = _make_pair(base_dir)
+        assert restarted.get_vault_status(None)["setup_state"] == "fresh"
+        restarted.setup("NewMaster!42")
+        return restarted, old_arch, Path(sv.file_path), Path(tv.file_path)
+
+    # Probe 1a: removing old archive folder after new setup must not block next reset.
+    dir_a = tmp_path / "case_a"
+    dir_a.mkdir()
+    coord_a, old_arch_a, s_a, t_a = _crash_after_marker(dir_a)
+    expected_a = (s_a.read_bytes(), t_a.read_bytes())
+    shutil.rmtree(old_arch_a)
+    res_a = coord_a.reset_archive("RESET")
+    new_arch_a = dir_a / res_a["archive_name"]
+    assert new_arch_a != old_arch_a and new_arch_a.is_dir()
+    assert (
+        (new_arch_a / s_a.name).read_bytes(),
+        (new_arch_a / t_a.name).read_bytes(),
+    ) == expected_a
+    assert not (dir_a / coord_mod.RESET_PENDING_NAME).exists()
+    assert not list(dir_a.glob(".ronc-vault-archived-*"))
+
+    # Probe 1b: failing Phase 1 after stale pending record must clean partial new archive.
+    dir_b = tmp_path / "case_b"
+    dir_b.mkdir()
+    coord_b, old_arch_b, s_b, t_b = _crash_after_marker(dir_b)
+    expected_b = (s_b.read_bytes(), t_b.read_bytes())
+    real_copy = coord_mod._copy_file_private_verified
+    calls = {"n": 0}
+
+    def _fail_second_copy(src, dst):
+        calls["n"] += 1
+        if calls["n"] == 2:
+            raise OSError("ENOSPC")
+        return real_copy(src, dst)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(coord_mod, "_copy_file_private_verified", _fail_second_copy)
+        with pytest.raises(OSError, match="ENOSPC"):
+            coord_b.reset_archive("RESET")
+    assert [p.name for p in dir_b.glob("vault-archived-*")] == [old_arch_b.name]
+    assert not (dir_b / coord_mod.RESET_PENDING_NAME).exists()
+    assert (s_b.read_bytes(), t_b.read_bytes()) == expected_b
+    res_b = coord_b.reset_archive("RESET")
+    new_arch_b = dir_b / res_b["archive_name"]
+    assert new_arch_b != old_arch_b and new_arch_b.is_dir()
+    assert (
+        (new_arch_b / s_b.name).read_bytes(),
+        (new_arch_b / t_b.name).read_bytes(),
+    ) == expected_b
+
+
+def test_reset_archive_windows_rename_retry_and_eopnotsupp_link_fallback(tmp_path, monkeypatch):
+    import errno
+
+    from src.services.vault import coordinator as coord_mod
+
+    # Subtest A: Windows transient PermissionError (AV/indexer sharing violation) retries cleanly.
+    # Call _rename_claim_file directly under os.name="nt" (patch os.name globally breaks pathlib.Path on POSIX).
+    win_dir = tmp_path / "win_retry"
+    win_dir.mkdir()
+    src_w = win_dir / "secrets_vault.json"
+    dst_w = win_dir / "slot_original"
+    src_w.write_bytes(b"win-claim-data")
+    real_rename = os.rename
+    attempts = {"count": 0}
+
+    def _flaky_win_rename(src, dst):
+        attempts["count"] += 1
+        if attempts["count"] <= 2:
+            raise PermissionError(errno.EACCES, "sharing violation")
+        return real_rename(src, dst)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(os, "name", "nt")
+        mp.setattr(coord_mod.time, "sleep", lambda _s: None)
+        mp.setattr(os, "rename", _flaky_win_rename)
+        coord_mod._rename_claim_file(src_w, dst_w)
+    assert attempts["count"] == 3
+    assert not src_w.exists() and dst_w.read_bytes() == b"win-claim-data"
+
+    # Verify reset_archive routes claim moves through _rename_claim_file.
+    coord_w, sv_w, tv_w = _make_pair(win_dir)
+    coord_w.setup("InitialPass!42")
+    expected_w = (Path(sv_w.file_path).read_bytes(), Path(tv_w.file_path).read_bytes())
+    routed_claims: list[Path] = []
+    real_claim = coord_mod._rename_claim_file
+
+    def _spy_claim(src, dst, attempts=10):
+        routed_claims.append(Path(src))
+        return real_claim(src, dst, attempts=attempts)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(coord_mod, "_rename_claim_file", _spy_claim)
+        res_w = coord_w.reset_archive("RESET")
+    assert Path(sv_w.file_path) in routed_claims
+    assert Path(tv_w.file_path) in routed_claims
+    arch_w = win_dir / res_w["archive_name"]
+    assert (arch_w / "secrets_vault.json").read_bytes() == expected_w[0]
+    assert (arch_w / "totp_vault.json").read_bytes() == expected_w[1]
+
+    # Subtest B: SMB/CIFS hard-link EOPNOTSUPP during conflict restore preserves slot & pending manifest.
+    smb_dir = tmp_path / "smb_eopnotsupp"
+    smb_dir.mkdir()
+    coord_s, sv_s, tv_s = _make_pair(smb_dir)
+    tok = coord_s.setup("InitialPass!42")["session_token"]
+    s_path = Path(sv_s.file_path)
+    old_bytes = s_path.read_bytes()
+    coord_s.create_item(tok, {"type": "login", "title": "newer login", "password": "example"})
+    latest_bytes = s_path.read_bytes()
+    replacement = smb_dir / "restored"
+    s_path.replace(replacement)
+    s_path.write_bytes(old_bytes)
+
+    def _replace_at_claim(src, dst):
+        if Path(src) == s_path:
+            replacement.replace(s_path)
+        return real_rename(src, dst)
+
+    def _fail_link(_src, _dst, **_kwargs):
+        raise OSError(errno.EOPNOTSUPP, "hard links unsupported")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(os, "rename", _replace_at_claim)
+        mp.setattr(os, "link", _fail_link)
+        with pytest.raises(VaultConflictError):
+            coord_s.reset_archive("RESET")
+    (slot,) = smb_dir.glob(".ronc-vault-archived-*-secrets/original")
+    assert slot.read_bytes() == latest_bytes
+    assert (smb_dir / coord_mod.RESET_PENDING_NAME).exists()
