@@ -7167,14 +7167,19 @@ function openTotpVaultModal() {
         && (err.vaultReason === "reset_unverified" || err.message === "reset_unverified")
       )
   );
-  const refreshSetupAfterResetWrite = async () => {
+  // A repair also invalidates outstanding reset errors when Setup had no notice yet.
+  let repairVersion = 0;
+  const refreshSetupAfterResetWrite = async ({ password = false } = {}) => {
+    ++repairVersion;
     if (typeof vaultUnresolvedResetReason === "undefined" || vaultUnresolvedResetReason !== "reset_unverified") return;
     const setupHook = getSameSetupHook();
-    if (setupHook) await setupHook.refreshFromServer();
+    // Only submitTotpPassword already started a post-write read in its finally.
+    if (setupHook) await setupHook.refreshFromServer(!password);
   };
   let showMsgRef = null;
-  const reportTotpError = (err, fallbackMsg = null) => {
+  const reportTotpError = (err, startedAt, fallbackMsg = null) => {
     if (isResetUnverified(err)) {
+      if (startedAt !== repairVersion) return;
       if (!closed) getSameSetupHook()?.reportResetUnverified?.();
       showMsgRef?.("err", t("vlt_reset_incomplete"));
       return;
@@ -7391,6 +7396,7 @@ function openTotpVaultModal() {
     const profSel = h("select", { id: "tv-profile" });
     const notesIn = h("textarea", { id: "tv-notes", rows: "2" });
     const importBox = h("textarea", { id: "tv-import", rows: "4", class: "data", placeholder: t("totp_import_ph") });
+    const manualSaveBtn = h("button", { type: "submit", class: "btn btn-act" });
     const bkPwIn = h("input", { type: "password", id: "tv-bk-pw", autocomplete: "new-password" });
     const isPwBusy = () => totpPasswordInFlight || pwRefreshing || !!totpPendingOp?.cancelling;
     const curPwIn = h("input", { type: "password", id: "tv-pw-cur", autocomplete: "current-password", disabled: isPwBusy() });
@@ -7936,6 +7942,7 @@ function openTotpVaultModal() {
       const isJobValid = () => !closed && !vaultStatus.locked && !vaultStatus.corrupted && myLockSeq === totpLockSeq;
       const targetGroup = groupIn.value.trim();
       const targetProfile = profSel.value || null;
+      let startedAt;
       try {
         const all = [];
         for (const f of files) {
@@ -7946,6 +7953,7 @@ function openTotpVaultModal() {
         }
         if (!all.length) throw new Error("No QR code found");
         const raw = all.join("\n");
+        startedAt = repairVersion;
         const imp = await totpApi("POST", "/totp/import", {
           text: raw,
           group: targetGroup,
@@ -7972,7 +7980,7 @@ function openTotpVaultModal() {
       } catch (e) {
         if (!isJobValid()) return;
         if (e?.status === 423) return enterLockedView();
-        reportTotpError(e, t("totp_qr_fail", { err: e.message }));
+        reportTotpError(e, startedAt, t("totp_qr_fail", { err: e.message }));
       }
     };
 
@@ -8320,6 +8328,7 @@ function openTotpVaultModal() {
         const syncBtn = h("button", {
           type: "button", class: "btn btn-line",
           onclick: async () => {
+            const startedAt = repairVersion;
             try {
               const res = await totpApi("POST", "/totp/import-profiles");
               showMsg("ok", t("totp_synced", { imp: res.imported, skip: res.skipped }));
@@ -8328,7 +8337,7 @@ function openTotpVaultModal() {
             } catch (err) {
               if (closed) return;
               if (err?.status === 423) return enterLockedView();
-              reportTotpError(err);
+              reportTotpError(err, startedAt);
             }
           }
         }, icon("reload", true), syncLbl);
@@ -8381,10 +8390,14 @@ function openTotpVaultModal() {
             )
           )
         );
+        manualSaveBtn.textContent = editId ? t("totp_update") : t("totp_save");
         const manualForm = h("form", {
           class: "totp-panel",
           onsubmit: async (e) => {
             e.preventDefault();
+            if (manualSaveBtn.disabled) return;
+            manualSaveBtn.disabled = true;
+            const startedAt = repairVersion;
             try {
               const secretVal = secretIn.value.trim();
               const isUri = secretVal.toLowerCase().startsWith("otpauth://");
@@ -8428,7 +8441,9 @@ function openTotpVaultModal() {
             } catch (err) {
               if (closed) return;
               if (err?.status === 423) return enterLockedView();
-              reportTotpError(err);
+              reportTotpError(err, startedAt);
+            } finally {
+              manualSaveBtn.disabled = false;
             }
           }
         },
@@ -8440,7 +8455,7 @@ function openTotpVaultModal() {
           field(t("totp_notes"), notesIn),
           advDetailsEl,
           h("div", { style: "display:flex;gap:8px;margin-top:14px" },
-            h("button", { type: "submit", class: "btn btn-act" }, editId ? t("totp_update") : t("totp_save")),
+            manualSaveBtn,
             editId ? h("button", { type: "button", class: "btn btn-line", onclick: () => { resetForm(); drawShell(); } }, t("totp_cancel_edit")) : null
           )
         );
@@ -8483,6 +8498,7 @@ function openTotpVaultModal() {
             h("button", {
               type: "button", class: "btn btn-act",
               onclick: async () => {
+                const startedAt = repairVersion;
                 try {
                   const res = await totpApi("POST", "/totp/import", {
                     text: importBox.value,
@@ -8498,7 +8514,7 @@ function openTotpVaultModal() {
                 } catch (err) {
                   if (closed) return;
                   if (err?.status === 423) return enterLockedView();
-                  reportTotpError(err);
+                  reportTotpError(err, startedAt);
                 }
               }
             }, t("totp_import_btn")),
@@ -8520,9 +8536,11 @@ function openTotpVaultModal() {
             const mySeq = ++totpBkSeq;
             const passphrase = bkPwIn.value;
             setTotpBkBusy(true);
+            let startedAt;
             try {
               const text = await f.text();
               if (closed || vaultStatus.locked || myLockSeq !== totpLockSeq) return;
+              startedAt = repairVersion;
               const res = await totpApi("POST", "/totp/backup/import", { backup: text, passphrase });
               if (closed || vaultStatus.locked || myLockSeq !== totpLockSeq) return;
               bkPwIn.value = "";
@@ -8532,7 +8550,7 @@ function openTotpVaultModal() {
             } catch (err) {
               if (closed || myLockSeq !== totpLockSeq) return;
               if (err?.status === 423) return enterLockedView();
-              reportTotpError(err);
+              reportTotpError(err, startedAt);
             } finally {
               if (mySeq === totpBkSeq) setTotpBkBusy(false);
             }
@@ -8547,6 +8565,7 @@ function openTotpVaultModal() {
             if (newPwIn.value !== confPwIn.value) return showMsg("err", t("totp_pw_mismatch"));
             const myLockSeq = totpLockSeq;
             const startLockGen = totpLockGen;
+            const startedAt = repairVersion;
             try {
               const outcome = await submitTotpPassword({
                 current_password: vaultStatus.encrypted ? curPwIn.value : null,
@@ -8563,7 +8582,7 @@ function openTotpVaultModal() {
                 curPwIn.value = newPwIn.value = confPwIn.value = "";
                 showMsg("ok", t("totp_pw_saved"));
               }
-              await refreshSetupAfterResetWrite();
+              await refreshSetupAfterResetWrite({ password: true });
               if (typeof outcome?.res?.encrypted !== "boolean") {
                 await loadState({ silent: true, refreshPw: true });
               }
@@ -8575,7 +8594,7 @@ function openTotpVaultModal() {
               ) return;
               if (err?.status === 423) return enterLockedView(null, { keepChangeNotice: !!changeNotice.textContent });
               passwordChange(null);
-              reportTotpError(err);
+              reportTotpError(err, startedAt);
             }
           }
         }, icon("lock", true), t("totp_sec_save"));
@@ -8584,6 +8603,7 @@ function openTotpVaultModal() {
           onclick: async () => {
             const myLockSeq = totpLockSeq;
             const startLockGen = totpLockGen;
+            const startedAt = repairVersion;
             try {
               const outcome = await submitTotpPassword({ current_password: curPwIn.value, remove: true }, modalLockHook);
               if (
@@ -8593,6 +8613,7 @@ function openTotpVaultModal() {
               ) return;
               curPwIn.value = "";
               showMsg("ok", t("totp_pw_removed"));
+              await refreshSetupAfterResetWrite({ password: true });
               if (typeof outcome?.res?.encrypted !== "boolean") {
                 await loadState({ silent: true, refreshPw: true });
               }
@@ -8603,7 +8624,7 @@ function openTotpVaultModal() {
                 || (!vaultSessionToken && totpLockStatus !== "idle")
               ) return;
               if (err?.status === 423) return enterLockedView();
-              reportTotpError(err);
+              reportTotpError(err, startedAt);
             }
           }
         }, t("totp_sec_remove"));
@@ -9408,6 +9429,7 @@ function renderVaultGate({ msg = "", isErr = false } = {}) {
       activeSetupRetryBtn = null;
       const btns = [];
       if (retryOnly) {
+        const resetOnly = setupResetNoticeActive;
         activeSetupRetryBtn = h("button", {
           type: "button",
           class: "btn btn-line",
@@ -9418,7 +9440,7 @@ function renderVaultGate({ msg = "", isErr = false } = {}) {
             clearSetupActions();
             const r = await refreshFromServer();
             if (gateGen !== vaultUiGeneration || !vaultOverlayOpen) return;
-            handleSetupRecheckResult(r, 1);
+            handleSetupRecheckResult(r, 1, resetOnly);
           },
         }, icon("reload", true), t("vlt_setup_retry_check"));
         btns.push(activeSetupRetryBtn);
@@ -9468,16 +9490,19 @@ function renderVaultGate({ msg = "", isErr = false } = {}) {
       }
       setupActionSlot.replaceChildren(...btns);
     };
-    const handleSetupRecheckResult = (r, errCount = 0) => {
+    const handleSetupRecheckResult = (r, errCount = 0, resetOnly = false) => {
       if (gateGen !== vaultUiGeneration || !vaultOverlayOpen) return;
       if (!r || r.stale) return;
+      // Only a verified non-fresh status can dismiss a reset notice. Never clear
+      // a newer validation error or replace the notice with a wait banner.
+      if (resetOnly && (!setupResetNoticeActive || r.ok)) return;
       if (!r.ok) {
         if (errCount < 1) {
-          scheduleSetupPendingRecheck(errCount + 1);
+          scheduleSetupPendingRecheck(errCount + 1, resetOnly);
           return;
         }
         stopSetupAutoRetry();
-        showMsg(t("vlt_setup_recheck_failed"), true, { fromWait: true });
+        if (!resetOnly) showMsg(t("vlt_setup_recheck_failed"), true, { fromWait: true });
         showSetupWaitActions({ canCancel: false, retryOnly: true });
         return;
       }
@@ -9492,17 +9517,18 @@ function renderVaultGate({ msg = "", isErr = false } = {}) {
         if (r.changed && isStateB && !totpLockActiveModal) curTotpIn.focus();
       }
     };
-    const scheduleSetupPendingRecheck = (errCount = 0) => {
+    const scheduleSetupPendingRecheck = (errCount = 0, resetOnly = false) => {
       stopSetupAutoRetry();
       setupAutoRetryTimer = setTimeout(async () => {
         setupAutoRetryTimer = null;
         if (gateGen !== vaultUiGeneration || !vaultOverlayOpen) return;
+        if (resetOnly && !setupResetNoticeActive) return;
         if (setupSubmitting || setupRefreshing || (typeof totpPasswordInFlight !== "undefined" && totpPasswordInFlight)) {
-          scheduleSetupPendingRecheck(errCount);
+          scheduleSetupPendingRecheck(errCount, resetOnly);
           return;
         }
         const r = await refreshFromServer();
-        handleSetupRecheckResult(r, errCount);
+        handleSetupRecheckResult(r, errCount, resetOnly);
       }, 500);
     };
     const refreshFromServer = (retried = false, targetStateB = null) => {
@@ -9561,6 +9587,10 @@ function renderVaultGate({ msg = "", isErr = false } = {}) {
               return { ok: true, changed: true, st };
             }
             const nextStateB = st.setup_state === "state_b";
+            if (setupResetNoticeActive) {
+              clearSetupActions();
+              stopSetupAutoRetry();
+            }
             if (st.setup_state !== "fresh") {
               vaultUnresolvedResetReason = null;
               if (setupResetNoticeActive) showMsg("");
@@ -9652,6 +9682,7 @@ function renderVaultGate({ msg = "", isErr = false } = {}) {
       const p = refreshFromServer(retried, targetStateB);
       p.then((r) => {
         if (setupWaitBannerActive) handleSetupRecheckResult(r, 0);
+        else if (setupResetNoticeActive && !r.ok) handleSetupRecheckResult(r, 0, true);
       });
       return p;
     };
@@ -9699,6 +9730,10 @@ function renderVaultGate({ msg = "", isErr = false } = {}) {
       onsubmit: async (e) => {
         e.preventDefault();
         if (setupSubmitting || setupRefreshing || (typeof totpPasswordInFlight !== "undefined" && totpPasswordInFlight)) return;
+        if (setupResetNoticeActive) {
+          stopSetupAutoRetry();
+          clearSetupActions();
+        }
         if (
           (typeof vaultSetupAmbiguous !== "undefined" && vaultSetupAmbiguous)
           || (typeof totpPendingOp !== "undefined" && !!totpPendingOp)

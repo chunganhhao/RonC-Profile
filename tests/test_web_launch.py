@@ -10803,8 +10803,16 @@ def test_totp_modal_and_setup_reset_unverified_sync():
         const window = {{ addEventListener() {{}}, removeEventListener() {{}}, pywebview: null }};
         const document = {{ addEventListener() {{}}, removeEventListener() {{}}, querySelector: () => null, getElementById: $ }};
         const navigator = {{ clipboard: {{ writeText: async () => {{}}, readText: async () => '' }} }};
-        const setTimeout = () => 1;
-        const clearTimeout = () => {{}};
+        const timers = new Map();
+        let nextTimerId = 1;
+        const setTimeout = (fn) => {{ const id = nextTimerId++; timers.set(id, fn); return id; }};
+        const clearTimeout = (id) => {{ timers.delete(id); }};
+        const runTimers = async () => {{
+          const pending = [...timers.values()];
+          timers.clear();
+          for (const fn of pending) await fn();
+          await flush();
+        }};
         const setInterval = () => 1;
         const clearInterval = () => {{}};
         const parseOtpAuthUriClient = () => null;
@@ -10831,16 +10839,42 @@ def test_totp_modal_and_setup_reset_unverified_sync():
         let totpEntriesErr = null;
         let totpPasswordErr = null;
         let holdTotpEntries = null;
+        let holdVaultStatus = null;
+        let vaultStatusFailCount = 0;
+        let vaultStatusCalls = 0;
+        let totpEntriesPosts = 0;
+        let totpStatusOverride = null;
         const api = async (method, path, body) => {{
-          if (path === '/vault/status') return {{ ...serverVaultState }};
-          if (path === '/totp/status') return {{ ...serverTotpState }};
+          if (path === '/vault/status') {{
+            vaultStatusCalls += 1;
+            if (holdVaultStatus) {{
+              const h = holdVaultStatus;
+              holdVaultStatus = null;
+              return await h.promise;
+            }}
+            if (vaultStatusFailCount > 0) {{
+              vaultStatusFailCount -= 1;
+              throw new Error('status network down');
+            }}
+            return {{ ...serverVaultState }};
+          }}
+          if (path === '/totp/status') return totpStatusOverride ? {{ ...totpStatusOverride }} : {{ ...serverTotpState }};
           if (path === '/totp/entries' && method === 'GET') return {{ entries: [], running_profiles: [], groups: [], entry_count: 0, unsynced_profiles: 0 }};
           if (path === '/totp/entries' && method === 'POST') {{
+            totpEntriesPosts += 1;
             if (holdTotpEntries) await holdTotpEntries.promise;
             if (totpEntriesErr) throw totpEntriesErr;
             serverVaultState = {{ ...serverVaultState, setup_state: 'state_a' }};
             serverTotpState = {{ ...serverTotpState, entry_count: 1 }};
             return {{ id: 'e1', issuer: 'Acme' }};
+          }}
+          if (path === '/totp/import-profiles' && method === 'POST') {{
+            return {{ imported: 0, skipped: 0, total: 0 }};
+          }}
+          if (path === '/totp/import' && method === 'POST') {{
+            serverVaultState = {{ ...serverVaultState, setup_state: 'state_a' }};
+            serverTotpState = {{ ...serverTotpState, entry_count: 1 }};
+            return {{ imported: 1, skipped: 0, errors: [] }};
           }}
           if (path === '/totp/password' && method === 'POST') {{
             if (totpPasswordErr) throw totpPasswordErr;
@@ -10854,6 +10888,7 @@ def test_totp_modal_and_setup_reset_unverified_sync():
         {totp_and_vault}
 
         const getSetupMsgEl = () => findNodes(byId['vlt-setup-form'], (n) => (n.className || '').includes('msg'))[0];
+        const hasRetryBtn = () => findNodes(byId['vlt-setup-form'], (n) => n.id === 'vlt-setup-retry-check-btn').length > 0;
         const clickBtn = (root, text) => findNodes(root, (n) => n.tag === 'button' && (n.textContent || '').includes(text))[0];
 
         (async () => {{
@@ -10983,6 +11018,210 @@ def test_totp_modal_and_setup_reset_unverified_sync():
           const staleIgnored = vaultUnresolvedResetReason === null && getSetupMsgEl().textContent === '';
           holdTotpEntries = null;
 
+          // §21/§22 CI #1: Password 409 holds fresh GET /vault/status -> Add 201 forces new GET (state_a)
+          timers.clear();
+          totpStatusOverride = null;
+          vaultStatusFailCount = 0;
+          serverVaultState = {{ needs_setup: true, setup_state: 'fresh', locked: true, paired: false, encrypted: false, corrupted: false }};
+          serverTotpState = {{ encrypted: false, locked: false, paired: false, corrupted: false, entry_count: 0, groups: [], unsynced_profiles: 0 }};
+          vaultUnresolvedResetReason = null;
+          enterVaultLockedState({{ ...serverVaultState }});
+          byId['vlt-setup-pw'].value = 'KeepOrder!1';
+          let resolveOldStatus;
+          holdVaultStatus = {{ promise: new Promise((res) => {{ resolveOldStatus = res; }}) }};
+          totpPasswordErr = Object.assign(new Error('reset_unverified'), {{ status: 409, vaultReason: 'reset_unverified' }});
+          openTotpVaultModal();
+          await flush();
+          clickBtn(modalRoot.lastElementChild, t('totp_tab_security')).onclick();
+          await flush();
+          byId['tv-pw-new'].value = 'FirstPw!99';
+          byId['tv-pw-conf'].value = 'FirstPw!99';
+          const pwCallsBefore = vaultStatusCalls;
+          await byId['tv-pw-save-btn'].onclick();
+          await flush();
+          const warnAfterPw409 = getSetupMsgEl().textContent === t('vlt_reset_incomplete') && vaultStatusCalls === pwCallsBefore + 1;
+          totpPasswordErr = null;
+          clickBtn(modalRoot.lastElementChild, t('totp_tab_add')).onclick();
+          byId['tv-issuer'].value = 'Acme';
+          byId['tv-account'].value = 'u@example.com';
+          byId['tv-secret'].value = 'JBSWY3DPEHPK3PXP';
+          await findNodes(modalRoot.lastElementChild, (n) => n.tag === 'form')[0].onsubmit({{ preventDefault() {{}} }});
+          await flush();
+          const clearedBeforeOld = vaultStatusCalls === pwCallsBefore + 2 && getSetupMsgEl().textContent === '' && byId['vlt-setup-pw'].value === 'KeepOrder!1';
+          resolveOldStatus({{ needs_setup: true, setup_state: 'fresh', locked: true, paired: false, encrypted: false, corrupted: false }});
+          await flush();
+          closeTopModal();
+          const oldStatusIgnoredAfterAdd = warnAfterPw409 && clearedBeforeOld && getSetupMsgEl().textContent === '' && vaultUnresolvedResetReason === null;
+
+          // §21/§22 CI #2: Double submit blocked while pending + overlapping Import Text repair beats late Add 409
+          timers.clear();
+          serverVaultState = {{ needs_setup: true, setup_state: 'fresh', locked: true, paired: false, encrypted: false, corrupted: false }};
+          serverTotpState = {{ encrypted: false, locked: false, paired: false, corrupted: false, entry_count: 0, groups: [], unsynced_profiles: 0 }};
+          vaultUnresolvedResetReason = null;
+          enterVaultLockedState({{ ...serverVaultState }});
+          let rejectOverlap;
+          holdTotpEntries = {{ promise: new Promise((_, rej) => {{ rejectOverlap = rej; }}) }};
+          openTotpVaultModal();
+          await flush();
+          clickBtn(modalRoot.lastElementChild, t('totp_tab_add')).onclick();
+          byId['tv-issuer'].value = 'Acme';
+          byId['tv-account'].value = 'u@example.com';
+          byId['tv-secret'].value = 'JBSWY3DPEHPK3PXP';
+          const addForm = findNodes(modalRoot.lastElementChild, (n) => n.tag === 'form')[0];
+          const saveBtn = findNodes(addForm, (n) => n.tag === 'button' && n.type === 'submit')[0];
+          const postsBefore = totpEntriesPosts;
+          const pFirst = addForm.onsubmit({{ preventDefault() {{}} }});
+          await flush();
+          const btnDisabledInFlight = saveBtn.disabled === true;
+          await addForm.onsubmit({{ preventDefault() {{}} }});
+          const noSecondPost = totpEntriesPosts === postsBefore + 1;
+          await clickBtn(modalRoot.lastElementChild, t('totp_import_btn')).onclick();
+          await flush();
+          rejectOverlap(Object.assign(new Error('reset_unverified'), {{ status: 409, vaultReason: 'reset_unverified' }}));
+          await pFirst;
+          await flush();
+          const modalMsgOverlap = findNodes(modalRoot.lastElementChild, (n) => (n.className || '').includes('msg'))[0];
+          const btnReenabled = saveBtn.disabled === false;
+          closeTopModal();
+          const doubleSubmitBlockedAndOverlapIgnored = (
+            btnDisabledInFlight && noSecondPost && btnReenabled
+            && !modalMsgOverlap.textContent.includes(t('vlt_reset_incomplete'))
+            && getSetupMsgEl().textContent === '' && vaultUnresolvedResetReason === null
+          );
+          holdTotpEntries = null;
+
+          // §22 CI #3 (Finding #2): Sync from Profiles (imported: 0) advances repairVersion and blocks late Add 409
+          timers.clear();
+          serverVaultState = {{ needs_setup: true, setup_state: 'fresh', locked: true, paired: false, encrypted: false, corrupted: false }};
+          serverTotpState = {{ encrypted: false, locked: false, paired: false, corrupted: false, entry_count: 0, groups: [], unsynced_profiles: 0 }};
+          vaultUnresolvedResetReason = null;
+          enterVaultLockedState({{ ...serverVaultState }});
+          let rejectSync0;
+          holdTotpEntries = {{ promise: new Promise((_, rej) => {{ rejectSync0 = rej; }}) }};
+          openTotpVaultModal();
+          await flush();
+          clickBtn(modalRoot.lastElementChild, t('totp_tab_add')).onclick();
+          byId['tv-issuer'].value = 'Acme';
+          byId['tv-account'].value = 'u@example.com';
+          byId['tv-secret'].value = 'JBSWY3DPEHPK3PXP';
+          const pSync0 = findNodes(modalRoot.lastElementChild, (n) => n.tag === 'form')[0].onsubmit({{ preventDefault() {{}} }});
+          await flush();
+          clickBtn(modalRoot.lastElementChild, t('totp_tab_codes')).onclick();
+          await flush();
+          await clickBtn(modalRoot.lastElementChild, t('totp_sync_short')).onclick();
+          await flush();
+          rejectSync0(Object.assign(new Error('reset_unverified'), {{ status: 409, vaultReason: 'reset_unverified' }}));
+          await pSync0;
+          await flush();
+          const modalMsgSync0 = findNodes(modalRoot.lastElementChild, (n) => (n.className || '').includes('msg'))[0];
+          closeTopModal();
+          const sync0BlocksLate409 = (
+            !modalMsgSync0.textContent.includes(t('vlt_reset_incomplete'))
+            && getSetupMsgEl().textContent === '' && vaultUnresolvedResetReason === null
+          );
+          holdTotpEntries = null;
+
+          // §21/§22 CI #4: Dropped GET retries once then shows Retry Check; manual click clears warning & button
+          timers.clear();
+          serverVaultState = {{ needs_setup: true, setup_state: 'fresh', locked: true, paired: false, encrypted: false, corrupted: false }};
+          serverTotpState = {{ encrypted: false, locked: false, paired: false, corrupted: false, entry_count: 0, groups: [], unsynced_profiles: 0 }};
+          vaultUnresolvedResetReason = 'reset_unverified';
+          enterVaultLockedState({{ ...serverVaultState }});
+          openTotpVaultModal();
+          await flush();
+          clickBtn(modalRoot.lastElementChild, t('totp_tab_add')).onclick();
+          byId['tv-issuer'].value = 'Acme';
+          byId['tv-account'].value = 'u@example.com';
+          byId['tv-secret'].value = 'JBSWY3DPEHPK3PXP';
+          vaultStatusFailCount = 1;
+          await findNodes(modalRoot.lastElementChild, (n) => n.tag === 'form')[0].onsubmit({{ preventDefault() {{}} }});
+          await flush();
+          const keptAfter1Drop = getSetupMsgEl().textContent === t('vlt_reset_incomplete') && timers.size === 1;
+          await runTimers();
+          closeTopModal();
+          const clearedAfterAutoRetry = keptAfter1Drop && getSetupMsgEl().textContent === '' && vaultUnresolvedResetReason === null;
+          // Now fail 2 GETs and verify manual Retry Check
+          timers.clear();
+          serverVaultState = {{ needs_setup: true, setup_state: 'fresh', locked: true, paired: false, encrypted: false, corrupted: false }};
+          vaultUnresolvedResetReason = 'reset_unverified';
+          enterVaultLockedState({{ ...serverVaultState }});
+          openTotpVaultModal();
+          await flush();
+          clickBtn(modalRoot.lastElementChild, t('totp_tab_add')).onclick();
+          byId['tv-issuer'].value = 'Acme';
+          byId['tv-account'].value = 'u@example.com';
+          byId['tv-secret'].value = 'JBSWY3DPEHPK3PXP';
+          vaultStatusFailCount = 2;
+          await findNodes(modalRoot.lastElementChild, (n) => n.tag === 'form')[0].onsubmit({{ preventDefault() {{}} }});
+          await flush();
+          await runTimers();
+          const retryBtnShown = hasRetryBtn() && getSetupMsgEl().textContent === t('vlt_reset_incomplete');
+          await byId['vlt-setup-retry-check-btn'].onclick();
+          await flush();
+          closeTopModal();
+          const dropRetryAndManualRetryCheck = clearedAfterAutoRetry && retryBtnShown && !hasRetryBtn() && getSetupMsgEl().textContent === '';
+
+          // §21/§22 CI #5: Short Setup password validation cancels reset auto-retry timer and preserves draft
+          timers.clear();
+          serverVaultState = {{ needs_setup: true, setup_state: 'fresh', locked: true, paired: false, encrypted: false, corrupted: false }};
+          vaultUnresolvedResetReason = 'reset_unverified';
+          enterVaultLockedState({{ ...serverVaultState }});
+          byId['vlt-setup-pw'].value = 'abc';
+          openTotpVaultModal();
+          await flush();
+          clickBtn(modalRoot.lastElementChild, t('totp_tab_add')).onclick();
+          byId['tv-issuer'].value = 'Acme';
+          byId['tv-account'].value = 'u@example.com';
+          byId['tv-secret'].value = 'JBSWY3DPEHPK3PXP';
+          vaultStatusFailCount = 1;
+          await findNodes(modalRoot.lastElementChild, (n) => n.tag === 'form')[0].onsubmit({{ preventDefault() {{}} }});
+          await flush();
+          closeTopModal();
+          const callsBeforeVal = vaultStatusCalls;
+          await byId['vlt-setup-form'].onsubmit({{ preventDefault() {{}} }});
+          await runTimers();
+          const validationCancelsResetRetry = (
+            vaultStatusCalls === callsBeforeVal
+            && getSetupMsgEl().textContent === t('vlt_setup_short')
+            && byId['vlt-setup-pw'].value === 'abc'
+            && !hasRetryBtn()
+          );
+
+          // §22 CI #6 (Finding #1): Pending password op clears Retry Check button along with reset warning
+          timers.clear();
+          serverVaultState = {{ needs_setup: true, setup_state: 'fresh', locked: true, paired: false, encrypted: false, corrupted: false }};
+          serverTotpState = {{ encrypted: false, locked: false, paired: false, corrupted: false, entry_count: 0, groups: [], unsynced_profiles: 0 }};
+          vaultUnresolvedResetReason = 'reset_unverified';
+          enterVaultLockedState({{ ...serverVaultState }});
+          openTotpVaultModal();
+          await flush();
+          clickBtn(modalRoot.lastElementChild, t('totp_tab_add')).onclick();
+          byId['tv-issuer'].value = 'Acme';
+          byId['tv-account'].value = 'u@example.com';
+          byId['tv-secret'].value = 'JBSWY3DPEHPK3PXP';
+          vaultStatusFailCount = 2;
+          await findNodes(modalRoot.lastElementChild, (n) => n.tag === 'form')[0].onsubmit({{ preventDefault() {{}} }});
+          await flush();
+          await runTimers();
+          const retryBeforePending = hasRetryBtn();
+          totpPasswordErr = new Error('network dropped');
+          totpStatusOverride = {{ ...serverTotpState, totp_password_op_state: 'not_seen' }};
+          clickBtn(modalRoot.lastElementChild, t('totp_tab_security')).onclick();
+          await flush();
+          byId['tv-pw-new'].value = 'FirstPw!99';
+          byId['tv-pw-conf'].value = 'FirstPw!99';
+          await byId['tv-pw-save-btn'].onclick();
+          await flush();
+          closeTopModal();
+          const orphanRetryClearedOnPendingOp = (
+            retryBeforePending
+            && !hasRetryBtn()
+            && getSetupMsgEl().textContent === ''
+            && vaultUnresolvedResetReason === null
+          );
+          totpPasswordErr = null;
+          totpStatusOverride = null;
+
           console.log(JSON.stringify({{
             warnBeforeAdd,
             clearedAfterAdd,
@@ -10995,6 +11234,12 @@ def test_totp_modal_and_setup_reset_unverified_sync():
             pw409Immediate,
             genericIgnored,
             staleIgnored,
+            oldStatusIgnoredAfterAdd,
+            doubleSubmitBlockedAndOverlapIgnored,
+            sync0BlocksLate409,
+            dropRetryAndManualRetryCheck,
+            validationCancelsResetRetry,
+            orphanRetryClearedOnPendingOp,
           }}));
         }})();
         """
@@ -11011,4 +11256,10 @@ def test_totp_modal_and_setup_reset_unverified_sync():
         "pw409Immediate": True,
         "genericIgnored": True,
         "staleIgnored": True,
+        "oldStatusIgnoredAfterAdd": True,
+        "doubleSubmitBlockedAndOverlapIgnored": True,
+        "sync0BlocksLate409": True,
+        "dropRetryAndManualRetryCheck": True,
+        "validationCancelsResetRetry": True,
+        "orphanRetryClearedOnPendingOp": True,
     }

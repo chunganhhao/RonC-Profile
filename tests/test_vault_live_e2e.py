@@ -3900,8 +3900,6 @@ def test_live_dangling_links_and_reopen_after_reset_unverified_ui(
 
 
 def test_live_standalone_2fa_and_setup_reset_unverified_sync(tmp_path, monkeypatch, live_browser):
-    import asyncio
-
     from src.services.vault import coordinator as c
 
     _forbid_real_pm(monkeypatch)
@@ -4094,50 +4092,267 @@ def test_live_standalone_2fa_and_setup_reset_unverified_sync(tmp_path, monkeypat
                     assert "reset_unverified" not in msg_vi
                     assert len(reset_posts) == 0
 
-        # Part 3 (Stale-dialog control): held 409 released after Escape -> Back -> Vault must not show warning.
-        d_stale = tmp_path / "p3_stale"
-        d_stale.mkdir()
-        with LiveVaultServer(d_stale, encrypted_pw=None) as env:
-            Path(env.totp_path).unlink(missing_ok=True)
-            Path(env.vc.marker_path).unlink(missing_ok=True)
-            Path(env.secrets_path).write_bytes(b"{")
-            with monkeypatch.context() as mp:
-                mp.setattr(c, "_rename_claim_file", interrupt)
-                with pytest.raises(OSError, match="stop after last claim"):
-                    env.vc.reset_archive("RESET")
-            (arch,) = d_stale.glob("vault-archived-*")
-            (arch / "secrets_vault.json").write_bytes(b"")
-            async with await browser.new_context() as ctx:
-                page = await ctx.new_page()
-                page.on("response", env.track_response)
-                await _pause_poll_clock(page)
-                release = asyncio.Event()
-                hit = asyncio.Event()
-
-                async def hold_post(route):
-                    if route.request.method == "POST":
-                        hit.set()
-                        await release.wait()
-                    await route.continue_()
-
-                await page.route("**/api/v1/totp/entries", hold_post)
-                await page.goto(env.base_url, wait_until="domcontentloaded")
-                await page.click("#vault-btn")
-                await page.wait_for_selector("#vlt-setup-pw")
-                await page.click("#vlt-open-2fa-btn")
-                await page.get_by_role("button", name="Add / Import").click()
-                await page.fill("#tv-issuer", "Acme")
-                await page.fill("#tv-account", "u@example.com")
-                await page.fill("#tv-secret", "JBSWY3DPEHPK3PXP")
-                await page.get_by_role("button", name="Save Entry").click()
-                await asyncio.wait_for(hit.wait(), timeout=5.0)
-                await page.keyboard.press("Escape")
-                await page.click("#vlt-back-btn")
-                await page.wait_for_selector("#vault-overlay", state="hidden")
-                await page.click("#vault-btn")
-                await page.wait_for_selector("#vlt-setup-pw")
-                release.set()
-                await page.wait_for_timeout(300)
-                assert not await page.locator(".vault-gate-card .msg").first.is_visible()
-
     loop.run_until_complete(run())
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "closed",
+        "overlap",
+        "sync0_overlap",
+        "old_status",
+        "drop",
+        "retry",
+        "validation",
+        "orphan_retry",
+    ],
+)
+def test_live_reset_repair_order(tmp_path, monkeypatch, live_browser, case):
+    """Hold real loopback replies, not the request, so the server can finish a later write."""
+    from src.services.vault import coordinator as c
+
+    _forbid_real_pm(monkeypatch)
+    loop, browser = live_browser
+    claim = c._rename_claim_file
+
+    def interrupt(src, dst):
+        claim(src, dst)
+        raise OSError("stop after last claim")
+
+    async def run(page, env):
+        page.set_default_timeout(6000)
+        page.on("response", env.track_response)
+        writes = []
+        status_url = "**/api/v1/vault/status"
+        entries_url = "**/api/v1/totp/entries"
+        page.on(
+            "request", lambda r: writes.append(r.url.split("/")[-1]) if r.method == "POST" else None
+        )
+        if case == "validation":
+            # Even a slow runner must submit validation before the 500 ms retry.
+            await _pause_poll_clock(page)
+        await _goto_app(page, env.base_url)
+        await page.click("#vault-btn")
+        await page.click("#vlt-corrupt-reset-btn")
+        await page.fill("#vr-reset-confirm", "RESET")
+        with monkeypatch.context() as mp:
+            mp.setattr(c, "_rename_claim_file", interrupt)
+            async with page.expect_response("**/api/v1/vault/reset") as reset:
+                await page.click("#vr-reset-btn")
+            assert (await reset.value).status == 503
+        draft = page.locator("#vlt-setup-pw")
+        msg = page.locator("#vlt-setup-form .msg").first
+        warning = "Reset could not be verified"
+        assert warning in await msg.inner_text()
+        pending = tmp_path / c.RESET_PENDING_NAME
+        assert pending.exists()
+        (archive,) = tmp_path.glob("vault-archived-*")
+        damaged = archive / "secrets_vault.json"
+        cold = case in ("closed", "overlap", "sync0_overlap", "old_status")
+        if cold:
+            damaged.write_bytes(b"")
+            # The empty, interrupted store has no #vault-count text to wait for.
+            await page.reload(wait_until="domcontentloaded")
+            await page.click("#vault-btn")
+            await draft.wait_for()
+            assert not await msg.is_visible()
+        await draft.fill("abc")
+        await page.click("#vlt-open-2fa-btn")
+
+        held = asyncio.Event()
+        release = asyncio.Event()
+
+        async def hold_first(route):
+            if held.is_set() or (case != "old_status" and route.request.method != "POST"):
+                return await route.continue_()
+            reply = await route.fetch()
+            held.set()
+            await asyncio.wait_for(release.wait(), timeout=12)
+            await route.fulfill(response=reply)
+
+        async def submit_add():
+            await page.get_by_role("button", name="Add / Import").click()
+            await page.fill("#tv-issuer", "Acme")
+            await page.fill("#tv-account", "u@example.com")
+            await page.fill("#tv-secret", "JBSWY3DPEHPK3PXP")
+            save = await page.get_by_role("button", name="Save Entry").element_handle()
+            await save.click()
+            return save
+
+        try:
+            if case == "old_status":
+                await page.get_by_role("button", name="Security & Backup").click()
+                await page.fill("#tv-pw-new", "FirstPw!99")
+                await page.fill("#tv-pw-conf", "FirstPw!99")
+                await page.route(status_url, hold_first)
+                async with page.expect_response("**/api/v1/totp/password") as password:
+                    await page.click("#tv-pw-save-btn")
+                assert (await password.value).status == 409
+                await asyncio.wait_for(held.wait(), timeout=5)
+                await page.locator(".modal .msg").filter(has_text=warning).first.wait_for()
+                assert warning in await msg.inner_text()
+                damaged.write_bytes(b"{")
+                async with (
+                    page.expect_response(status_url) as new,
+                    page.expect_response(entries_url) as added,
+                ):
+                    await submit_add()
+                assert (await added.value).status == 201
+                assert (await (await new.value).json())["setup_state"] == "state_a"
+                await msg.wait_for(state="hidden")
+                async with page.expect_response(status_url) as old:
+                    release.set()
+                assert (await (await old.value).json())["setup_state"] == "fresh"
+                assert writes == ["reset", "password", "entries"]
+            elif cold:
+                await page.route(entries_url, hold_first)
+                save = await submit_add()
+                await asyncio.wait_for(held.wait(), timeout=5)
+                assert await save.is_disabled()
+                await save.evaluate("btn => btn.form.requestSubmit()")
+                if case == "closed":
+                    await page.keyboard.press("Escape")
+                    await page.click("#vlt-back-btn")
+                    await page.click("#vault-btn")
+                    await draft.wait_for()
+                elif case == "sync0_overlap":
+                    damaged.write_bytes(b"{")
+                    await page.get_by_role("button", name="Codes").click()
+                    async with page.expect_response("**/api/v1/totp/import-profiles") as synced:
+                        await page.locator(".totp-toolbar button").first.click()
+                    sync_res = await synced.value
+                    assert sync_res.status == 200
+                    assert (await sync_res.json())["imported"] == 0
+                    assert not pending.exists()
+                else:
+                    damaged.write_bytes(b"{")
+                    await page.fill("#tv-import", "Acme|user@example.com|JBSWY3DPEHPK3PXP")
+                    async with page.expect_response("**/api/v1/totp/import") as imported:
+                        await page.get_by_role("button", name="Import Text / URIs").click()
+                    assert (await (await imported.value).json())["imported"] == 1
+                    await page.get_by_text("Acme", exact=False).first.wait_for()
+                async with page.expect_response(
+                    lambda r: r.request.method == "POST" and r.url.endswith("/api/v1/totp/entries")
+                ) as late:
+                    release.set()
+                reply = await late.value
+                assert reply.status == 409
+                assert reply.headers["x-vault-reason"] == "reset_unverified"
+                # Even detached, this button is re-enabled only in the submit handler's finally.
+                await page.wait_for_function("btn => !btn.disabled", arg=save)
+                assert writes.count("entries") == 1
+                if case == "closed":
+                    assert pending.exists()
+                    assert not await msg.is_visible()
+                    assert writes == ["reset", "entries"]
+                    return
+                if case == "sync0_overlap":
+                    assert writes == ["reset", "entries", "import-profiles"]
+                    assert warning not in await page.locator(".modal .msg").first.text_content()
+                    await page.keyboard.press("Escape")
+                    await page.wait_for_selector("#vlt-setup-submit:enabled")
+                    assert not pending.exists()
+                    assert not await msg.is_visible()
+                    assert await draft.input_value() == "abc"
+                    await page.click("#vlt-back-btn")
+                    await page.click("#vault-btn")
+                    await draft.wait_for()
+                    assert not await msg.is_visible()
+                    assert writes.count("reset") == 1
+                    return
+                assert writes == ["reset", "entries", "import"]
+                assert warning not in await page.locator(".modal .msg").first.text_content()
+            else:
+                reads = []
+
+                async def drop_reads(route):
+                    reads.append(route.request.url)
+                    if len(reads) <= (2 if case in ("retry", "orphan_retry") else 1):
+                        await route.abort("failed")
+                    else:
+                        await route.continue_()
+
+                await page.route(status_url, drop_reads)
+                async with page.expect_response(entries_url) as added:
+                    save = await submit_add()
+                assert (await added.value).status == 201
+                await page.wait_for_function("btn => !btn.disabled", arg=save)
+                await page.keyboard.press("Escape")
+                retry = page.locator("#vlt-setup-retry-check-btn")
+                if case == "retry":
+                    await retry.wait_for()
+                    assert len(reads) == 2
+                    assert warning in await msg.inner_text()
+                    await retry.click()
+                elif case == "orphan_retry":
+                    await retry.wait_for()
+                    assert len(reads) == 2
+                    assert warning in await msg.inner_text()
+                    await page.route("**/api/v1/totp/password", lambda route: route.abort("failed"))
+                    await page.click("#vlt-open-2fa-btn")
+                    await page.get_by_role("button", name="Security & Backup").click()
+                    await page.fill("#tv-pw-new", "FirstPw!99")
+                    await page.fill("#tv-pw-conf", "FirstPw!99")
+                    async with page.expect_response(status_url) as st3:
+                        await page.click("#tv-pw-save-btn")
+                    assert (await (await st3.value).json())["setup_state"] == "state_a"
+                    await page.keyboard.press("Escape")
+                    await msg.wait_for(state="hidden")
+                    await retry.wait_for(state="hidden")
+                    assert await draft.input_value() == "abc"
+                    assert not pending.exists()
+                    assert len(reads) == 3
+                    await page.wait_for_selector("#vlt-setup-submit:enabled")
+                    await page.click("#vlt-setup-submit")
+                    await page.locator("#vlt-setup-cancel-op-btn").wait_for()
+                    assert (
+                        "Checking" in await msg.inner_text() or "Waiting" in await msg.inner_text()
+                    )
+                    assert writes == ["reset", "entries", "password"]
+                elif case == "validation":
+                    await page.click("#vlt-setup-submit")
+                    await page.clock.fast_forward(1000)
+                    assert len(reads) == 1
+                    assert "at least 8 characters" in await msg.inner_text()
+                    assert not await retry.is_visible()
+                if case not in ("validation", "orphan_retry"):
+                    await msg.wait_for(state="hidden")
+                    assert len(reads) == (3 if case == "retry" else 2)
+                if case != "orphan_retry":
+                    assert writes == ["reset", "entries"]
+        finally:
+            release.set()
+
+        if cold:
+            await page.keyboard.press("Escape")
+        await page.wait_for_selector("#vlt-setup-submit:enabled")
+        assert not pending.exists()
+        assert env.vc.get_vault_status(None)["setup_state"] == "state_a"
+        assert await draft.input_value() == "abc"
+        if case == "validation":
+            assert "at least 8 characters" in await msg.inner_text()
+        elif case == "orphan_retry":
+            assert await page.locator("#vlt-setup-cancel-op-btn").is_visible()
+        else:
+            assert not await msg.is_visible()
+        await page.click("#vlt-back-btn")
+        await page.click("#vault-btn")
+        await draft.wait_for()
+        if case == "orphan_retry":
+            await page.locator("#vlt-setup-cancel-op-btn").wait_for()
+            reopen_msg = await msg.inner_text()
+            assert "Waiting" in reopen_msg
+            assert warning not in reopen_msg
+        else:
+            assert not await msg.is_visible()
+        assert writes.count("reset") == 1
+
+    async def scenario():
+        with LiveVaultServer(tmp_path, encrypted_pw=None) as env:
+            Path(env.totp_path).unlink()
+            Path(env.secrets_path).write_bytes(b"{")
+            async with await browser.new_context() as ctx:
+                await run(await ctx.new_page(), env)
+
+    loop.run_until_complete(scenario())
