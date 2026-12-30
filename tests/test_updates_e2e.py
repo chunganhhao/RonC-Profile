@@ -385,3 +385,135 @@ def test_update_modal_opened_before_disabled_startup_reply_e2e(tmp_path: Path, m
         thread.join(timeout=5)
 
     assert not errors, f"Browser console/page errors: {errors}"
+
+
+def test_startup_does_not_clobber_manual_update_check_during_slow_extensions_e2e(
+    tmp_path: Path, monkeypatch
+):
+    """R3.3: Slow /extensions completing mid manual check must not trigger a stale startup /updates fetch."""
+    pw_mod = pytest.importorskip("playwright.sync_api")
+    chromium_bin = _find_chromium_binary()
+    if chromium_bin is None:
+        pytest.skip("No Playwright Chromium binary found locally")
+
+    _setup_isolated_env(tmp_path, monkeypatch)
+    next_ver = _bump_patch(APP_VERSION, 1)
+    call_count = 0
+
+    def _fake_github(_url: str, _timeout: float, _ua: str) -> dict:
+        nonlocal call_count
+        call_count += 1
+        if call_count == 1:
+            return {
+                "tag_name": f"v{APP_VERSION}",
+                "html_url": f"https://github.com/{GITHUB_SLUG}/releases/tag/v{APP_VERSION}",
+                "body": "Old cached notes",
+            }
+        return {
+            "tag_name": f"v{next_ver}",
+            "html_url": f"https://github.com/{GITHUB_SLUG}/releases/tag/v{next_ver}",
+            "body": "Manual check wins notes",
+        }
+
+    container = Container()
+    container._instances["uc"] = UpdateCheckerService(
+        current_version=APP_VERSION,
+        enabled=True,
+        fetcher=_fake_github,
+    )
+
+    ext_entered = threading.Event()
+    ext_release = threading.Event()
+    manual_entered = threading.Event()
+    manual_release = threading.Event()
+    pool_entered = threading.Event()
+    counts = {"auto": 0, "manual": 0}
+
+    port = _free_port()
+    base_url = f"http://127.0.0.1:{port}"
+    raw_app = create_app(container, self_url=base_url)
+
+    async def _gated_app(scope, receive, send):
+        if scope["type"] == "http":
+            path = scope.get("path", "")
+            qs = scope.get("query_string", b"").decode("latin-1")
+            if path == "/api/v1/extensions":
+                ext_entered.set()
+                await asyncio.to_thread(ext_release.wait, 5.0)
+            elif path == "/api/v1/proxy/pool":
+                pool_entered.set()
+            elif path == "/api/v1/updates":
+                if "refresh=true" in qs:
+                    counts["manual"] += 1
+                    manual_entered.set()
+                    await asyncio.to_thread(manual_release.wait, 5.0)
+                else:
+                    counts["auto"] += 1
+        await raw_app(scope, receive, send)
+
+    server = uvicorn.Server(
+        uvicorn.Config(_gated_app, host="127.0.0.1", port=port, log_level="error")
+    )
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    deadline = time.monotonic() + 10
+    while not server.started and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert server.started
+
+    errors: list[str] = []
+    try:
+        with pw_mod.sync_playwright() as p:
+            browser = p.chromium.launch(headless=True, executable_path=chromium_bin)
+            page = browser.new_page()
+            page.on("pageerror", lambda e: errors.append(f"pageerror: {e}"))
+            page.on(
+                "console",
+                lambda m: (
+                    errors.append(f"console.{m.type}: {m.text}") if m.type == "error" else None
+                ),
+            )
+            page.goto(base_url, wait_until="domcontentloaded")
+            page.locator("#update-btn").wait_for(state="visible", timeout=10000)
+            assert ext_entered.wait(timeout=5), "/extensions was never intercepted"
+
+            # Open Updates while /extensions is still blocked -> initial cached check completes.
+            page.locator("#update-btn").click()
+            page.locator("#upd-notes").wait_for(state="visible", timeout=5000)
+            assert "Old cached notes" in page.locator("#upd-notes").inner_text()
+            assert counts["auto"] == 1
+
+            # Trigger manual Check now and hold its response.
+            page.locator("#upd-check-btn").click()
+            assert manual_entered.wait(timeout=5), "Manual refresh=true never reached server"
+
+            # Finish /extensions FIRST so showApp() runs post-refresh logic while manual check is in flight.
+            ext_release.set()
+            assert pool_entered.wait(timeout=5), "showApp() did not continue past await refresh()"
+            page.evaluate(
+                "() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))"
+            )
+            assert counts["auto"] == 1, f"Startup fired a duplicate auto check: {counts}"
+
+            # Release manual response -> manual result must win across badge, pill, notes, and version.
+            manual_release.set()
+            page.wait_for_function(
+                "() => document.querySelector('#upd-notes')?.textContent?.includes('Manual check wins notes')",
+                timeout=5000,
+            )
+            assert page.locator("#update-dot").is_visible()
+            assert "working" in (page.locator("#upd-status-pill").get_attribute("class") or "")
+            assert page.locator("#upd-check-btn").is_enabled()
+            assert (
+                f"v{APP_VERSION} → v{next_ver}" in page.locator("#updates-modal-body").inner_text()
+            )
+            assert counts == {"auto": 1, "manual": 1}
+            assert call_count == 2
+            browser.close()
+    finally:
+        ext_release.set()
+        manual_release.set()
+        server.should_exit = True
+        thread.join(timeout=5)
+
+    assert not errors, f"Browser console/page errors: {errors}"

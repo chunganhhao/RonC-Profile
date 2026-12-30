@@ -5587,7 +5587,9 @@ async function showApp(authRequired) {
   await refresh();
   refreshTotpCount();
   refreshProxyPoolCount();
-  refreshUpdateStatus(false);
+  if (epoch === authEpoch && !lastUpdateState && !updateFetchInFlight) {
+    refreshUpdateStatus(false);
+  }
   if (epoch === authEpoch && !listTimer) listTimer = setInterval(() => { if (!viewing && !document.hidden) refresh(); }, 4000);
 }
 let loginSeq = 0;
