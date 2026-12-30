@@ -2785,6 +2785,7 @@ def test_chrome_unbound_staged_stack_drift_retains_on_prune(tmp_path, monkeypatc
     unused.mkdir(parents=True)
     (unused / "chrome").write_bytes(b"unused")
 
+    monkeypatch.setattr(release, "host_platform", lambda: "macos")
     monkeypatch.setattr(cores, "_stack", lambda: dict(cores.PAIRED_STACK, camoucore="0.10.0"))
     monkeypatch.setattr(fetch, "installed_executable", lambda *_a, **_k: None)
     res = cores.prune_unused(pm, bl, confirm_prune=True)
