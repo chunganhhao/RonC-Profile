@@ -2626,17 +2626,25 @@ class WarmingSchedulerService:
                             rem = self._profile_active_users.get(prof_name, 1) - 1
                             if rem > 0:
                                 self._profile_active_users[prof_name] = rem
-                                candidate_stop = False
+                                owned_candidate: Any = _NO_OWNED_SESSION
                             else:
                                 self._profile_active_users.pop(prof_name, None)
-                                candidate_stop = prof_name in self._profile_launched_by_warming
-                        if candidate_stop:
+                                owned_candidate = self._profile_launched_by_warming.get(
+                                    prof_name, _NO_OWNED_SESSION
+                                )
+                        if owned_candidate is not _NO_OWNED_SESSION:
                             is_live = False
                             try:
                                 is_live = bl.is_running(prof_name)
                             finally:
                                 with self._lease_lock:
-                                    if self._profile_active_users.get(prof_name, 0) == 0:
+                                    if (
+                                        self._profile_active_users.get(prof_name, 0) == 0
+                                        and self._profile_launched_by_warming.get(
+                                            prof_name, _NO_OWNED_SESSION
+                                        )
+                                        == owned_candidate
+                                    ):
                                         owned_session = self._profile_launched_by_warming.pop(
                                             prof_name, _NO_OWNED_SESSION
                                         )

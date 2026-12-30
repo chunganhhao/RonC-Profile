@@ -2707,3 +2707,229 @@ def test_codex_r6_custom_url_warming_aborts_on_session_change_and_normal_owned_s
             p.terminate()
         _shutdown_recorders((srv1, t1), (srv_swap, t_swap), (srv3, t3))
         tm.shutdown_all()
+
+
+@pytest.mark.parametrize("headless_opt", [True, None])
+def test_codex_r7_stale_cleanup_preserves_next_warming_owner_and_releases_tunnel(
+    tmp_path, monkeypatch, headless_opt
+):
+    """R7.1: Stale cleanup from task 1 must not clear task 2's warming owner or leak its tunnel."""
+    import src.services.browser.launcher as launcher_mod
+
+    container, client = _setup_r4_isolated_app(tmp_path, monkeypatch)
+    tm = container.tunnel_manager
+    bl = container.browser_launcher
+    ws = container.warming_scheduler
+    tid = tm.import_wireguard("R7OverlapWG", VALID_WG_CONF)["id"]
+
+    tunnel_lock = threading.Lock()
+    active_tunnel_owners: set[str] = set()
+
+    def _acquire(_n, t, owner_token=None, **_kw):
+        with tunnel_lock:
+            if owner_token is not None:
+                active_tunnel_owners.add(owner_token)
+        return f"socks5://127.0.0.1:41017#{t}"
+
+    def _release(_n, owner_token=None, **_kw):
+        with tunnel_lock:
+            if owner_token is not None:
+                active_tunnel_owners.discard(owner_token)
+
+    monkeypatch.setattr(tm, "acquire_for_profile", _acquire)
+    monkeypatch.setattr(tm, "release_for_profile", _release)
+    assert client.post("/api/v1/profiles", json={"name": "A", "tunnel_id": tid}).status_code == 201
+
+    stop_lock = threading.Lock()
+    stop_calls: list[tuple[str, int | None, bool]] = []
+    orig_stop_profile = bl.stop_profile
+
+    def _wrapped_stop_profile(name: str, timeout: int = 5, *, expected_session_id=None) -> bool:
+        res = orig_stop_profile(name, timeout=timeout, expected_session_id=expected_session_id)
+        with stop_lock:
+            stop_calls.append((name, expected_session_id, res))
+        return res
+
+    monkeypatch.setattr(bl, "stop_profile", _wrapped_stop_profile)
+
+    t1_nav_seen = threading.Event()
+    t2_nav_seen = threading.Event()
+    t1_paused = threading.Event()
+    t1_release = threading.Event()
+    t2_paused = threading.Event()
+    t2_release = threading.Event()
+    pause_lock = threading.Lock()
+    saw_t1_pause = False
+    saw_t2_pause = False
+    orig_is_running = bl.is_running
+
+    def _wrapped_is_running(name: str) -> bool:
+        nonlocal saw_t1_pause, saw_t2_pause
+        live = orig_is_running(name)
+        from_scheduler = (
+            sys._getframe(1).f_globals.get("__name__") == "src.services.warming.scheduler"
+        )
+        if name == "A" and from_scheduler:
+            pause_ev: threading.Event | None = None
+            wait_ev: threading.Event | None = None
+            with pause_lock:
+                if not live and not saw_t1_pause:
+                    saw_t1_pause = True
+                    pause_ev, wait_ev = t1_paused, t1_release
+                elif live and saw_t1_pause and not saw_t2_pause:
+                    saw_t2_pause = True
+                    pause_ev, wait_ev = t2_paused, t2_release
+            if pause_ev is not None and wait_ev is not None:
+                pause_ev.set()
+                wait_ev.wait(timeout=10)
+        return live
+
+    monkeypatch.setattr(bl, "is_running", _wrapped_is_running)
+
+    srv1, port1, t1_srv, rec1 = _start_r5_control_recorder(on_request=t1_nav_seen)
+    srv2, port2, t2_srv, rec2 = _start_r5_control_recorder(on_request=t2_nav_seen)
+    spawned: list[_R5FakeAliveProc] = []
+    ports = [port1, port2]
+
+    def _spawn(_profile, **_kw):
+        proc = _R5FakeAliveProc(ports[len(spawned)])
+        spawned.append(proc)
+        return proc
+
+    monkeypatch.setattr(launcher_mod, "spawn_browser", _spawn)
+    try:
+        r_t1 = client.post(
+            "/api/v1/warming/tasks",
+            json={
+                "name": "R7 Task 1",
+                "profile_names": ["A"],
+                "preset": "script",
+                "script_steps": [
+                    {"action": "navigate", "url": "https://example.com/1"},
+                    {"action": "wait", "seconds": 1.2},
+                ],
+                "duration_minutes": 1,
+                "headless": headless_opt,
+            },
+        )
+        r_t2 = client.post(
+            "/api/v1/warming/tasks",
+            json={
+                "name": "R7 Task 2",
+                "profile_names": ["A"],
+                "preset": "script",
+                "script_steps": [
+                    {"action": "navigate", "url": "https://example.com/2"},
+                ],
+                "duration_minutes": 1,
+                "headless": headless_opt,
+            },
+        )
+        assert r_t1.status_code == 201 and r_t2.status_code == 201
+        t1_id = r_t1.json()["id"]
+        t2_id = r_t2.json()["id"]
+
+        # 1. Task 1 launches session 1, navigates, gets stopped externally, pauses in cleanup.
+        assert client.post(f"/api/v1/warming/tasks/{t1_id}/run").status_code == 200
+        assert t1_nav_seen.wait(timeout=5)
+        assert client.post("/api/v1/browser/A/stop").status_code == 200
+        assert t1_paused.wait(timeout=5)
+
+        # 2. Task 2 launches session 2, navigates, and pauses in cleanup with session 2 live.
+        assert client.post(f"/api/v1/warming/tasks/{t2_id}/run").status_code == 200
+        assert t2_nav_seen.wait(timeout=5)
+        assert t2_paused.wait(timeout=5)
+
+        sid2 = ws._profile_launched_by_warming.get("A")
+        assert sid2 is not None
+        assert len(spawned) == 2
+        with tunnel_lock:
+            assert len(active_tunnel_owners) == 1
+
+        # 3. Resume task 1 first; it must not pop task 2's ownership record.
+        t1_release.set()
+        assert _wait_until(lambda: t1_id not in ws._cancel_flags, timeout=6.0)
+        assert ws._profile_launched_by_warming.get("A") == sid2
+        assert orig_is_running("A") is True
+        with tunnel_lock:
+            assert len(active_tunnel_owners) == 1
+
+        # 4. Resume task 2; it must close session 2 exactly once and release the tunnel owner.
+        t2_release.set()
+        assert _wait_until(lambda: t2_id not in ws._cancel_flags, timeout=6.0)
+
+        task1 = ws.get_task(t1_id)
+        task2 = ws.get_task(t2_id)
+        assert task1 is not None and task2 is not None
+        assert task1.status == "completed" and "OK (1/1 profiles)" in (task1.last_result or "")
+        assert task2.status == "completed" and "OK (1/1 profiles)" in (task2.last_result or "")
+        assert len(rec1) == 1 and len(rec2) == 1
+        assert spawned[0].poll() == 0
+        assert spawned[1].poll() == 0
+        assert orig_is_running("A") is False
+        with stop_lock:
+            assert len(stop_calls) == 2
+            assert [c for c in stop_calls if c[1] == sid2] == [("A", sid2, True)]
+        with tunnel_lock:
+            assert active_tunnel_owners == set()
+        assert "A" not in ws._profile_launched_by_warming
+        assert "A" not in bl._busy
+        with ws._lease_lock:
+            assert ws._profile_active_users.get("A", 0) == 0
+            assert "A" not in ws._profile_script_owners
+        assert ws._cancel_flags == {}
+    finally:
+        t1_release.set()
+        t2_release.set()
+        orig_stop_profile("A")
+        for p in spawned:
+            p.terminate()
+        _shutdown_recorders((srv1, t1_srv), (srv2, t2_srv))
+        tm.shutdown_all()
+
+
+def test_codex_r7_legacy_none_owner_cleanup_still_stops_profile(tmp_path):
+    """R7.1: Legacy launchers storing None owner remain distinct from _NO_OWNED_SESSION."""
+    from src.services.warming.scheduler import WarmingSchedulerService
+
+    class _FakePM:
+        def get_profile(self, name: str):
+            return {"name": name} if name == "A" else None
+
+    class _LegacyBL:
+        def __init__(self) -> None:
+            self.running = False
+            self.stops: list[str] = []
+
+        def is_running(self, name: str) -> bool:
+            return self.running
+
+        def start_thread(self, profile, log, **_kw) -> bool:
+            self.running = True
+            return True
+
+        def wait_for_launch(self, name: str, timeout: float = 45.0):
+            return True, None
+
+        def control(self, name: str, action: str, payload: dict, timeout: float = 15.0):
+            return {"ok": True, "url": payload.get("url", "https://example.com/")}
+
+        def stop_profile(self, name: str) -> bool:
+            self.stops.append(name)
+            self.running = False
+            return True
+
+    ws = WarmingSchedulerService(file_path=str(tmp_path / "warming.json"))
+    bl = _LegacyBL()
+    task = ws.add_task(
+        name="R7 Legacy None Owner",
+        profile_names=["A"],
+        preset="script",
+        script_steps=[{"action": "navigate", "url": "https://example.com/"}],
+        duration_minutes=1,
+    )
+    assert task is not None
+    assert ws.execute_task_sync(task.id, _FakePM(), bl) is True
+    assert bl.stops == ["A"]
+    assert bl.running is False
+    assert "A" not in ws._profile_launched_by_warming
