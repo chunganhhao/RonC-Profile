@@ -209,7 +209,8 @@ _NOISY_PREFIXES = (
 class _LaunchResult:
     """Outcome of one launch, settled once the browser is ready or has failed."""
 
-    def __init__(self) -> None:
+    def __init__(self, session_id: int | None = None) -> None:
+        self.session_id = session_id
         self.settled = threading.Event()
         self.ok = False
         self.error: str | None = None
@@ -289,6 +290,7 @@ class BrowserLauncher:
         self._tunnel_manager = tunnel_manager
         self._lock = threading.Lock()
         self._active_sessions: dict[str, subprocess.Popen] = {}
+        self._session_tokens: dict[str, tuple[Any, int]] = {}
         self._stop_notifiers: dict[str, threading.Event] = {}
         self._launch_results: dict[str, _LaunchResult] = {}
         self._busy: set[str] = set()
@@ -318,7 +320,48 @@ class BrowserLauncher:
             with self._lock:
                 self._busy.discard(profile_name)
 
-    def wait_for_launch(self, profile_name: str, timeout: float) -> tuple[bool, str | None]:
+    def _session_token_locked(self, profile_name: str) -> int | None:
+        proc = self._active_sessions.get(profile_name)
+        if proc is None:
+            self._session_tokens.pop(profile_name, None)
+            return None
+        entry = self._session_tokens.get(profile_name)
+        if entry is not None and entry[0] is proc:
+            return entry[1]
+        self._session_seq += 1
+        seq = self._session_seq
+        self._session_tokens[profile_name] = (proc, seq)
+        return seq
+
+    def active_session_id(self, profile_name: str) -> int | None:
+        """Return the active launcher session ID for a running profile, or None."""
+        releaser: Callable[[], None] | None = None
+        with self._lock:
+            proc = self._active_sessions.get(profile_name)
+            if proc is None:
+                self._session_tokens.pop(profile_name, None)
+                return None
+            if proc.poll() is None:
+                return self._session_token_locked(profile_name)
+            del self._active_sessions[profile_name]
+            self._session_tokens.pop(profile_name, None)
+            self._stop_notifiers.pop(profile_name, None)
+            self._stop_finalizers.pop(profile_name, None)
+            self._stop_cancellers.pop(profile_name, None)
+            releaser = self._tunnel_releasers.pop(profile_name, None)
+            self._controls.pop(profile_name, None)
+            self._no_control.discard(profile_name)
+        if releaser is not None:
+            releaser()
+        return None
+
+    def wait_for_launch(
+        self,
+        profile_name: str,
+        timeout: float,
+        *,
+        expected_session_id: int | None = None,
+    ) -> tuple[bool, str | None]:
         """Block until the latest launch of a profile is ready or has failed.
 
         Returns (ok, error). A launch still pending after `timeout` reports
@@ -328,6 +371,8 @@ class BrowserLauncher:
             result = self._launch_results.get(profile_name)
         if result is None:
             return False, "No launch in progress"
+        if expected_session_id is not None and result.session_id != expected_session_id:
+            return False, "Browser session changed before launch completed"
         if not result.settled.wait(timeout):
             return False, "timeout"
         error = result.error
@@ -349,6 +394,7 @@ class BrowserLauncher:
                 for name, proc in self._active_sessions.items()
             ]
             self._active_sessions.clear()
+            self._session_tokens.clear()
             self._controls.clear()
             self._no_control.clear()
         for name, proc, notifier, finalizer, canceller, tunnel_releaser in sessions:
@@ -376,6 +422,7 @@ class BrowserLauncher:
         control: bool = True,
         on_session_ready: Callable[..., None] | None = None,
         on_session_stop: Callable[[float], None] | None = None,
+        on_session_assigned: Callable[[int], None] | None = None,
     ) -> bool:
         """Launch a profile's browser in the background.
 
@@ -406,7 +453,7 @@ class BrowserLauncher:
         session_started_at: float | None = None
         lease_owner: str | None = None
         stop_recorded = False
-        result = _LaunchResult()
+        result = _LaunchResult(session_id)
 
         def on_browser_started() -> bool:
             nonlocal session_started_at
@@ -488,6 +535,7 @@ class BrowserLauncher:
                         self._controls.pop(launch_name, None)
                         self._no_control.discard(launch_name)
                         self._active_sessions.pop(launch_name, None)
+                        self._session_tokens.pop(launch_name, None)
                         self._stop_notifiers.pop(launch_name, None)
                         self._stop_finalizers.pop(launch_name, None)
                         self._stop_cancellers.pop(launch_name, None)
@@ -506,6 +554,8 @@ class BrowserLauncher:
             # _busy is held, before publishing launch_results or logging start.
             if on_start:
                 on_start()
+            if on_session_assigned:
+                on_session_assigned(session_id)
             with self._lock:
                 self._launch_results[launch_name] = result
             log_callback(
@@ -534,6 +584,7 @@ class BrowserLauncher:
                     self._controls.pop(launch_name, None)
                     self._no_control.discard(launch_name)
                     self._active_sessions[launch_name] = proc
+                    self._session_tokens[launch_name] = (proc, session_id)
                     self._stop_notifiers[launch_name] = stop_event
                     self._stop_finalizers[launch_name] = record_stop_once
                     self._stop_cancellers[launch_name] = cancel_before_ready
@@ -574,11 +625,23 @@ class BrowserLauncher:
                     self._busy.discard(launch_name)
         return True
 
-    def stop_profile(self, profile_name: str, timeout: int = STOP_TIMEOUT_SECONDS) -> bool:
+    def stop_profile(
+        self,
+        profile_name: str,
+        timeout: int = STOP_TIMEOUT_SECONDS,
+        *,
+        expected_session_id: int | None = None,
+    ) -> bool:
         with self._lock:
             if profile_name not in self._active_sessions:
                 return False
+            if (
+                expected_session_id is not None
+                and self._session_token_locked(profile_name) != expected_session_id
+            ):
+                return False
             proc = self._active_sessions.pop(profile_name)
+            self._session_tokens.pop(profile_name, None)
             notifier = self._stop_notifiers.pop(profile_name, None)
             finalizer = self._stop_finalizers.pop(profile_name, None)
             canceller = self._stop_cancellers.pop(profile_name, None)
@@ -627,13 +690,43 @@ class BrowserLauncher:
         require_current: bool = False,
         target_page_id: str | None = None,
         return_page_id: bool = False,
+        expected_session_id: int | None = None,
     ) -> Any:
         """Run a page action in a running profile's browser and return its result."""
+        running = False
+        current_session_id: int | None = None
+        endpoint: tuple[int, str] | None = None
+        no_control = False
+        releaser: Callable[[], None] | None = None
         with self._lock:
-            endpoint = self._controls.get(profile_name)
-            no_control = profile_name in self._no_control
-        if not self.is_running(profile_name):
+            proc = self._active_sessions.get(profile_name)
+            if proc is None:
+                self._session_tokens.pop(profile_name, None)
+            elif proc.poll() is not None:
+                del self._active_sessions[profile_name]
+                self._session_tokens.pop(profile_name, None)
+                self._stop_notifiers.pop(profile_name, None)
+                self._stop_finalizers.pop(profile_name, None)
+                self._stop_cancellers.pop(profile_name, None)
+                releaser = self._tunnel_releasers.pop(profile_name, None)
+                self._controls.pop(profile_name, None)
+                self._no_control.discard(profile_name)
+            else:
+                running = True
+                current_session_id = self._session_token_locked(profile_name)
+                endpoint = self._controls.get(profile_name)
+                no_control = profile_name in self._no_control
+        if releaser is not None:
+            releaser()
+        if not running:
             raise BrowserControlError("Browser is not running", status=409)
+        if expected_session_id is not None and current_session_id != expected_session_id:
+            raise BrowserControlError(
+                "Browser session changed",
+                status=409,
+                error_code="session_changed",
+                unknown_state=True,
+            )
         if endpoint is None:
             if no_control:
                 raise BrowserControlError(
@@ -694,6 +787,7 @@ class BrowserLauncher:
             stale = [n for n, p in self._active_sessions.items() if p.poll() is not None]
             for n in stale:
                 self._active_sessions.pop(n, None)
+                self._session_tokens.pop(n, None)
                 self._stop_notifiers.pop(n, None)
                 self._stop_finalizers.pop(n, None)
                 self._stop_cancellers.pop(n, None)
@@ -711,22 +805,7 @@ class BrowserLauncher:
         return len(self.running_profile_names())
 
     def is_running(self, profile_name: str) -> bool:
-        releaser: Callable[[], None] | None = None
-        with self._lock:
-            if profile_name not in self._active_sessions:
-                return False
-            if self._active_sessions[profile_name].poll() is None:
-                return True
-            del self._active_sessions[profile_name]
-            self._stop_notifiers.pop(profile_name, None)
-            self._stop_finalizers.pop(profile_name, None)
-            self._stop_cancellers.pop(profile_name, None)
-            releaser = self._tunnel_releasers.pop(profile_name, None)
-            self._controls.pop(profile_name, None)
-            self._no_control.discard(profile_name)
-        if releaser is not None:
-            releaser()
-        return False
+        return self.active_session_id(profile_name) is not None
 
     def _monitor_process(
         self,

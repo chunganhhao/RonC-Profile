@@ -1960,8 +1960,8 @@ def test_codex_r4_warming_skips_replaced_profile_during_exit_cleanup(
     tm.shutdown_all()
 
 
-def _start_r5_control_recorder():
-    """Spin up a loopback HTTP control recorder returning {'ok': True, 'result': {}}."""
+def _start_r5_control_recorder(on_request: threading.Event | None = None):
+    """Spin up a loopback HTTP control recorder returning {'ok': True, 'result': {...}, 'page_id': 'p1'}."""
     from http.server import BaseHTTPRequestHandler, HTTPServer
 
     recorded: list[dict] = []
@@ -1975,12 +1975,15 @@ def _start_r5_control_recorder():
             except ValueError:
                 payload = {}
             recorded.append({"path": self.path, "payload": payload})
-            body = json.dumps({"ok": True, "result": {}}).encode("utf-8")
+            url = (payload.get("params") or {}).get("url") or "https://example.com/"
+            body = json.dumps({"ok": True, "result": {"url": url}, "page_id": "p1"}).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
+            if on_request is not None:
+                on_request.set()
 
         def log_message(self, _fmt, *_args):
             return
@@ -2206,4 +2209,501 @@ def test_codex_r5_warming_skips_already_running_replacement_before_lease(
         server.shutdown()
         server.server_close()
         srv_thread.join(timeout=5)
+        tm.shutdown_all()
+
+
+def _wait_until(predicate, timeout: float = 5.0) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(0.02)
+    return bool(predicate())
+
+
+def _shutdown_recorders(*entries) -> None:
+    for srv, srv_thread in entries:
+        srv.shutdown()
+        srv.server_close()
+        srv_thread.join(timeout=5)
+
+
+def test_codex_r6_launcher_expected_session_id_guards_control_and_stop(monkeypatch):
+    """R6: BrowserLauncher enforces expected_session_id atomically across control, wait, and stop."""
+    import src.services.browser.launcher as launcher_mod
+    from src.services.browser.launcher import BrowserControlError, BrowserLauncher
+
+    srv1, port1, t1, rec1 = _start_r5_control_recorder()
+    srv2, port2, t2, rec2 = _start_r5_control_recorder()
+    spawned: list[_R5FakeAliveProc] = []
+    ports = [port1, port2]
+
+    def _spawn(_profile, **_kw):
+        proc = _R5FakeAliveProc(ports[len(spawned)])
+        spawned.append(proc)
+        return proc
+
+    monkeypatch.setattr(launcher_mod, "spawn_browser", _spawn)
+    bl = BrowserLauncher()
+    assigned: list[int] = []
+    try:
+        assert bl.start_thread(
+            Profile(name="A"),
+            lambda _m: None,
+            on_session_assigned=assigned.append,
+        )
+        assert len(assigned) == 1
+        sid1 = assigned[0]
+        assert bl.wait_for_launch("A", 5.0, expected_session_id=sid1) == (True, None)
+        assert bl.active_session_id("A") == sid1
+        assert bl.wait_for_launch("A", 5.0, expected_session_id=sid1 + 99)[0] is False
+
+        with pytest.raises(BrowserControlError) as exc_ctrl:
+            bl.control(
+                "A", "navigate", {"url": "https://example.com/"}, expected_session_id=sid1 + 1
+            )
+        assert exc_ctrl.value.status == 409
+        assert exc_ctrl.value.error_code == "session_changed"
+        assert exc_ctrl.value.unknown_state is True
+        assert rec1 == []
+
+        assert bl.stop_profile("A", expected_session_id=sid1 + 1) is False
+        assert bl.is_running("A") is True
+
+        res = bl.control("A", "navigate", {"url": "https://example.com/"}, expected_session_id=sid1)
+        assert res == {"url": "https://example.com/"}
+        assert len(rec1) == 1
+
+        assert bl.stop_profile("A", expected_session_id=sid1) is True
+        assert bl.active_session_id("A") is None
+
+        assert bl.start_thread(
+            Profile(name="A"),
+            lambda _m: None,
+            on_session_assigned=assigned.append,
+        )
+        sid2 = assigned[1]
+        assert sid2 != sid1
+        assert bl.wait_for_launch("A", 5.0, expected_session_id=sid2) == (True, None)
+        assert bl.stop_profile("A", expected_session_id=sid1) is False
+        assert bl.is_running("A") is True
+        assert rec2 == []
+        assert bl.stop_profile("A", expected_session_id=sid2) is True
+        assert bl.is_running("A") is False
+    finally:
+        bl.stop_profile("A")
+        for p in spawned:
+            p.terminate()
+        _shutdown_recorders((srv1, t1), (srv2, t2))
+
+
+@pytest.mark.parametrize("headless_opt", [True, None])
+def test_codex_r6_delayed_first_action_does_not_hit_replacement_path_a(
+    tmp_path, monkeypatch, headless_opt
+):
+    """R6.1 (Path A): Delayed first action after wait does not navigate a replacement browser."""
+    import src.services.browser.launcher as launcher_mod
+
+    container, client = _setup_r4_isolated_app(tmp_path, monkeypatch)
+    tm = container.tunnel_manager
+    bl = container.browser_launcher
+    ws = container.warming_scheduler
+    tid = tm.import_wireguard("R6PathAWG", VALID_WG_CONF)["id"]
+    monkeypatch.setattr(
+        tm, "acquire_for_profile", lambda _n, t, **_kw: f"socks5://127.0.0.1:41010#{t}"
+    )
+    monkeypatch.setattr(tm, "release_for_profile", lambda _n, **_kw: None)
+    assert client.post("/api/v1/profiles", json={"name": "A", "tunnel_id": tid}).status_code == 201
+
+    srv1, port1, t1, rec1 = _start_r5_control_recorder()
+    srv2, port2, t2, rec2 = _start_r5_control_recorder()
+    spawned: list[_R5FakeAliveProc] = []
+    ports = [port1, port2]
+
+    def _spawn(_profile, **_kw):
+        proc = _R5FakeAliveProc(ports[len(spawned)])
+        spawned.append(proc)
+        return proc
+
+    monkeypatch.setattr(launcher_mod, "spawn_browser", _spawn)
+    try:
+        assert client.post("/api/v1/browser/A/launch?wait=true").status_code == 200
+        r_task = client.post(
+            "/api/v1/warming/tasks",
+            json={
+                "name": "R6 Delayed Path A",
+                "profile_names": ["A"],
+                "preset": "script",
+                "script_steps": [
+                    {"action": "wait", "seconds": 1.2},
+                    {"action": "navigate", "url": "https://example.com/"},
+                ],
+                "duration_minutes": 1,
+                "headless": headless_opt,
+            },
+        )
+        assert r_task.status_code == 201
+        task_id = r_task.json()["id"]
+        assert client.post(f"/api/v1/warming/tasks/{task_id}/run").status_code == 200
+
+        # Waiting for script ownership then acquiring _lease_lock proves snapshot check passed.
+        assert _wait_until(lambda: "A" in ws._profile_script_owners)
+        with ws._lease_lock:
+            pass
+
+        assert client.post("/api/v1/browser/A/stop").status_code == 200
+        assert client.delete("/api/v1/profiles/A").status_code == 200
+        assert client.post("/api/v1/profiles", json={"name": "A"}).status_code == 201
+        assert client.post("/api/v1/browser/A/launch?wait=true").status_code == 200
+        assert len(spawned) == 2
+
+        assert _wait_until(lambda: task_id not in ws._cancel_flags, timeout=6.0)
+        task = ws.get_task(task_id)
+        assert task is not None
+        assert rec1 == []
+        assert rec2 == []
+        assert task.status == "failed"
+        assert "Interrupted (0/1 profiles)" in (task.last_result or "")
+        assert bl.is_running("A") is True
+        assert spawned[1].poll() is None
+        assert "A" not in bl._busy
+        assert "A" not in ws._profile_launched_by_warming
+        with ws._lease_lock:
+            assert ws._profile_active_users.get("A", 0) == 0
+            assert "A" not in ws._profile_script_owners
+    finally:
+        bl.stop_profile("A")
+        for p in spawned:
+            p.terminate()
+        _shutdown_recorders((srv1, t1), (srv2, t2))
+        tm.shutdown_all()
+
+
+@pytest.mark.parametrize("headless_opt", [True, None])
+def test_codex_r6_delayed_first_action_does_not_hit_replacement_path_b(
+    tmp_path, monkeypatch, headless_opt
+):
+    """R6.1 (Path B): Delayed first action after manual same-profile win does not hit replacement."""
+    import src.services.browser.launcher as launcher_mod
+
+    container, client = _setup_r4_isolated_app(tmp_path, monkeypatch)
+    tm = container.tunnel_manager
+    pm = container.profile_manager
+    bl = container.browser_launcher
+    ws = container.warming_scheduler
+    tid = tm.import_wireguard("R6PathBWG", VALID_WG_CONF)["id"]
+    monkeypatch.setattr(
+        tm, "acquire_for_profile", lambda _n, t, **_kw: f"socks5://127.0.0.1:41011#{t}"
+    )
+    monkeypatch.setattr(tm, "release_for_profile", lambda _n, **_kw: None)
+    assert client.post("/api/v1/profiles", json={"name": "A", "tunnel_id": tid}).status_code == 201
+
+    cleanup_entered = threading.Event()
+    cleanup_release = threading.Event()
+
+    class _ExitedProc:
+        def poll(self):
+            return 0
+
+    def _blocking_releaser():
+        cleanup_entered.set()
+        assert cleanup_release.wait(timeout=5)
+
+    with bl._lock:
+        bl._active_sessions["A"] = _ExitedProc()
+        bl._tunnel_releasers["A"] = _blocking_releaser
+
+    srv1, port1, t1, rec1 = _start_r5_control_recorder()
+    srv2, port2, t2, rec2 = _start_r5_control_recorder()
+    spawned: list[_R5FakeAliveProc] = []
+    ports = [port1, port2]
+
+    def _spawn(_profile, **_kw):
+        proc = _R5FakeAliveProc(ports[len(spawned)])
+        spawned.append(proc)
+        return proc
+
+    monkeypatch.setattr(launcher_mod, "spawn_browser", _spawn)
+    task = ws.add_task(
+        name="R6 Delayed Path B",
+        profile_names=["A"],
+        preset="script",
+        script_steps=[
+            {"action": "wait", "seconds": 1.2},
+            {"action": "navigate", "url": "https://example.com/"},
+        ],
+        duration_minutes=1,
+        headless=headless_opt,
+    )
+    assert task is not None
+    outcome: list[bool] = []
+    t_warm = threading.Thread(target=lambda: outcome.append(ws.execute_task_sync(task.id, pm, bl)))
+    try:
+        t_warm.start()
+        assert cleanup_entered.wait(timeout=5)
+        # Same-profile manual launch wins start_thread (returns False for warming).
+        assert client.post("/api/v1/browser/A/launch?wait=true").status_code == 200
+        cleanup_release.set()
+
+        assert _wait_until(lambda: "A" in ws._profile_script_owners)
+        with ws._lease_lock:
+            pass
+        assert client.post("/api/v1/browser/A/stop").status_code == 200
+        assert client.delete("/api/v1/profiles/A").status_code == 200
+        assert client.post("/api/v1/profiles", json={"name": "A"}).status_code == 201
+        assert client.post("/api/v1/browser/A/launch?wait=true").status_code == 200
+        assert len(spawned) == 2
+
+        t_warm.join(timeout=6)
+        assert not t_warm.is_alive()
+        assert outcome == [False]
+        assert rec1 == []
+        assert rec2 == []
+        assert task.status == "failed"
+        assert "Interrupted (0/1 profiles)" in (task.last_result or "")
+        assert bl.is_running("A") is True
+        assert spawned[1].poll() is None
+        assert "A" not in bl._busy
+        assert "A" not in ws._profile_launched_by_warming
+        with ws._lease_lock:
+            assert ws._profile_active_users.get("A", 0) == 0
+            assert "A" not in ws._profile_script_owners
+    finally:
+        cleanup_release.set()
+        if t_warm.is_alive():
+            t_warm.join(timeout=5)
+        bl.stop_profile("A")
+        for p in spawned:
+            p.terminate()
+        _shutdown_recorders((srv1, t1), (srv2, t2))
+        tm.shutdown_all()
+
+
+@pytest.mark.parametrize("headless_opt", [True, None])
+def test_codex_r6_warming_cleanup_preserves_manual_relaunch_same_instance(
+    tmp_path, monkeypatch, headless_opt
+):
+    """R6.2: Warming-owned cleanup leaves a manually relaunched browser alive even with unchanged instance ID."""
+    import src.services.browser.launcher as launcher_mod
+
+    container, client = _setup_r4_isolated_app(tmp_path, monkeypatch)
+    tm = container.tunnel_manager
+    bl = container.browser_launcher
+    ws = container.warming_scheduler
+    tid = tm.import_wireguard("R6CleanupWG", VALID_WG_CONF)["id"]
+    monkeypatch.setattr(
+        tm, "acquire_for_profile", lambda _n, t, **_kw: f"socks5://127.0.0.1:41012#{t}"
+    )
+    monkeypatch.setattr(tm, "release_for_profile", lambda _n, **_kw: None)
+    assert client.post("/api/v1/profiles", json={"name": "A", "tunnel_id": tid}).status_code == 201
+
+    first_action_seen = threading.Event()
+    srv1, port1, t1, rec1 = _start_r5_control_recorder(on_request=first_action_seen)
+    srv2, port2, t2, rec2 = _start_r5_control_recorder()
+    spawned: list[_R5FakeAliveProc] = []
+    ports = [port1, port2]
+
+    def _spawn(_profile, **_kw):
+        proc = _R5FakeAliveProc(ports[len(spawned)])
+        spawned.append(proc)
+        return proc
+
+    monkeypatch.setattr(launcher_mod, "spawn_browser", _spawn)
+    try:
+        r_task = client.post(
+            "/api/v1/warming/tasks",
+            json={
+                "name": "R6 Cleanup Relaunch",
+                "profile_names": ["A"],
+                "preset": "script",
+                "script_steps": [
+                    {"action": "navigate", "url": "https://example.com/"},
+                    {"action": "wait", "seconds": 1.2},
+                ],
+                "duration_minutes": 1,
+                "headless": headless_opt,
+            },
+        )
+        assert r_task.status_code == 201
+        task_id = r_task.json()["id"]
+        assert client.post(f"/api/v1/warming/tasks/{task_id}/run").status_code == 200
+        assert first_action_seen.wait(timeout=5)
+
+        # Stop and manually relaunch A without deleting it (profile instance_id unchanged).
+        assert client.post("/api/v1/browser/A/stop").status_code == 200
+        assert client.post("/api/v1/browser/A/launch?wait=true").status_code == 200
+        assert len(spawned) == 2
+
+        assert _wait_until(lambda: task_id not in ws._cancel_flags, timeout=6.0)
+        assert len(rec1) == 1
+        assert rec2 == []
+        assert spawned[0].poll() == 0
+        assert spawned[1].poll() is None
+        assert bl.is_running("A") is True
+        assert "A" not in ws._profile_launched_by_warming
+        assert "A" not in bl._busy
+        with ws._lease_lock:
+            assert ws._profile_active_users.get("A", 0) == 0
+            assert "A" not in ws._profile_script_owners
+    finally:
+        bl.stop_profile("A")
+        for p in spawned:
+            p.terminate()
+        _shutdown_recorders((srv1, t1), (srv2, t2))
+        tm.shutdown_all()
+
+
+@pytest.mark.parametrize("headless_opt", [True, None])
+def test_codex_r6_warming_owned_wait_first_replacement_no_control_no_stop(
+    tmp_path, monkeypatch, headless_opt
+):
+    """R6.1 + R6.2: Warming-owned wait-first task neither navigates nor stops a replaced profile."""
+    import src.services.browser.launcher as launcher_mod
+
+    container, client = _setup_r4_isolated_app(tmp_path, monkeypatch)
+    tm = container.tunnel_manager
+    bl = container.browser_launcher
+    ws = container.warming_scheduler
+    tid = tm.import_wireguard("R6OwnedWG", VALID_WG_CONF)["id"]
+    monkeypatch.setattr(
+        tm, "acquire_for_profile", lambda _n, t, **_kw: f"socks5://127.0.0.1:41013#{t}"
+    )
+    monkeypatch.setattr(tm, "release_for_profile", lambda _n, **_kw: None)
+    assert client.post("/api/v1/profiles", json={"name": "A", "tunnel_id": tid}).status_code == 201
+
+    srv1, port1, t1, rec1 = _start_r5_control_recorder()
+    srv2, port2, t2, rec2 = _start_r5_control_recorder()
+    spawned: list[_R5FakeAliveProc] = []
+    ports = [port1, port2]
+
+    def _spawn(_profile, **_kw):
+        proc = _R5FakeAliveProc(ports[len(spawned)])
+        spawned.append(proc)
+        return proc
+
+    monkeypatch.setattr(launcher_mod, "spawn_browser", _spawn)
+    try:
+        r_task = client.post(
+            "/api/v1/warming/tasks",
+            json={
+                "name": "R6 Owned Wait First",
+                "profile_names": ["A"],
+                "preset": "script",
+                "script_steps": [
+                    {"action": "wait", "seconds": 1.2},
+                    {"action": "navigate", "url": "https://example.com/"},
+                ],
+                "duration_minutes": 1,
+                "headless": headless_opt,
+            },
+        )
+        assert r_task.status_code == 201
+        task_id = r_task.json()["id"]
+        assert client.post(f"/api/v1/warming/tasks/{task_id}/run").status_code == 200
+
+        assert _wait_until(lambda: len(spawned) == 1)
+        assert bl._launch_results["A"].settled.wait(timeout=5)
+        with ws._lease_lock:
+            pass
+
+        assert client.post("/api/v1/browser/A/stop").status_code == 200
+        assert client.delete("/api/v1/profiles/A").status_code == 200
+        assert client.post("/api/v1/profiles", json={"name": "A"}).status_code == 201
+        assert client.post("/api/v1/browser/A/launch?wait=true").status_code == 200
+        assert len(spawned) == 2
+
+        assert _wait_until(lambda: task_id not in ws._cancel_flags, timeout=6.0)
+        task = ws.get_task(task_id)
+        assert task is not None
+        assert rec1 == []
+        assert rec2 == []
+        assert task.status == "failed"
+        assert "Interrupted (0/1 profiles)" in (task.last_result or "")
+        assert bl.is_running("A") is True
+        assert spawned[1].poll() is None
+        assert "A" not in ws._profile_launched_by_warming
+        assert "A" not in bl._busy
+        with ws._lease_lock:
+            assert ws._profile_active_users.get("A", 0) == 0
+            assert "A" not in ws._profile_script_owners
+    finally:
+        bl.stop_profile("A")
+        for p in spawned:
+            p.terminate()
+        _shutdown_recorders((srv1, t1), (srv2, t2))
+        tm.shutdown_all()
+
+
+def test_codex_r6_custom_url_warming_aborts_on_session_change_and_normal_owned_stop_still_works(
+    tmp_path, monkeypatch
+):
+    """R6: Normal warming-owned launch still stops itself; custom-URL warming aborts on session swap."""
+    import src.services.browser.launcher as launcher_mod
+
+    container, client = _setup_r4_isolated_app(tmp_path, monkeypatch)
+    tm = container.tunnel_manager
+    pm = container.profile_manager
+    bl = container.browser_launcher
+    ws = container.warming_scheduler
+    assert client.post("/api/v1/profiles", json={"name": "A"}).status_code == 201
+
+    nav_entered = threading.Event()
+    srv1, port1, t1, rec1 = _start_r5_control_recorder()
+    srv_swap, port_swap, t_swap, rec_swap = _start_r5_control_recorder(on_request=nav_entered)
+    srv3, port3, t3, rec3 = _start_r5_control_recorder()
+    spawned: list[_R5FakeAliveProc] = []
+    ports = [port1, port_swap, port3]
+
+    def _spawn(_profile, **_kw):
+        proc = _R5FakeAliveProc(ports[len(spawned)])
+        spawned.append(proc)
+        return proc
+
+    monkeypatch.setattr(launcher_mod, "spawn_browser", _spawn)
+    try:
+        # (a) Normal warming-owned launch stops its own browser when finished.
+        normal_task = ws.add_task(
+            name="R6 Normal Owned Stop",
+            profile_names=["A"],
+            preset="script",
+            script_steps=[{"action": "navigate", "url": "https://example.com/"}],
+            duration_minutes=1,
+        )
+        assert normal_task is not None
+        assert ws.execute_task_sync(normal_task.id, pm, bl) is True
+        assert len(rec1) == 1
+        assert bl.is_running("A") is False
+        assert "A" not in ws._profile_launched_by_warming
+
+        # (b) Custom-URL warming interrupts without sending scroll/navigate to a replacement session.
+        custom_task = ws.add_task(
+            name="R6 Custom URL Swap",
+            profile_names=["A"],
+            preset="custom",
+            custom_urls=["https://example.com/"],
+            duration_minutes=1,
+        )
+        assert custom_task is not None
+        outcome: list[bool] = []
+        t_custom = threading.Thread(
+            target=lambda: outcome.append(ws.execute_task_sync(custom_task.id, pm, bl))
+        )
+        t_custom.start()
+        assert nav_entered.wait(timeout=5)
+        assert client.post("/api/v1/browser/A/stop").status_code == 200
+        assert client.post("/api/v1/browser/A/launch?wait=true").status_code == 200
+        t_custom.join(timeout=6)
+        assert not t_custom.is_alive()
+        assert outcome == [False]
+        assert len(rec_swap) == 1
+        assert rec3 == []
+        assert custom_task.status == "failed"
+        assert "Interrupted (0/1 profiles)" in (custom_task.last_result or "")
+        assert bl.is_running("A") is True
+        assert "A" not in ws._profile_launched_by_warming
+    finally:
+        bl.stop_profile("A")
+        for p in spawned:
+            p.terminate()
+        _shutdown_recorders((srv1, t1), (srv_swap, t_swap), (srv3, t3))
         tm.shutdown_all()

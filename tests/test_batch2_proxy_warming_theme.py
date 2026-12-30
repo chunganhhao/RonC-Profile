@@ -1295,6 +1295,11 @@ def test_warming_script_api_and_ui_flow(tmp_path, monkeypatch):
         "is_running",
         lambda name: name == "script-prof",
     )
+    monkeypatch.setattr(
+        container.browser_launcher,
+        "active_session_id",
+        lambda name: 1 if name == "script-prof" else None,
+    )
     api_calls = []
     monkeypatch.setattr(
         container.browser_launcher,
