@@ -1736,6 +1736,14 @@ HEADLESS = _headless(_env("HEADLESS", "false"))
 # Reopen the tabs a profile had open when it was last stopped.
 RESTORE_TABS = _env("RESTORE_TABS", "true").strip().lower() in ("1", "true", "yes")
 
+# Read-only check against GitHub Releases API (never auto-updates files).
+UPDATE_CHECK_ENABLED = _env("UPDATE_CHECK", "true").strip().lower() not in (
+    "0",
+    "false",
+    "no",
+    "off",
+)
+
 # Shared secret for the REST API, the web panel and the MCP server. Required
 # whenever the API listens on anything other than the loopback interface.
 API_TOKEN = _env("API_TOKEN", "")

@@ -20,6 +20,7 @@ from playwright.sync_api import expect, sync_playwright
 
 ROOT = Path(__file__).resolve().parents[2]
 SENTINEL_BYTES = b"synthetic private state must remain unchanged"
+OTHER_DIGEST = hashlib.sha256(b"other host fixture").hexdigest()
 
 
 def fixture_service():
@@ -35,8 +36,9 @@ def fixture_service():
         "zip",
         "chrome",
     )
+    other = Asset(archive.as_uri(), OTHER_DIGEST, 18, "zip", "chrome.exe")
     cores.RELEASES = {
-        "999.0.0.1": Release("999.0.0.1", {"test": asset}),
+        "999.0.0.1": Release("999.0.0.1", {"test": asset, "other": other}),
         "148.0.7778.215": Release("148.0.7778.215", {"test": asset}),
     }
     import chrome_engine.release as release_mod
@@ -52,6 +54,66 @@ def fixture_service():
     old = archive.parent / "old-browser-fixture"
     old.write_bytes(b"old browser fixture")
     fetch.installed_executable = lambda *_: old
+    install = fetch.install_release
+
+    def held_install(*args, **kwargs):
+        if (archive.parent / "hold-for-cancel").exists():
+            if not kwargs["cancel_event"].wait(20):
+                raise RuntimeError("Timed out waiting for the second tab to cancel")
+            raise fetch.InstallCancelled("cancelled")
+        return install(*args, **kwargs)
+
+    fetch.install_release = held_install
+
+
+def check_two_tab_cancel(page, origin, temp):
+    hold = temp / "hold-for-cancel"
+    hold.touch()
+    other = page.context.new_page()
+    try:
+        other.goto(origin)
+        other.locator("#cores-btn").click()
+        other.locator("#core-choice").select_option("chrome:999.0.0.1")
+        other.locator("#core-confirm").check()
+        with other.expect_response("**/cores/stage/start") as start:
+            other.locator("#core-stage").click()
+        job = start.value.json()
+        assert job["status"] == "running"
+        page.locator("#core-choice").select_option("chrome:999.0.0.1")
+        page.locator("#core-confirm").check()
+        with page.expect_response("**/cores/stage/start") as conflict:
+            page.locator("#core-stage").click()
+        assert conflict.value.status == 409
+        status = "**/cores/stage/status"
+        refresh = page.locator("#core-refresh")
+        cancel = page.locator("#core-cancel-stage")
+        warning = page.locator("#core-result")
+        page.route(status, lambda route: route.abort())
+        refresh.click()
+        expect(warning).to_contain_text("Status may be outdated")
+        page.unroute(status)
+        refresh.click()
+        expect(cancel).to_be_visible()
+        page.route(status, lambda route: route.abort())
+        expect(warning).to_contain_text("Status may be outdated")
+        expect(cancel).to_have_count(0)
+        page.unroute(status)
+        refresh.click()
+        cancel.focus()
+        # A second poll cannot start before the first has updated the DOM.
+        for _ in range(2):
+            with page.expect_response(status):
+                pass
+        expect(cancel).to_be_focused()
+        with page.expect_request("**/cores/stage/cancel") as request:
+            page.keyboard.press("Enter")
+        assert request.value.post_data_json == {"job_id": job["job_id"]}
+        for tab in (page, other):
+            expect(tab.locator("#core-result")).to_contain_text("Download cancelled")
+            expect(tab.locator("#core-refresh")).to_be_enabled()
+    finally:
+        other.close()
+        hold.unlink()
 
 
 def main(hold=False, out_dir: Path | None = None):
@@ -86,6 +148,14 @@ def main(hold=False, out_dir: Path | None = None):
         env["FOXPROFILE_LANG"] = "en"
         env["FOXPROFILE_HEADLESS"] = "true"
         env["FOXPROFILE_RESTORE_TABS"] = "false"
+        foreign = temp / "core_home/chrome/999.0.0.1"
+        foreign.mkdir(parents=True)
+        (foreign / "chrome.exe").write_bytes(b"other host fixture")
+        (foreign / ".installed").write_text(
+            json.dumps(
+                {"version": foreign.name, "sha256": OTHER_DIGEST, "executable": "chrome.exe"}
+            )
+        )
         sentinel = temp / "data_dir" / "core-qa" / "session.fixture"
         with socket.socket() as s:
             s.bind(("127.0.0.1", 0))
@@ -119,7 +189,8 @@ def main(hold=False, out_dir: Path | None = None):
                         headless=True,
                     )
                     try:
-                        page = browser.new_page(viewport={"width": 1440, "height": 1000})
+                        context = browser.new_context(viewport={"width": 1440, "height": 1000})
+                        page = context.new_page()
                         page.goto(origin)
                         page.locator("#token").fill("t" * 32)
                         page.locator("#login-form button").click()
@@ -131,13 +202,74 @@ def main(hold=False, out_dir: Path | None = None):
                         )
                         expect(dialog.locator("#core-stage")).to_be_disabled()
                         expect(dialog.locator("#core-apply")).to_be_disabled()
+                        reason = dialog.locator('[data-core="chrome"] .core-stat-err').filter(
+                            has_text="another operating system"
+                        )
+                        expect(reason).to_be_visible()
+                        expect(reason).to_contain_text("FOXPROFILE_CORE_HOME")
+                        parked = temp / "other-host"
+                        foreign.rename(parked)
+                        dialog.locator("#core-refresh").click()
+                        expect(reason).to_have_count(0)
+                        dialog.locator("#core-choice").select_option("chrome:999.0.0.1")
+                        dialog.locator("#core-confirm").check()
+                        expect(dialog.locator("#core-stage")).to_be_enabled()
+                        parked.rename(foreign)
+                        dialog.locator("#core-refresh").click()
+                        expect(reason).to_be_visible()
+                        expect(dialog.locator("#core-confirm")).not_to_be_checked()
+                        expect(dialog.locator("#core-stage")).to_be_disabled()
+                        expect(dialog.locator("#core-choice")).to_have_value("")
+                        foreign.rename(parked)
+                        dialog.locator("#core-refresh").click()
+                        expect(reason).to_have_count(0)
+                        check_two_tab_cancel(page, origin, temp)
                         dialog.locator("#core-choice").select_option("chrome:999.0.0.1")
                         expect(dialog.locator("#core-stage")).to_be_disabled()
                         dialog.locator("#core-confirm").check()
                         dialog.locator("#core-stage").click()
+                        expect(dialog.locator("#core-status-dock")).to_be_visible()
                         expect(dialog.locator("#core-result")).to_have_text(
                             "Download verified and staged. Active core and profiles are unchanged."
                         )
+                        expect(dialog.locator("#core-status-dock")).to_have_class(
+                            "core-status-dock is-ok"
+                        )
+                        expect(dialog.locator("#core-choice option:checked")).to_contain_text(
+                            "Staged, not activated"
+                        )
+                        dock_box = dialog.locator("#core-status-dock").bounding_box()
+                        grid_box = dialog.locator(".core-grid").bounding_box()
+                        assert dock_box is not None and grid_box is not None
+                        assert dock_box["y"] < grid_box["y"], (
+                            f"Expected status dock above core grid: {dock_box} vs {grid_box}"
+                        )
+                        page.set_viewport_size({"width": 1280, "height": 620})
+                        scroll_top = dialog.evaluate(
+                            "(el) => { el.scrollTop = el.scrollHeight; return el.scrollTop; }"
+                        )
+                        assert scroll_top > 0, f"Expected dialog to scroll at 620px: {scroll_top}"
+                        modal_box_scrolled = dialog.bounding_box()
+                        dock_box_scrolled = dialog.locator("#core-status-dock").bounding_box()
+                        grid_box_scrolled = dialog.locator(".core-grid").bounding_box()
+                        assert (
+                            modal_box_scrolled is not None
+                            and dock_box_scrolled is not None
+                            and grid_box_scrolled is not None
+                        )
+                        assert (
+                            modal_box_scrolled["y"] - 1
+                            <= dock_box_scrolled["y"]
+                            <= modal_box_scrolled["y"] + 24
+                        ), (
+                            f"Expected sticky dock pinned near modal top: "
+                            f"{dock_box_scrolled} vs {modal_box_scrolled}"
+                        )
+                        assert grid_box_scrolled["y"] < dock_box_scrolled["y"], (
+                            f"Expected grid scrolled behind sticky dock: "
+                            f"{grid_box_scrolled} vs {dock_box_scrolled}"
+                        )
+                        page.set_viewport_size({"width": 1440, "height": 1000})
                         expect(dialog.locator("#core-stage")).to_be_disabled()
                         expect(dialog.locator("#core-confirm")).not_to_be_checked()
                         headers = {"Authorization": "Bearer " + "t" * 32}
@@ -175,6 +307,19 @@ def main(hold=False, out_dir: Path | None = None):
                         expect(dialog.locator("#core-result")).to_contain_text(
                             "Core bound for next launch"
                         )
+                        backups = list((temp / "core_backup_home").rglob("*.zip"))
+                        assert len(backups) == 1
+                        expect(dialog.locator("#core-backup")).not_to_be_checked()
+                        dialog.locator("#core-backup").check()
+                        dialog.locator("#core-apply-ack").check()
+                        dialog.locator("#core-apply").click()
+                        expect(dialog.locator("#core-status-title")).to_have_text(
+                            "Core already bound"
+                        )
+                        expect(dialog.locator("#core-result")).to_have_text(
+                            "No changes were made. No new backup was created."
+                        )
+                        assert list((temp / "core_backup_home").rglob("*.zip")) == backups
                         expect(dialog.locator("#core-prune")).to_be_disabled()
                         dialog.locator("#core-prune-ack").check()
                         expect(dialog.locator("#core-prune")).to_be_enabled()
@@ -201,6 +346,52 @@ def main(hold=False, out_dir: Path | None = None):
                         dialog.locator(".modal-foot").get_by_role(
                             "button", name="Close", exact=True
                         ).click()
+                        # Unseen background stage error surfaces once on reopen, then stays dismissed.
+                        err_route = "**/api/v1/cores/stage/status"
+                        page.route(
+                            err_route,
+                            lambda route: route.fulfill(
+                                status=200,
+                                content_type="application/json",
+                                body=json.dumps(
+                                    {
+                                        "active": False,
+                                        "job": {
+                                            "job_id": "bg-err-e2e",
+                                            "engine": "camoufox",
+                                            "version": "159.0-beta.48",
+                                            "status": "error",
+                                            "phase": "error",
+                                            "error": "Simulated background failure",
+                                            "staged": False,
+                                        },
+                                    }
+                                ),
+                            ),
+                        )
+                        page.locator("#cores-btn").click()
+                        err_dialog = page.get_by_role("dialog")
+                        expect(err_dialog.locator("#core-status-dock")).to_have_class(
+                            "core-status-dock is-err"
+                        )
+                        expect(err_dialog.locator("#core-result")).to_have_text(
+                            "Simulated background failure"
+                        )
+                        err_dialog.locator("#core-dismiss-status").click()
+                        expect(err_dialog.locator("#core-status-dock")).to_have_class(
+                            "core-status-dock hidden"
+                        )
+                        err_dialog.locator(".modal-foot").get_by_role(
+                            "button", name="Close", exact=True
+                        ).click()
+                        page.locator("#cores-btn").click()
+                        expect(
+                            page.get_by_role("dialog").locator("#core-status-dock")
+                        ).to_have_class("core-status-dock hidden")
+                        page.get_by_role("dialog").locator(".modal-foot").get_by_role(
+                            "button", name="Close", exact=True
+                        ).click()
+                        page.unroute(err_route)
                         page.locator("#prefs-btn").click()
                         page.locator("#lang-select-btn").click()
                         page.locator('[data-lang="vi"]').click()
@@ -215,9 +406,11 @@ def main(hold=False, out_dir: Path | None = None):
                         result = {
                             "passed": True,
                             "real_api_dom": True,
+                            "two_tab_status_recovery_and_focused_cancel": True,
                             "archive": "synthetic checksum-pinned zip, NOT a real core",
                             "confirmation_guard": True,
                             "backup_and_apply": True,
+                            "repeat_apply_no_backup": True,
                             "dual_confirmation": True,
                             "unapproved_rejected": True,
                             "auth_guard": True,

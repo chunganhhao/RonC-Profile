@@ -28,10 +28,12 @@ from ..core.config import (
     StorageVolumeUnmountedError,
 )
 from ..core.logging import get_logger
+from ..core.version import APP_VERSION
 from ..services.profile.manager import ProfileStoreChangedError
 from ..services.vault.crypto import VaultValidationError
 from . import mcp_http
 from .auth import require_token
+from .dependencies import get_update_checker
 from .guard import (
     SENSITIVE_422_ALLOWED_FIELDS,
     LocalOnlyGuard,
@@ -61,7 +63,7 @@ logger = get_logger("api")
 _WG_422_ALLOWED_FIELDS = frozenset({"body", "name", "config_text"})
 
 API_PREFIX = "/api/v1"
-VERSION = "2.6.1"
+VERSION = APP_VERSION
 _PANEL = pathlib.Path(__file__).resolve().parents[1] / "web" / "index.html"
 _FONTS = pathlib.Path(__file__).resolve().parents[1] / "assets" / "fonts"
 # Served to the panel without a token: it needs them before login.
@@ -256,6 +258,20 @@ def create_app(
             "chrome_default_version": default_version(),
             "mcp_path": mcp_http.MCP_PATH,
         }
+
+    @app.get(f"{API_PREFIX}/updates", dependencies=protected, tags=["health"])
+    def check_updates(
+        refresh: bool = False,
+        uc=Depends(get_update_checker),
+    ) -> JSONResponse:
+        """Read-only check against GitHub Releases (cached 6h; never auto-modifies files)."""
+        if uc is None:
+            from ..services.updates import UpdateCheckerService
+
+            payload = UpdateCheckerService(enabled=False).cached_status()
+        else:
+            payload = uc.check(refresh=refresh)
+        return JSONResponse(payload, headers={"Cache-Control": "no-store"})
 
     if preferences_file is not None:
         prefs_path = pathlib.Path(preferences_file)

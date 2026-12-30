@@ -71,3 +71,8 @@ def get_vault_coordinator(
     container: Container = Depends(_container),
 ):
     return container.vault_coordinator
+
+
+def get_update_checker(request: Request):
+    container = getattr(request.app.state, "container", None)
+    return getattr(container, "update_checker", None) if container is not None else None

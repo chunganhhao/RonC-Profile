@@ -1,6 +1,7 @@
 import re
 
 from .config import LANGUAGE
+from .version import APP_VERSION
 
 LAUNCH_STORE_BUSY_CODE = "PROFILE_STORE_BUSY"
 
@@ -412,7 +413,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "footer_device": "Device: {host}",
         "footer_proxy_pool": "Proxy Pool: {count}",
         "footer_warming_tasks": "Warming: {count}",
-        "footer_version": "Version: v2.6.1",
+        "footer_version": f"Version: v{APP_VERSION}",
         "pick_pool_proxy_btn": "Pick from Pool",
         "picked_pool_proxy": "Selected proxy from pool: {masked}",
         "proxy_pool_empty_hint": "Proxy pool is empty. Add proxies in Proxy Pool first.",
@@ -1040,7 +1041,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "footer_device": "Tên thiết bị: {host}",
         "footer_proxy_pool": "Kho Proxy: {count}",
         "footer_warming_tasks": "Ngâm TK: {count}",
-        "footer_version": "Phiên bản: v2.6.1",
+        "footer_version": f"Phiên bản: v{APP_VERSION}",
         "pick_pool_proxy_btn": "Chọn từ Kho Proxy",
         "picked_pool_proxy": "Đã chọn proxy từ kho: {masked}",
         "proxy_pool_empty_hint": "Kho Proxy đang trống. Hãy thêm proxy vào Kho Proxy trước.",

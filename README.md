@@ -92,7 +92,7 @@ Both the native desktop app (`pywebview`) and the VPS web panel share the same s
 
 - **Python 3.10+**
 - **Windows, macOS, or Linux** (CI tests all three)
-- Disk space: a few hundred MB for Camoufox/Camoucat + GeoIP database, plus ~110–190 MB if you use the Chrome engine
+- Disk space: the Camoucat 159 ZIP alone is ~1.33–1.35 GB, depending on platform. Allow extra space for extraction, GeoIP and profile backups, plus ~110–190 MB for the optional Chrome download.
 
 ## Quick start
 
@@ -234,9 +234,15 @@ Binaries are downloaded **only on explicit confirmation**, strictly pinned by SH
 
 Open **Browser cores** in the sidebar. Inventory is read-only. Explicit downloads come strictly from the approved, SHA-256-verified allowlist into a separate staging cache—no automatic activation or arbitrary `latest`/URL installs.
 
-Applying requires a **stopped profile**, a staged core of the **same engine**, and separate **local backup** and **apply** confirmations. RonC Profile verifies the private backup before updating only the profile's future `core_version` binding; it never launches the browser or resets its fingerprint. Busy profiles, lock artifacts, concurrent store changes, missing recovery runtimes, and downgrades are refused.
+Applying requires a **stopped profile**, a staged core of the **same engine**, and separate **local backup** and **apply** confirmations. RonC Profile verifies the private backup before updating only the profile's future `core_version` binding; it never launches the browser or resets its fingerprint. Busy profiles, lock artifacts, concurrent store changes and downgrades are refused.
 
-Backups hold account/session data—never commit or upload them (`core-backups` defaults beside the engine cache with `0700` dirs / `0600` files on POSIX; relocate via `FOXPROFILE_CORE_HOME` and `FOXPROFILE_CORE_BACKUP_HOME`, outside profile data/active caches). Recovery requires the **old snapshot plus matching old runtime**; automatic restore is intentionally omitted. Camoufox/Camoucat staging currently covers the reviewed macOS arm64 stack. Bound profiles fail closed when their pinned runtime is missing. Windows currently supports inventory/staging only until private backup ACL verification is implemented.
+Camoufox/Camoucat staging supports macOS arm64, Linux x64 and Windows x64. Use a separate `FOXPROFILE_CORE_HOME` per host. With no active cache, a new unbound profile can use a verified staged default. A bound profile never falls back if its pinned runtime is missing. **Windows supports inventory and staging only** until private backup permissions can be verified.
+
+**Missing Camoufox 158:** On macOS/Linux, an **unbound** profile whose `compatibility.ini` identifies `158.0.1-beta.41` can use **Back up and apply** to move to staged `159.0-beta.48` even if the old executable is gone. Staging alone does not migrate old data. Keep the data unchanged until first launch. This exception does not let you restore without the **old snapshot plus matching old runtime**.
+
+Backups contain account/session data—never commit or upload them. Keep backups separate from staging, active caches and profile data. On POSIX, backup directories use `0700` and files use `0600`. Restore is manual.
+
+`FOXPROFILE_CORE_HOME` and `FOXPROFILE_CORE_BACKUP_HOME` override staging and backup locations independently. Without an override, `core-staging` and `core-backups` go under `/Volumes/KINGSTON/RonC-Profile-Storage/` when `FOXPROFILE_CHROME_HOME` is unset and `/Volumes/KINGSTON` is writable. Otherwise they sit beside the Chrome engine cache. Check `GET /api/v1/cores` for the actual paths (`storage_home` and `backup_home`).
 
 ## Cookies and fingerprints
 
@@ -267,7 +273,7 @@ All settings are optional. Copy `.env.example` to `.env` to override defaults:
 | `FOXPROFILE_RESTORE_TABS` | `true` | Reopen tabs from the previous session |
 | `FOXPROFILE_API_TOKEN` | *(empty)* | Shared token for API, web panel, and MCP (required outside `127.0.0.1`) |
 | `FOXPROFILE_API_HOST` / `FOXPROFILE_API_PORT` | `127.0.0.1` / `8000` | API bind address and port |
-| `FOXPROFILE_CORE_HOME` / `FOXPROFILE_CORE_BACKUP_HOME` | *(beside engine cache)* | Relocate core staging and private backup directories |
+| `FOXPROFILE_CORE_HOME` / `FOXPROFILE_CORE_BACKUP_HOME` | *(KINGSTON or beside engine cache)* | Relocate core staging and private backup directories |
 
 **Proxy formats:** `host:port`, `http://`, `https://`, `socks4://`, `socks5://` (with optional `user:pass@`), or `host:port:user:pass`. Blank means direct connection.
 
@@ -331,8 +337,10 @@ curl "http://127.0.0.1:8000/api/v1/profiles/tiktok-us-02/cookies?format=netscape
 | | `POST /totp/{lock,unlock,password,password/cancel,backup/export,backup/import}` | Standalone lock/backup lifecycle |
 | **Extensions** | `GET /extensions`, `POST /extensions/upload`, `PATCH` / `DELETE /extensions/{id}` | Local `.zip` Chromium extensions |
 | **Warming** | `GET` / `POST /warming/tasks`, `POST /warming/tasks/{id}/{run,stop}`, `DELETE /warming/tasks/{id}` | Scheduled profile warming |
-| **Cores** | `GET /cores`, `POST /cores/{stage,activate,prune}` | Safe core staging &amp; activation |
+| **Cores** | `GET /cores`, `POST /cores/{stage,activate,prune}` | Inventory, synchronous staging, backed-up activation and cleanup |
+| **Background staging** | `POST /cores/stage/start`, `GET /cores/stage/status`, `POST /cores/stage/cancel` | Start with the same body as Stage. Poll by checking the returned job ID; send `{"job_id":"<id>"}` to cancel only that job. Omitting the body cancels the current job, even one started in another tab. |
 | **MCP** | `GET /mcp/setup?base_url=...` | Ready-to-paste MCP configs for AI clients |
+| **Updates** | `GET /updates?refresh=false` | Read-only GitHub Releases update check (6h cache; `FOXPROFILE_UPDATE_CHECK=false` disables automatic &amp; manual checks) |
 
 </details>
 
