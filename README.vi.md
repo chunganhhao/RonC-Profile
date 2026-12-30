@@ -328,6 +328,7 @@ curl "http://127.0.0.1:8000/api/v1/profiles/tiktok-us-02/cookies?format=netscape
 | **Core** | `GET /cores`, `POST /cores/{stage,activate,prune}` | Kiểm kê, tải đồng bộ, backup và áp dụng, dọn dẹp |
 | **Tải core chạy nền** | `POST /cores/stage/start`, `GET /cores/stage/status`, `POST /cores/stage/cancel` | Dùng cùng nội dung yêu cầu như Stage. Đối chiếu ID khi xem trạng thái và gửi `{"job_id":"<id>"}` để chỉ hủy đúng lượt tải. Nếu bỏ trống nội dung yêu cầu hủy, app sẽ hủy lượt đang chạy, kể cả lượt do tab khác bắt đầu. |
 | **MCP** | `GET /mcp/setup?base_url=...` | Cấu hình MCP dán sẵn cho từng AI app |
+| **Cập nhật** | `GET /updates?refresh=false` | Kiểm tra bản mới read-only qua GitHub Releases (cache 6h; `FOXPROFILE_UPDATE_CHECK=false` tắt cả tự động lẫn thủ công) |
 
 </details>
 

@@ -328,6 +328,7 @@ curl "http://127.0.0.1:8000/api/v1/profiles/tiktok-us-02/cookies?format=netscape
 | **Cores** | `GET /cores`, `POST /cores/{stage,activate,prune}` | Inventory, synchronous staging, backed-up activation and cleanup |
 | **Background staging** | `POST /cores/stage/start`, `GET /cores/stage/status`, `POST /cores/stage/cancel` | Start with the same body as Stage. Poll by checking the returned job ID; send `{"job_id":"<id>"}` to cancel only that job. Omitting the body cancels the current job, even one started in another tab. |
 | **MCP** | `GET /mcp/setup?base_url=...` | Ready-to-paste MCP configs for AI clients |
+| **Updates** | `GET /updates?refresh=false` | Read-only GitHub Releases update check (6h cache; `FOXPROFILE_UPDATE_CHECK=false` disables automatic &amp; manual checks) |
 
 </details>
 

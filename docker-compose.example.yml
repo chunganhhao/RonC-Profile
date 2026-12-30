@@ -15,6 +15,7 @@ services:
       FOXPROFILE_API_PORT: "8000"
       FOXPROFILE_API_TOKEN: "${FOXPROFILE_API_TOKEN:?Set FOXPROFILE_API_TOKEN in .env (at least 24 characters)}"
       FOXPROFILE_HEADLESS: "${FOXPROFILE_HEADLESS:-virtual}"
+      FOXPROFILE_UPDATE_CHECK: "${FOXPROFILE_UPDATE_CHECK:-true}"
     volumes:
       # Single owner only: the entrypoint locks the profile data root and removes
       # stale browser locks at startup. Do not run replicas sharing ronc-data.

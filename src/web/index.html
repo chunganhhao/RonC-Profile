@@ -196,6 +196,11 @@ input[type=checkbox] { width: 15px; height: 15px; margin: 0; accent-color: var(-
 .rail-link { display: flex; align-items: center; gap: 10px; height: 32px; padding: 0 10px; border-radius: 7px; border: 0; background: transparent; color: var(--ink-2); text-decoration: none; cursor: pointer; font-size: 13px; font-weight: 500; transition: background-color .12s, color .12s; }
 .rail-link:hover { background: var(--cover-deep); color: var(--cover-ink); }
 .rail-link .count { padding: 1px 7px; border-radius: 999px; background: var(--cover-deep); color: var(--cover-muted); font-size: 10.5px; }
+.update-dot { width: 8px; height: 8px; border-radius: 999px; background: var(--live); flex: none; margin-left: auto; }
+.upd-card { padding: 12px 14px; border-radius: 10px; border: 1px solid var(--rule); background: var(--paper-sunk); display: flex; flex-direction: column; gap: 8px; margin-bottom: 10px; }
+.upd-cmd { display: flex; align-items: center; gap: 8px; padding: 8px 10px; border-radius: 8px; border: 1px solid var(--rule); background: var(--paper-raised); font-family: var(--data); font-size: 12px; }
+.upd-cmd code { flex: 1; min-width: 0; overflow-x: auto; white-space: nowrap; }
+.upd-notes { margin: 0; white-space: pre-wrap; font-family: var(--ui); font-size: 12.5px; line-height: 1.45; color: var(--ink-2); max-height: 180px; overflow-y: auto; padding: 10px; border-radius: 8px; border: 1px solid var(--rule); background: var(--paper-raised); }
 .seg { display: grid; grid-template-columns: 1fr 1fr; padding: 3px; border-radius: 8px; background: var(--cover-deep); border: 1px solid var(--rule); }
 .seg button { height: 26px; border: 0; border-radius: 6px; background: transparent; color: var(--cover-muted); cursor: pointer; font-size: 12px; font-weight: 500; }
 .seg button.active { background: var(--cover); color: var(--cover-ink); font-weight: 500; box-shadow: var(--seg-shadow); }
@@ -976,6 +981,7 @@ input.ext-switch:checked::after { transform: translateX(16px); background: var(-
       <button class="rail-link" id="cores-btn"><svg class="i" aria-hidden="true"><use href="#i-download"/></svg><span data-t="core_manager"></span></button>
       <button class="rail-link" id="mcp-btn"><svg class="i" aria-hidden="true"><use href="#i-bot"/></svg><span data-t="mcp_button"></span></button>
       <a class="rail-link" href="/docs" target="_blank" rel="noopener"><svg class="i" aria-hidden="true"><use href="#i-docs"/></svg><span data-t="api_docs"></span></a>
+      <button class="rail-link" id="update-btn" type="button"><svg class="i" aria-hidden="true"><use href="#i-clock"/></svg><span class="data" id="app-version-label">v—</span><span class="update-dot hidden" id="update-dot" aria-hidden="true"></span></button>
       <button class="rail-link hidden" id="logout-btn"><svg class="i" aria-hidden="true"><use href="#i-logout"/></svg><span data-t="logout"></span></button>
     </div>
   </aside>
@@ -1461,6 +1467,22 @@ Object.assign(I18N.en, {
   pool_imported: "Imported {added} proxy line(s) ({invalid} invalid)", pool_cleared_dead: "Removed {n} dead proxy entries",
   pool_assigned: "Assigned proxies to {n} profile(s)", pool_working: "Working", pool_dead: "Dead", pool_untested: "Untested",
   pool_used_by: "{n} profiles",
+  upd_title: "Software Updates",
+  upd_sub: "Read-only check against GitHub Releases. RonC Profile never auto-modifies your code or browser profiles.",
+  upd_current: "Current version",
+  upd_latest: "Latest release",
+  upd_status_update_available: "Update available",
+  upd_status_up_to_date: "Up to date",
+  upd_status_offline: "Offline / unavailable",
+  upd_status_disabled: "Update check disabled",
+  upd_status_unchecked: "Not checked yet",
+  upd_check_btn: "Check now",
+  upd_open_release: "View release on GitHub",
+  upd_upgrade_git: "Git source",
+  upd_upgrade_docker_build: "Docker Compose (source build / default example)",
+  upd_upgrade_docker_ghcr: "Docker Compose (prebuilt GHCR — update pinned tag first)",
+  upd_copied: "Copied command",
+  upd_badge_title: "Update available: v{ver}",
   folder_tag_label: "Folder / Tag", folder_tag_hint: "Comma-separated tags (e.g. Gmail, Work)",
   acct_section_title: "Account & 2FA (Optional)", quick_paste_label: "Quick Paste (UID|Pass|2FA|Note or Space)",
   quick_paste_ph: "uid|password|2FA_SECRET|note", quick_paste_btn: "Parse", quick_paste_ok: "Parsed account fields",
@@ -1941,6 +1963,22 @@ Object.assign(I18N.vi, {
   pool_imported: "Đã nhập {added} proxy ({invalid} dòng lỗi)", pool_cleared_dead: "Đã xóa {n} proxy chết",
   pool_assigned: "Đã gán proxy cho {n} profile", pool_working: "Sống", pool_dead: "Chết", pool_untested: "Chưa test",
   pool_used_by: "{n} profile",
+  upd_title: "Cập nhật phiên bản",
+  upd_sub: "Chỉ kiểm tra read-only từ GitHub Releases. RonC Profile không bao giờ tự động sửa code hoặc đụng vào profile.",
+  upd_current: "Phiên bản hiện tại",
+  upd_latest: "Bản phát hành mới nhất",
+  upd_status_update_available: "Có bản mới",
+  upd_status_up_to_date: "Đang ở bản mới nhất",
+  upd_status_offline: "Không kết nối được",
+  upd_status_disabled: "Đã tắt kiểm tra cập nhật",
+  upd_status_unchecked: "Chưa kiểm tra",
+  upd_check_btn: "Kiểm tra ngay",
+  upd_open_release: "Xem bản phát hành trên GitHub",
+  upd_upgrade_git: "Cập nhật từ Git",
+  upd_upgrade_docker_build: "Docker Compose (build từ source / mặc định)",
+  upd_upgrade_docker_ghcr: "Docker Compose (GHCR dựng sẵn — đổi tag trước khi pull)",
+  upd_copied: "Đã chép lệnh",
+  upd_badge_title: "Có bản mới: v{ver}",
   folder_tag_label: "Thư mục / Nhãn", folder_tag_hint: "Ngăn cách bằng dấu phẩy (VD: Gmail, Work)",
   acct_section_title: "Tài khoản & 2FA (Tùy chọn)", quick_paste_label: "Dán nhanh (UID|Pass|2FA|Ghi chú hoặc dấu cách)",
   quick_paste_ph: "uid|password|2FA_SECRET|note", quick_paste_btn: "Tách", quick_paste_ok: "Đã tách thông tin tài khoản",
@@ -2377,6 +2415,7 @@ let pageSize = Number((panelPrefs.persist && panelPrefs.page_size) || store.get(
 if (!PAGE_SIZES.includes(pageSize)) pageSize = 20;
 let currentPage = 1;
 let profiles = [], running = new Set(), extensions = [];
+let appVersion = "";
 let storageOffline = false, storageError = "";
 let syncOpenCookies = null;
 let filter = "all";
@@ -5487,6 +5526,7 @@ function closeAllModals() {
 }
 function showLogin() {
   authEpoch += 1;
+  resetUpdateState();
   rowProxyChecks.clear();
   lastRender = "";
   clearInterval(listTimer); listTimer = null;
@@ -5655,8 +5695,118 @@ async function openProxyPoolModal({ onPick = null } = {}) {
   }, { wide: true, onClose: () => { poolAlive = false; } });
 }
 
+let lastUpdateState = null, updateCheckSeq = 0, updateFetchInFlight = false, activeUpdateModalRender = null;
+function applyUpdateIndicator(state) {
+  const dot = $("update-dot");
+  const btn = $("update-btn");
+  const hasNew = Boolean(state && state.update_available);
+  if (dot) dot.classList.toggle("hidden", !hasNew);
+  if (btn) {
+    btn.title = (hasNew && state.latest_version) ? t("upd_badge_title", { ver: state.latest_version }) : t("upd_title");
+  }
+}
+function resetUpdateState() {
+  updateCheckSeq += 1;
+  updateFetchInFlight = false;
+  lastUpdateState = null;
+  activeUpdateModalRender = null;
+  applyUpdateIndicator(null);
+}
+async function refreshUpdateStatus(forceRefresh = false) {
+  const seq = ++updateCheckSeq;
+  const epoch = authEpoch;
+  updateFetchInFlight = true;
+  try {
+    const state = await api("GET", `/updates?refresh=${forceRefresh ? "true" : "false"}`);
+    if (seq !== updateCheckSeq || epoch !== authEpoch) return null;
+    lastUpdateState = state;
+    applyUpdateIndicator(state);
+    if (typeof activeUpdateModalRender === "function") activeUpdateModalRender(state);
+    return state;
+  } catch {
+    return null;
+  } finally {
+    if (seq === updateCheckSeq && epoch === authEpoch) updateFetchInFlight = false;
+  }
+}
+
+function openUpdatesModal() {
+  let renderCallback = null;
+  modal((close) => {
+    const bodyEl = h("div", { class: "modal-body", id: "updates-modal-body" });
+    const renderState = (st) => {
+      const state = st || {
+        status: "unchecked",
+        current_version: appVersion || "—",
+        latest_version: null,
+        update_available: false,
+        release_url: "https://github.com/chunganhhao/RonC-Profile/releases",
+        notes: "",
+        upgrade_commands: {
+          git: "git pull && pip install -r requirements.txt",
+          docker_build: "git pull && docker compose build && docker compose up -d --pull never --wait",
+          docker_ghcr: "docker compose pull && docker compose up -d --pull never --wait",
+        },
+      };
+      const statusKey = `upd_status_${state.status || "unchecked"}`;
+      const pillCls = state.status === "update_available" ? "working" : state.status === "offline" ? "dead" : "";
+      const isDisabled = state.status === "disabled";
+      const safeUrl = (typeof state.release_url === "string" && (state.release_url === "https://github.com/chunganhhao/RonC-Profile/releases" || state.release_url.startsWith("https://github.com/chunganhhao/RonC-Profile/releases/"))) ? state.release_url : "https://github.com/chunganhhao/RonC-Profile/releases";
+      const cmds = state.upgrade_commands || {};
+      const cmdRow = (label, cmd) => h("div", { class: "field" },
+        h("label", {}, label),
+        h("div", { class: "upd-cmd" },
+          h("code", {}, cmd),
+          h("button", { type: "button", class: "btn btn-line", style: "height:28px;padding:0 10px;font-size:12px", onclick: async () => {
+            try { await navigator.clipboard.writeText(cmd); toast(t("upd_copied")); } catch { toast(cmd); }
+          } }, icon("copy", true), t("copy")),
+        ),
+      );
+      bodyEl.replaceChildren(
+        h("div", { class: "upd-card" },
+          h("div", { style: "display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap" },
+            h("span", { class: `pool-pill ${pillCls}`, id: "upd-status-pill" }, t(statusKey)),
+            state.latest_version ? h("span", { class: "data", style: "font-size:12px;color:var(--ink-2)" }, `v${state.current_version} → v${state.latest_version}`) : h("span", { class: "data", style: "font-size:12px;color:var(--ink-2)" }, `v${state.current_version}`),
+          ),
+          state.error ? h("div", { class: "minor data", style: "font-size:11.5px" }, state.error) : null,
+          h("div", { class: "inline-btns", style: "margin-top:0" },
+            h("button", { type: "button", class: "btn btn-act", id: "upd-check-btn", disabled: isDisabled, onclick: async (ev) => {
+              const b = ev.currentTarget;
+              b.disabled = true;
+              const next = await refreshUpdateStatus(true);
+              if (!next && bodyEl.isConnected && activeUpdateModalRender === renderCallback) {
+                renderState(lastUpdateState || state);
+              }
+            } }, icon("reload", true), t("upd_check_btn")),
+            h("a", { class: "btn btn-line", href: safeUrl, target: "_blank", rel: "noopener noreferrer" }, icon("docs", true), t("upd_open_release")),
+          ),
+        ),
+        state.notes ? h("pre", { class: "upd-notes", id: "upd-notes" }, state.notes) : null,
+        h("div", { class: "upd-card" },
+          cmds.git ? cmdRow(t("upd_upgrade_git"), cmds.git) : null,
+          cmds.docker_build ? cmdRow(t("upd_upgrade_docker_build"), cmds.docker_build) : null,
+          cmds.docker_ghcr ? cmdRow(t("upd_upgrade_docker_ghcr"), cmds.docker_ghcr) : null,
+        ),
+      );
+    };
+    renderCallback = (st) => { if (bodyEl.isConnected) renderState(st); };
+    activeUpdateModalRender = renderCallback;
+    renderState(lastUpdateState);
+    if (!lastUpdateState && !updateFetchInFlight) {
+      refreshUpdateStatus(false);
+    }
+    return h("div", {},
+      modalHead(t("upd_title"), t("upd_sub"), close),
+      bodyEl,
+      h("div", { class: "modal-foot" },
+        h("button", { type: "button", class: "btn btn-line", onclick: close }, t("close"))),
+    );
+  }, { onClose: () => { if (activeUpdateModalRender === renderCallback) activeUpdateModalRender = null; } });
+}
+
 async function showApp(authRequired) {
   const epoch = ++authEpoch;
+  resetUpdateState();
   rowProxyChecks.clear();
   lastRender = "";
   $("login").classList.add("hidden"); $("app").classList.remove("hidden");
@@ -5664,6 +5814,9 @@ async function showApp(authRequired) {
   await refresh();
   refreshTotpCount();
   refreshProxyPoolCount();
+  if (epoch === authEpoch && !lastUpdateState && !updateFetchInFlight) {
+    refreshUpdateStatus(false);
+  }
   if (epoch === authEpoch && !listTimer) listTimer = setInterval(() => { if (!viewing && !document.hidden) refresh(); }, 4000);
 }
 let loginSeq = 0;
@@ -12916,6 +13069,7 @@ function openVaultSettingsModal() {
 $("vault-btn").onclick = openVaultOverlay;
 $("warming-btn").onclick = openWarmingModal;
 $("proxy-pool-btn").onclick = () => openProxyPoolModal();
+$("update-btn").onclick = openUpdatesModal;
 $("ext-btn").onclick = () => openExtensionsModal();
 $("cores-btn").onclick = openCores;
 $("new-btn").onclick = () => openEditor(null);
@@ -13014,6 +13168,11 @@ document.addEventListener("keydown", (e) => {
     if (!res.ok) throw new Error(`HTTP ${res.status} ${res.statusText}`);
     const info = await res.json();
     hostOS = info.host_os;
+    if (info.version) {
+      appVersion = String(info.version);
+      const verEl = $("app-version-label");
+      if (verEl) verEl.textContent = `v${appVersion}`;
+    }
     if (info.chrome_default_version) chromeDefaultMajor = String(info.chrome_default_version).split(".")[0];
     if (info.auth_required && !token) return showLogin();
     try { await showApp(info.auth_required); } catch { showLogin(); }

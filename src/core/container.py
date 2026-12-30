@@ -66,6 +66,12 @@ class Container:
         return self._get("es", ExtensionService)
 
     @property
+    def update_checker(self):
+        from ..services.updates import UpdateCheckerService
+
+        return self._get("uc", UpdateCheckerService)
+
+    @property
     def totp_vault(self):
         return self.vault_coordinator.totp_vault
 
