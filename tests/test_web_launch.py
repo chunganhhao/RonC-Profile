@@ -12216,3 +12216,235 @@ def test_totp_modal_and_setup_reset_unverified_sync():
         "emptyRepairSurvivesTeardownAndResetPendingFalse": True,
         "saveBusyAcrossBackAndReopen": True,
     }
+
+
+def test_editor_setup_recommendations_and_cross_os_warning():
+    editor_start = PANEL.index("function openEditor(p)")
+    editor_end = PANEL.index("function geoLines(")
+    editor_js = PANEL[editor_start:editor_end]
+    i18n_js = (
+        PANEL[PANEL.index("const I18N = {") : PANEL.index("let lang =")]
+        + "\n"
+        + PANEL[PANEL.index("Object.assign(I18N.en, {") : PANEL.index("const PAGE_SIZES =")]
+    )
+    guide_keys = [
+        "os_this_device",
+        "guide_chrome_title",
+        "guide_chrome_desc",
+        "guide_camoufox_title",
+        "guide_camoufox_desc",
+        "guide_camoufox_macos_note",
+        "guide_switch_fury",
+        "guide_os_safe_title",
+        "guide_os_safe_desc",
+        "guide_os_cross_title",
+        "guide_os_cross_chrome",
+        "guide_os_cross_camoufox",
+        "guide_os_match_btn",
+    ]
+    result = run_js(
+        f"""
+        {i18n_js}
+        let lang = 'en';
+        const t = (k, vars = {{}}) => {{
+          let s = (I18N[lang] && I18N[lang][k]) ?? (I18N.en && I18N.en[k]) ?? k;
+          for (const [vk, vv] of Object.entries(vars)) s = s.replaceAll('{{' + vk + '}}', String(vv));
+          return s;
+        }};
+        const placeholders = (s) => [...String(s).matchAll(/\\{{([^}}]+)\\}}/g)].map((m) => m[1]).sort();
+        const guideKeys = {json.dumps(guide_keys)};
+        const i18nParity = guideKeys.every((k) => (
+          typeof I18N.vi[k] === 'string' && I18N.vi[k].length > 0 &&
+          typeof I18N.en[k] === 'string' && I18N.en[k].length > 0 &&
+          JSON.stringify(placeholders(I18N.vi[k])) === JSON.stringify(placeholders(I18N.en[k]))
+        ));
+        let byId = {{}};
+        let modalRoot = {{ lastElementChild: null, children: [] }};
+        function makeEl(tag, attrs = {{}}, ...children) {{
+          const el = {{
+            tag,
+            className: attrs.class || '',
+            attrs: {{}},
+            dataset: {{}},
+            children: [],
+            isConnected: true,
+            disabled: Boolean(attrs.disabled),
+            checked: Boolean(attrs.checked),
+            value: attrs.value ?? '',
+            textContent: '',
+            options: [],
+            style: {{}},
+            addEventListener(ev, fn) {{ this['on' + ev] = fn; }},
+            setAttribute(k, v) {{ this.attrs[k] = String(v); }},
+            removeAttribute(k) {{ delete this.attrs[k]; }},
+            replaceChildren(...next) {{
+              this.children = [];
+              this.options = [];
+              for (const c of next.flat()) {{
+                if (c === null || c === undefined || c === false) continue;
+                if (typeof c === 'string' || typeof c === 'number') this.children.push({{ tag: '#text', textContent: String(c), children: [] }});
+                else {{
+                  this.children.push(c);
+                  if (c.tag === 'option') this.options.push(c);
+                }}
+              }}
+              this.textContent = this.children.map((c) => c.textContent || '').join('');
+              if (this.tag === 'select' && !this.options.some((o) => o.value === this.value) && this.options.length) {{
+                const sel = this.options.find((o) => o.selected);
+                this.value = sel ? sel.value : this.options[0].value;
+              }}
+            }},
+            focus() {{}},
+            querySelector() {{ return null; }},
+          }};
+          for (const [k, v] of Object.entries(attrs)) {{
+            if (k === 'class') el.className = v;
+            else if (k === 'onclick' || k === 'onchange' || k === 'oninput' || k === 'onsubmit') el[k] = v;
+            else if (k === 'selected') el.selected = Boolean(v);
+            else if (k.startsWith('data-')) el.attrs[k] = String(v);
+            else if (k !== 'disabled' && k !== 'checked' && k !== 'value') el.attrs[k] = String(v);
+          }}
+          if (attrs.id) byId[attrs.id] = el;
+          if (attrs.value !== undefined) el.value = String(attrs.value);
+          el.replaceChildren(...children);
+          return el;
+        }}
+        const $ = (id) => (id === 'modal-root' ? modalRoot : byId[id] || null);
+        const h = makeEl;
+        const icon = (name) => makeEl('svg', {{ 'data-icon': name }});
+        const modalHead = (title, sub) => makeEl('div', {{ class: 'modal-head' }}, makeEl('h2', {{}}, title), makeEl('p', {{}}, sub));
+        const field = (label, input, hint) => makeEl('div', {{ class: 'field' }}, makeEl('label', {{}}, label), input, hint ? makeEl('div', {{ class: 'hint' }}, hint) : null);
+        const enc = encodeURIComponent;
+        const toast = () => {{}};
+        let authEpoch = 1;
+        let hostOS = 'macos';
+        let chromeDefaultMajor = '158';
+        let profiles = [];
+        let extensions = [];
+        const panelHardware = {{}};
+        const openExtensionsModal = () => {{}};
+        const openCoresWithCallback = () => {{}};
+        const copyText = async () => true;
+        const normalizeBackupText = (x) => x;
+        const computeClientTotp = async () => null;
+        const clearInterval = () => {{}};
+        const setInterval = () => 1;
+        const api = async () => ({{ cores: [], candidates: [], os_options: {{}}, proxies: [] }});
+        const modal = (build) => {{ const t = build(() => {{}}); modalRoot.lastElementChild = t; return t; }};
+
+        {editor_js}
+
+        const hasEl = (root, id) => {{
+          if (!root || typeof root !== 'object') return false;
+          if (root.attrs && root.attrs.id === id) return true;
+          return (root.children || []).some((c) => hasEl(c, id));
+        }};
+        // 1. macOS host, new profile (starts on camoufox + macos)
+        byId = {{}};
+        openEditor(null);
+        const macOpt = byId['f-os'].options.find((o) => o.value === 'macos');
+        const macOptRecommended = macOpt.textContent.includes(I18N.en.os_this_device);
+        const macCamInitial = {{
+          hasMacNote: byId['f-setup-guide'].textContent.includes('macOS note'),
+          hasSwitchBtn: hasEl(byId['f-setup-guide'], 'f-switch-fury'),
+          crossAttr: byId['f-setup-guide'].attrs['data-cross-os'] || '',
+          safeTitle: byId['f-setup-guide'].textContent.includes('Safe OS match (macOS)'),
+        }};
+
+        // 2. Click "Switch to Chrome (Fury)"
+        byId['f-switch-fury'].onclick();
+        const afterSwitch = {{
+          engine: byId['f-engine'].value,
+          hasChromeTitle: byId['f-setup-guide'].textContent.includes('Chrome (Fury) — Recommended'),
+          hasSwitchBtn: hasEl(byId['f-setup-guide'], 'f-switch-fury'),
+        }};
+
+        // 3. Pick Windows on macOS host -> Chrome cross-OS warning + 1-click reset
+        byId['f-os'].value = 'windows';
+        byId['f-os'].onchange();
+        const chromeCross = {{
+          isWarn: byId['f-setup-guide'].className.includes('is-warn'),
+          crossAttr: byId['f-setup-guide'].attrs['data-cross-os'] || '',
+          hasChromeCrossText: byId['f-setup-guide'].textContent.includes('Chrome (Fury) profiles should match'),
+          hasMatchBtn: hasEl(byId['f-setup-guide'], 'f-match-host-os'),
+        }};
+        byId['f-match-host-os'].onclick();
+        const afterMatch = {{
+          os: byId['f-os'].value,
+          isWarn: byId['f-setup-guide'].className.includes('is-warn'),
+          crossAttr: byId['f-setup-guide'].attrs['data-cross-os'] || '',
+        }};
+
+        // 4. Windows host, new profile (camoufox + default macos -> cross-OS canvas noise warning, no macOS note)
+        byId = {{}};
+        hostOS = 'windows';
+        openEditor(null);
+        const winOpt = byId['f-os'].options.find((o) => o.value === 'windows');
+        const winCamCross = {{
+          winOptRecommended: winOpt.textContent.includes(I18N.en.os_this_device),
+          isWarn: byId['f-setup-guide'].className.includes('is-warn'),
+          hasCanvasText: byId['f-setup-guide'].textContent.includes('random canvas noise'),
+          hasMacNote: byId['f-setup-guide'].textContent.includes('macOS note'),
+          hasMatchBtn: hasEl(byId['f-setup-guide'], 'f-match-host-os'),
+        }};
+
+        // 5. Edit mode on macOS host: engine switch button hidden, cross-OS match button still available
+        byId = {{}};
+        hostOS = 'macos';
+        openEditor({{ name: 'old-mac', engine: 'camoufox', os_type: 'windows' }});
+        const editMode = {{
+          hasSwitchBtn: hasEl(byId['f-setup-guide'], 'f-switch-fury'),
+          isWarn: byId['f-setup-guide'].className.includes('is-warn'),
+          hasMatchBtn: hasEl(byId['f-setup-guide'], 'f-match-host-os'),
+        }};
+
+        console.log(JSON.stringify({{
+          i18nParity,
+          macOptRecommended,
+          macCamInitial,
+          afterSwitch,
+          chromeCross,
+          afterMatch,
+          winCamCross,
+          editMode,
+        }}));
+        """
+    )
+    assert result == {
+        "i18nParity": True,
+        "macOptRecommended": True,
+        "macCamInitial": {
+            "hasMacNote": True,
+            "hasSwitchBtn": True,
+            "crossAttr": "",
+            "safeTitle": True,
+        },
+        "afterSwitch": {
+            "engine": "chrome",
+            "hasChromeTitle": True,
+            "hasSwitchBtn": False,
+        },
+        "chromeCross": {
+            "isWarn": True,
+            "crossAttr": "true",
+            "hasChromeCrossText": True,
+            "hasMatchBtn": True,
+        },
+        "afterMatch": {
+            "os": "macos",
+            "isWarn": False,
+            "crossAttr": "",
+        },
+        "winCamCross": {
+            "winOptRecommended": True,
+            "isWarn": True,
+            "hasCanvasText": True,
+            "hasMacNote": False,
+            "hasMatchBtn": True,
+        },
+        "editMode": {
+            "hasSwitchBtn": False,
+            "isWarn": True,
+            "hasMatchBtn": True,
+        },
+    }

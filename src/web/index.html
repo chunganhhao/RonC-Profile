@@ -491,6 +491,20 @@ main { min-width: 0; padding: 22px 26px 36px; }
 .note svg { margin-top: 1px; color: var(--warn); }
 .note.calm { background: var(--paper-sunk); color: var(--ink-2); border: 1px solid var(--rule); }
 .note.calm svg { color: var(--ink-3); }
+.setup-guide { display: flex; flex-direction: column; gap: 8px; margin-top: 10px; padding: 11px 12px; border-radius: 10px; border: 1px solid var(--rule); background: var(--paper-sunk); font-size: 12px; line-height: 1.45; color: var(--ink-2); }
+.setup-guide.is-warn { border-color: var(--warn); background: var(--warn-tint); color: var(--warn-ink); }
+.setup-guide-row { display: flex; align-items: flex-start; gap: 8px; }
+.setup-guide-row + .setup-guide-row { padding-top: 8px; border-top: 1px solid var(--rule); }
+.setup-guide.is-warn .setup-guide-row + .setup-guide-row { border-top-color: rgba(217, 119, 6, .28); }
+.setup-guide-row svg { flex: none; margin-top: 2px; }
+.setup-guide-row.is-info svg { color: var(--chrome-ink); }
+.setup-guide-row.is-ok svg { color: var(--green-ink); }
+.setup-guide-row.is-warn svg { color: var(--warn); }
+.setup-guide-body { min-width: 0; flex: 1; }
+.setup-guide-title { display: block; font-size: 12.5px; font-weight: 600; color: var(--ink); margin-bottom: 2px; }
+.setup-guide-row.is-ok .setup-guide-title { color: var(--green-ink); }
+.setup-guide-row.is-warn .setup-guide-title { color: var(--warn-ink); }
+.setup-guide-acts { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
 .geo { margin-top: 12px; border: 1px solid var(--rule); border-radius: 10px; overflow: hidden; font-size: 12.5px; }
 .geo .line { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; padding: 8px 12px; border-top: 1px solid var(--rule); }
 .geo .line:first-child { border-top: 0; }
@@ -1172,7 +1186,20 @@ const I18N = {
     login_hint: "Nhập API token (biến FOXPROFILE_API_TOKEN) của server.", token: "API token", login: "Đăng nhập",
     bad_token: "Token không đúng", create: "Tạo profile", edit_title: "Sửa profile", edit_sub: "Đang sửa {name}", create_sub: "Một profile là một danh tính: thiết bị, proxy và vị trí riêng.",
     name: "Tên profile", os: "Hệ điều hành", engine: "Engine",
-    engine_camoufox: "Camoufox (Firefox)", engine_chrome: "Chrome (Chromium)", engine_locked: "Engine không đổi được sau khi tạo.",
+    engine_camoufox: "Camoufox (Firefox)", engine_chrome: "Chrome (Fury / Chromium)", engine_locked: "Engine không đổi được sau khi tạo.",
+    os_this_device: "Khuyên dùng",
+    guide_chrome_title: "Chrome (Fury) — Khuyên dùng cho profile mới",
+    guide_chrome_desc: "Phù hợp nhất cho tài khoản mạng xã hội, Gmail, quảng cáo, cài extension Chrome và vượt tốt các trang kiểm tra fingerprint (như Pixelscan).",
+    guide_camoufox_title: "Camoufox (Firefox) — Tách nhân Firefox & tự động hóa",
+    guide_camoufox_desc: "Phù hợp khi cần nhân Firefox độc lập, chạy Playwright hoặc giữ nguyên profile Camoufox cũ.",
+    guide_camoufox_macos_note: "Lưu ý trên macOS: Camoufox ẩn bớt một số font hệ thống nên trang như Pixelscan có thể báo ở mục Font. Chọn Chrome (Fury) nếu cần xanh sạch 5/5.",
+    guide_switch_fury: "Chuyển sang Chrome (Fury)",
+    guide_os_safe_title: "Hệ điều hành an toàn ({host})",
+    guide_os_safe_desc: "Khớp với máy đang chạy — tránh lộ lệch font, GPU và canvas noise.",
+    guide_os_cross_title: "Cảnh báo chọn chéo hệ điều hành ({target} trên máy {host})",
+    guide_os_cross_chrome: "Profile Chrome (Fury) nên trùng hệ điều hành máy thật ({host}) để tránh lộ font/GPU hoặc bị từ chối khi mở.",
+    guide_os_cross_camoufox: "Giả lập khác OS trên Camoufox sẽ tự bật random canvas noise và dễ bị soi lệch GPU/font — chọn {host} sẽ an toàn hơn.",
+    guide_os_match_btn: "Dùng {host} (Khuyên dùng)",
     engine_note: "Engine Chromium (fingerprint-chromium). Lần đầu dùng sẽ tự tải về máy chạy RonC Profile (~150 MB). Nên chọn đúng hệ điều hành của máy đó, chọn hệ khác sẽ lộ font. Không đổi được engine sau khi tạo.",
     proxy_label: "Proxy", proxy_hint: "user:pass@host:port, host:port:user:pass, hoặc socks5://... Để trống = kết nối trực tiếp.",
     check_proxy: "Kiểm tra proxy", cancel: "Huỷ", save: "Lưu thay đổi", checking: "Đang kiểm tra...",
@@ -1308,7 +1335,20 @@ const I18N = {
     login_hint: "Enter the server's API token (FOXPROFILE_API_TOKEN).", token: "API token", login: "Log in",
     bad_token: "Invalid token", create: "Create profile", edit_title: "Edit profile", edit_sub: "Editing {name}", create_sub: "A profile is an identity: its own device, proxy and location.",
     name: "Profile name", os: "Operating system", engine: "Engine",
-    engine_camoufox: "Camoufox (Firefox)", engine_chrome: "Chrome (Chromium)", engine_locked: "The engine cannot be changed after creation.",
+    engine_camoufox: "Camoufox (Firefox)", engine_chrome: "Chrome (Fury / Chromium)", engine_locked: "The engine cannot be changed after creation.",
+    os_this_device: "Recommended",
+    guide_chrome_title: "Chrome (Fury) — Recommended for new profiles",
+    guide_chrome_desc: "Best for new accounts (Gmail, social, ads), Chrome extensions, and passing fingerprint checks like Pixelscan.",
+    guide_camoufox_title: "Camoufox (Firefox) — Separate Firefox engine & automation",
+    guide_camoufox_desc: "Best when you want a separate Firefox engine, Playwright automation, or existing Camoufox profiles.",
+    guide_camoufox_macos_note: "macOS note: Camoufox hides extra system fonts, so checkers like Pixelscan may flag Fonts. Pick Chrome (Fury) for the cleanest match.",
+    guide_switch_fury: "Switch to Chrome (Fury)",
+    guide_os_safe_title: "Safe OS match ({host})",
+    guide_os_safe_desc: "Matches this machine — avoids font, GPU, and canvas noise mismatches.",
+    guide_os_cross_title: "Cross-OS warning ({target} on {host})",
+    guide_os_cross_chrome: "Chrome (Fury) profiles should match this machine’s OS ({host}) to avoid font/GPU leaks or launch refusal.",
+    guide_os_cross_camoufox: "Cross-OS Camoufox enables random canvas noise and risks GPU/font mismatches — {host} is safer.",
+    guide_os_match_btn: "Use {host} (Recommended)",
     engine_note: "Chromium engine (fingerprint-chromium). It is downloaded automatically to the RonC Profile machine the first time (~150 MB). Pick that machine's OS: other OSes leak its fonts. The engine cannot be changed later.",
     proxy_label: "Proxy", proxy_hint: "user:pass@host:port, host:port:user:pass, or socks5://... Blank = direct connection.",
     check_proxy: "Check proxy", cancel: "Cancel", save: "Save changes", checking: "Checking...",
@@ -3551,12 +3591,15 @@ function openEditor(p) {
     const tagsInput = h("input", { id: "f-tags", list: tagListId, value: initialTagsText, placeholder: "Gmail, Work", autocomplete: "off" });
     const tagsDatalist = h("datalist", { id: tagListId }, allKnownTags.map((tg) => h("option", { value: tg })));
 
+    const osNames = { windows: "Windows", macos: "macOS", linux: "Linux" };
+    const knownHostOs = typeof hostOS === "string" && osNames[hostOS] ? hostOS : null;
     const os = h("select", { id: "f-os" }, [["windows", "Windows"], ["macos", "macOS"], ["linux", "Linux"]].map(([v, label]) =>
-      h("option", { value: v, selected: (p ? p.os_type : "macos") === v }, label)));
+      h("option", { value: v, selected: (p ? p.os_type : "macos") === v }, v === knownHostOs ? `${label} (${t("os_this_device")})` : label)));
     const engine = h("select", { id: "f-engine", disabled: !!p },
       [["camoufox", t("engine_camoufox")], ["chrome", t("engine_chrome")]].map(([v, label]) =>
         h("option", { value: v, selected: (p ? p.engine : "camoufox") === v }, label)));
     const engineNote = h("div", { class: "note hidden", id: "f-core-hint", role: "status" });
+    const setupGuide = h("div", { class: "setup-guide", id: "f-setup-guide", role: "note" });
     let coreStatusState = null; // null = loading/unavailable, else { cores: Map, camoufoxCanStage: bool }
     const reloadCoreStatus = () => {
       if (p) return;
@@ -3727,6 +3770,79 @@ function openEditor(p) {
         }
       }
       const isChrome = engine.value === "chrome";
+      const guideRows = [];
+      if (isChrome) {
+        guideRows.push(
+          h("div", { class: "setup-guide-row is-info" },
+            icon("globe", true),
+            h("div", { class: "setup-guide-body" },
+              h("span", { class: "setup-guide-title" }, t("guide_chrome_title")),
+              h("div", {}, t("guide_chrome_desc")),
+            ),
+          ),
+        );
+      } else {
+        const showMacNote = knownHostOs === "macos";
+        guideRows.push(
+          h("div", { class: "setup-guide-row is-info" },
+            icon("globe", true),
+            h("div", { class: "setup-guide-body" },
+              h("span", { class: "setup-guide-title" }, t("guide_camoufox_title")),
+              h("div", {}, t("guide_camoufox_desc")),
+              showMacNote ? h("div", { style: "margin-top:4px;color:var(--warn-ink)" }, t("guide_camoufox_macos_note")) : null,
+              showMacNote && !p
+                ? h("div", { class: "setup-guide-acts" },
+                    h("button", {
+                      type: "button",
+                      class: "btn btn-line core-onboard-btn",
+                      id: "f-switch-fury",
+                      onclick: () => { engine.value = "chrome"; engine.onchange(); },
+                    }, t("guide_switch_fury")))
+                : null,
+            ),
+          ),
+        );
+      }
+      if (knownHostOs) {
+        const hostLabel = osNames[knownHostOs];
+        const targetLabel = osNames[os.value] || os.value;
+        if (os.value === knownHostOs) {
+          setupGuide.className = "setup-guide";
+          setupGuide.removeAttribute("data-cross-os");
+          guideRows.push(
+            h("div", { class: "setup-guide-row is-ok" },
+              icon("check-circle", true),
+              h("div", { class: "setup-guide-body" },
+                h("span", { class: "setup-guide-title" }, t("guide_os_safe_title", { host: hostLabel })),
+                h("div", {}, t("guide_os_safe_desc")),
+              ),
+            ),
+          );
+        } else {
+          setupGuide.className = "setup-guide is-warn";
+          setupGuide.setAttribute("data-cross-os", "true");
+          guideRows.push(
+            h("div", { class: "setup-guide-row is-warn" },
+              icon("alert", true),
+              h("div", { class: "setup-guide-body" },
+                h("span", { class: "setup-guide-title" }, t("guide_os_cross_title", { target: targetLabel, host: hostLabel })),
+                h("div", {}, t(isChrome ? "guide_os_cross_chrome" : "guide_os_cross_camoufox", { host: hostLabel })),
+                h("div", { class: "setup-guide-acts" },
+                  h("button", {
+                    type: "button",
+                    class: "btn btn-act core-onboard-btn",
+                    id: "f-match-host-os",
+                    onclick: () => { os.value = knownHostOs; os.onchange(); },
+                  }, t("guide_os_match_btn", { host: hostLabel }))),
+              ),
+            ),
+          );
+        }
+      } else {
+        setupGuide.className = "setup-guide";
+        setupGuide.removeAttribute("data-cross-os");
+      }
+      setupGuide.replaceChildren(...guideRows);
       const seedTag = currentSeed != null
         ? `#SEED-${Number(currentSeed >>> 0).toString(16).toUpperCase().padStart(8, "0")}`
         : (richFp?.trait_hash || "#SEED-SAVED");
@@ -4252,6 +4368,7 @@ function openEditor(p) {
             tagsDatalist,
             h("div", { class: "field-row" }, field(t("engine"), engine, p ? t("engine_locked") : null), field(t("os"), os)),
             engineNote,
+            setupGuide,
             field(t("proxy_label"), proxy, t("proxy_hint")),
             h("div", { class: "field", style: "margin-top:8px" }, poolSelect),
             h("div", { class: "inline-btns" }, check, checkIp, pickFromPoolBtn),
