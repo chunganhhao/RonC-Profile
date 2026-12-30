@@ -2276,6 +2276,8 @@ class WarmingSchedulerService:
                                 else:
                                     verify_launch_snapshot()
                                 started = bl.start_thread(prof, log, **launch_kwargs)
+                                if not started:
+                                    verify_launch_snapshot()
                             except StaleLaunchProfileError:
                                 launch_stale = True
                             except ProfileBusyError:
@@ -2285,10 +2287,15 @@ class WarmingSchedulerService:
                             if started:
                                 self._profile_launched_by_warming.add(prof_name)
                         else:
-                            if requested_headless is not None:
-                                log(
-                                    f"[Warming] [{prof_name}] Profile is already running; reusing existing browser window (visibility applies only to new launches)"
-                                )
+                            try:
+                                verify_launch_snapshot()
+                            except StaleLaunchProfileError:
+                                launch_stale = True
+                            else:
+                                if requested_headless is not None:
+                                    log(
+                                        f"[Warming] [{prof_name}] Profile is already running; reusing existing browser window (visibility applies only to new launches)"
+                                    )
 
                     if launch_stale:
                         log(f"[Warming] Skipped changed profile '{prof_name}'")

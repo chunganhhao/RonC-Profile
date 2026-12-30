@@ -1777,20 +1777,29 @@ def test_codex_r4_import_overwrite_blocked_during_tunnel_startup_then_succeeds_a
     assert ok
 
     def _rewrite_zip_meta(src_zip: str, dst_zip: Path, **updates) -> str:
+        rewritten = False
         with zipfile.ZipFile(src_zip, "r") as zin, zipfile.ZipFile(dst_zip, "w") as zout:
             for item in zin.infolist():
                 raw = zin.read(item.filename)
-                if item.filename == "profile_meta.json":
+                if item.filename == "profile.json":
                     meta = json.loads(raw.decode("utf-8"))
                     meta.update(updates)
                     raw = json.dumps(meta).encode("utf-8")
+                    rewritten = True
                 zout.writestr(item, raw)
+        assert rewritten, "profile.json not found in exported archive"
         return str(dst_zip)
+
+    from src.services.profile.transfer import read_profile_meta
 
     exact_zip = _rewrite_zip_meta(exported_zip, tmp_path / "alpha_direct.zip", tunnel_id=None)
     case_zip = _rewrite_zip_meta(
         exported_zip, tmp_path / "alpha_lower.zip", name="alpha", tunnel_id=None
     )
+    assert read_profile_meta(exact_zip)["name"] == "Alpha"
+    assert read_profile_meta(exact_zip)["tunnel_id"] is None
+    assert read_profile_meta(case_zip)["name"] == "alpha"
+    assert read_profile_meta(case_zip)["tunnel_id"] is None
 
     acq_entered = threading.Event()
     acq_release = threading.Event()
@@ -1859,12 +1868,18 @@ def test_codex_r4_import_overwrite_blocked_during_tunnel_startup_then_succeeds_a
     assert "Alpha" not in bl._busy
     bl.stop_profile("Alpha")
 
-    r_after = client.post(
-        "/api/v1/profiles/import", json={"zip_path": exact_zip, "overwrite": True}
-    )
+    r_after = client.post("/api/v1/profiles/import", json={"zip_path": case_zip, "overwrite": True})
     assert r_after.status_code == 200
-    assert r_after.json()["success"] is True
-    assert pm.current_profile_instance_id("Alpha") != initial_instance
+    body = r_after.json()
+    assert body["success"] is True
+    assert body["profile_name"] == "alpha"
+    replaced = pm.get_profile("alpha")
+    assert replaced is not None
+    assert replaced.tunnel_id is None
+    assert pm.get_profile("Alpha") is None
+    new_instance = pm.current_profile_instance_id("alpha")
+    assert new_instance is not None
+    assert new_instance != initial_instance
     tm.shutdown_all()
 
 
@@ -1942,3 +1957,252 @@ def test_codex_r4_warming_skips_replaced_profile_during_exit_cleanup(
     with ws._lease_lock:
         assert ws._profile_active_users.get("A", 0) == 0
     tm.shutdown_all()
+
+
+def _start_r5_control_recorder():
+    """Spin up a loopback HTTP control recorder returning {'ok': True, 'result': {}}."""
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    recorded: list[dict] = []
+
+    class _Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length) if length > 0 else b"{}"
+            try:
+                payload = json.loads(raw.decode("utf-8"))
+            except ValueError:
+                payload = {}
+            recorded.append({"path": self.path, "payload": payload})
+            body = json.dumps({"ok": True, "result": {}}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, _fmt, *_args):
+            return
+
+    server = HTTPServer(("127.0.0.1", 0), _Handler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    return server, port, thread, recorded
+
+
+class _R5FakeAliveProc:
+    """Fake browser stdout emitting CONTROL + BROWSER_STARTED then waiting for terminate/kill."""
+
+    def __init__(self, control_port: int, token: str = "r5-tok"):
+        self.pid = -1
+        self._stop_ev = threading.Event()
+        self._lines = [f"CONTROL:{control_port}:{token}\n", "BROWSER_STARTED\n"]
+        self._idx = 0
+        self.stdout = self
+
+    def readline(self) -> str:
+        if self._idx < len(self._lines):
+            line = self._lines[self._idx]
+            self._idx += 1
+            return line
+        self._stop_ev.wait(timeout=5)
+        return ""
+
+    def poll(self):
+        return 0 if self._stop_ev.is_set() else None
+
+    def terminate(self):
+        self._stop_ev.set()
+
+    def kill(self):
+        self._stop_ev.set()
+
+    def wait(self, timeout=None):
+        self._stop_ev.wait(timeout=timeout)
+        return 0 if self._stop_ev.is_set() else None
+
+
+@pytest.mark.parametrize("headless_opt", [True, None])
+def test_codex_r5_warming_skips_manually_launched_replacement_during_exit_cleanup(
+    tmp_path, monkeypatch, headless_opt
+):
+    """R5.1 (Path B): When manual launch wins during exit cleanup, warming skips without control/stop."""
+    import src.services.browser.launcher as launcher_mod
+    from src.services.warming.scheduler import WarmingSchedulerService
+
+    container, client = _setup_r4_isolated_app(tmp_path, monkeypatch)
+    tm = container.tunnel_manager
+    pm = container.profile_manager
+    bl = container.browser_launcher
+    tid = tm.import_wireguard("R5WarmWG", VALID_WG_CONF)["id"]
+    assert pm.add_profile("A", "", "windows", tunnel_id=tid)
+
+    cleanup_entered = threading.Event()
+    cleanup_release = threading.Event()
+
+    class _ExitedProc:
+        def poll(self):
+            return 0
+
+    def _blocking_releaser():
+        cleanup_entered.set()
+        assert cleanup_release.wait(timeout=5)
+
+    with bl._lock:
+        bl._active_sessions["A"] = _ExitedProc()
+        bl._tunnel_releasers["A"] = _blocking_releaser
+
+    server, ctrl_port, srv_thread, recorded_actions = _start_r5_control_recorder()
+    spawned: list[_R5FakeAliveProc] = []
+
+    def _spawn(_profile, **_kw):
+        proc = _R5FakeAliveProc(ctrl_port)
+        spawned.append(proc)
+        return proc
+
+    monkeypatch.setattr(launcher_mod, "spawn_browser", _spawn)
+
+    ws = WarmingSchedulerService(str(tmp_path / "warming.json"))
+    logs: list[str] = []
+    task = ws.add_task(
+        name="R5 Warm Race",
+        profile_names=["A"],
+        preset="custom",
+        custom_urls=["https://example.com"],
+        duration_minutes=1,
+        headless=headless_opt,
+    )
+    assert task is not None
+    cancel_ev = threading.Event()
+    ws._cancel_flags[task.id] = cancel_ev
+
+    t_warm = threading.Thread(
+        target=lambda: ws._execute_task(task, cancel_ev, pm, bl, logs.append, 0.1, None)
+    )
+    try:
+        t_warm.start()
+        assert cleanup_entered.wait(timeout=5)
+        assert client.delete("/api/v1/profiles/A").status_code == 200
+        assert client.post("/api/v1/profiles", json={"name": "A"}).status_code == 201
+        r_manual = client.post("/api/v1/browser/A/launch?wait=true")
+        assert r_manual.status_code == 200
+        assert bl.is_running("A") is True
+        cleanup_release.set()
+        t_warm.join(timeout=5)
+        assert not t_warm.is_alive()
+
+        assert recorded_actions == []
+        assert len(spawned) == 1
+        assert bl.is_running("A") is True
+        assert any("Skipped changed profile 'A'" in line for line in logs), logs
+        assert "A" not in bl._busy
+        assert "A" not in ws._profile_launched_by_warming
+        with ws._lease_lock:
+            assert ws._profile_active_users.get("A", 0) == 0
+            assert "A" not in ws._profile_script_owners
+    finally:
+        cleanup_release.set()
+        if t_warm.is_alive():
+            t_warm.join(timeout=5)
+        bl.stop_profile("A")
+        for p in spawned:
+            p.terminate()
+        server.shutdown()
+        server.server_close()
+        srv_thread.join(timeout=5)
+        tm.shutdown_all()
+
+
+@pytest.mark.parametrize("headless_opt", [True, None])
+def test_codex_r5_warming_skips_already_running_replacement_before_lease(
+    tmp_path, monkeypatch, headless_opt
+):
+    """R5.1 (Path A): When replacement is already running before lease check, warming skips without control/stop."""
+    import src.services.browser.launcher as launcher_mod
+    import src.services.warming.scheduler as scheduler_mod
+    from src.services.warming.scheduler import WarmingSchedulerService
+
+    container, client = _setup_r4_isolated_app(tmp_path, monkeypatch)
+    tm = container.tunnel_manager
+    pm = container.profile_manager
+    bl = container.browser_launcher
+    tid = tm.import_wireguard("R5ReuseWG", VALID_WG_CONF)["id"]
+    assert pm.add_profile("A", "", "windows", tunnel_id=tid)
+
+    server, ctrl_port, srv_thread, recorded_actions = _start_r5_control_recorder()
+    spawned: list[_R5FakeAliveProc] = []
+
+    def _spawn(_profile, **_kw):
+        proc = _R5FakeAliveProc(ctrl_port)
+        spawned.append(proc)
+        return proc
+
+    monkeypatch.setattr(launcher_mod, "spawn_browser", _spawn)
+
+    ws = WarmingSchedulerService(str(tmp_path / "warming.json"))
+    snap_done = threading.Event()
+    orig_snapshot = scheduler_mod.snapshot_launch_profile
+
+    def _wrapped_snapshot(pm_arg, name_arg):
+        res = orig_snapshot(pm_arg, name_arg)
+        snap_done.set()
+        return res
+
+    monkeypatch.setattr(scheduler_mod, "snapshot_launch_profile", _wrapped_snapshot)
+
+    logs: list[str] = []
+    task = ws.add_task(
+        name="R5 Warm Already Running",
+        profile_names=["A"],
+        preset="custom",
+        custom_urls=["https://example.com"],
+        duration_minutes=1,
+        headless=headless_opt,
+    )
+    assert task is not None
+    cancel_ev = threading.Event()
+    ws._cancel_flags[task.id] = cancel_ev
+
+    t_warm = threading.Thread(
+        target=lambda: ws._execute_task(task, cancel_ev, pm, bl, logs.append, 0.1, None)
+    )
+    lease_held = False
+    try:
+        # Hold _lease_lock so warming snapshots old A, then pauses before checking bl.is_running("A").
+        ws._lease_lock.acquire()
+        lease_held = True
+        t_warm.start()
+        assert snap_done.wait(timeout=5)
+        assert client.delete("/api/v1/profiles/A").status_code == 200
+        assert client.post("/api/v1/profiles", json={"name": "A"}).status_code == 201
+        r_manual = client.post("/api/v1/browser/A/launch?wait=true")
+        assert r_manual.status_code == 200
+        assert bl.is_running("A") is True
+        ws._lease_lock.release()
+        lease_held = False
+
+        t_warm.join(timeout=5)
+        assert not t_warm.is_alive()
+        assert recorded_actions == []
+        assert len(spawned) == 1
+        assert bl.is_running("A") is True
+        assert any("Skipped changed profile 'A'" in line for line in logs), logs
+        assert not any("reusing existing browser window" in line for line in logs), logs
+        assert "A" not in bl._busy
+        assert "A" not in ws._profile_launched_by_warming
+        with ws._lease_lock:
+            assert ws._profile_active_users.get("A", 0) == 0
+            assert "A" not in ws._profile_script_owners
+    finally:
+        if lease_held:
+            ws._lease_lock.release()
+        if t_warm.is_alive():
+            t_warm.join(timeout=5)
+        bl.stop_profile("A")
+        for p in spawned:
+            p.terminate()
+        server.shutdown()
+        server.server_close()
+        srv_thread.join(timeout=5)
+        tm.shutdown_all()
