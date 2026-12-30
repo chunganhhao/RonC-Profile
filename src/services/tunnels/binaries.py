@@ -27,6 +27,7 @@ from .errors import TunnelError
 
 MAX_ARCHIVE_BYTES = 64 * 1024 * 1024  # 64 MiB
 MAX_BINARY_BYTES = 64 * 1024 * 1024  # 64 MiB
+MAX_TAR_MEMBERS = 256
 _DOWNLOAD_TIMEOUT = 60
 _CHUNK_SIZE = 256 * 1024
 _INSTALL_LOCKS: dict[str, threading.Lock] = {}
@@ -94,37 +95,37 @@ TUNNEL_BINARIES: dict[str, BinaryRelease] = {
         tool="wireproxy",
         version="1.1.3",
         license="ISC",
-        repo="https://github.com/whyvl/wireproxy",
+        repo="https://github.com/windtf/wireproxy",
         archive_format="tar.gz",
         assets={
             "darwin-arm64": BinaryAsset(
-                "https://github.com/whyvl/wireproxy/releases/download/v1.1.3/wireproxy_darwin_arm64.tar.gz",
+                "https://github.com/windtf/wireproxy/releases/download/v1.1.3/wireproxy_darwin_arm64.tar.gz",
                 "28d34342c48c309b628d9c06ab4efc05b82fba49821f360605c02139c02547a5",
                 "wireproxy",
             ),
             "darwin-amd64": BinaryAsset(
-                "https://github.com/whyvl/wireproxy/releases/download/v1.1.3/wireproxy_darwin_amd64.tar.gz",
+                "https://github.com/windtf/wireproxy/releases/download/v1.1.3/wireproxy_darwin_amd64.tar.gz",
                 "5d89742a0f381d9508d3ad828a0d300dceee24fa49015427eaff42a23f7a50bd",
                 "wireproxy",
             ),
             "linux-amd64": BinaryAsset(
-                "https://github.com/whyvl/wireproxy/releases/download/v1.1.3/wireproxy_linux_amd64.tar.gz",
+                "https://github.com/windtf/wireproxy/releases/download/v1.1.3/wireproxy_linux_amd64.tar.gz",
                 "e88c1d090740373fc606c1bafd81d9a5eadc642cce5667616e20e9d7a444f51c",
                 "wireproxy",
             ),
             "linux-arm64": BinaryAsset(
-                "https://github.com/whyvl/wireproxy/releases/download/v1.1.3/wireproxy_linux_arm64.tar.gz",
+                "https://github.com/windtf/wireproxy/releases/download/v1.1.3/wireproxy_linux_arm64.tar.gz",
                 "370e00bd2167960d1ecd1c3c1439715bbaa94a0a110a2040468670c9af6021b6",
                 "wireproxy",
             ),
             "windows-amd64": BinaryAsset(
-                "https://github.com/whyvl/wireproxy/releases/download/v1.1.3/wireproxy_windows_amd64.tar.gz",
+                "https://github.com/windtf/wireproxy/releases/download/v1.1.3/wireproxy_windows_amd64.tar.gz",
                 "bce041ea9fe0f8a3351301dcbe29cdf6a523bb25cf9c62f17ebb5699a8051d0f",
                 "wireproxy.exe",
             ),
             # Windows ARM64 runs the x64 binary cleanly under emulation (same pinned SHA-256).
             "windows-arm64": BinaryAsset(
-                "https://github.com/whyvl/wireproxy/releases/download/v1.1.3/wireproxy_windows_amd64.tar.gz",
+                "https://github.com/windtf/wireproxy/releases/download/v1.1.3/wireproxy_windows_amd64.tar.gz",
                 "bce041ea9fe0f8a3351301dcbe29cdf6a523bb25cf9c62f17ebb5699a8051d0f",
                 "wireproxy.exe",
             ),
@@ -142,13 +143,13 @@ def _tool_lock(tool: str) -> threading.Lock:
 
 
 def tunnel_home() -> Path:
-    """Return the root directory for tunnel binaries, configs, and runtime files."""
+    """Return the resolved absolute root directory for tunnel binaries, configs, and runtime files."""
     env_override = os.getenv("FOXPROFILE_TUNNEL_HOME", "").strip()
     if env_override:
-        return Path(env_override)
+        return Path(env_override).resolve()
     cfg_override = getattr(app_config, "TUNNEL_HOME", "").strip()
     if cfg_override:
-        return Path(cfg_override)
+        return Path(cfg_override).resolve()
     return Path(app_config.DATA_DIR).resolve().parent / "tunnels_data"
 
 
@@ -193,7 +194,7 @@ def _require_asset(tool: str, plat: str | None = None) -> tuple[BinaryRelease, s
 
 def binary_path(tool: str, home: Path | None = None, *, plat: str | None = None) -> Path:
     release, _, asset = _require_asset(tool, plat)
-    root = home if home is not None else tunnel_home()
+    root = (home if home is not None else tunnel_home()).resolve()
     return root / "bin" / release.tool / release.version / asset.binary
 
 
@@ -201,13 +202,21 @@ def _receipt_path(exe_path: Path) -> Path:
     return exe_path.parent / ".archive.sha256"
 
 
+def _has_verified_receipt(exe_path: Path, expected_sha256: str) -> bool:
+    receipt = _receipt_path(exe_path)
+    if not receipt.is_file():
+        return False
+    with contextlib.suppress(OSError):
+        return receipt.read_text(encoding="utf-8").strip().lower() == expected_sha256.lower()
+    return False
+
+
 def _is_installed(exe_path: Path, expected_sha256: str) -> bool:
     if not exe_path.is_file() or exe_path.is_symlink():
         return False
     receipt = _receipt_path(exe_path)
     if receipt.is_file():
-        with contextlib.suppress(OSError):
-            return receipt.read_text(encoding="utf-8").strip().lower() == expected_sha256.lower()
+        return _has_verified_receipt(exe_path, expected_sha256)
     # Allow pre-staged binaries dropped without a receipt only when executable.
     return os.name == "nt" or os.access(exe_path, os.X_OK)
 
@@ -229,13 +238,15 @@ def binary_status(tool: str, home: Path | None = None) -> dict:
             "platform": platform_key,
             "supported": False,
             "installed": False,
+            "verified_receipt": False,
             "path": None,
             "expected_sha256": None,
             "archive_url": None,
         }
-    root = home if home is not None else tunnel_home()
+    root = (home if home is not None else tunnel_home()).resolve()
     exe_path = root / "bin" / release.tool / release.version / asset.binary
     installed = _is_installed(exe_path, asset.sha256)
+    verified = installed and _has_verified_receipt(exe_path, asset.sha256)
     return {
         "tool": release.tool,
         "version": release.version,
@@ -244,6 +255,7 @@ def binary_status(tool: str, home: Path | None = None) -> dict:
         "platform": platform_key,
         "supported": True,
         "installed": installed,
+        "verified_receipt": verified,
         "path": str(exe_path) if installed else None,
         "expected_sha256": asset.sha256,
         "archive_url": asset.url,
@@ -313,7 +325,11 @@ def _extract_zip_binary(archive_path: Path, expected_name: str, dest_path: Path)
 def _extract_targz_binary(archive_path: Path, expected_name: str, dest_path: Path) -> None:
     with tarfile.open(archive_path, "r:gz") as tf:
         matches: list[tarfile.TarInfo] = []
-        for member in tf.getmembers():
+        member_count = 0
+        for member in tf:
+            member_count += 1
+            if member_count > MAX_TAR_MEMBERS:
+                raise TunnelError("Archive contains too many entries")
             posix = _validate_archive_member_name(member.name)
             if (
                 member.issym()
@@ -355,28 +371,39 @@ def install_binary(
     if confirm_download is not True:
         raise TunnelError("confirm_download=True is required to download a tunnel binary")
     release, _, asset = _require_asset(tool)
-    root = home if home is not None else tunnel_home()
+    root = (home if home is not None else tunnel_home()).resolve()
     exe_path = root / "bin" / release.tool / release.version / asset.binary
     lock = _tool_lock(release.tool)
     with lock:
         if _is_installed(exe_path, asset.sha256):
             return binary_status(release.tool, home=root)
-        exe_path.parent.mkdir(parents=True, exist_ok=True)
-        if os.name != "nt":
-            with contextlib.suppress(OSError):
-                os.chmod(root, 0o700)
-                os.chmod(exe_path.parent, 0o700)
-
-        fd_arch, raw_arch = tempfile.mkstemp(dir=exe_path.parent, prefix=f".{tool}_", suffix=".dl")
-        os.close(fd_arch)
-        archive_path = Path(raw_arch)
-        fd_bin, raw_bin = tempfile.mkstemp(dir=exe_path.parent, prefix=f".{tool}_", suffix=".tmp")
-        os.close(fd_bin)
-        tmp_bin = Path(raw_bin)
-        fd_rcp, raw_rcp = tempfile.mkstemp(dir=exe_path.parent, prefix=".rcp_", suffix=".tmp")
-        os.close(fd_rcp)
-        tmp_rcp = Path(raw_rcp)
+        temp_paths: list[Path] = []
         try:
+            exe_path.parent.mkdir(parents=True, exist_ok=True)
+            if os.name != "nt":
+                with contextlib.suppress(OSError):
+                    os.chmod(root, 0o700)
+                    os.chmod(exe_path.parent, 0o700)
+
+            fd_arch, raw_arch = tempfile.mkstemp(
+                dir=exe_path.parent, prefix=f".{tool}_", suffix=".dl"
+            )
+            archive_path = Path(raw_arch)
+            temp_paths.append(archive_path)
+            os.close(fd_arch)
+
+            fd_bin, raw_bin = tempfile.mkstemp(
+                dir=exe_path.parent, prefix=f".{tool}_", suffix=".tmp"
+            )
+            tmp_bin = Path(raw_bin)
+            temp_paths.append(tmp_bin)
+            os.close(fd_bin)
+
+            fd_rcp, raw_rcp = tempfile.mkstemp(dir=exe_path.parent, prefix=".rcp_", suffix=".tmp")
+            tmp_rcp = Path(raw_rcp)
+            temp_paths.append(tmp_rcp)
+            os.close(fd_rcp)
+
             fetch_fn = downloader or _download_to_file
             actual_sha = fetch_fn(asset.url, archive_path)
             if actual_sha.lower() != asset.sha256.lower():
@@ -402,7 +429,7 @@ def install_binary(
         except (urllib.error.URLError, OSError, zipfile.BadZipFile, tarfile.TarError) as exc:
             raise TunnelError(f"Failed to install {tool} {release.version}: {exc}") from exc
         finally:
-            for leftover in (archive_path, tmp_bin, tmp_rcp):
+            for leftover in temp_paths:
                 with contextlib.suppress(OSError):
                     if leftover.exists():
                         leftover.unlink()

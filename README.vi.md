@@ -228,7 +228,7 @@ Mở **VPN Tunnels** ở thanh bên để chạy tunnel userspace (không cần 
 - **VPN Free nhanh (Cloudflare WARP · `usque` v5.0.0, MIT):** Miễn phí, không cần tài khoản. Đi qua Cloudflare Anycast gần nhất (không chọn được quốc gia; IP datacenter dùng chung). Lần đăng ký đầu yêu cầu xác nhận điều khoản (ToS).
 - **WireGuard `.conf` riêng từng profile (`wireproxy` v1.1.3, ISC):** Nhập file `.conf` từ Proton VPN Free (1 kết nối đồng thời/tài khoản free), Mullvad / Proton Plus / Surfshark / IVPN, hoặc VPS tự host (VD: `wg-easy` / Golden VPN). Mỗi profile mở 1 cổng proxy loopback `127.0.0.1:<port>` có xác thực riêng.
 
-Binary chỉ tải khi **người dùng bấm xác nhận**, kiểm tra SHA-256 ghim cứng (`FOXPROFILE_TUNNEL_HOME`, mặc định `/data/tunnels` trong Docker). Trình đọc `.conf` từ chối shell hook (`PreUp`/`PostUp`/`PreDown`/`PostDown`), biến môi trường `$ENV`, và các section ngoài `[Interface]`/`[Peer]`. `PrivateKey` lưu cục bộ (`0600` trên POSIX), API không bao giờ trả lại và luôn bị loại khỏi ZIP export.
+Binary chỉ tải khi **người dùng bấm xác nhận**, kiểm tra SHA-256 ghim cứng (`FOXPROFILE_TUNNEL_HOME`, mặc định `/data/tunnels` trong Docker; giữ thư mục tùy chỉnh ngoài repo git). Trình đọc `.conf` từ chối shell hook (`PreUp`/`PostUp`/`PreDown`/`PostDown`), biến môi trường `$ENV`, và các section ngoài `[Interface]`/`[Peer]`. `PrivateKey` lưu cục bộ (`0600` trên POSIX), API không bao giờ trả lại và luôn bị loại khỏi ZIP export.
 
 ## Quản lý core an toàn
 

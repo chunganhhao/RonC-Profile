@@ -132,6 +132,8 @@ def start_warp(
         status = manager.start_warp(accept_tos=accept_tos)
     except TunnelBinaryNotInstalledError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except TunnelConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except TunnelError as exc:
         msg = str(exc)
         code = 400 if ("Terms of Service" in msg or "not supported on platform" in msg) else 502
@@ -216,6 +218,8 @@ def test_wireguard(
     except TunnelNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except TunnelBinaryNotInstalledError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except TunnelConflictError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except TunnelError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc

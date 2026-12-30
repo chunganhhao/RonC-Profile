@@ -242,7 +242,6 @@ def create_profile(
             status_code=400,
             detail="Choose either a proxy or a VPN tunnel, not both",
         )
-    resolved_tunnel = _require_tunnel_id(clean_tunnel, tm)
     if clean_proxy:
         valid, msg = validate_proxy_format(clean_proxy)
         if not valid:
@@ -266,30 +265,34 @@ def create_profile(
             status_code=400, detail=f"canvas_mode must be one of: {', '.join(CANVAS_MODES)}"
         )
 
+    # Strict lock order: pm._lock (outer) -> tm._lock (inner), matching delete_wireguard.
+    pm_lock = getattr(pm, "_lock", None) or contextlib.nullcontext()
     try:
-        created = pm.add_profile(
-            body.name,
-            clean_proxy,
-            body.os_type,
-            body.timezone or None,
-            body.locale or None,
-            body.engine,
-            tunnel_id=resolved_tunnel,
-            group=body.group,
-            tags=body.tags,
-            extension_ids=body.extension_ids,
-            display_order=body.display_order,
-            account_uid=body.account_uid,
-            account_password=body.account_password,
-            two_fa_secret=body.two_fa_secret,
-            recovery_email=body.recovery_email,
-            backup_codes=body.backup_codes,
-            notes=body.notes,
-            start_url=body.start_url,
-            webrtc_mode=body.webrtc_mode,
-            canvas_mode=body.canvas_mode,
-            initial_fingerprint=body.initial_fingerprint,
-        )
+        with pm_lock:
+            resolved_tunnel = _require_tunnel_id(clean_tunnel, tm)
+            created = pm.add_profile(
+                body.name,
+                clean_proxy,
+                body.os_type,
+                body.timezone or None,
+                body.locale or None,
+                body.engine,
+                tunnel_id=resolved_tunnel,
+                group=body.group,
+                tags=body.tags,
+                extension_ids=body.extension_ids,
+                display_order=body.display_order,
+                account_uid=body.account_uid,
+                account_password=body.account_password,
+                two_fa_secret=body.two_fa_secret,
+                recovery_email=body.recovery_email,
+                backup_codes=body.backup_codes,
+                notes=body.notes,
+                start_url=body.start_url,
+                webrtc_mode=body.webrtc_mode,
+                canvas_mode=body.canvas_mode,
+                initial_fingerprint=body.initial_fingerprint,
+            )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     if not created:
@@ -477,7 +480,7 @@ def update_profile(
         if not valid:
             raise HTTPException(status_code=400, detail=msg)
     if "tunnel_id" in supplied:
-        supplied["tunnel_id"] = _require_tunnel_id(supplied.get("tunnel_id"), tm)
+        supplied["tunnel_id"] = (supplied.get("tunnel_id") or "").strip() or None
     raw_2fa = supplied.get("two_fa_secret")
     if raw_2fa and raw_2fa.strip() and not clean_totp_secret(raw_2fa):
         raise HTTPException(
@@ -521,15 +524,19 @@ def update_profile(
         )
         if k in supplied
     }
-    if changes.get("tunnel_id") and "proxy" not in changes:
-        changes["proxy"] = ""
-    elif (changes.get("proxy") or "").strip() and "tunnel_id" not in changes:
-        changes["tunnel_id"] = None
     for field, empty in {"notes": "", "account_uid": "", "start_url": "", "tags": []}.items():
         if field in changes and changes[field] is None:
             changes[field] = empty
+    pm_lock = getattr(pm, "_lock", None) or contextlib.nullcontext()
     try:
-        updated = pm.patch_profile(name, **changes)
+        with pm_lock:
+            if "tunnel_id" in changes:
+                changes["tunnel_id"] = _require_tunnel_id(changes.get("tunnel_id"), tm)
+            if changes.get("tunnel_id") and "proxy" not in changes:
+                changes["proxy"] = ""
+            elif (changes.get("proxy") or "").strip() and "tunnel_id" not in changes:
+                changes["tunnel_id"] = None
+            updated = pm.patch_profile(name, **changes)
     except WarmingTargetSaveError as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
     except ValueError as exc:
@@ -830,7 +837,9 @@ def check_profile_ip(
     if profile.tunnel_id:
         if tm is None:
             raise HTTPException(status_code=409, detail="VPN tunnel manager is not configured")
-        active_proxy = tm.active_proxy_for_profile(profile.name)
+        active_proxy = tm.active_proxy_for_profile(
+            profile.name, expected_tunnel_id=profile.tunnel_id
+        )
         if active_proxy:
             return GeoCheckResponse.from_result(
                 check_geo(active_proxy, profile.timezone, profile.locale, data_dir)

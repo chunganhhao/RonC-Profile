@@ -266,6 +266,7 @@ class BrowserLauncher:
         self._latest_ready_session_id: dict[str, int] = {}
         self._stop_finalizers: dict[str, Callable[..., None]] = {}
         self._stop_cancellers: dict[str, Callable[[], None]] = {}
+        self._tunnel_releasers: dict[str, Callable[[], None]] = {}
         atexit.register(self.shutdown_all)
 
     @contextlib.contextmanager
@@ -310,21 +311,21 @@ class BrowserLauncher:
                     self._stop_notifiers.pop(name, None),
                     self._stop_finalizers.pop(name, None),
                     self._stop_cancellers.pop(name, None),
+                    self._tunnel_releasers.pop(name, None),
                 )
                 for name, proc in self._active_sessions.items()
             ]
             self._active_sessions.clear()
             self._controls.clear()
             self._no_control.clear()
-        for name, proc, notifier, finalizer, canceller in sessions:
+        for name, proc, notifier, finalizer, canceller, tunnel_releaser in sessions:
             if canceller:
                 canceller()
             elif notifier:
                 notifier.set()
             terminate(proc, name)
-            if self._tunnel_manager is not None:
-                with contextlib.suppress(Exception):
-                    self._tunnel_manager.release_for_profile(name)
+            if tunnel_releaser is not None:
+                tunnel_releaser()
             stopped_at = time.time()
             if finalizer:
                 finalizer(stopped_at)
@@ -421,6 +422,20 @@ class BrowserLauncher:
                 stop_event.set()
                 result.settle(False, _STOPPED_BEFORE_READY)
 
+        owner_token = f"{self._launcher_id}:{session_id}"
+        tunnel_release_lock = threading.Lock()
+        tunnel_released = False
+        tunnel_acquired = False
+
+        def release_tunnel_once() -> None:
+            nonlocal tunnel_released
+            with tunnel_release_lock:
+                if tunnel_released or not tunnel_acquired or self._tunnel_manager is None:
+                    return
+                tunnel_released = True
+            with contextlib.suppress(Exception):
+                self._tunnel_manager.release_for_profile(profile.name, owner_token=owner_token)
+
         def notify_stopped() -> None:
             stopped_at = time.time()
             with notify_lock:
@@ -428,20 +443,18 @@ class BrowserLauncher:
                     return
                 stop_event.set()
                 result.settle(False, "Browser exited before it was ready")
-                owned_session = False
                 with self._lock:
-                    # A newer launch may already own this name; leave it alone.
+                    # A newer launch may already own this name; leave its entries alone.
                     if self._stop_notifiers.get(profile.name) is stop_event:
-                        owned_session = True
                         self._controls.pop(profile.name, None)
                         self._no_control.discard(profile.name)
                         self._active_sessions.pop(profile.name, None)
                         self._stop_notifiers.pop(profile.name, None)
                         self._stop_finalizers.pop(profile.name, None)
                         self._stop_cancellers.pop(profile.name, None)
-            if owned_session and self._tunnel_manager is not None:
-                with contextlib.suppress(Exception):
-                    self._tunnel_manager.release_for_profile(profile.name)
+                        self._tunnel_releasers.pop(profile.name, None)
+            # Always release this session's exact owner_token even if polling already reaped the dict entry.
+            release_tunnel_once()
             record_stop_once(stopped_at)
             log_callback(get_string("session_ended", name=profile.name))
             logger.info(f"Session ended for profile: {profile.name}")
@@ -457,14 +470,13 @@ class BrowserLauncher:
             if on_start:
                 on_start()
 
-            tunnel_acquired = False
             try:
                 spawn_profile = profile
                 if profile.tunnel_id:
                     if self._tunnel_manager is None:
                         raise RuntimeError("VPN tunnel manager is not configured")
                     effective_proxy = self._tunnel_manager.acquire_for_profile(
-                        profile.name, profile.tunnel_id
+                        profile.name, profile.tunnel_id, owner_token=owner_token
                     )
                     tunnel_acquired = True
                     spawn_profile = dataclasses.replace(profile, proxy=effective_proxy)
@@ -482,6 +494,7 @@ class BrowserLauncher:
                     self._stop_notifiers[profile.name] = stop_event
                     self._stop_finalizers[profile.name] = record_stop_once
                     self._stop_cancellers[profile.name] = cancel_before_ready
+                    self._tunnel_releasers[profile.name] = release_tunnel_once
                     self._busy.discard(profile.name)
                     registered = True
 
@@ -504,9 +517,7 @@ class BrowserLauncher:
                     daemon=True,
                 ).start()
             except Exception as e:
-                if tunnel_acquired and self._tunnel_manager is not None:
-                    with contextlib.suppress(Exception):
-                        self._tunnel_manager.release_for_profile(profile.name)
+                release_tunnel_once()
                 logger.exception(f"Error starting browser for {profile.name}: {e}")
                 result.settle(False, str(e))
                 with self._lock:
@@ -530,6 +541,7 @@ class BrowserLauncher:
             notifier = self._stop_notifiers.pop(profile_name, None)
             finalizer = self._stop_finalizers.pop(profile_name, None)
             canceller = self._stop_cancellers.pop(profile_name, None)
+            tunnel_releaser = self._tunnel_releasers.pop(profile_name, None)
             self._controls.pop(profile_name, None)
             self._no_control.discard(profile_name)
         if canceller:
@@ -538,9 +550,8 @@ class BrowserLauncher:
         elif notifier:
             notifier.set()
         terminate(proc, profile_name, timeout)
-        if self._tunnel_manager is not None:
-            with contextlib.suppress(Exception):
-                self._tunnel_manager.release_for_profile(profile_name)
+        if tunnel_releaser is not None:
+            tunnel_releaser()
         stopped_at = time.time()
         if finalizer:
             finalizer(stopped_at)
@@ -637,6 +648,7 @@ class BrowserLauncher:
         return body["result"]
 
     def running_profile_names(self) -> set[str]:
+        releasers: list[Callable[[], None]] = []
         with self._lock:
             stale = [n for n, p in self._active_sessions.items() if p.poll() is not None]
             for n in stale:
@@ -644,14 +656,21 @@ class BrowserLauncher:
                 self._stop_notifiers.pop(n, None)
                 self._stop_finalizers.pop(n, None)
                 self._stop_cancellers.pop(n, None)
+                rel = self._tunnel_releasers.pop(n, None)
+                if rel is not None:
+                    releasers.append(rel)
                 self._controls.pop(n, None)
                 self._no_control.discard(n)
-            return set(self._active_sessions.keys())
+            running = set(self._active_sessions.keys())
+        for rel in releasers:
+            rel()
+        return running
 
     def running_count(self) -> int:
         return len(self.running_profile_names())
 
     def is_running(self, profile_name: str) -> bool:
+        releaser: Callable[[], None] | None = None
         with self._lock:
             if profile_name not in self._active_sessions:
                 return False
@@ -661,9 +680,12 @@ class BrowserLauncher:
             self._stop_notifiers.pop(profile_name, None)
             self._stop_finalizers.pop(profile_name, None)
             self._stop_cancellers.pop(profile_name, None)
+            releaser = self._tunnel_releasers.pop(profile_name, None)
             self._controls.pop(profile_name, None)
             self._no_control.discard(profile_name)
-            return False
+        if releaser is not None:
+            releaser()
+        return False
 
     def _monitor_process(
         self,

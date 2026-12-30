@@ -14,13 +14,17 @@ import json
 import os
 import re
 import secrets
+import shutil
+import signal
 import socket
 import string
 import subprocess
+import sys
 import tempfile
 import threading
 import time
 import uuid
+import weakref
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -65,7 +69,152 @@ _WARP_START_TIMEOUT = 10.0
 _WIREPROXY_START_TIMEOUT = 6.0
 _WARP_REGISTER_TIMEOUT = 30.0
 _STOP_TIMEOUT = 3.0
+_PIPE_LINE_LIMIT = 1024
 _CREDS_ALPHABET = string.ascii_letters + string.digits
+_POSIX_WATCHDOG = (
+    "exec 3<&0\n"
+    '"$@" </dev/null 3<&- &\n'
+    "child=$!\n"
+    "(\n"
+    "  cat <&3 >/dev/null 2>&1\n"
+    '  kill -TERM "$child" 2>/dev/null || true\n'
+    "  i=0\n"
+    '  while [ "$i" -lt 10 ] && kill -0 "$child" 2>/dev/null; do\n'
+    "    sleep 0.1\n"
+    "    i=$((i + 1))\n"
+    "  done\n"
+    '  kill -KILL "$child" 2>/dev/null || true\n'
+    ") >/dev/null 2>&1 &\n"
+    "watcher=$!\n"
+    "exec 3<&-\n"
+    'trap \'kill -TERM "$child" "$watcher" 2>/dev/null || true; '
+    'wait "$child" 2>/dev/null || true; exit 143\' TERM INT HUP\n'
+    'wait "$child"\n'
+    "rc=$?\n"
+    'kill -TERM "$watcher" 2>/dev/null || true\n'
+    'exit "$rc"\n'
+)
+_WIN32_JOB_LOCK = threading.Lock()
+_WIN32_JOB_HANDLE: Any = None
+
+
+def _ensure_win32_job_object() -> Any:
+    """Create a process-wide Win32 Job Object with KILL_ON_JOB_CLOSE (idempotent)."""
+    global _WIN32_JOB_HANDLE
+    if sys.platform != "win32":
+        return None
+    with _WIN32_JOB_LOCK:
+        if _WIN32_JOB_HANDLE is not None:
+            return _WIN32_JOB_HANDLE
+        import ctypes
+        from ctypes import wintypes
+
+        class _IO_COUNTERS(ctypes.Structure):
+            _fields_ = [
+                ("ReadOperationCount", ctypes.c_uint64),
+                ("WriteOperationCount", ctypes.c_uint64),
+                ("OtherOperationCount", ctypes.c_uint64),
+                ("ReadTransferCount", ctypes.c_uint64),
+                ("WriteTransferCount", ctypes.c_uint64),
+                ("OtherTransferCount", ctypes.c_uint64),
+            ]
+
+        class _JOBOBJECT_BASIC_LIMIT_INFORMATION(ctypes.Structure):
+            _fields_ = [
+                ("PerProcessUserTimeLimit", ctypes.c_int64),
+                ("PerJobUserTimeLimit", ctypes.c_int64),
+                ("LimitFlags", wintypes.DWORD),
+                ("MinimumWorkingSetSize", ctypes.c_size_t),
+                ("MaximumWorkingSetSize", ctypes.c_size_t),
+                ("ActiveProcessLimit", wintypes.DWORD),
+                ("Affinity", ctypes.c_size_t),
+                ("PriorityClass", wintypes.DWORD),
+                ("SchedulingClass", wintypes.DWORD),
+            ]
+
+        class _JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
+            _fields_ = [
+                ("BasicLimitInformation", _JOBOBJECT_BASIC_LIMIT_INFORMATION),
+                ("IoInfo", _IO_COUNTERS),
+                ("ProcessMemoryLimit", ctypes.c_size_t),
+                ("JobMemoryLimit", ctypes.c_size_t),
+                ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                ("PeakJobMemoryUsed", ctypes.c_size_t),
+            ]
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateJobObjectW.argtypes = [wintypes.LPVOID, wintypes.LPCWSTR]
+        kernel32.CreateJobObjectW.restype = wintypes.HANDLE
+        kernel32.SetInformationJobObject.argtypes = [
+            wintypes.HANDLE,
+            ctypes.c_int,
+            wintypes.LPVOID,
+            wintypes.DWORD,
+        ]
+        kernel32.SetInformationJobObject.restype = wintypes.BOOL
+        job = kernel32.CreateJobObjectW(None, None)
+        if not job:
+            return None
+        info = _JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
+        # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000; ExtendedLimitInformation class = 9.
+        info.BasicLimitInformation.LimitFlags = 0x2000
+        if not kernel32.SetInformationJobObject(job, 9, ctypes.byref(info), ctypes.sizeof(info)):
+            kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+            kernel32.CloseHandle(job)
+            return None
+        _WIN32_JOB_HANDLE = job
+        return _WIN32_JOB_HANDLE
+
+
+def _assign_win32_job(proc: subprocess.Popen) -> None:
+    if sys.platform != "win32":
+        return
+    job = _ensure_win32_job_object()
+    raw_handle = getattr(proc, "_handle", None)
+    if not job or not raw_handle:
+        return
+    with contextlib.suppress(OSError, ValueError):
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+        kernel32.AssignProcessToJobObject.restype = wintypes.BOOL
+        kernel32.AssignProcessToJobObject(job, wintypes.HANDLE(int(raw_handle)))
+
+
+def _spawn_supervised(cmd: list[str], *, cwd: Path, env: dict[str, str]) -> subprocess.Popen:
+    """Spawn a tunnel daemon tied to the parent process lifetime."""
+    if os.name != "nt":
+        sh_bin = shutil.which("sh") or "/bin/sh"
+        return subprocess.Popen(
+            [sh_bin, "-c", _POSIX_WATCHDOG, "_", *cmd],
+            cwd=str(cwd),
+            env=env,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    proc = subprocess.Popen(
+        cmd,
+        cwd=str(cwd),
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        creationflags=creationflags,
+    )
+    _assign_win32_job(proc)
+    return proc
+
+
+def _shutdown_weak(ref: weakref.ReferenceType[TunnelManager]) -> None:
+    mgr = ref()
+    if mgr is not None:
+        with contextlib.suppress(Exception):
+            mgr.shutdown_all()
 
 
 def _random_cred(length: int = 20) -> str:
@@ -129,22 +278,46 @@ def _sanitize_name(name: str) -> str:
 
 
 def _terminate_proc(proc: subprocess.Popen, label: str, timeout: float = _STOP_TIMEOUT) -> None:
-    if proc.poll() is not None:
-        return
-    with contextlib.suppress(OSError):
-        proc.terminate()
-    try:
-        proc.wait(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        logger.warning("Force-killing tunnel process %s (pid=%s)", label, proc.pid)
+    stdin = getattr(proc, "stdin", None)
+    if stdin is not None:
         with contextlib.suppress(OSError):
-            proc.kill()
-        with contextlib.suppress(subprocess.TimeoutExpired, OSError):
-            proc.wait(timeout=2.0)
+            stdin.close()
+    try:
+        if proc.poll() is not None:
+            return
+        if os.name != "nt":
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+            except (ProcessLookupError, PermissionError, OSError):
+                with contextlib.suppress(OSError):
+                    proc.terminate()
+        else:
+            with contextlib.suppress(OSError):
+                proc.terminate()
+        try:
+            proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            logger.warning("Force-killing tunnel process %s (pid=%s)", label, proc.pid)
+            if os.name != "nt":
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError, OSError):
+                    with contextlib.suppress(OSError):
+                        proc.kill()
+            else:
+                with contextlib.suppress(OSError):
+                    proc.kill()
+            with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+                proc.wait(timeout=2.0)
+    finally:
+        stdout = getattr(proc, "stdout", None)
+        if stdout is not None:
+            with contextlib.suppress(OSError):
+                stdout.close()
 
 
 def _start_pipe_drainer(proc: subprocess.Popen, label: str) -> collections.deque[str]:
-    """Continuously drain proc.stdout on a daemon thread to prevent 64 KiB pipe deadlocks."""
+    """Continuously drain proc.stdout on a daemon thread with bounded per-line reads."""
     lines: collections.deque[str] = collections.deque(maxlen=30)
     stream = proc.stdout
     if stream is None:
@@ -152,7 +325,10 @@ def _start_pipe_drainer(proc: subprocess.Popen, label: str) -> collections.deque
 
     def _drain() -> None:
         try:
-            for raw in iter(stream.readline, b""):
+            while True:
+                raw = stream.readline(_PIPE_LINE_LIMIT)
+                if not raw:
+                    break
                 text = raw.decode("utf-8", errors="replace") if isinstance(raw, bytes) else str(raw)
                 cleaned = " ".join(text.split())
                 if cleaned:
@@ -197,6 +373,7 @@ class _RunningLease:
     password: str
     proc: subprocess.Popen
     runtime_conf: Path | None = None
+    owner_token: str | None = None
 
     @property
     def proxy_url(self) -> str:
@@ -214,19 +391,22 @@ class TunnelManager:
     """Manages saved WireGuard configs, Cloudflare WARP daemon, and per-profile leases."""
 
     def __init__(self, home: Path | None = None) -> None:
-        self._explicit_home = Path(home) if home is not None else None
+        self._home_dir = (Path(home) if home is not None else tunnel_home()).resolve()
         self._lock = threading.RLock()
         self._warp: _RunningLease | None = None
-        self._warp_active_profiles: set[str] = set()
+        self._warp_starting = False
+        self._warp_active_owners: dict[str, str | None] = {}
         self._warp_last_error: str | None = None
         self._profile_leases: dict[str, _RunningLease] = {}
+        self._probe_leases: dict[str, _RunningLease] = {}
+        self._owned_runtime_files: set[Path] = set()
         self._starting_tunnels: dict[str, int] = {}
         self._shutdown_epoch = 0
-        atexit.register(self.shutdown_all)
+        atexit.register(_shutdown_weak, weakref.ref(self))
 
     @property
     def home_dir(self) -> Path:
-        return self._explicit_home if self._explicit_home is not None else tunnel_home()
+        return self._home_dir
 
     @property
     def store_file(self) -> Path:
@@ -253,23 +433,49 @@ class TunnelManager:
             raise TunnelNotFoundError(f"Invalid WireGuard tunnel ID: {tunnel_id!r}")
         return self.wireguard_dir / f"{tunnel_id}.conf"
 
-    def _load_records(self) -> list[dict[str, Any]]:
+    def _unlink_runtime_file(self, path: Path | None) -> None:
+        if path is None:
+            return
+        with self._lock:
+            self._owned_runtime_files.discard(path)
+        with contextlib.suppress(OSError):
+            path.unlink(missing_ok=True)
+
+    def _load_records(self, *, strict: bool = False) -> list[dict[str, Any]]:
         path = self.store_file
+        if not path.exists():
+            return []
         if not path.is_file():
+            if strict:
+                raise TunnelError(f"Tunnels store is not a regular file: {path}")
             return []
         try:
             raw = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError) as exc:
             logger.error("Failed to read tunnels store %s: %s", path, exc)
+            if strict:
+                raise TunnelError(f"Failed to read tunnels inventory: {exc}") from exc
             return []
-        items = raw.get("wireguard", []) if isinstance(raw, dict) else []
+        if not isinstance(raw, dict):
+            if strict:
+                raise TunnelError("Tunnels inventory has invalid root structure")
+            return []
+        items = raw.get("wireguard")
+        if items is None:
+            if strict and raw:
+                raise TunnelError("Tunnels inventory is missing 'wireguard' list")
+            return []
         if not isinstance(items, list):
+            if strict:
+                raise TunnelError("Tunnels inventory 'wireguard' field must be a list")
             return []
-        return [
-            item
-            for item in items
-            if isinstance(item, dict) and _WG_ID_RE.match(str(item.get("id", "")))
-        ]
+        valid: list[dict[str, Any]] = []
+        for item in items:
+            if isinstance(item, dict) and _WG_ID_RE.match(str(item.get("id", ""))):
+                valid.append(item)
+            elif strict:
+                raise TunnelError("Tunnels inventory contains an invalid WireGuard record")
+        return valid
 
     def _save_records(self, records: list[dict[str, Any]]) -> None:
         payload = json.dumps({"wireguard": records}, indent=2, ensure_ascii=False).encode("utf-8")
@@ -327,9 +533,7 @@ class TunnelManager:
                         dead_leases.append(popped)
             records = self._load_records()
         for dead in dead_leases:
-            if dead.runtime_conf is not None:
-                with contextlib.suppress(OSError):
-                    dead.runtime_conf.unlink(missing_ok=True)
+            self._unlink_runtime_file(dead.runtime_conf)
         out: list[dict[str, Any]] = []
         for rec in records:
             tid = str(rec["id"])
@@ -376,7 +580,7 @@ class TunnelManager:
             "created_at": time.time(),
         }
         with self._lock, store_lease(str(self.store_file)):
-            records = self._load_records()
+            records = self._load_records(strict=True)
             _atomic_write_private(conf_path, sanitized, mode=0o600)
             try:
                 records.append(record)
@@ -397,7 +601,9 @@ class TunnelManager:
     def delete_wireguard(self, tunnel_id: str, pm: IProfileManager | None = None) -> dict[str, Any]:
         if not _WG_ID_RE.match(tunnel_id):
             raise TunnelNotFoundError(f"WireGuard tunnel '{tunnel_id}' not found")
-        with self._lock:
+        # Strict lock order: pm._lock (outer) -> self._lock (inner) -> store_lease.
+        pm_lock = getattr(pm, "_lock", None) or contextlib.nullcontext()
+        with pm_lock, self._lock:
             if self._starting_tunnels.get(tunnel_id, 0) > 0:
                 raise TunnelConflictError(
                     "Wait for the profile starting with this tunnel before deleting"
@@ -411,22 +617,53 @@ class TunnelManager:
                 raise TunnelConflictError(
                     f"Stop running profile(s) using this tunnel before deleting: {', '.join(sorted(active_profiles))}"
                 )
+            active_probes = [
+                pkey
+                for pkey, lease in self._probe_leases.items()
+                if lease.tunnel_id == tunnel_id and lease.is_alive()
+            ]
+            if active_probes:
+                raise TunnelConflictError(
+                    "Wait for the active tunnel test to finish before deleting"
+                )
             with store_lease(str(self.store_file)):
-                records = self._load_records()
+                records = self._load_records(strict=True)
                 remaining = [rec for rec in records if rec.get("id") != tunnel_id]
                 if len(remaining) == len(records):
                     raise TunnelNotFoundError(f"WireGuard tunnel '{tunnel_id}' not found")
-                self._save_records(remaining)
+                unbound: list[str] = []
+                if pm is not None:
+                    targets = [
+                        prof.name
+                        for prof in list(pm.list_profiles())
+                        if getattr(prof, "tunnel_id", None) == tunnel_id
+                    ]
+                    try:
+                        for pname in targets:
+                            if not pm.patch_profile(pname, tunnel_id=None):
+                                raise TunnelError(
+                                    f"Failed to unbind profile '{pname}' from tunnel '{tunnel_id}'"
+                                )
+                            unbound.append(pname)
+                    except Exception as exc:
+                        for prev_name in unbound:
+                            with contextlib.suppress(Exception):
+                                pm.patch_profile(prev_name, tunnel_id=tunnel_id)
+                        if isinstance(exc, TunnelError):
+                            raise
+                        raise TunnelError(
+                            f"Failed to unbind profiles from tunnel '{tunnel_id}': {exc}"
+                        ) from exc
+                try:
+                    self._save_records(remaining)
+                except Exception:
+                    if pm is not None:
+                        for prev_name in unbound:
+                            with contextlib.suppress(Exception):
+                                pm.patch_profile(prev_name, tunnel_id=tunnel_id)
+                    raise
                 with contextlib.suppress(OSError):
                     self._wg_conf_path(tunnel_id).unlink(missing_ok=True)
-
-        unbound: list[str] = []
-        if pm is not None:
-            for prof in list(pm.list_profiles()):
-                if getattr(prof, "tunnel_id", None) == tunnel_id:
-                    with contextlib.suppress(Exception):
-                        if pm.patch_profile(prof.name, tunnel_id=None):
-                            unbound.append(prof.name)
         return {"deleted": tunnel_id, "unbound_profiles": unbound}
 
     def warp_status(self, pm: IProfileManager | None = None) -> dict[str, Any]:
@@ -436,9 +673,9 @@ class TunnelManager:
             running = self._warp is not None and self._warp.is_alive()
             if self._warp is not None and not running:
                 self._warp = None
-                self._warp_active_profiles.clear()
+                self._warp_active_owners.clear()
             masked = self._warp.masked_url if running and self._warp is not None else None
-            active = sorted(self._warp_active_profiles) if running else []
+            active = sorted(self._warp_active_owners) if running else []
             last_error = self._warp_last_error
         assigned = sorted(usage.get(WARP_TUNNEL_ID, []))
         return {
@@ -464,18 +701,25 @@ class TunnelManager:
                 return self.warp_status()
             if self._warp is not None:
                 self._warp = None
-                self._warp_active_profiles.clear()
-
+                self._warp_active_owners.clear()
+            if self._warp_starting:
+                raise TunnelConflictError("Cloudflare WARP is already starting")
             usque_bin = self._require_binary("usque")
-            _chmod_private_dir(self.warp_dir)
             cfg_path = self.warp_config_file
+            needs_register = not cfg_path.is_file()
+            if needs_register and accept_tos is not True:
+                raise TunnelError(
+                    "You must accept Cloudflare WARP Terms of Service before enrolling"
+                )
+            start_epoch = self._shutdown_epoch
+            self._warp_starting = True
+
+        proc_live: subprocess.Popen | None = None
+        try:
+            _chmod_private_dir(self.warp_dir)
             env = _scrubbed_env(self.warp_dir)
 
-            if not cfg_path.is_file():
-                if accept_tos is not True:
-                    raise TunnelError(
-                        "You must accept Cloudflare WARP Terms of Service before enrolling"
-                    )
+            if needs_register:
                 reg_cmd = [str(usque_bin), "-c", str(cfg_path), "register", "--accept-tos"]
                 try:
                     proc = subprocess.run(
@@ -488,17 +732,22 @@ class TunnelManager:
                         timeout=_WARP_REGISTER_TIMEOUT,
                     )
                 except subprocess.TimeoutExpired as exc:
-                    self._warp_last_error = "Cloudflare WARP registration timed out"
-                    raise TunnelError(self._warp_last_error) from exc
+                    with self._lock:
+                        self._warp_last_error = "Cloudflare WARP registration timed out"
+                    raise TunnelError("Cloudflare WARP registration timed out") from exc
                 except OSError as exc:
-                    self._warp_last_error = f"Failed to run usque register: {exc}"
-                    raise TunnelError(self._warp_last_error) from exc
+                    msg = f"Failed to run usque register: {exc}"
+                    with self._lock:
+                        self._warp_last_error = msg
+                    raise TunnelError(msg) from exc
                 if proc.returncode != 0 or not cfg_path.is_file():
                     detail = " ".join((proc.stderr or proc.stdout or "").split())[-300:]
-                    self._warp_last_error = f"WARP registration failed (exit {proc.returncode})" + (
+                    msg = f"WARP registration failed (exit {proc.returncode})" + (
                         f": {detail}" if detail else ""
                     )
-                    raise TunnelError(self._warp_last_error)
+                    with self._lock:
+                        self._warp_last_error = msg
+                    raise TunnelError(msg)
                 if os.name != "nt":
                     with contextlib.suppress(OSError):
                         os.chmod(cfg_path, 0o600)
@@ -522,51 +771,64 @@ class TunnelManager:
                 "--always-reconnect",
             ]
             try:
-                proc_live = subprocess.Popen(
-                    cmd,
-                    cwd=str(self.warp_dir),
-                    env=env,
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT,
-                )
+                proc_live = _spawn_supervised(cmd, cwd=self.warp_dir, env=env)
             except OSError as exc:
-                self._warp_last_error = f"Failed to start usque: {exc}"
-                raise TunnelError(self._warp_last_error) from exc
+                msg = f"Failed to start usque: {exc}"
+                with self._lock:
+                    self._warp_last_error = msg
+                raise TunnelError(msg) from exc
 
             log_tail = _start_pipe_drainer(proc_live, "usque")
             ok, err = _wait_for_tcp(port, proc_live, _WARP_START_TIMEOUT, log_tail=log_tail)
             if not ok:
                 _terminate_proc(proc_live, "usque")
-                self._warp_last_error = f"Cloudflare WARP failed to start: {err}"
-                raise TunnelError(self._warp_last_error)
+                proc_live = None
+                msg = f"Cloudflare WARP failed to start: {err}"
+                with self._lock:
+                    self._warp_last_error = msg
+                raise TunnelError(msg)
 
-            self._warp = _RunningLease(
-                tunnel_id=WARP_TUNNEL_ID,
-                port=port,
-                username=user,
-                password=password,
-                proc=proc_live,
-            )
-            self._warp_last_error = None
+            with self._lock:
+                if self._shutdown_epoch != start_epoch:
+                    abort_proc = proc_live
+                    proc_live = None
+                else:
+                    abort_proc = None
+                    self._warp = _RunningLease(
+                        tunnel_id=WARP_TUNNEL_ID,
+                        port=port,
+                        username=user,
+                        password=password,
+                        proc=proc_live,
+                    )
+                    proc_live = None
+                    self._warp_last_error = None
+            if abort_proc is not None:
+                _terminate_proc(abort_proc, "usque")
+                raise TunnelError("Cloudflare WARP startup was cancelled by shutdown")
             return self.warp_status()
+        finally:
+            if proc_live is not None:
+                _terminate_proc(proc_live, "usque")
+            with self._lock:
+                self._warp_starting = False
 
     def stop_warp(self, *, force: bool = False) -> dict[str, Any]:
         with self._lock:
             if self._warp is not None and not self._warp.is_alive():
                 self._warp = None
-                self._warp_active_profiles.clear()
+                self._warp_active_owners.clear()
                 return self.warp_status()
             if self._warp is None:
                 return self.warp_status()
-            if self._warp_active_profiles and not force:
-                names = ", ".join(sorted(self._warp_active_profiles))
+            if self._warp_active_owners and not force:
+                names = ", ".join(sorted(self._warp_active_owners))
                 raise TunnelConflictError(
                     f"Stop running profile(s) using Cloudflare WARP before stopping it: {names}"
                 )
             lease = self._warp
             self._warp = None
-            self._warp_active_profiles.clear()
+            self._warp_active_owners.clear()
         _terminate_proc(lease.proc, "usque")
         return self.warp_status()
 
@@ -574,15 +836,27 @@ class TunnelManager:
         with self._lock:
             if self._warp is None or not self._warp.is_alive():
                 self._warp = None
-                self._warp_active_profiles.clear()
+                self._warp_active_owners.clear()
                 raise TunnelError("Cloudflare WARP is not running. Start WARP first.")
             return self._warp.proxy_url
 
-    def _cleanup_lease_unlocked(self, profile_name: str) -> _RunningLease | None:
-        self._warp_active_profiles.discard(profile_name)
+    def _cleanup_lease_unlocked(
+        self, profile_name: str, *, owner_token: str | None = None
+    ) -> _RunningLease | None:
+        if profile_name in self._warp_active_owners and (
+            owner_token is None or self._warp_active_owners[profile_name] == owner_token
+        ):
+            self._warp_active_owners.pop(profile_name, None)
+        lease = self._profile_leases.get(profile_name)
+        if lease is None:
+            return None
+        if owner_token is not None and lease.owner_token != owner_token:
+            return None
         return self._profile_leases.pop(profile_name, None)
 
-    def _start_wireproxy(self, tunnel_id: str, owner_key: str) -> _RunningLease:
+    def _start_wireproxy(
+        self, tunnel_id: str, owner_key: str, *, owner_token: str | None = None
+    ) -> _RunningLease:
         wireproxy_bin = self._require_binary("wireproxy")
         conf_path = self._wg_conf_path(tunnel_id)
         if not conf_path.is_file():
@@ -599,26 +873,23 @@ class TunnelManager:
         _chmod_private_dir(self.runtime_dir)
         runtime_conf = self.runtime_dir / f"wp_{uuid.uuid4().hex}.conf"
         _atomic_write_private(runtime_conf, rendered, mode=0o600)
+        with self._lock:
+            self._owned_runtime_files.add(runtime_conf)
         try:
-            proc = subprocess.Popen(
+            proc = _spawn_supervised(
                 [str(wireproxy_bin), "-s", "-c", str(runtime_conf)],
-                cwd=str(self.runtime_dir),
+                cwd=self.runtime_dir,
                 env=_scrubbed_env(self.runtime_dir),
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
             )
         except Exception as exc:
-            with contextlib.suppress(OSError):
-                runtime_conf.unlink(missing_ok=True)
+            self._unlink_runtime_file(runtime_conf)
             raise TunnelError(f"Failed to start wireproxy for '{owner_key}': {exc}") from exc
 
         log_tail = _start_pipe_drainer(proc, f"wireproxy-{owner_key}")
         ok, err = _wait_for_tcp(port, proc, _WIREPROXY_START_TIMEOUT, log_tail=log_tail)
         if not ok:
             _terminate_proc(proc, f"wireproxy:{owner_key}")
-            with contextlib.suppress(OSError):
-                runtime_conf.unlink(missing_ok=True)
+            self._unlink_runtime_file(runtime_conf)
             raise TunnelError(f"WireGuard tunnel '{tunnel_id}' failed to start: {err}")
 
         return _RunningLease(
@@ -628,25 +899,45 @@ class TunnelManager:
             password=password,
             proc=proc,
             runtime_conf=runtime_conf,
+            owner_token=owner_token,
         )
 
-    def acquire_for_profile(self, profile_name: str, tunnel_id: str) -> str:
-        """Start or attach a loopback HTTP proxy lease for one profile."""
-        if tunnel_id == WARP_TUNNEL_ID:
-            with self._lock:
-                url = self.get_warp_proxy_url()
-                self._warp_active_profiles.add(profile_name)
-                return url
-        if not _WG_ID_RE.match(tunnel_id):
-            raise TunnelNotFoundError(f"Unknown tunnel ID: {tunnel_id!r}")
-        self.release_for_profile(profile_name)
+    def _inc_starting(self, tunnel_id: str) -> int:
         with self._lock:
             start_epoch = self._shutdown_epoch
             self._starting_tunnels[tunnel_id] = self._starting_tunnels.get(tunnel_id, 0) + 1
+            return start_epoch
+
+    def _dec_starting(self, tunnel_id: str) -> None:
+        with self._lock:
+            remaining = self._starting_tunnels.get(tunnel_id, 1) - 1
+            if remaining <= 0:
+                self._starting_tunnels.pop(tunnel_id, None)
+            else:
+                self._starting_tunnels[tunnel_id] = remaining
+
+    def acquire_for_profile(
+        self, profile_name: str, tunnel_id: str, *, owner_token: str | None = None
+    ) -> str:
+        """Start or attach a loopback HTTP proxy lease for one profile."""
+        if tunnel_id == WARP_TUNNEL_ID:
+            displaced: _RunningLease | None = None
+            with self._lock:
+                url = self.get_warp_proxy_url()
+                displaced = self._profile_leases.pop(profile_name, None)
+                self._warp_active_owners[profile_name] = owner_token
+            if displaced is not None:
+                _terminate_proc(displaced.proc, f"wireproxy:{profile_name}:replaced")
+                self._unlink_runtime_file(displaced.runtime_conf)
+            return url
+        if not _WG_ID_RE.match(tunnel_id):
+            raise TunnelNotFoundError(f"Unknown tunnel ID: {tunnel_id!r}")
+        self.release_for_profile(profile_name)
+        start_epoch = self._inc_starting(tunnel_id)
         lease: _RunningLease | None = None
         displaced: _RunningLease | None = None
         try:
-            lease = self._start_wireproxy(tunnel_id, profile_name)
+            lease = self._start_wireproxy(tunnel_id, profile_name, owner_token=owner_token)
             with self._lock:
                 still_valid = self._shutdown_epoch == start_epoch and self.has_tunnel(tunnel_id)
                 if not still_valid:
@@ -654,53 +945,49 @@ class TunnelManager:
                     lease = None
                 else:
                     abort_lease = None
+                    self._warp_active_owners.pop(profile_name, None)
                     displaced = self._profile_leases.get(profile_name)
                     self._profile_leases[profile_name] = lease
             if abort_lease is not None:
                 _terminate_proc(abort_lease.proc, f"wireproxy:{profile_name}")
-                if abort_lease.runtime_conf is not None:
-                    with contextlib.suppress(OSError):
-                        abort_lease.runtime_conf.unlink(missing_ok=True)
+                self._unlink_runtime_file(abort_lease.runtime_conf)
                 raise TunnelError(f"Tunnel '{tunnel_id}' was stopped or deleted while starting")
             if displaced is not None:
                 _terminate_proc(displaced.proc, f"wireproxy:{profile_name}:replaced")
-                if displaced.runtime_conf is not None:
-                    with contextlib.suppress(OSError):
-                        displaced.runtime_conf.unlink(missing_ok=True)
+                self._unlink_runtime_file(displaced.runtime_conf)
             return lease.proxy_url
         finally:
-            with self._lock:
-                remaining = self._starting_tunnels.get(tunnel_id, 1) - 1
-                if remaining <= 0:
-                    self._starting_tunnels.pop(tunnel_id, None)
-                else:
-                    self._starting_tunnels[tunnel_id] = remaining
+            self._dec_starting(tunnel_id)
 
-    def active_proxy_for_profile(self, profile_name: str) -> str | None:
+    def active_proxy_for_profile(
+        self, profile_name: str, *, expected_tunnel_id: str | None = None
+    ) -> str | None:
+        dead_lease: _RunningLease | None = None
+        result: str | None = None
         with self._lock:
-            if profile_name in self._warp_active_profiles:
+            if profile_name in self._warp_active_owners:
                 if self._warp is not None and self._warp.is_alive():
-                    return self._warp.proxy_url
-                self._warp_active_profiles.discard(profile_name)
+                    if expected_tunnel_id is None or expected_tunnel_id == WARP_TUNNEL_ID:
+                        return self._warp.proxy_url
+                    return None
+                self._warp_active_owners.pop(profile_name, None)
             lease = self._profile_leases.get(profile_name)
             if lease is None:
                 return None
             if not lease.is_alive():
-                self._profile_leases.pop(profile_name, None)
-                if lease.runtime_conf is not None:
-                    with contextlib.suppress(OSError):
-                        lease.runtime_conf.unlink(missing_ok=True)
-                return None
-            return lease.proxy_url
+                dead_lease = self._profile_leases.pop(profile_name, None)
+            elif expected_tunnel_id is None or lease.tunnel_id == expected_tunnel_id:
+                result = lease.proxy_url
+        if dead_lease is not None:
+            self._unlink_runtime_file(dead_lease.runtime_conf)
+        return result
 
-    def release_for_profile(self, profile_name: str) -> None:
+    def release_for_profile(self, profile_name: str, *, owner_token: str | None = None) -> None:
         with self._lock:
-            lease = self._cleanup_lease_unlocked(profile_name)
+            lease = self._cleanup_lease_unlocked(profile_name, owner_token=owner_token)
         if lease is not None:
             _terminate_proc(lease.proc, f"wireproxy:{profile_name}")
-            if lease.runtime_conf is not None:
-                with contextlib.suppress(OSError):
-                    lease.runtime_conf.unlink(missing_ok=True)
+            self._unlink_runtime_file(lease.runtime_conf)
 
     @contextlib.contextmanager
     def ephemeral_proxy(self, tunnel_id: str) -> Iterator[str]:
@@ -708,35 +995,67 @@ class TunnelManager:
         if tunnel_id == WARP_TUNNEL_ID:
             yield self.get_warp_proxy_url()
             return
+        if not _WG_ID_RE.match(tunnel_id):
+            raise TunnelNotFoundError(f"Unknown tunnel ID: {tunnel_id!r}")
         probe_key = f"__probe_{uuid.uuid4().hex[:8]}"
-        lease = self._start_wireproxy(tunnel_id, probe_key)
+        start_epoch = self._inc_starting(tunnel_id)
+        lease: _RunningLease | None = None
+        registered = False
         try:
+            lease = self._start_wireproxy(tunnel_id, probe_key)
+            with self._lock:
+                if self._shutdown_epoch != start_epoch or not self.has_tunnel(tunnel_id):
+                    abort_lease = lease
+                    lease = None
+                else:
+                    abort_lease = None
+                    self._probe_leases[probe_key] = lease
+                    registered = True
+            if abort_lease is not None:
+                _terminate_proc(abort_lease.proc, f"wireproxy:{probe_key}")
+                self._unlink_runtime_file(abort_lease.runtime_conf)
+                raise TunnelError(f"Tunnel '{tunnel_id}' was stopped or deleted while starting")
+            assert lease is not None
             yield lease.proxy_url
         finally:
-            _terminate_proc(lease.proc, f"wireproxy:{probe_key}")
-            if lease.runtime_conf is not None:
-                with contextlib.suppress(OSError):
-                    lease.runtime_conf.unlink(missing_ok=True)
+            self._dec_starting(tunnel_id)
+            target: _RunningLease | None = None
+            with self._lock:
+                if registered:
+                    target = self._probe_leases.pop(probe_key, None)
+                elif lease is not None:
+                    target = lease
+            if target is not None:
+                _terminate_proc(target.proc, f"wireproxy:{probe_key}")
+                self._unlink_runtime_file(target.runtime_conf)
 
     def shutdown_all(self) -> None:
         with self._lock:
             self._shutdown_epoch += 1
             leases = list(self._profile_leases.items())
             self._profile_leases.clear()
+            probes = list(self._probe_leases.items())
+            self._probe_leases.clear()
             warp = self._warp
             self._warp = None
-            self._warp_active_profiles.clear()
+            self._warp_active_owners.clear()
+            owned_files = list(self._owned_runtime_files)
+            self._owned_runtime_files.clear()
         for pname, lease in leases:
             _terminate_proc(lease.proc, f"wireproxy:{pname}")
-            if lease.runtime_conf is not None:
-                with contextlib.suppress(OSError):
+            with contextlib.suppress(OSError):
+                if lease.runtime_conf is not None:
+                    lease.runtime_conf.unlink(missing_ok=True)
+        for pkey, lease in probes:
+            _terminate_proc(lease.proc, f"wireproxy:{pkey}")
+            with contextlib.suppress(OSError):
+                if lease.runtime_conf is not None:
                     lease.runtime_conf.unlink(missing_ok=True)
         if warp is not None:
             _terminate_proc(warp.proc, "usque")
-        if self.runtime_dir.is_dir():
-            for leftover in self.runtime_dir.glob("wp_*.conf"):
-                with contextlib.suppress(OSError):
-                    leftover.unlink(missing_ok=True)
+        for leftover in owned_files:
+            with contextlib.suppress(OSError):
+                leftover.unlink(missing_ok=True)
 
     def status_snapshot(self, pm: IProfileManager | None = None) -> dict[str, Any]:
         warp = self.warp_status(pm)

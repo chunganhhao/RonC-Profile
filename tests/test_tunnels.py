@@ -3,14 +3,20 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import hashlib
 import io
 import json
 import os
 import re
+import signal
+import socket
 import stat
+import subprocess
 import sys
 import tarfile
+import threading
+import time
 import zipfile
 from pathlib import Path
 from unittest.mock import MagicMock
@@ -479,7 +485,7 @@ def test_acquire_aborts_if_shutdown_or_delete_races_during_startup(tmp_path, mon
     fake_conf.parent.mkdir(parents=True, exist_ok=True)
     fake_conf.write_text("secret", encoding="utf-8")
 
-    def _race_start(_tid, _owner):
+    def _race_start(_tid, _owner, **_kw):
         # Refuse delete while startup is in flight.
         with pytest.raises(TunnelConflictError):
             tm.delete_wireguard(tid)
@@ -540,8 +546,11 @@ def test_launcher_acquires_and_releases_tunnel_without_mutating_profile(monkeypa
     assert ok is False and "spawn failed" in (err or "")
     assert prof.proxy is None  # Stored profile must never be mutated.
     assert seen[0].proxy == "http://u:p@127.0.0.1:45123"
-    tm.acquire_for_profile.assert_called_once_with("vpn-prof", "wg_0123456789")
-    tm.release_for_profile.assert_called_once_with("vpn-prof")
+    assert tm.acquire_for_profile.call_count == 1
+    assert tm.acquire_for_profile.call_args.args == ("vpn-prof", "wg_0123456789")
+    owner_token = tm.acquire_for_profile.call_args.kwargs["owner_token"]
+    assert isinstance(owner_token, str) and owner_token
+    tm.release_for_profile.assert_called_once_with("vpn-prof", owner_token=owner_token)
 
 
 def test_tunnels_api_security_mutual_exclusivity_and_zip_strip(tmp_path, monkeypatch):
@@ -627,3 +636,363 @@ def test_tunnels_api_security_mutual_exclusivity_and_zip_strip(tmp_path, monkeyp
     assert r_warp.status_code == 409
     with pytest.raises(TunnelBinaryNotInstalledError):
         container.tunnel_manager.start_warp(accept_tos=True)
+
+
+def test_codex_r1_store_strict_preserves_corrupt_inventory(tmp_path):
+    """#4: Unreadable or malformed tunnels.json must never be overwritten by an import."""
+    tm = TunnelManager(home=tmp_path)
+    tm.import_wireguard("First", VALID_WG_CONF)
+    tm.store_file.write_text("{not valid json", encoding="utf-8")
+    before = tm.store_file.read_text(encoding="utf-8")
+    with pytest.raises(TunnelError, match="Failed to read tunnels inventory"):
+        tm.import_wireguard("Second", VALID_WG_CONF)
+    assert tm.store_file.read_text(encoding="utf-8") == before
+
+    tm.store_file.write_text('{"wireguard": [{"id": "bad"}]}', encoding="utf-8")
+    before_schema = tm.store_file.read_text(encoding="utf-8")
+    with pytest.raises(TunnelError, match="invalid WireGuard record"):
+        tm.import_wireguard("Third", VALID_WG_CONF)
+    assert tm.store_file.read_text(encoding="utf-8") == before_schema
+
+
+def test_codex_r1_default_tunnel_dir_gitignored_and_manager_isolation(tmp_path, monkeypatch):
+    """#6 & #7: /tunnels_data/ is ignored; managers freeze home and unlink only owned files."""
+    repo_root = Path(__file__).resolve().parents[1]
+    res = subprocess.run(
+        ["git", "check-ignore", "--no-index", "tunnels_data/wireguard/wg_0123456789.conf"],
+        cwd=str(repo_root),
+        capture_output=True,
+        text=True,
+    )
+    assert res.returncode == 0, res.stderr
+
+    shared = tmp_path / "shared tunnels"
+    m1 = TunnelManager(home=shared)
+    m2 = TunnelManager(home=shared)
+    other_home = tmp_path / "other"
+    monkeypatch.setenv("FOXPROFILE_TUNNEL_HOME", str(other_home))
+    assert m1.home_dir == shared.resolve()
+
+    runtime = shared / "runtime"
+    runtime.mkdir(parents=True, exist_ok=True)
+    f1 = runtime / "wp_owner1.conf"
+    f2 = runtime / "wp_owner2.conf"
+    f1.write_text("1", encoding="utf-8")
+    f2.write_text("2", encoding="utf-8")
+    m1._owned_runtime_files.add(f1)
+    m2._owned_runtime_files.add(f2)
+    m1.shutdown_all()
+    assert not f1.exists()
+    assert f2.exists()
+    m2.shutdown_all()
+    assert not f2.exists()
+
+
+def test_codex_r1_relative_home_and_install_setup_oserror(tmp_path, monkeypatch):
+    """#9 & #10: Relative homes resolve to absolute paths; mkdir/mkstemp errors map to TunnelError."""
+    from src.services.tunnels import binaries as bin_mod
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("FOXPROFILE_TUNNEL_HOME", "local tunnels")
+    resolved = bin_mod.tunnel_home()
+    assert resolved.is_absolute() and resolved == (tmp_path / "local tunnels").resolve()
+    tm = TunnelManager()
+    assert tm.home_dir == resolved
+    tm.shutdown_all()
+
+    def _boom_mkstemp(*_a, **_kw):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(bin_mod.tempfile, "mkstemp", _boom_mkstemp)
+    with pytest.raises(TunnelError, match="Failed to install"):
+        bin_mod.install_binary("usque", confirm_download=True, home=tmp_path / "ro")
+
+
+def test_codex_r1_bulk_proxy_assign_clears_tunnel_id(tmp_path, monkeypatch):
+    """#2: Pool assign clears tunnel_id in the same save and restores both on rollback."""
+    from src.services.profile.manager import ProfileManager
+    from src.services.proxy.pool import ProxyPoolService
+
+    pf = tmp_path / "profiles.json"
+    dd = tmp_path / "data"
+    pool_file = tmp_path / "proxies.json"
+    import src.services.profile.manager as pm_mod
+
+    monkeypatch.setattr(pm_mod, "PROFILES_FILE", str(pf))
+    monkeypatch.setattr(pm_mod, "DATA_DIR", str(dd))
+
+    pm = ProfileManager()
+    pm.add_profile("warp-prof", "", "windows", engine="camoufox", tunnel_id="warp")
+    pool = ProxyPoolService(str(pool_file))
+    added, _ = pool.bulk_import("http://user:pass@1.2.3.4:8080")
+    assert added == 1
+
+    # Force save failure -> both proxy and tunnel_id must roll back.
+    real_save = pm.save_profiles
+    monkeypatch.setattr(
+        pm, "save_profiles", lambda **_kw: (_ for _ in ()).throw(OSError("io fail"))
+    )
+    with pytest.raises(OSError, match="io fail"):
+        pool.assign_round_robin(["warp-prof"], pm, only_working=False)
+    assert pm.profiles["warp-prof"].tunnel_id == "warp"
+    assert not pm.profiles["warp-prof"].proxy
+
+    # Successful assign clears tunnel_id cleanly.
+    monkeypatch.setattr(pm, "save_profiles", real_save)
+    assert pool.assign_round_robin(["warp-prof"], pm, only_working=False) == 1
+    assert pm.profiles["warp-prof"].proxy == "http://user:pass@1.2.3.4:8080"
+    assert pm.profiles["warp-prof"].tunnel_id is None
+
+
+def test_codex_r1_owner_token_fencing_and_launcher_poll_release(monkeypatch):
+    """#3: Poll reaping before notify_stopped releases once; old token cannot kill new lease."""
+    from src.services.tunnels import manager as mgr_mod
+
+    tm = TunnelManager(home=Path(os.getcwd()) / ".nonexistent-dummy")
+    old_proc = MagicMock(pid=101)
+    old_proc.poll.return_value = None
+    new_proc = MagicMock(pid=202)
+    new_proc.poll.return_value = None
+    killed: list[int] = []
+    monkeypatch.setattr(mgr_mod, "_terminate_proc", lambda p, _l: killed.append(p.pid))
+
+    tm._profile_leases["p1"] = mgr_mod._RunningLease(
+        "wg_1111111111", 1001, "u", "p", old_proc, owner_token="tok-1"
+    )
+    # Reassign to tok-2 before tok-1's release runs.
+    tm._profile_leases["p1"] = mgr_mod._RunningLease(
+        "wg_2222222222", 1002, "u", "p", new_proc, owner_token="tok-2"
+    )
+    tm.release_for_profile("p1", owner_token="tok-1")
+    assert killed == []
+    assert tm.active_proxy_for_profile("p1", expected_tunnel_id="wg_2222222222") is not None
+    assert tm.active_proxy_for_profile("p1", expected_tunnel_id="wg_1111111111") is None
+    tm.release_for_profile("p1", owner_token="tok-2")
+    assert killed == [202]
+    tm.shutdown_all()
+
+    # Poll-before-notify in BrowserLauncher still releases exact owner_token once.
+    mock_tm = MagicMock()
+    mock_tm.acquire_for_profile.return_value = "http://u:p@127.0.0.1:45555"
+    launcher = BrowserLauncher(tunnel_manager=mock_tm)
+    proc = MagicMock()
+    proc.poll.return_value = None
+    proc.stdout = None
+    proc.stdin = None
+    monkeypatch.setattr("src.services.browser.launcher.spawn_browser", lambda *_a, **_kw: proc)
+    monkeypatch.setattr("src.services.browser.launcher.wait_for_exit", lambda *_a: None)
+    launcher.start_thread(Profile(name="p-exit", proxy=None, tunnel_id="warp"), lambda _m: None)
+    deadline = time.monotonic() + 3
+    while not launcher.is_running("p-exit") and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert launcher.is_running("p-exit")
+    proc.poll.return_value = 0
+    assert launcher.is_running("p-exit") is False
+    tok = mock_tm.acquire_for_profile.call_args.kwargs["owner_token"]
+    mock_tm.release_for_profile.assert_called_once_with("p-exit", owner_token=tok)
+
+
+def test_codex_r1_delete_wireguard_unbind_failure_rolls_back(tmp_path, monkeypatch):
+    """#8: Failed unbind during delete preserves both tunnels.json and profile bindings."""
+    import src.services.profile.manager as pm_mod
+    from src.services.profile.manager import ProfileManager
+
+    monkeypatch.setattr(pm_mod, "PROFILES_FILE", str(tmp_path / "profiles.json"))
+    monkeypatch.setattr(pm_mod, "DATA_DIR", str(tmp_path / "data"))
+    pm = ProfileManager()
+    tm = TunnelManager(home=tmp_path / "tunnels")
+    tid = tm.import_wireguard("DelWG", VALID_WG_CONF)["id"]
+    pm.add_profile("a", "", "windows", engine="camoufox", tunnel_id=tid)
+    pm.add_profile("b", "", "windows", engine="camoufox", tunnel_id=tid)
+
+    real_patch = pm.patch_profile
+    calls = {"n": 0}
+
+    def _fail_second(name, **kw):
+        calls["n"] += 1
+        if calls["n"] == 2 and kw.get("tunnel_id") is None:
+            return False
+        return real_patch(name, **kw)
+
+    monkeypatch.setattr(pm, "patch_profile", _fail_second)
+    with pytest.raises(TunnelError, match="Failed to unbind"):
+        tm.delete_wireguard(tid, pm=pm)
+    assert tm.has_tunnel(tid) is True
+    assert pm.profiles["a"].tunnel_id == tid
+    assert pm.profiles["b"].tunnel_id == tid
+    tm.shutdown_all()
+
+
+def test_codex_r1_ip_check_matches_expected_tunnel_id(tmp_path, monkeypatch):
+    """#12: Active lease from tunnel A is not reused when saved route changed to B or Direct."""
+    from src.services.tunnels import manager as mgr_mod
+
+    tm = TunnelManager(home=tmp_path)
+    proc = MagicMock(pid=303)
+    proc.poll.return_value = None
+    tm._profile_leases["p1"] = mgr_mod._RunningLease("wg_aaaaaaaaaa", 12345, "u", "p", proc)
+    assert tm.active_proxy_for_profile("p1", expected_tunnel_id="wg_aaaaaaaaaa") is not None
+    assert tm.active_proxy_for_profile("p1", expected_tunnel_id="wg_bbbbbbbbbb") is None
+    assert tm.active_proxy_for_profile("p1", expected_tunnel_id="warp") is None
+    monkeypatch.setattr(mgr_mod, "_terminate_proc", lambda *_a: None)
+    tm.shutdown_all()
+
+
+def test_codex_r1_start_warp_does_not_hold_lock_during_register(tmp_path, monkeypatch):
+    """#17: Unrelated lock consumers proceed while usque register is running."""
+    from src.services.tunnels import manager as mgr_mod
+
+    tm = TunnelManager(home=tmp_path)
+    bin_path = tmp_path / "usque"
+    bin_path.write_text("stub", encoding="utf-8")
+    monkeypatch.setattr(tm, "_require_binary", lambda _tool: bin_path)
+
+    entered = threading.Event()
+    release = threading.Event()
+
+    def _fake_run(cmd, **_kw):
+        entered.set()
+        assert release.wait(timeout=5)
+        cfg = Path(cmd[cmd.index("-c") + 1])
+        cfg.write_text("{}", encoding="utf-8")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    fake_proc = MagicMock(pid=404)
+    fake_proc.poll.return_value = None
+    fake_proc.stdout = None
+    monkeypatch.setattr(mgr_mod.subprocess, "run", _fake_run)
+    monkeypatch.setattr(mgr_mod, "_spawn_supervised", lambda *_a, **_kw: fake_proc)
+    monkeypatch.setattr(mgr_mod, "_wait_for_tcp", lambda *_a, **_kw: (True, ""))
+    monkeypatch.setattr(mgr_mod, "_terminate_proc", lambda *_a: None)
+
+    err: list[Exception] = []
+
+    def _worker():
+        try:
+            tm.start_warp(accept_tos=True)
+        except Exception as exc:
+            err.append(exc)
+
+    th = threading.Thread(target=_worker)
+    th.start()
+    assert entered.wait(timeout=5)
+    # Must not block waiting for register!
+    acquired = tm._lock.acquire(timeout=1.0)
+    assert acquired is True
+    tm._lock.release()
+    with pytest.raises(TunnelConflictError):
+        tm.start_warp(accept_tos=True)
+    release.set()
+    th.join(timeout=5)
+    assert not err
+    assert tm.warp_status()["running"] is True
+    tm.shutdown_all()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX parent-pipe watchdog test")
+def test_codex_r1_posix_watchdog_kills_child_on_parent_sigkill(tmp_path):
+    """#11: Killing the parent with SIGKILL terminates the supervised loopback listener."""
+    port_file = tmp_path / "port.txt"
+    pid_file = tmp_path / "child.pid"
+    child_script = tmp_path / "listener.py"
+    child_script.write_text(
+        f"""import os, socket, time
+s = socket.socket()
+s.bind(("127.0.0.1", 0))
+s.listen(1)
+open({str(pid_file)!r}, "w").write(str(os.getpid()))
+open({str(port_file)!r}, "w").write(str(s.getsockname()[1]))
+time.sleep(30)
+""",
+        encoding="utf-8",
+    )
+    parent_script = tmp_path / "parent.py"
+    parent_script.write_text(
+        f"""import os, sys, time
+from pathlib import Path
+from src.services.tunnels.manager import _spawn_supervised
+p = _spawn_supervised([{sys.executable!r}, {str(child_script)!r}], cwd=Path({str(tmp_path)!r}), env=os.environ.copy())
+time.sleep(30)
+""",
+        encoding="utf-8",
+    )
+    repo_root = str(Path(__file__).resolve().parents[1])
+    parent_env = {**os.environ, "PYTHONPATH": repo_root}
+    parent = subprocess.Popen([sys.executable, str(parent_script)], env=parent_env)
+    try:
+        deadline = time.monotonic() + 5
+        while not port_file.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert port_file.exists() and pid_file.exists()
+        port = int(port_file.read_text(encoding="utf-8"))
+        with socket.create_connection(("127.0.0.1", port), timeout=1):
+            pass
+        os.kill(parent.pid, signal.SIGKILL)
+        parent.wait(timeout=3)
+        # Watchdog must close the child listener promptly after parent SIGKILL.
+        closed = False
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            try:
+                with socket.create_connection(("127.0.0.1", port), timeout=0.2):
+                    time.sleep(0.1)
+            except OSError:
+                closed = True
+                break
+        assert closed is True, "Supervised child listener stayed alive after parent SIGKILL"
+    finally:
+        with contextlib.suppress(Exception):
+            parent.kill()
+
+
+def test_codex_r1_tar_hardlink_and_drive_prefix_rejected(tmp_path):
+    """Archive safety: TAR hardlink and Windows drive-prefix entries are rejected."""
+    from src.services.tunnels import binaries as bin_mod
+
+    arch = tmp_path / "bad.tar.gz"
+    with tarfile.open(arch, "w:gz") as tf:
+        lnk = tarfile.TarInfo("wireproxy")
+        lnk.type = tarfile.LNKTYPE
+        lnk.linkname = "/etc/passwd"
+        tf.addfile(lnk)
+    with pytest.raises(TunnelError, match="non-regular"):
+        bin_mod._extract_targz_binary(arch, "wireproxy", tmp_path / "out")
+
+    with pytest.raises(TunnelError, match="drive prefix"):
+        bin_mod._validate_archive_member_name("C:/windows/evil.exe")
+
+    assert bin_mod.TUNNEL_BINARIES["wireproxy"].repo == "https://github.com/windtf/wireproxy"
+
+    # Pipe drainer bounds long lines cleanly without blocking.
+    class _FakeStdout:
+        def __init__(self):
+            self._buf = b"A" * 4096 + b"\n"
+
+        def readline(self, n=-1):
+            if not self._buf:
+                return b""
+            if n is None or n < 0:
+                out, self._buf = self._buf, b""
+                return out
+            nl = self._buf.find(b"\n")
+            end = min(n, nl + 1) if nl >= 0 else n
+            out, self._buf = self._buf[:end], self._buf[end:]
+            return out
+
+        def close(self):
+            pass
+
+    proc = MagicMock(stdout=_FakeStdout())
+    tail = mgr_drainer_helper(proc)
+    assert len(tail) >= 1 and all(len(line) <= 1024 for line in tail)
+
+
+def mgr_drainer_helper(proc):
+    from src.services.tunnels.manager import _start_pipe_drainer
+
+    tail = _start_pipe_drainer(proc, "test")
+    deadline = time.monotonic() + 2
+    while not tail and time.monotonic() < deadline:
+        time.sleep(0.02)
+    time.sleep(0.05)
+    return list(tail)

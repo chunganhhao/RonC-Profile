@@ -138,6 +138,30 @@ def test_vpn_tunnels_live_chromium_e2e(tmp_path: Path, monkeypatch):
             page.wait_for_function(
                 "() => document.querySelector(\"[data-row-profile='e2e-vpn-profile'] .vpn-badge\")?.textContent.includes('Proton-E2E')"
             )
+
+            # 4. #1 P1: VPN mode with empty placeholder must refuse submit (not save Direct).
+            page.locator("#new-btn").click()
+            page.locator("#f-name").fill("empty-vpn-guard")
+            page.locator("#f-net-mode-vpn").click()
+            page.locator("#f-tunnel-id").wait_for(state="visible", timeout=5000)
+            page.locator("#f-tunnel-id").select_option("")
+            page.locator(".modal-foot .btn-act").click()
+            page.locator(".modal .msg.err").wait_for(state="visible", timeout=5000)
+            assert page.locator("#f-name").is_visible()
+            page.keyboard.press("Escape")
+
+            # 5. #18 P3: Vietnamese locale localizes WARP option & Connection mode aria-label.
+            page.evaluate("() => { localStorage.setItem('foxprofile.lang', 'vi'); }")
+            page.reload(wait_until="domcontentloaded")
+            page.locator("#new-btn").wait_for(state="visible", timeout=10000)
+            page.locator("#new-btn").click()
+            page.locator("#f-net-mode-vpn").wait_for(state="visible", timeout=5000)
+            aria_label = page.locator(".net-mode-seg").get_attribute("aria-label")
+            assert aria_label == "Chế độ kết nối", aria_label
+            page.locator("#f-net-mode-vpn").click()
+            page.wait_for_function(
+                "() => [...document.querySelectorAll('#f-tunnel-id option')].some(o => o.value === 'warp' && o.textContent.includes('Miễn phí'))"
+            )
             browser.close()
     finally:
         server.should_exit = True

@@ -72,7 +72,7 @@ These upstream projects are not vendored in full inside this repository; they ar
 - **[usque](https://github.com/Diniboy1123/usque)** by **Diniboy1123**
   - **License:** **MIT License**.
   - **Usage:** Optional, SHA-256-pinned `v5.0.0` userspace Cloudflare WARP (MASQUE) binary declared in [`src/services/tunnels/binaries.py`](src/services/tunnels/binaries.py), downloaded only on explicit user confirmation and launched as an isolated loopback HTTP proxy subprocess (not vendored in this repository).
-- **[wireproxy](https://github.com/whyvl/wireproxy)** by **whyvl** / **octeep**
+- **[wireproxy](https://github.com/windtf/wireproxy)** by **whyvl** / **octeep** / **windtf**
   - **License:** **ISC License**.
   - **Usage:** Optional, SHA-256-pinned `v1.1.3` userspace WireGuard proxy binary declared in [`src/services/tunnels/binaries.py`](src/services/tunnels/binaries.py), downloaded only on explicit user confirmation and launched per profile as an isolated loopback HTTP proxy subprocess (not vendored in this repository).
 
