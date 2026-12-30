@@ -435,6 +435,7 @@ def test_tunnel_manager_lifecycle_mocked_cross_platform(tmp_path, monkeypatch):
 
     monkeypatch.setattr(mgr_mod.subprocess, "run", _fake_run)
     monkeypatch.setattr(mgr_mod.subprocess, "Popen", lambda cmd, **_kw: _FakeProc(cmd))
+    monkeypatch.setattr(mgr_mod, "_assign_win32_job", lambda _proc: None)
 
     rec = tm.import_wireguard("CrossOS-WG", VALID_WG_CONF)
     tid = rec["id"]
