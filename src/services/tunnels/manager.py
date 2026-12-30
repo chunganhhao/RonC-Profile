@@ -277,6 +277,16 @@ def _sanitize_name(name: str) -> str:
     return cleaned
 
 
+def _close_proc_pipes(proc: subprocess.Popen | None) -> None:
+    if proc is None:
+        return
+    for attr in ("stdin", "stdout"):
+        stream = getattr(proc, attr, None)
+        if stream is not None:
+            with contextlib.suppress(OSError):
+                stream.close()
+
+
 def _terminate_proc(proc: subprocess.Popen, label: str, timeout: float = _STOP_TIMEOUT) -> None:
     stdin = getattr(proc, "stdin", None)
     if stdin is not None:
@@ -533,6 +543,7 @@ class TunnelManager:
                         dead_leases.append(popped)
             records = self._load_records()
         for dead in dead_leases:
+            _close_proc_pipes(dead.proc)
             self._unlink_runtime_file(dead.runtime_conf)
         out: list[dict[str, Any]] = []
         for rec in records:
@@ -669,14 +680,18 @@ class TunnelManager:
     def warp_status(self, pm: IProfileManager | None = None) -> dict[str, Any]:
         usage = self._usage_map(pm)
         b_status = binary_status("usque", home=self.home_dir)
+        dead_warp: _RunningLease | None = None
         with self._lock:
             running = self._warp is not None and self._warp.is_alive()
             if self._warp is not None and not running:
+                dead_warp = self._warp
                 self._warp = None
                 self._warp_active_owners.clear()
             masked = self._warp.masked_url if running and self._warp is not None else None
             active = sorted(self._warp_active_owners) if running else []
             last_error = self._warp_last_error
+        if dead_warp is not None:
+            _close_proc_pipes(dead_warp.proc)
         assigned = sorted(usage.get(WARP_TUNNEL_ID, []))
         return {
             "id": WARP_TUNNEL_ID,
@@ -752,6 +767,10 @@ class TunnelManager:
                     with contextlib.suppress(OSError):
                         os.chmod(cfg_path, 0o600)
 
+            with self._lock:
+                if self._shutdown_epoch != start_epoch:
+                    raise TunnelError("Cloudflare WARP startup was cancelled by shutdown")
+
             port = _pick_loopback_port()
             user = _random_cred()
             password = _random_cred()
@@ -814,31 +833,42 @@ class TunnelManager:
                 self._warp_starting = False
 
     def stop_warp(self, *, force: bool = False) -> dict[str, Any]:
+        dead_warp: _RunningLease | None = None
         with self._lock:
             if self._warp is not None and not self._warp.is_alive():
+                dead_warp = self._warp
                 self._warp = None
                 self._warp_active_owners.clear()
+            elif self._warp is None:
                 return self.warp_status()
-            if self._warp is None:
-                return self.warp_status()
-            if self._warp_active_owners and not force:
+            elif self._warp_active_owners and not force:
                 names = ", ".join(sorted(self._warp_active_owners))
                 raise TunnelConflictError(
                     f"Stop running profile(s) using Cloudflare WARP before stopping it: {names}"
                 )
-            lease = self._warp
-            self._warp = None
-            self._warp_active_owners.clear()
+            else:
+                lease = self._warp
+                self._warp = None
+                self._warp_active_owners.clear()
+                dead_warp = None
+        if dead_warp is not None:
+            _close_proc_pipes(dead_warp.proc)
+            return self.warp_status()
         _terminate_proc(lease.proc, "usque")
         return self.warp_status()
 
     def get_warp_proxy_url(self) -> str:
+        dead_warp: _RunningLease | None = None
         with self._lock:
             if self._warp is None or not self._warp.is_alive():
+                dead_warp = self._warp
                 self._warp = None
                 self._warp_active_owners.clear()
-                raise TunnelError("Cloudflare WARP is not running. Start WARP first.")
-            return self._warp.proxy_url
+            else:
+                return self._warp.proxy_url
+        if dead_warp is not None:
+            _close_proc_pipes(dead_warp.proc)
+        raise TunnelError("Cloudflare WARP is not running. Start WARP first.")
 
     def _cleanup_lease_unlocked(
         self, profile_name: str, *, owner_token: str | None = None
@@ -979,6 +1009,7 @@ class TunnelManager:
             elif expected_tunnel_id is None or lease.tunnel_id == expected_tunnel_id:
                 result = lease.proxy_url
         if dead_lease is not None:
+            _close_proc_pipes(dead_lease.proc)
             self._unlink_runtime_file(dead_lease.runtime_conf)
         return result
 
@@ -999,6 +1030,7 @@ class TunnelManager:
             raise TunnelNotFoundError(f"Unknown tunnel ID: {tunnel_id!r}")
         probe_key = f"__probe_{uuid.uuid4().hex[:8]}"
         start_epoch = self._inc_starting(tunnel_id)
+        starting_held = True
         lease: _RunningLease | None = None
         registered = False
         try:
@@ -1011,6 +1043,9 @@ class TunnelManager:
                     abort_lease = None
                     self._probe_leases[probe_key] = lease
                     registered = True
+                # Transition atomically from starting -> registered probe lease (or aborted).
+                self._dec_starting(tunnel_id)
+                starting_held = False
             if abort_lease is not None:
                 _terminate_proc(abort_lease.proc, f"wireproxy:{probe_key}")
                 self._unlink_runtime_file(abort_lease.runtime_conf)
@@ -1018,7 +1053,8 @@ class TunnelManager:
             assert lease is not None
             yield lease.proxy_url
         finally:
-            self._dec_starting(tunnel_id)
+            if starting_held:
+                self._dec_starting(tunnel_id)
             target: _RunningLease | None = None
             with self._lock:
                 if registered:

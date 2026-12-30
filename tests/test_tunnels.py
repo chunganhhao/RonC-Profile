@@ -769,6 +769,16 @@ def test_codex_r1_owner_token_fencing_and_launcher_poll_release(monkeypatch):
     assert tm.active_proxy_for_profile("p1", expected_tunnel_id="wg_1111111111") is None
     tm.release_for_profile("p1", owner_token="tok-2")
     assert killed == [202]
+
+    # WARP _warp_active_owners fencing: stale tok-1 must not detach tok-2.
+    warp_proc = MagicMock(pid=303)
+    warp_proc.poll.return_value = None
+    tm._warp = mgr_mod._RunningLease("warp", 1003, "u", "p", warp_proc)
+    tm._warp_active_owners["pw"] = "tok-2"
+    tm.release_for_profile("pw", owner_token="tok-1")
+    assert tm._warp_active_owners.get("pw") == "tok-2"
+    tm.release_for_profile("pw", owner_token="tok-2")
+    assert "pw" not in tm._warp_active_owners
     tm.shutdown_all()
 
     # Poll-before-notify in BrowserLauncher still releases exact owner_token once.
@@ -985,6 +995,41 @@ def test_codex_r1_tar_hardlink_and_drive_prefix_rejected(tmp_path):
     proc = MagicMock(stdout=_FakeStdout())
     tail = mgr_drainer_helper(proc)
     assert len(tail) >= 1 and all(len(line) <= 1024 for line in tail)
+
+
+def test_codex_r1_probe_leases_tracked_in_delete_and_shutdown(tmp_path, monkeypatch):
+    """#11: Active ephemeral_proxy blocks delete_wireguard and is terminated on shutdown_all()."""
+    from src.services.tunnels import manager as mgr_mod
+
+    tm = TunnelManager(home=tmp_path)
+    tid = tm.import_wireguard("ProbeWG", VALID_WG_CONF)["id"]
+    fake_proc = MagicMock(pid=888)
+    fake_proc.poll.return_value = None
+    fake_conf = tmp_path / "runtime" / "wp_probe.conf"
+    fake_conf.parent.mkdir(parents=True, exist_ok=True)
+    fake_conf.write_text("secret", encoding="utf-8")
+    killed: list[int] = []
+
+    def _fake_start(_tid, _owner, **_kw):
+        tm._owned_runtime_files.add(fake_conf)
+        return mgr_mod._RunningLease(
+            tunnel_id=_tid,
+            port=44445,
+            username="u",
+            password="p",
+            proc=fake_proc,
+            runtime_conf=fake_conf,
+        )
+
+    monkeypatch.setattr(tm, "_start_wireproxy", _fake_start)
+    monkeypatch.setattr(mgr_mod, "_terminate_proc", lambda proc, _lbl: killed.append(proc.pid))
+
+    with tm.ephemeral_proxy(tid):
+        with pytest.raises(TunnelConflictError, match="active tunnel test"):
+            tm.delete_wireguard(tid)
+        tm.shutdown_all()
+        assert 888 in killed
+        assert not fake_conf.exists()
 
 
 def mgr_drainer_helper(proc):

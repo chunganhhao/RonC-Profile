@@ -67,6 +67,7 @@ def test_vpn_tunnels_live_chromium_e2e(tmp_path: Path, monkeypatch):
 
     errors: list[str] = []
     expect_400 = False
+    expect_abort = False
     try:
         with pw_mod.sync_playwright() as p:
             browser = p.chromium.launch(headless=True, executable_path=chromium_bin)
@@ -77,7 +78,9 @@ def test_vpn_tunnels_live_chromium_e2e(tmp_path: Path, monkeypatch):
                 "console",
                 lambda m: (
                     errors.append(f"console.{m.type}: {m.text}")
-                    if m.type == "error" and not (expect_400 and "status of 400" in m.text)
+                    if m.type == "error"
+                    and not (expect_400 and "status of 400" in m.text)
+                    and not (expect_abort and "ERR_FAILED" in m.text)
                     else None
                 ),
             )
@@ -150,7 +153,66 @@ def test_vpn_tunnels_live_chromium_e2e(tmp_path: Path, monkeypatch):
             assert page.locator("#f-name").is_visible()
             page.keyboard.press("Escape")
 
-            # 5. #18 P3: Vietnamese locale localizes WARP option & Connection mode aria-label.
+            # 5. #1 P1: Edit A -> Use B while subsequent GET /tunnels fails -> fast Save persists B.
+            page.locator("#tunnels-btn").click()
+            page.locator("#wg-name").fill("Proton-B")
+            page.locator("#wg-conf").fill(
+                _SAMPLE_CONF.replace("e2e-vpn.example.com", "b-vpn.example.com")
+            )
+            page.locator("#wg-save-btn").click()
+            page.wait_for_function(
+                "() => [...document.querySelectorAll('#wg-list .pool-row')].some(r => r.textContent.includes('Proton-B'))"
+            )
+            tid_b = page.evaluate(
+                "() => [...document.querySelectorAll('#wg-list .pool-row')].find(r => r.textContent.includes('Proton-B')).getAttribute('data-wg-id')"
+            )
+            page.keyboard.press("Escape")
+            page.locator("#wg-card").wait_for(state="hidden", timeout=5000)
+
+            page.locator("[data-row-profile='e2e-vpn-profile'] [data-row-action='edit']").click()
+            page.locator("#f-manage-tunnels").wait_for(state="visible", timeout=5000)
+            page.locator("#f-manage-tunnels").click()
+            page.locator(f".pool-row[data-wg-id='{tid_b}'] .btn-act").wait_for(
+                state="visible", timeout=5000
+            )
+            patched_bodies: list[dict] = []
+
+            def _capture_patch(route):
+                if route.request.method == "PATCH":
+                    import json as _json
+
+                    patched_bodies.append(_json.loads(route.request.post_data or "{}"))
+                route.continue_()
+
+            def _abort_tunnels_get(route):
+                if route.request.method == "GET":
+                    route.abort()
+                else:
+                    route.continue_()
+
+            expect_abort = True
+            try:
+                page.route("**/api/v1/tunnels", _abort_tunnels_get)
+                page.route("**/api/v1/profiles/e2e-vpn-profile", _capture_patch)
+                page.locator(f".pool-row[data-wg-id='{tid_b}'] .btn-act").click()
+                page.locator("#f-tunnel-id").wait_for(state="visible", timeout=5000)
+                assert page.locator("#f-tunnel-id").input_value() == tid_b
+                page.locator(".modal-foot .btn-act").click()
+                page.wait_for_function(
+                    "() => document.querySelector(\"[data-row-profile='e2e-vpn-profile'] .vpn-badge\")?.textContent.includes('Proton-B')",
+                    timeout=5000,
+                )
+            finally:
+                page.unroute("**/api/v1/tunnels", _abort_tunnels_get)
+                page.unroute("**/api/v1/profiles/e2e-vpn-profile", _capture_patch)
+                expect_abort = False
+            assert patched_bodies and patched_bodies[0].get("tunnel_id") == tid_b
+            persisted = page.evaluate(
+                "async () => (await fetch('/api/v1/profiles/e2e-vpn-profile')).json()"
+            )
+            assert persisted["tunnel_id"] == tid_b
+
+            # 6. #18 P3: Vietnamese locale localizes WARP option & Connection mode aria-label.
             page.evaluate("() => { localStorage.setItem('foxprofile.lang', 'vi'); }")
             page.reload(wait_until="domcontentloaded")
             page.locator("#new-btn").wait_for(state="visible", timeout=10000)

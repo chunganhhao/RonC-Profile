@@ -201,6 +201,8 @@ def delete_wireguard(
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except TunnelConflictError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except TunnelError as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
     eb.emit()
     return result
 
