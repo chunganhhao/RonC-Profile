@@ -3169,7 +3169,7 @@ async function copyPassword(p) {
     const res = await api("GET", `/profiles/${enc(p.name)}/password`);
     if (reqEpoch !== authEpoch || !$("login").classList.contains("hidden")) return;
     if (!res.account_password) throw new Error(t("no_pass"));
-    if (!(await copyText(res.account_password))) throw new Error(t("copy_failed"));
+    if (!(await copyText(res.account_password, { secret: true }))) throw new Error(t("copy_failed"));
     flashFeedback(p.name, "copy_pass");
     toast(t("copied_pass"));
   } catch (e) { if (reqEpoch === authEpoch && e.status !== 401) toast(e.message, true); }
@@ -3180,7 +3180,7 @@ async function copy2fa(p) {
     const res = await api("GET", `/profiles/${enc(p.name)}/totp-code`);
     if (reqEpoch !== authEpoch || !$("login").classList.contains("hidden")) return;
     if (!res.code) throw new Error(t("no_2fa"));
-    if (!(await copyText(res.code))) throw new Error(t("copy_failed"));
+    if (!(await copyText(res.code, { secret: true }))) throw new Error(t("copy_failed"));
     flashFeedback(p.name, "copy_2fa");
     toast(t("copied_2fa", { rem: res.remaining ?? "?" }));
   } catch (e) { if (reqEpoch === authEpoch && e.status !== 401) toast(e.message, true); }
@@ -3330,12 +3330,12 @@ function openFieldEditor(p, key) {
       const codes = extractBackupCodes(raw);
       const items = codes.map((code, idx) => h("button", {type:"button", class:"backup-chip", "data-backup-code":code,
         onclick:async () => {
-          if (await copyText(code)) { flashFeedback(p.name, "copy_backup_codes"); toast(t("copied_backup_codes")); }
+          if (await copyText(code, { secret: true })) { flashFeedback(p.name, "copy_backup_codes"); toast(t("copied_backup_codes")); } else { toast(t("copy_failed"), true); }
         }}, `${idx + 1}. ${code}`));
       if (raw) {
         items.push(h("button", {type:"button", class:"btn btn-line", id:"copy-all-backup-codes", style:"height:28px;padding:0 12px;font-size:12px",
           onclick:async () => {
-            if (await copyText(raw)) { flashFeedback(p.name, "copy_backup_codes"); toast(t("copied_backup_codes")); }
+            if (await copyText(raw, { secret: true })) { flashFeedback(p.name, "copy_backup_codes"); toast(t("copied_backup_codes")); } else { toast(t("copy_failed"), true); }
           }}, icon("copy", true), t("copy_backup_codes")));
       }
       bkpChips.replaceChildren(...items);
@@ -3716,10 +3716,9 @@ function openEditor(p) {
             class: "btn btn-line core-onboard-btn",
             id: "f-copy-camoucat-cmd",
             onclick: async () => {
-              try {
-                await navigator.clipboard.writeText(cliCmd);
+              if (await copyText(cliCmd)) {
                 toast(t("onboard_cli_copied"));
-              } catch {
+              } else {
                 toast(cliCmd);
               }
             },
@@ -3830,7 +3829,7 @@ function openEditor(p) {
                 h("div", { class: "setup-guide-acts" },
                   h("button", {
                     type: "button",
-                    class: "btn btn-act core-onboard-btn",
+                    class: "btn btn-line core-onboard-btn",
                     id: "f-match-host-os",
                     onclick: () => { os.value = knownHostOs; os.onchange(); },
                   }, t("guide_os_match_btn", { host: hostLabel }))),
@@ -4606,16 +4605,38 @@ function openCookies(p) {
 }
 
 // --- MCP setup guide -----------------------------------------------------------
-async function copyText(text) {
-  try { await navigator.clipboard.writeText(text); return true; } catch {}
-  // navigator.clipboard needs a secure context; plain-HTTP panels fall back here.
+async function copyText(text, { secret = false } = {}) {
+  const value = String(text ?? "");
+  const nativeWrite = typeof window !== "undefined" ? window.pywebview?.api?.clipboard_write : null;
+  if (secret && typeof nativeWrite === "function") {
+    try {
+      const res = await nativeWrite(value, true);
+      if (res && res.supported !== false) return Boolean(res.ok);
+    } catch {
+      return false;
+    }
+  }
+  try {
+    if (typeof navigator !== "undefined" && navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+      await navigator.clipboard.writeText(value);
+      return true;
+    }
+  } catch {}
+  // navigator.clipboard needs a secure context / user gesture; fall back here.
   const focused = document.activeElement;
   const area = h("textarea", { style: "position:fixed;opacity:0" });
-  area.value = text; document.body.append(area); area.select();
+  area.value = value; document.body.append(area); area.select();
   let ok = false; try { ok = document.execCommand("copy"); } catch {}
   area.remove();
   focused?.focus({ preventScroll: true });
-  return ok;
+  if (ok) return true;
+  if (!secret && typeof nativeWrite === "function") {
+    try {
+      const res = await nativeWrite(value, false);
+      if (res && res.supported !== false) return Boolean(res.ok);
+    } catch {}
+  }
+  return false;
 }
 
 async function openMcpGuide() {
@@ -4653,7 +4674,7 @@ async function openMcpGuide() {
       note.replaceChildren(cfg.id === "claude-desktop" ? h("div", { class: "note calm" }, icon("alert", true), h("span", {}, t("mcp_remote_note"))) : "");
       status.textContent = "";
     }
-    const copyBtn = async (text) => { status.textContent = (await copyText(text)) ? t("mcp_copied") : ""; };
+    const copyBtn = async (text, opts) => { status.textContent = (await copyText(text, opts)) ? t("mcp_copied") : ""; };
     draw();
     return h("div", {},
       modalHead(t("mcp_title"), t("mcp_intro"), close),
@@ -4663,7 +4684,7 @@ async function openMcpGuide() {
           ? h("div", { class: "note" }, icon("alert", true), h("span", {}, t("mcp_http_warn"))) : null,
         h("div", { class: "step" }, t("mcp_pick")), chips,
         h("div", { class: "where-row", style: "margin-top:16px" }, where,
-          h("button", { type: "button", class: "btn btn-act", onclick: () => copyBtn(code.textContent) }, t("mcp_copy"))),
+          h("button", { type: "button", class: "btn btn-act", onclick: () => copyBtn(code.textContent, { secret: Boolean(state.insertToken && token) }) }, t("mcp_copy"))),
         code, note,
         setup.auth_required ? tokenBox : null,
         h("div", { class: "step" }, t("mcp_restart")),

@@ -12347,6 +12347,7 @@ def test_editor_setup_recommendations_and_cross_os_warning():
         const macCamInitial = {{
           hasMacNote: byId['f-setup-guide'].textContent.includes('macOS note'),
           hasSwitchBtn: hasEl(byId['f-setup-guide'], 'f-switch-fury'),
+          switchBtnNoAct: !(byId['f-switch-fury'].className || byId['f-switch-fury'].attrs?.class || '').includes('btn-act'),
           crossAttr: byId['f-setup-guide'].attrs['data-cross-os'] || '',
           safeTitle: byId['f-setup-guide'].textContent.includes('Safe OS match (macOS)'),
         }};
@@ -12367,6 +12368,7 @@ def test_editor_setup_recommendations_and_cross_os_warning():
           crossAttr: byId['f-setup-guide'].attrs['data-cross-os'] || '',
           hasChromeCrossText: byId['f-setup-guide'].textContent.includes('Chrome (Fury) profiles should match'),
           hasMatchBtn: hasEl(byId['f-setup-guide'], 'f-match-host-os'),
+          matchBtnNoAct: !(byId['f-match-host-os'].className || byId['f-match-host-os'].attrs?.class || '').includes('btn-act'),
         }};
         byId['f-match-host-os'].onclick();
         const afterMatch = {{
@@ -12416,6 +12418,7 @@ def test_editor_setup_recommendations_and_cross_os_warning():
         "macCamInitial": {
             "hasMacNote": True,
             "hasSwitchBtn": True,
+            "switchBtnNoAct": True,
             "crossAttr": "",
             "safeTitle": True,
         },
@@ -12429,6 +12432,7 @@ def test_editor_setup_recommendations_and_cross_os_warning():
             "crossAttr": "true",
             "hasChromeCrossText": True,
             "hasMatchBtn": True,
+            "matchBtnNoAct": True,
         },
         "afterMatch": {
             "os": "macos",
@@ -12447,4 +12451,176 @@ def test_editor_setup_recommendations_and_cross_os_warning():
             "isWarn": True,
             "hasMatchBtn": True,
         },
+    }
+
+
+def test_profile_clipboard_uses_native_bridge_when_webkit_blocks():
+    copy_helpers_start = PANEL.index("async function copyUser(p) {")
+    copy_helpers_end = PANEL.index("function openFieldEditor(p, key) {")
+    copy_text_start = PANEL.index("async function copyText(text, { secret = false } = {}) {")
+    copy_text_end = PANEL.index("async function openMcpGuide() {")
+    js_block = (
+        PANEL[copy_helpers_start:copy_helpers_end] + "\n" + PANEL[copy_text_start:copy_text_end]
+    )
+    result = run_js(
+        f"""
+        let nativeCalls = [];
+        let webWrites = [];
+        let execCalls = 0;
+        let nativeResp = {{ supported: true, ok: true }};
+        let webShouldSucceed = false;
+        let execShouldSucceed = false;
+        const flashes = [];
+        const toasts = [];
+        let authEpoch = 1;
+        const enc = encodeURIComponent;
+        const t = (k, vars) => (vars ? `${{k}}:${{JSON.stringify(vars)}}` : k);
+        const $ = () => ({{ classList: {{ contains: () => true }} }});
+        const flashFeedback = (name, key) => flashes.push(`${{name}}:${{key}}`);
+        const toast = (m, isErr = false) => toasts.push({{ m, isErr }});
+        const h = (tag, props = {{}}) => ({{
+          tag,
+          style: props.style || '',
+          value: '',
+          select() {{}},
+          remove() {{}},
+        }});
+        const document = {{
+          activeElement: {{ focus() {{}} }},
+          body: {{ append() {{}} }},
+          execCommand(cmd) {{
+            if (cmd === 'copy') execCalls += 1;
+            return execShouldSucceed;
+          }},
+        }};
+        const navigator = {{
+          clipboard: {{
+            writeText: async (v) => {{
+              webWrites.push(v);
+              if (!webShouldSucceed) throw new Error('NotAllowedError');
+            }},
+          }},
+        }};
+        const window = {{
+          pywebview: {{
+            api: {{
+              clipboard_write: async (v, secret) => {{
+                nativeCalls.push({{ v, secret }});
+                return typeof nativeResp === 'function' ? nativeResp(v, secret) : nativeResp;
+              }},
+            }},
+          }},
+        }};
+        const api = async (_method, path) => {{
+          if (path.endsWith('/password')) return {{ account_password: 'pw-123' }};
+          if (path.endsWith('/totp-code')) return {{ code: '654321', remaining: 18 }};
+          return {{}};
+        }};
+        {js_block}
+
+        (async () => {{
+          const p = {{ name: 'acc1', account_uid: 'u@example.com', recovery_email: 'rec@example.com' }};
+
+          // 1. Secret password uses native bridge first even when WKWebView blocks web clipboard
+          await copyPassword(p);
+          const pwCheck = {{
+            nativeCalls: [...nativeCalls],
+            webWrites: [...webWrites],
+            execCalls,
+            flashes: [...flashes],
+            toasts: [...toasts],
+          }};
+
+          // 2. Secret 2FA uses native bridge first
+          nativeCalls = []; webWrites = []; execCalls = 0; flashes.length = 0; toasts.length = 0;
+          await copy2fa(p);
+          const tfaCheck = {{
+            nativeCalls: [...nativeCalls],
+            webWrites: [...webWrites],
+            execCalls,
+            flashes: [...flashes],
+            toasts: [...toasts],
+          }};
+
+          // 3. Non-secret copyUser falls back to native bridge with secret=false when web clipboard fails
+          nativeCalls = []; webWrites = []; execCalls = 0; flashes.length = 0; toasts.length = 0;
+          await copyUser(p);
+          const userCheck = {{
+            nativeCalls: [...nativeCalls],
+            webWrites: [...webWrites],
+            execCalls,
+            flashes: [...flashes],
+            toasts: [...toasts],
+          }};
+
+          // 4. Native failure for secret fails closed (no fallback to navigator.clipboard even if it succeeds)
+          nativeCalls = []; webWrites = []; execCalls = 0; flashes.length = 0; toasts.length = 0;
+          webShouldSucceed = true;
+          execShouldSucceed = true;
+          nativeResp = {{ supported: true, ok: false }};
+          await copyPassword(p);
+          const failClosedCheck = {{
+            nativeCalls: [...nativeCalls],
+            webWrites: [...webWrites],
+            execCalls,
+            flashes: [...flashes],
+            toasts: [...toasts],
+          }};
+
+          // 5. Unsupported native bridge (Windows/Linux) falls back to navigator.clipboard
+          nativeCalls = []; webWrites = []; execCalls = 0; flashes.length = 0; toasts.length = 0;
+          nativeResp = {{ supported: false, ok: false }};
+          await copyPassword(p);
+          const unsupportedFallbackCheck = {{
+            nativeCalls: [...nativeCalls],
+            webWrites: [...webWrites],
+            execCalls,
+            flashes: [...flashes],
+            toasts: [...toasts],
+          }};
+
+          console.log(JSON.stringify({{
+            pwCheck,
+            tfaCheck,
+            userCheck,
+            failClosedCheck,
+            unsupportedFallbackCheck,
+          }}));
+        }})();
+        """
+    )
+    assert result["pwCheck"] == {
+        "nativeCalls": [{"v": "pw-123", "secret": True}],
+        "webWrites": [],
+        "execCalls": 0,
+        "flashes": ["acc1:copy_pass"],
+        "toasts": [{"m": "copied_pass", "isErr": False}],
+    }
+    assert result["tfaCheck"] == {
+        "nativeCalls": [{"v": "654321", "secret": True}],
+        "webWrites": [],
+        "execCalls": 0,
+        "flashes": ["acc1:copy_2fa"],
+        "toasts": [{"m": 'copied_2fa:{"rem":18}', "isErr": False}],
+    }
+    assert result["userCheck"] == {
+        "nativeCalls": [{"v": "u@example.com", "secret": False}],
+        "webWrites": ["u@example.com"],
+        "execCalls": 1,
+        "flashes": ["acc1:copy_user"],
+        "toasts": [{"m": "copied_user", "isErr": False}],
+    }
+    assert result["failClosedCheck"] == {
+        "nativeCalls": [{"v": "pw-123", "secret": True}],
+        "webWrites": [],
+        "execCalls": 0,
+        "flashes": [],
+        "toasts": [{"m": "copy_failed", "isErr": True}],
+    }
+    assert result["unsupportedFallbackCheck"] == {
+        "nativeCalls": [{"v": "pw-123", "secret": True}],
+        "webWrites": ["pw-123"],
+        "execCalls": 0,
+        "flashes": ["acc1:copy_pass"],
+        "toasts": [{"m": "copied_pass", "isErr": False}],
     }
