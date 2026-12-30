@@ -2933,3 +2933,25 @@ def test_codex_r7_legacy_none_owner_cleanup_still_stops_profile(tmp_path):
     assert bl.stops == ["A"]
     assert bl.running is False
     assert "A" not in ws._profile_launched_by_warming
+
+
+def test_app_lifespan_shuts_down_browsers_before_tunnels(tmp_path, monkeypatch):
+    """Lifespan teardown terminates browsers before killing userspace VPN tunnels."""
+    container, _client = _setup_r4_isolated_app(tmp_path, monkeypatch)
+    order: list[str] = []
+    orig_bl_shutdown = container.browser_launcher.shutdown_all
+    orig_tm_shutdown = container.tunnel_manager.shutdown_all
+
+    def _bl_shutdown() -> None:
+        order.append("browser")
+        orig_bl_shutdown()
+
+    def _tm_shutdown() -> None:
+        order.append("tunnel")
+        orig_tm_shutdown()
+
+    monkeypatch.setattr(container.browser_launcher, "shutdown_all", _bl_shutdown)
+    monkeypatch.setattr(container.tunnel_manager, "shutdown_all", _tm_shutdown)
+    with TestClient(create_app(container), base_url="http://127.0.0.1"):
+        pass
+    assert order == ["browser", "tunnel"]

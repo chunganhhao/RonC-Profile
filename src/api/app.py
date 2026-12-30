@@ -106,9 +106,14 @@ def create_app(
                 yield
         finally:
             container.warming_scheduler.stop_daemon()
+            bl = getattr(container, "browser_launcher", None)
             tm = getattr(container, "tunnel_manager", None)
-            if tm is not None:
-                tm.shutdown_all()
+            try:
+                if bl is not None:
+                    bl.shutdown_all()
+            finally:
+                if tm is not None:
+                    tm.shutdown_all()
 
     app = FastAPI(
         lifespan=lifespan,
