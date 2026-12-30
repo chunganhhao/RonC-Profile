@@ -1652,3 +1652,293 @@ def test_codex_r3_failed_launch_cleanup_does_not_release_retry_reservation(tmp_p
         t2.join(timeout=5)
     assert "A" not in bl._busy
     tm.shutdown_all()
+
+
+def _setup_r4_isolated_app(tmp_path, monkeypatch):
+    import src.services.profile.manager as pm_mod
+
+    monkeypatch.setattr(app_config, "PROFILES_FILE", str(tmp_path / "profiles.json"))
+    monkeypatch.setattr(app_config, "DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setattr(app_config, "TUNNEL_HOME", str(tmp_path / "tunnels"))
+    monkeypatch.setattr(app_config, "PROXY_POOL_FILE", str(tmp_path / "proxies.json"))
+    monkeypatch.setattr(app_config, "EXTENSIONS_FILE", str(tmp_path / "extensions.json"))
+    monkeypatch.setattr(app_config, "EXTENSIONS_DIR", str(tmp_path / "extensions_data"))
+    monkeypatch.setattr(app_config, "WARMING_FILE", str(tmp_path / "warming.json"))
+    monkeypatch.setattr(app_config, "TOTP_VAULT_FILE", str(tmp_path / "totp_vault.json"))
+    monkeypatch.setattr(app_config, "SECRETS_VAULT_FILE", str(tmp_path / "secrets_vault.json"))
+    monkeypatch.setattr(app_config, "API_TOKEN", "")
+    monkeypatch.setattr(pm_mod, "PROFILES_FILE", str(tmp_path / "profiles.json"))
+    monkeypatch.setattr(pm_mod, "DATA_DIR", str(tmp_path / "data"))
+    (tmp_path / "data").mkdir(parents=True, exist_ok=True)
+    container = Container()
+    client = TestClient(create_app(container), base_url="http://127.0.0.1")
+    return container, client
+
+
+def test_codex_r4_delete_blocked_during_tunnel_startup_then_succeeds_after_release(
+    tmp_path, monkeypatch
+):
+    """R4.1: DELETE returns 409 while tunnel startup holds bl._busy, then succeeds after stop."""
+    import src.services.browser.launcher as launcher_mod
+
+    container, client = _setup_r4_isolated_app(tmp_path, monkeypatch)
+    tm = container.tunnel_manager
+    pm = container.profile_manager
+    bl = container.browser_launcher
+    tid1 = tm.import_wireguard("DelGuardWG1", VALID_WG_CONF)["id"]
+    assert client.post("/api/v1/profiles", json={"name": "A", "tunnel_id": tid1}).status_code == 201
+    initial_instance = pm.current_profile_instance_id("A")
+
+    acq_entered = threading.Event()
+    acq_release = threading.Event()
+    spawned_proxies: list[str] = []
+
+    def _acq(_pname, tid, **_kw):
+        acq_entered.set()
+        assert acq_release.wait(timeout=5)
+        return f"socks5://127.0.0.1:41001#{tid}"
+
+    class _FakeProc:
+        def __init__(self):
+            self.pid = -1
+            self.stdout = io.StringIO("")
+            self._alive = True
+
+        def poll(self):
+            return None if self._alive else 0
+
+        def terminate(self):
+            self._alive = False
+
+        def kill(self):
+            self._alive = False
+
+        def wait(self, timeout=None):
+            self._alive = False
+            return 0
+
+    def _spawn(profile, **_kw):
+        spawned_proxies.append(profile.proxy)
+        return _FakeProc()
+
+    monkeypatch.setattr(tm, "acquire_for_profile", _acq)
+    monkeypatch.setattr(launcher_mod, "spawn_browser", _spawn)
+
+    launch_res: dict[str, int] = {}
+
+    def _run_launch() -> None:
+        launch_res["status"] = client.post("/api/v1/browser/A/launch?wait=false").status_code
+
+    t_launch = threading.Thread(target=_run_launch)
+    try:
+        t_launch.start()
+        assert acq_entered.wait(timeout=5)
+        assert "A" in bl._busy
+
+        r_del = client.delete("/api/v1/profiles/A")
+        assert r_del.status_code == 409
+        kept = pm.get_profile("A")
+        assert kept is not None
+        assert kept.tunnel_id == tid1
+        assert pm.current_profile_instance_id("A") == initial_instance
+    finally:
+        acq_release.set()
+        t_launch.join(timeout=5)
+
+    assert launch_res["status"] == 202
+    assert spawned_proxies == [f"socks5://127.0.0.1:41001#{tid1}"]
+    assert "A" not in bl._busy
+    bl.stop_profile("A")
+    assert client.delete("/api/v1/profiles/A").status_code == 200
+    assert pm.get_profile("A") is None
+    tm.shutdown_all()
+
+
+def test_codex_r4_import_overwrite_blocked_during_tunnel_startup_then_succeeds_after_release(
+    tmp_path, monkeypatch
+):
+    """R4.1: ZIP overwrite (exact and case-variant) returns 409 while tunnel startup holds _busy."""
+    import src.services.browser.launcher as launcher_mod
+
+    container, client = _setup_r4_isolated_app(tmp_path, monkeypatch)
+    tm = container.tunnel_manager
+    pm = container.profile_manager
+    bl = container.browser_launcher
+    tid1 = tm.import_wireguard("ImpGuardWG1", VALID_WG_CONF)["id"]
+    assert (
+        client.post("/api/v1/profiles", json={"name": "Alpha", "tunnel_id": tid1}).status_code
+        == 201
+    )
+    initial_instance = pm.current_profile_instance_id("Alpha")
+
+    export_dir = tmp_path / "exports"
+    export_dir.mkdir()
+    ok, exported_zip = pm.export_profile("Alpha", str(export_dir), include_data=False)
+    assert ok
+
+    def _rewrite_zip_meta(src_zip: str, dst_zip: Path, **updates) -> str:
+        with zipfile.ZipFile(src_zip, "r") as zin, zipfile.ZipFile(dst_zip, "w") as zout:
+            for item in zin.infolist():
+                raw = zin.read(item.filename)
+                if item.filename == "profile_meta.json":
+                    meta = json.loads(raw.decode("utf-8"))
+                    meta.update(updates)
+                    raw = json.dumps(meta).encode("utf-8")
+                zout.writestr(item, raw)
+        return str(dst_zip)
+
+    exact_zip = _rewrite_zip_meta(exported_zip, tmp_path / "alpha_direct.zip", tunnel_id=None)
+    case_zip = _rewrite_zip_meta(
+        exported_zip, tmp_path / "alpha_lower.zip", name="alpha", tunnel_id=None
+    )
+
+    acq_entered = threading.Event()
+    acq_release = threading.Event()
+    spawned_proxies: list[str] = []
+
+    def _acq(_pname, tid, **_kw):
+        acq_entered.set()
+        assert acq_release.wait(timeout=5)
+        return f"socks5://127.0.0.1:41002#{tid}"
+
+    class _FakeProc:
+        def __init__(self):
+            self.pid = -1
+            self.stdout = io.StringIO("")
+            self._alive = True
+
+        def poll(self):
+            return None if self._alive else 0
+
+        def terminate(self):
+            self._alive = False
+
+        def kill(self):
+            self._alive = False
+
+        def wait(self, timeout=None):
+            self._alive = False
+            return 0
+
+    def _spawn(profile, **_kw):
+        spawned_proxies.append(profile.proxy)
+        return _FakeProc()
+
+    monkeypatch.setattr(tm, "acquire_for_profile", _acq)
+    monkeypatch.setattr(launcher_mod, "spawn_browser", _spawn)
+
+    launch_res: dict[str, int] = {}
+
+    def _run_launch() -> None:
+        launch_res["status"] = client.post("/api/v1/browser/Alpha/launch?wait=false").status_code
+
+    t_launch = threading.Thread(target=_run_launch)
+    try:
+        t_launch.start()
+        assert acq_entered.wait(timeout=5)
+        assert "Alpha" in bl._busy
+
+        r_exact = client.post(
+            "/api/v1/profiles/import", json={"zip_path": exact_zip, "overwrite": True}
+        )
+        r_case = client.post(
+            "/api/v1/profiles/import", json={"zip_path": case_zip, "overwrite": True}
+        )
+        assert r_exact.status_code == 409
+        assert r_case.status_code == 409
+        kept = pm.get_profile("Alpha")
+        assert kept is not None
+        assert kept.tunnel_id == tid1
+        assert pm.current_profile_instance_id("Alpha") == initial_instance
+    finally:
+        acq_release.set()
+        t_launch.join(timeout=5)
+
+    assert launch_res["status"] == 202
+    assert spawned_proxies == [f"socks5://127.0.0.1:41002#{tid1}"]
+    assert "Alpha" not in bl._busy
+    bl.stop_profile("Alpha")
+
+    r_after = client.post(
+        "/api/v1/profiles/import", json={"zip_path": exact_zip, "overwrite": True}
+    )
+    assert r_after.status_code == 200
+    assert r_after.json()["success"] is True
+    assert pm.current_profile_instance_id("Alpha") != initial_instance
+    tm.shutdown_all()
+
+
+@pytest.mark.parametrize("headless_opt", [True, None])
+def test_codex_r4_warming_skips_replaced_profile_during_exit_cleanup(
+    tmp_path, monkeypatch, headless_opt
+):
+    """R4.2: Both warming launch branches skip a target replaced during exited-browser cleanup."""
+    import src.services.browser.launcher as launcher_mod
+    from src.services.warming.scheduler import WarmingSchedulerService
+
+    container, _client = _setup_r4_isolated_app(tmp_path, monkeypatch)
+    tm = container.tunnel_manager
+    pm = container.profile_manager
+    bl = container.browser_launcher
+    tid = tm.import_wireguard("WarmGuardWG", VALID_WG_CONF)["id"]
+    assert pm.add_profile("A", "", "windows")
+
+    # Simulate an earlier exited WireGuard launch whose tunnel releaser pauses inside is_running("A").
+    cleanup_entered = threading.Event()
+    cleanup_release = threading.Event()
+
+    class _ExitedProc:
+        def poll(self):
+            return 0
+
+    def _blocking_releaser():
+        cleanup_entered.set()
+        assert cleanup_release.wait(timeout=5)
+
+    with bl._lock:
+        bl._active_sessions["A"] = _ExitedProc()
+        bl._tunnel_releasers["A"] = _blocking_releaser
+
+    spawned: list[object] = []
+    acquired: list[tuple[str, str]] = []
+    monkeypatch.setattr(
+        tm,
+        "acquire_for_profile",
+        lambda pname, tid_val, **_kw: acquired.append((pname, tid_val)) or "socks5://127.0.0.1:1",
+    )
+    monkeypatch.setattr(launcher_mod, "spawn_browser", lambda prof, **_kw: spawned.append(prof))
+
+    ws = WarmingSchedulerService(str(tmp_path / "warming.json"))
+    logs: list[str] = []
+    task = ws.add_task(
+        name="R4 Warm",
+        profile_names=["A"],
+        preset="custom",
+        custom_urls=["https://example.com"],
+        duration_minutes=1,
+        headless=headless_opt,
+    )
+    assert task is not None
+    cancel_ev = threading.Event()
+    ws._cancel_flags[task.id] = cancel_ev
+
+    t = threading.Thread(
+        target=lambda: ws._execute_task(task, cancel_ev, pm, bl, logs.append, 0.1, None)
+    )
+    try:
+        t.start()
+        assert cleanup_entered.wait(timeout=5)
+        assert pm.delete_profile("A") is True
+        assert pm.add_profile("A", "", "windows", tunnel_id=tid)
+    finally:
+        cleanup_release.set()
+        t.join(timeout=5)
+
+    assert spawned == []
+    assert acquired == []
+    assert any("Skipped changed profile 'A'" in line for line in logs), logs
+    assert "A" not in bl._busy
+    assert "A" not in ws._profile_launched_by_warming
+    with ws._lease_lock:
+        assert ws._profile_active_users.get("A", 0) == 0
+    tm.shutdown_all()

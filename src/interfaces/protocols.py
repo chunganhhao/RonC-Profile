@@ -81,6 +81,8 @@ class IProfileManager(Protocol):
         self,
         zip_path: str,
         overwrite: bool = False,
+        *,
+        target_guard: Callable[[str], AbstractContextManager[Any]] | None = None,
     ) -> tuple[bool, str]: ...
 
 

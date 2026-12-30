@@ -574,7 +574,23 @@ def delete_profile(
             status_code=409,
             detail="Stop the browser before deleting",
         )
-    pm.delete_profile(name)
+    exclusive_fn = getattr(bl, "exclusive", None)
+    delete_guard = exclusive_fn(name) if callable(exclusive_fn) else contextlib.nullcontext()
+    try:
+        with delete_guard:
+            if bl.is_running(name):
+                raise HTTPException(
+                    status_code=409,
+                    detail="Stop the browser before deleting",
+                )
+            deleted = pm.delete_profile(name)
+    except ProfileBusyError as exc:
+        raise HTTPException(
+            status_code=409,
+            detail="Stop the browser before deleting",
+        ) from exc
+    if deleted is False:
+        raise HTTPException(status_code=404, detail=f"Profile '{name}' not found")
     logger.info("API deleted profile: %s", name)
     bus.emit()
     return SuccessResponse(message=f"Profile '{name}' deleted")
@@ -634,12 +650,21 @@ def export_profile(
 def import_profile(
     body: ImportRequest,
     pm: IProfileManager = Depends(get_profile_manager),
+    bl: IBrowserLauncher = Depends(get_browser_launcher),
     bus: EventBus = Depends(get_event_bus),
 ) -> ImportResponse:
     if not os.path.isfile(body.zip_path):
         raise HTTPException(status_code=400, detail="zip_path is not a file")
 
-    success, result = pm.import_profile(body.zip_path, body.overwrite)
+    exclusive_fn = getattr(bl, "exclusive", None)
+    if callable(exclusive_fn):
+        success, result = pm.import_profile(
+            body.zip_path,
+            body.overwrite,
+            target_guard=exclusive_fn,
+        )
+    else:
+        success, result = pm.import_profile(body.zip_path, body.overwrite)
     if isinstance(result, ProfileImportBusy):
         raise HTTPException(
             status_code=409,

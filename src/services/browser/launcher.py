@@ -228,6 +228,39 @@ class ProfileBusyError(Exception):
     """The profile's browser is running or another operation holds its data dir."""
 
 
+class StaleLaunchProfileError(RuntimeError):
+    """Profile was removed, renamed, or modified between snapshot and launch reservation."""
+
+
+def snapshot_launch_profile(pm: Any, name: str) -> tuple[Any, Callable[[], None]] | None:
+    """Capture a profile's launch fields and instance ID with a post-reservation verifier."""
+    get_instance_id = getattr(pm, "current_profile_instance_id", None)
+    pm_lock = getattr(pm, "_lock", None) or contextlib.nullcontext()
+    with pm_lock:
+        prof = pm.get_profile(name)
+        if prof is None:
+            return None
+        profile = dataclasses.replace(prof) if dataclasses.is_dataclass(prof) else prof
+        initial_instance_id = get_instance_id(name) if callable(get_instance_id) else None
+
+    def verify_launch_snapshot() -> None:
+        with pm_lock:
+            current = pm.get_profile(name)
+            current_instance_id = get_instance_id(name) if callable(get_instance_id) else None
+            if (
+                current is None
+                or current.name != name
+                or current_instance_id != initial_instance_id
+                or getattr(current, "engine", None) != getattr(profile, "engine", None)
+                or getattr(current, "proxy", None) != getattr(profile, "proxy", None)
+                or getattr(current, "tunnel_id", None) != getattr(profile, "tunnel_id", None)
+                or getattr(current, "core_version", None) != getattr(profile, "core_version", None)
+            ):
+                raise StaleLaunchProfileError("Profile changed while starting; retry launch")
+
+    return profile, verify_launch_snapshot
+
+
 class BrowserControlError(Exception):
     """A page action failed or the profile has no controllable browser."""
 

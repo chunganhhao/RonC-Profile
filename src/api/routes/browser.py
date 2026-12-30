@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-import contextlib
-import dataclasses
 import os
 from typing import TYPE_CHECKING
 
@@ -12,7 +10,12 @@ from chrome_engine.release import RELEASES, UnsupportedPlatformError, host_platf
 from ...core import config
 from ...core.config import LAUNCH_WAIT_TIMEOUT
 from ...core.logging import get_logger
-from ...services.browser.launcher import ProfileBusyError, create_session_timestamp_hooks
+from ...services.browser.launcher import (
+    ProfileBusyError,
+    StaleLaunchProfileError,
+    create_session_timestamp_hooks,
+    snapshot_launch_profile,
+)
 from ..dependencies import get_browser_launcher, get_event_bus, get_profile_manager
 from ..helpers import effective_chrome_core_version, require_profile
 from ..schemas.browser import (
@@ -34,10 +37,6 @@ router = APIRouter(prefix="/browser", tags=["browser"])
 
 def _api_log(msg: str) -> None:
     logger.info("[browser] %s", msg)
-
-
-class _StaleLaunchProfileError(RuntimeError):
-    """Profile was removed, renamed, or modified between snapshot and launch reservation."""
 
 
 def _require_no_cdp_launch_supported(profile: Profile) -> None:
@@ -133,31 +132,14 @@ def launch_browser(
     bl: IBrowserLauncher = Depends(get_browser_launcher),
     bus: EventBus = Depends(get_event_bus),
 ) -> LaunchResponse:
-    get_instance_id = getattr(pm, "current_profile_instance_id", None)
-    pm_lock = getattr(pm, "_lock", None) or contextlib.nullcontext()
-    with pm_lock:
-        prof = require_profile(name, pm)
-        profile = dataclasses.replace(prof) if dataclasses.is_dataclass(prof) else prof
-        initial_instance_id = get_instance_id(name) if callable(get_instance_id) else None
+    launch_snap = snapshot_launch_profile(pm, name)
+    if launch_snap is None:
+        raise HTTPException(status_code=404, detail=f"Profile '{name}' not found")
+    profile, _verify_launch_snapshot = launch_snap
     if not control:
         _require_no_cdp_launch_supported(profile)
     if bl.is_running(name):
         raise HTTPException(status_code=409, detail="Browser already running")
-
-    def _verify_launch_snapshot() -> None:
-        with pm_lock:
-            current = pm.get_profile(name)
-            current_instance_id = get_instance_id(name) if callable(get_instance_id) else None
-            if (
-                current is None
-                or current.name != name
-                or current_instance_id != initial_instance_id
-                or current.engine != profile.engine
-                or current.proxy != profile.proxy
-                or current.tunnel_id != profile.tunnel_id
-                or current.core_version != profile.core_version
-            ):
-                raise _StaleLaunchProfileError("Profile changed while starting; retry launch")
 
     on_session_ready, record_launch_ready, record_session_stop = create_session_timestamp_hooks(
         pm, bl, name, log=logger
@@ -181,7 +163,7 @@ def launch_browser(
             on_session_stop=record_session_stop,
             **({} if control else {"control": False}),
         )
-    except _StaleLaunchProfileError as e:
+    except StaleLaunchProfileError as e:
         raise HTTPException(status_code=409, detail=str(e)) from e
     except ProfileBusyError as e:
         raise HTTPException(status_code=409, detail="Profile is busy") from e

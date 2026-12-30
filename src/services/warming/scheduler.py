@@ -21,7 +21,12 @@ from urllib.parse import urlparse
 from ...core import config as app_config
 from ...core.logging import get_logger
 from ..browser.control import ControlError, PartialActionError, _check_url
-from ..browser.launcher import BrowserControlError, ProfileBusyError
+from ..browser.launcher import (
+    BrowserControlError,
+    ProfileBusyError,
+    StaleLaunchProfileError,
+    snapshot_launch_profile,
+)
 from ..browser.lease import discard_lease, profile_lease, replace_file, waiting_lease
 from ..browser.process import host_supports_headed
 
@@ -1603,6 +1608,16 @@ class WarmingSchedulerService:
             p.kind == inspect.Parameter.VAR_KEYWORD for p in start_params.values()
         )
 
+    @staticmethod
+    def _supports_on_start_launch(bl: IBrowserLauncher) -> bool:
+        start_fn = getattr(bl, "start_thread", None)
+        if not callable(start_fn):
+            return False
+        start_params = inspect.signature(start_fn).parameters
+        return "on_start" in start_params or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in start_params.values()
+        )
+
     def _run_script_steps(
         self,
         prof_name: str,
@@ -2206,10 +2221,11 @@ class WarmingSchedulerService:
                 if on_update:
                     with contextlib.suppress(Exception):
                         on_update()
-                prof = pm.get_profile(prof_name)
-                if not prof:
+                launch_snap = snapshot_launch_profile(pm, prof_name)
+                if launch_snap is None:
                     log(f"[Warming] Skipped missing profile '{prof_name}'")
                     continue
+                prof, verify_launch_snapshot = launch_snap
 
                 acquired_lease = False
                 acquired_script_lock = False
@@ -2235,6 +2251,7 @@ class WarmingSchedulerService:
                         started = False
                         launch_exc: Exception | None = None
                         launch_busy = False
+                        launch_stale = False
                         if need_launch:
                             effective_headless = requested_headless
                             if effective_headless is False and not host_supports_headed():
@@ -2248,15 +2265,19 @@ class WarmingSchedulerService:
                                     f"[Warming] [{prof_name}] Host has no display; launching hidden browser"
                                 )
                             try:
+                                launch_kwargs: dict[str, Any] = {}
                                 if (
                                     effective_headless is not None
                                     and self._supports_headless_launch(bl)
                                 ):
-                                    started = bl.start_thread(
-                                        prof, log, headless=effective_headless
-                                    )
+                                    launch_kwargs["headless"] = effective_headless
+                                if self._supports_on_start_launch(bl):
+                                    launch_kwargs["on_start"] = verify_launch_snapshot
                                 else:
-                                    started = bl.start_thread(prof, log)
+                                    verify_launch_snapshot()
+                                started = bl.start_thread(prof, log, **launch_kwargs)
+                            except StaleLaunchProfileError:
+                                launch_stale = True
                             except ProfileBusyError:
                                 launch_busy = True
                             except Exception as exc:
@@ -2269,6 +2290,9 @@ class WarmingSchedulerService:
                                     f"[Warming] [{prof_name}] Profile is already running; reusing existing browser window (visibility applies only to new launches)"
                                 )
 
+                    if launch_stale:
+                        log(f"[Warming] Skipped changed profile '{prof_name}'")
+                        continue
                     if launch_busy:
                         busy_count += 1
                         log(f"[Warming] [{prof_name}] Busy: profile is starting or locked")
