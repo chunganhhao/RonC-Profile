@@ -17,6 +17,7 @@ from ...services.tunnels import (
     TunnelConflictError,
     TunnelError,
     TunnelNotFoundError,
+    TunnelStoreError,
     WireGuardConfigError,
     install_binary,
 )
@@ -181,6 +182,8 @@ def import_wireguard(
     require_encodable({"name": body.name, "config_text": body.config_text})
     try:
         record = manager.import_wireguard(body.name, body.config_text)
+    except TunnelStoreError as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
     except (WireGuardConfigError, TunnelError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     eb.emit()

@@ -19,5 +19,9 @@ class TunnelConflictError(TunnelError):
     """Operation refused because a tunnel or profile is currently active."""
 
 
+class TunnelStoreError(TunnelError):
+    """Persisted tunnels inventory could not be read or written."""
+
+
 class WireGuardConfigError(ValueError):
     """WireGuard configuration failed strict validation."""

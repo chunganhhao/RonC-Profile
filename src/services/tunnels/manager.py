@@ -11,12 +11,14 @@ import atexit
 import collections
 import contextlib
 import json
+import math
 import os
 import re
 import secrets
 import shutil
 import signal
 import socket
+import stat
 import string
 import subprocess
 import sys
@@ -38,6 +40,7 @@ from .errors import (
     TunnelConflictError,
     TunnelError,
     TunnelNotFoundError,
+    TunnelStoreError,
 )
 from .wireguard import (
     extract_public_metadata,
@@ -80,7 +83,7 @@ _POSIX_WATCHDOG = (
     '  kill -TERM "$child" 2>/dev/null || true\n'
     "  i=0\n"
     '  while [ "$i" -lt 10 ] && kill -0 "$child" 2>/dev/null; do\n'
-    "    sleep 0.1\n"
+    "    sleep 0.1 2>/dev/null || sleep 1\n"
     "    i=$((i + 1))\n"
     "  done\n"
     '  kill -KILL "$child" 2>/dev/null || true\n'
@@ -170,17 +173,26 @@ def _assign_win32_job(proc: subprocess.Popen) -> None:
     if sys.platform != "win32":
         return
     job = _ensure_win32_job_object()
+    if not job:
+        raise TunnelError("Failed to create Windows Job Object for tunnel supervision")
     raw_handle = getattr(proc, "_handle", None)
-    if not job or not raw_handle:
-        return
-    with contextlib.suppress(OSError, ValueError):
+    if not raw_handle:
+        raise TunnelError("Windows subprocess handle unavailable for tunnel supervision")
+    try:
         import ctypes
         from ctypes import wintypes
 
         kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
         kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
         kernel32.AssignProcessToJobObject.restype = wintypes.BOOL
-        kernel32.AssignProcessToJobObject(job, wintypes.HANDLE(int(raw_handle)))
+        ok = kernel32.AssignProcessToJobObject(job, wintypes.HANDLE(int(raw_handle)))
+        if not ok:
+            err = ctypes.get_last_error()
+            raise TunnelError(
+                f"Failed to attach tunnel daemon to Windows Job Object (winerr={err})"
+            )
+    except (OSError, ValueError) as exc:
+        raise TunnelError(f"Failed to attach tunnel daemon to Windows Job Object: {exc}") from exc
 
 
 def _spawn_supervised(cmd: list[str], *, cwd: Path, env: dict[str, str]) -> subprocess.Popen:
@@ -206,7 +218,11 @@ def _spawn_supervised(cmd: list[str], *, cwd: Path, env: dict[str, str]) -> subp
         stderr=subprocess.STDOUT,
         creationflags=creationflags,
     )
-    _assign_win32_job(proc)
+    try:
+        _assign_win32_job(proc)
+    except Exception:
+        _terminate_proc(proc, "supervised-init")
+        raise
     return proc
 
 
@@ -262,6 +278,37 @@ def _atomic_write_private(path: Path, data: bytes, *, mode: int = 0o600) -> None
             if os.path.exists(tmp_name):
                 os.unlink(tmp_name)
         raise
+
+
+def _is_valid_wg_record(item: Any) -> bool:
+    if not isinstance(item, dict):
+        return False
+    tid = item.get("id")
+    if not isinstance(tid, str) or not _WG_ID_RE.match(tid):
+        return False
+    for key in ("name", "endpoint", "address", "dns"):
+        val = item.get(key)
+        if val is not None and not isinstance(val, str):
+            return False
+    mtu = item.get("mtu")
+    if mtu is not None and (not isinstance(mtu, int) or isinstance(mtu, bool)):
+        return False
+    peer_count = item.get("peer_count")
+    if peer_count is not None and (
+        not isinstance(peer_count, int) or isinstance(peer_count, bool) or peer_count < 1
+    ):
+        return False
+    warnings = item.get("warnings")
+    if warnings is not None and (
+        not isinstance(warnings, list) or not all(isinstance(w, str) for w in warnings)
+    ):
+        return False
+    created_at = item.get("created_at")
+    return created_at is None or (
+        isinstance(created_at, (int, float))
+        and not isinstance(created_at, bool)
+        and math.isfinite(created_at)
+    )
 
 
 def _sanitize_name(name: str) -> str:
@@ -453,38 +500,45 @@ class TunnelManager:
 
     def _load_records(self, *, strict: bool = False) -> list[dict[str, Any]]:
         path = self.store_file
-        if not path.exists():
+        try:
+            st = os.lstat(path)
+        except FileNotFoundError:
             return []
-        if not path.is_file():
+        except OSError as exc:
+            logger.error("Failed to stat tunnels store %s: %s", path, exc)
             if strict:
-                raise TunnelError(f"Tunnels store is not a regular file: {path}")
+                raise TunnelStoreError(f"Failed to stat tunnels inventory: {exc}") from exc
+            return []
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            if strict:
+                raise TunnelStoreError(f"Tunnels store is not a regular file: {path}")
             return []
         try:
             raw = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError) as exc:
             logger.error("Failed to read tunnels store %s: %s", path, exc)
             if strict:
-                raise TunnelError(f"Failed to read tunnels inventory: {exc}") from exc
+                raise TunnelStoreError(f"Failed to read tunnels inventory: {exc}") from exc
             return []
         if not isinstance(raw, dict):
             if strict:
-                raise TunnelError("Tunnels inventory has invalid root structure")
+                raise TunnelStoreError("Tunnels inventory has invalid root structure")
             return []
         items = raw.get("wireguard")
         if items is None:
-            if strict and raw:
-                raise TunnelError("Tunnels inventory is missing 'wireguard' list")
+            if strict:
+                raise TunnelStoreError("Tunnels inventory is missing 'wireguard' list")
             return []
         if not isinstance(items, list):
             if strict:
-                raise TunnelError("Tunnels inventory 'wireguard' field must be a list")
+                raise TunnelStoreError("Tunnels inventory 'wireguard' field must be a list")
             return []
         valid: list[dict[str, Any]] = []
         for item in items:
-            if isinstance(item, dict) and _WG_ID_RE.match(str(item.get("id", ""))):
+            if _is_valid_wg_record(item):
                 valid.append(item)
             elif strict:
-                raise TunnelError("Tunnels inventory contains an invalid WireGuard record")
+                raise TunnelStoreError("Tunnels inventory contains an invalid WireGuard record")
         return valid
 
     def _save_records(self, records: list[dict[str, Any]]) -> None:
@@ -517,9 +571,10 @@ class TunnelManager:
             return True
         if not _WG_ID_RE.match(tunnel_id):
             return False
-        return self._wg_conf_path(tunnel_id).is_file() and any(
-            rec.get("id") == tunnel_id for rec in self._load_records()
-        )
+        with self._lock:
+            return self._wg_conf_path(tunnel_id).is_file() and any(
+                rec.get("id") == tunnel_id for rec in self._load_records()
+            )
 
     def get_tunnel(self, tunnel_id: str) -> dict[str, Any] | None:
         if tunnel_id == WARP_TUNNEL_ID:
@@ -592,10 +647,17 @@ class TunnelManager:
         }
         with self._lock, store_lease(str(self.store_file)):
             records = self._load_records(strict=True)
-            _atomic_write_private(conf_path, sanitized, mode=0o600)
+            try:
+                _atomic_write_private(conf_path, sanitized, mode=0o600)
+            except OSError as exc:
+                raise TunnelStoreError(f"Failed to write WireGuard config: {exc}") from exc
             try:
                 records.append(record)
                 self._save_records(records)
+            except OSError as exc:
+                with contextlib.suppress(OSError):
+                    conf_path.unlink(missing_ok=True)
+                raise TunnelStoreError(f"Failed to save tunnels inventory: {exc}") from exc
             except Exception:
                 with contextlib.suppress(OSError):
                     conf_path.unlink(missing_ok=True)
@@ -637,45 +699,31 @@ class TunnelManager:
                 raise TunnelConflictError(
                     "Wait for the active tunnel test to finish before deleting"
                 )
+            assigned = (
+                sorted(
+                    prof.name
+                    for prof in list(pm.list_profiles())
+                    if getattr(prof, "tunnel_id", None) == tunnel_id
+                )
+                if pm is not None
+                else []
+            )
             with store_lease(str(self.store_file)):
                 records = self._load_records(strict=True)
                 remaining = [rec for rec in records if rec.get("id") != tunnel_id]
                 if len(remaining) == len(records):
                     raise TunnelNotFoundError(f"WireGuard tunnel '{tunnel_id}' not found")
-                unbound: list[str] = []
-                if pm is not None:
-                    targets = [
-                        prof.name
-                        for prof in list(pm.list_profiles())
-                        if getattr(prof, "tunnel_id", None) == tunnel_id
-                    ]
-                    try:
-                        for pname in targets:
-                            if not pm.patch_profile(pname, tunnel_id=None):
-                                raise TunnelError(
-                                    f"Failed to unbind profile '{pname}' from tunnel '{tunnel_id}'"
-                                )
-                            unbound.append(pname)
-                    except Exception as exc:
-                        for prev_name in unbound:
-                            with contextlib.suppress(Exception):
-                                pm.patch_profile(prev_name, tunnel_id=tunnel_id)
-                        if isinstance(exc, TunnelError):
-                            raise
-                        raise TunnelError(
-                            f"Failed to unbind profiles from tunnel '{tunnel_id}': {exc}"
-                        ) from exc
+                if assigned:
+                    raise TunnelConflictError(
+                        f"Unassign profile(s) using this tunnel before deleting: {', '.join(assigned)}"
+                    )
                 try:
                     self._save_records(remaining)
-                except Exception:
-                    if pm is not None:
-                        for prev_name in unbound:
-                            with contextlib.suppress(Exception):
-                                pm.patch_profile(prev_name, tunnel_id=tunnel_id)
-                    raise
+                except OSError as exc:
+                    raise TunnelStoreError(f"Failed to save tunnels inventory: {exc}") from exc
                 with contextlib.suppress(OSError):
                     self._wg_conf_path(tunnel_id).unlink(missing_ok=True)
-        return {"deleted": tunnel_id, "unbound_profiles": unbound}
+        return {"deleted": tunnel_id, "unbound_profiles": []}
 
     def warp_status(self, pm: IProfileManager | None = None) -> dict[str, Any]:
         usage = self._usage_map(pm)
@@ -711,10 +759,12 @@ class TunnelManager:
         }
 
     def start_warp(self, *, accept_tos: bool = False) -> dict[str, Any]:
+        dead_warp: _RunningLease | None = None
         with self._lock:
             if self._warp is not None and self._warp.is_alive():
                 return self.warp_status()
             if self._warp is not None:
+                dead_warp = self._warp
                 self._warp = None
                 self._warp_active_owners.clear()
             if self._warp_starting:
@@ -728,6 +778,8 @@ class TunnelManager:
                 )
             start_epoch = self._shutdown_epoch
             self._warp_starting = True
+        if dead_warp is not None:
+            _close_proc_pipes(dead_warp.proc)
 
         proc_live: subprocess.Popen | None = None
         try:
@@ -791,7 +843,7 @@ class TunnelManager:
             ]
             try:
                 proc_live = _spawn_supervised(cmd, cwd=self.warp_dir, env=env)
-            except OSError as exc:
+            except (OSError, TunnelError) as exc:
                 msg = f"Failed to start usque: {exc}"
                 with self._lock:
                     self._warp_last_error = msg
@@ -835,6 +887,10 @@ class TunnelManager:
     def stop_warp(self, *, force: bool = False) -> dict[str, Any]:
         dead_warp: _RunningLease | None = None
         with self._lock:
+            if self._warp_starting:
+                raise TunnelConflictError(
+                    "Wait for Cloudflare WARP startup to finish before stopping"
+                )
             if self._warp is not None and not self._warp.is_alive():
                 dead_warp = self._warp
                 self._warp = None
@@ -960,7 +1016,7 @@ class TunnelManager:
                 _terminate_proc(displaced.proc, f"wireproxy:{profile_name}:replaced")
                 self._unlink_runtime_file(displaced.runtime_conf)
             return url
-        if not _WG_ID_RE.match(tunnel_id):
+        if not isinstance(tunnel_id, str) or not _WG_ID_RE.match(tunnel_id):
             raise TunnelNotFoundError(f"Unknown tunnel ID: {tunnel_id!r}")
         self.release_for_profile(profile_name)
         start_epoch = self._inc_starting(tunnel_id)
@@ -1026,7 +1082,7 @@ class TunnelManager:
         if tunnel_id == WARP_TUNNEL_ID:
             yield self.get_warp_proxy_url()
             return
-        if not _WG_ID_RE.match(tunnel_id):
+        if not isinstance(tunnel_id, str) or not _WG_ID_RE.match(tunnel_id):
             raise TunnelNotFoundError(f"Unknown tunnel ID: {tunnel_id!r}")
         probe_key = f"__probe_{uuid.uuid4().hex[:8]}"
         start_epoch = self._inc_starting(tunnel_id)

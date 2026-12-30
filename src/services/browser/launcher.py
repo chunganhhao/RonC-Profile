@@ -351,14 +351,20 @@ class BrowserLauncher:
         on_stop, also when spawning fails. Raises ProfileBusyError while
         another launch or a stopped-profile operation holds the profile.
         """
+        launch_name = profile.name
+        profile_snapshot = (
+            dataclasses.replace(profile, name=launch_name)
+            if dataclasses.is_dataclass(profile)
+            else profile
+        )
         with self._lock:
-            if profile.name in self._active_sessions:
+            if launch_name in self._active_sessions:
                 return False
-            if profile.name in self._busy:
-                raise ProfileBusyError(profile.name)
+            if launch_name in self._busy:
+                raise ProfileBusyError(launch_name)
             # Reserve the profile until the process is registered, so two
             # concurrent launches cannot both spawn a browser.
-            self._busy.add(profile.name)
+            self._busy.add(launch_name)
             self._session_seq += 1
             session_id = self._session_seq
 
@@ -376,10 +382,10 @@ class BrowserLauncher:
                     result.settle(False, "Browser exited before it was ready")
                     return False
                 with self._lock:
-                    if session_id <= self._latest_ready_session_id.get(profile.name, 0):
+                    if session_id <= self._latest_ready_session_id.get(launch_name, 0):
                         return False
                     started_at = time.time()
-                    self._latest_ready_session_id[profile.name] = session_id
+                    self._latest_ready_session_id[launch_name] = session_id
                     session_started_at = started_at
                 if on_session_ready is not None:
                     try:
@@ -389,11 +395,11 @@ class BrowserLauncher:
                             on_session_ready(started_at, session_id)
                         except Exception as exc:
                             logger.warning(
-                                "Failed to bind launch timestamp for %s: %s", profile.name, exc
+                                "Failed to bind launch timestamp for %s: %s", launch_name, exc
                             )
                     except Exception as exc:
                         logger.warning(
-                            "Failed to bind launch timestamp for %s: %s", profile.name, exc
+                            "Failed to bind launch timestamp for %s: %s", launch_name, exc
                         )
                 result.settle(True)
             if on_ready:
@@ -408,14 +414,14 @@ class BrowserLauncher:
                 if stop_recorded or session_started_at is None:
                     return
                 with self._lock:
-                    if self._latest_ready_session_id.get(profile.name) != session_id:
+                    if self._latest_ready_session_id.get(launch_name) != session_id:
                         return
                 stop_recorded = True
                 started_at = session_started_at
             try:
                 on_session_stop(max(stopped_at, started_at))
             except Exception as exc:
-                logger.warning("Failed to record stop timestamp for %s: %s", profile.name, exc)
+                logger.warning("Failed to record stop timestamp for %s: %s", launch_name, exc)
 
         def cancel_before_ready() -> None:
             with notify_lock:
@@ -434,7 +440,7 @@ class BrowserLauncher:
                     return
                 tunnel_released = True
             with contextlib.suppress(Exception):
-                self._tunnel_manager.release_for_profile(profile.name, owner_token=owner_token)
+                self._tunnel_manager.release_for_profile(launch_name, owner_token=owner_token)
 
         def notify_stopped() -> None:
             stopped_at = time.time()
@@ -445,41 +451,43 @@ class BrowserLauncher:
                 result.settle(False, "Browser exited before it was ready")
                 with self._lock:
                     # A newer launch may already own this name; leave its entries alone.
-                    if self._stop_notifiers.get(profile.name) is stop_event:
-                        self._controls.pop(profile.name, None)
-                        self._no_control.discard(profile.name)
-                        self._active_sessions.pop(profile.name, None)
-                        self._stop_notifiers.pop(profile.name, None)
-                        self._stop_finalizers.pop(profile.name, None)
-                        self._stop_cancellers.pop(profile.name, None)
-                        self._tunnel_releasers.pop(profile.name, None)
+                    if self._stop_notifiers.get(launch_name) is stop_event:
+                        self._controls.pop(launch_name, None)
+                        self._no_control.discard(launch_name)
+                        self._active_sessions.pop(launch_name, None)
+                        self._stop_notifiers.pop(launch_name, None)
+                        self._stop_finalizers.pop(launch_name, None)
+                        self._stop_cancellers.pop(launch_name, None)
+                        self._tunnel_releasers.pop(launch_name, None)
             # Always release this session's exact owner_token even if polling already reaped the dict entry.
             release_tunnel_once()
             record_stop_once(stopped_at)
-            log_callback(get_string("session_ended", name=profile.name))
-            logger.info(f"Session ended for profile: {profile.name}")
+            log_callback(get_string("session_ended", name=launch_name))
+            logger.info(f"Session ended for profile: {launch_name}")
             if on_stop:
                 on_stop()
 
         registered = False
         try:
             with self._lock:
-                self._launch_results[profile.name] = result
-            log_callback(get_string("starting_profile", name=profile.name, os=profile.os_type))
-            logger.info(f"Starting browser for profile: {profile.name}")
+                self._launch_results[launch_name] = result
+            log_callback(
+                get_string("starting_profile", name=launch_name, os=profile_snapshot.os_type)
+            )
+            logger.info(f"Starting browser for profile: {launch_name}")
             if on_start:
                 on_start()
 
             try:
-                spawn_profile = profile
-                if profile.tunnel_id:
+                spawn_profile = profile_snapshot
+                if profile_snapshot.tunnel_id:
                     if self._tunnel_manager is None:
                         raise RuntimeError("VPN tunnel manager is not configured")
                     effective_proxy = self._tunnel_manager.acquire_for_profile(
-                        profile.name, profile.tunnel_id, owner_token=owner_token
+                        launch_name, profile_snapshot.tunnel_id, owner_token=owner_token
                     )
                     tunnel_acquired = True
-                    spawn_profile = dataclasses.replace(profile, proxy=effective_proxy)
+                    spawn_profile = dataclasses.replace(profile_snapshot, proxy=effective_proxy)
                 spawn_kwargs: dict[str, Any] = {}
                 if headless is not None:
                     spawn_kwargs["headless"] = headless
@@ -488,21 +496,21 @@ class BrowserLauncher:
                 proc = spawn_browser(spawn_profile, **spawn_kwargs)
                 lease_owner = getattr(proc, "_ronc_lease_owner", None)
                 with self._lock:
-                    self._controls.pop(profile.name, None)
-                    self._no_control.discard(profile.name)
-                    self._active_sessions[profile.name] = proc
-                    self._stop_notifiers[profile.name] = stop_event
-                    self._stop_finalizers[profile.name] = record_stop_once
-                    self._stop_cancellers[profile.name] = cancel_before_ready
-                    self._tunnel_releasers[profile.name] = release_tunnel_once
-                    self._busy.discard(profile.name)
+                    self._controls.pop(launch_name, None)
+                    self._no_control.discard(launch_name)
+                    self._active_sessions[launch_name] = proc
+                    self._stop_notifiers[launch_name] = stop_event
+                    self._stop_finalizers[launch_name] = record_stop_once
+                    self._stop_cancellers[launch_name] = cancel_before_ready
+                    self._tunnel_releasers[launch_name] = release_tunnel_once
+                    self._busy.discard(launch_name)
                     registered = True
 
                 threading.Thread(
                     target=self._monitor_process,
                     args=(
                         proc,
-                        profile.name,
+                        launch_name,
                         log_callback,
                         on_ready,
                         notify_stopped,
@@ -513,15 +521,15 @@ class BrowserLauncher:
                 ).start()
                 threading.Thread(
                     target=wait_for_exit,
-                    args=(proc, profile.name, notify_stopped),
+                    args=(proc, launch_name, notify_stopped),
                     daemon=True,
                 ).start()
             except Exception as e:
                 release_tunnel_once()
-                logger.exception(f"Error starting browser for {profile.name}: {e}")
+                logger.exception(f"Error starting browser for {launch_name}: {e}")
                 result.settle(False, str(e))
                 with self._lock:
-                    self._busy.discard(profile.name)
+                    self._busy.discard(launch_name)
                 log_callback(get_string("error_starting", error=e))
                 if on_stop:
                     on_stop()
@@ -530,7 +538,7 @@ class BrowserLauncher:
             # process was registered; the profile would stay busy for good.
             if not registered:
                 with self._lock:
-                    self._busy.discard(profile.name)
+                    self._busy.discard(launch_name)
         return True
 
     def stop_profile(self, profile_name: str, timeout: int = STOP_TIMEOUT_SECONDS) -> bool:

@@ -527,9 +527,15 @@ def update_profile(
     for field, empty in {"notes": "", "account_uid": "", "start_url": "", "tags": []}.items():
         if field in changes and changes[field] is None:
             changes[field] = empty
+    exclusive_fn = getattr(bl, "exclusive", None)
+    rename_guard = (
+        exclusive_fn(name)
+        if (new_name != name and callable(exclusive_fn))
+        else contextlib.nullcontext()
+    )
     pm_lock = getattr(pm, "_lock", None) or contextlib.nullcontext()
     try:
-        with pm_lock:
+        with rename_guard, pm_lock:
             if "tunnel_id" in changes:
                 changes["tunnel_id"] = _require_tunnel_id(changes.get("tunnel_id"), tm)
             if changes.get("tunnel_id") and "proxy" not in changes:
@@ -537,6 +543,8 @@ def update_profile(
             elif (changes.get("proxy") or "").strip() and "tunnel_id" not in changes:
                 changes["tunnel_id"] = None
             updated = pm.patch_profile(name, **changes)
+    except ProfileBusyError as exc:
+        raise HTTPException(status_code=409, detail="Stop the browser before renaming") from exc
     except WarmingTargetSaveError as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
     except ValueError as exc:
@@ -832,22 +840,27 @@ def check_profile_ip(
         TunnelNotFoundError,
     )
 
-    profile = require_profile(name, pm)
-    data_dir = os.path.join(os.getcwd(), DATA_DIR, profile.name)
-    if profile.tunnel_id:
+    pm_lock = getattr(pm, "_lock", None) or contextlib.nullcontext()
+    with pm_lock:
+        profile = require_profile(name, pm)
+        snap_name = profile.name
+        snap_proxy = profile.proxy
+        snap_tunnel_id = profile.tunnel_id
+        snap_tz = profile.timezone
+        snap_locale = profile.locale
+    data_dir = os.path.join(os.getcwd(), DATA_DIR, snap_name)
+    if snap_tunnel_id:
         if tm is None:
             raise HTTPException(status_code=409, detail="VPN tunnel manager is not configured")
-        active_proxy = tm.active_proxy_for_profile(
-            profile.name, expected_tunnel_id=profile.tunnel_id
-        )
+        active_proxy = tm.active_proxy_for_profile(snap_name, expected_tunnel_id=snap_tunnel_id)
         if active_proxy:
             return GeoCheckResponse.from_result(
-                check_geo(active_proxy, profile.timezone, profile.locale, data_dir)
+                check_geo(active_proxy, snap_tz, snap_locale, data_dir)
             )
         try:
-            with tm.ephemeral_proxy(profile.tunnel_id) as proxy_url:
+            with tm.ephemeral_proxy(snap_tunnel_id) as proxy_url:
                 return GeoCheckResponse.from_result(
-                    check_geo(proxy_url, profile.timezone, profile.locale, data_dir)
+                    check_geo(proxy_url, snap_tz, snap_locale, data_dir)
                 )
         except TunnelNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -855,6 +868,4 @@ def check_profile_ip(
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         except TunnelError as exc:
             raise HTTPException(status_code=502, detail=str(exc)) from exc
-    return GeoCheckResponse.from_result(
-        check_geo(profile.proxy, profile.timezone, profile.locale, data_dir)
-    )
+    return GeoCheckResponse.from_result(check_geo(snap_proxy, snap_tz, snap_locale, data_dir))

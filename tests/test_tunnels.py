@@ -448,10 +448,14 @@ def test_tunnel_manager_lifecycle_mocked_cross_platform(tmp_path, monkeypatch):
 
     fake_pm = MagicMock()
     fake_pm.list_profiles.return_value = [Profile(name="stopped-prof", tunnel_id=tid)]
-    fake_pm.patch_profile.return_value = True
+    with pytest.raises(TunnelConflictError, match="stopped-prof"):
+        tm.delete_wireguard(tid, pm=fake_pm)
+    assert tm.has_tunnel(tid) is True
+    fake_pm.patch_profile.assert_not_called()
+
+    fake_pm.list_profiles.return_value = [Profile(name="stopped-prof", tunnel_id=None)]
     deleted = tm.delete_wireguard(tid, pm=fake_pm)
-    assert deleted == {"deleted": tid, "unbound_profiles": ["stopped-prof"]}
-    fake_pm.patch_profile.assert_called_once_with("stopped-prof", tunnel_id=None)
+    assert deleted == {"deleted": tid, "unbound_profiles": []}
 
     with pytest.raises(TunnelError, match="Terms of Service"):
         tm.start_warp(accept_tos=False)
@@ -618,11 +622,19 @@ def test_tunnels_api_security_mutual_exclusivity_and_zip_strip(tmp_path, monkeyp
         meta = json.loads(zf.read("profile.json"))
         assert meta["tunnel_id"] is None
 
-    # Deleting tunnel unbinds stopped profile
+    # Deleting tunnel is refused while a profile is bound; succeeds after explicit unassign.
+    r_del_busy = client.delete(f"/api/v1/tunnels/wireguard/{tid}")
+    assert r_del_busy.status_code == 409
+    assert "vpn-user" in r_del_busy.json()["detail"]
+    assert client.get("/api/v1/profiles/vpn-user").json()["tunnel_id"] == tid
+
+    r_unbind = client.patch("/api/v1/profiles/vpn-user", json={"tunnel_id": None})
+    assert r_unbind.status_code == 200
+    assert r_unbind.json()["tunnel_id"] is None
+
     r_del = client.delete(f"/api/v1/tunnels/wireguard/{tid}")
     assert r_del.status_code == 200
-    assert r_del.json()["unbound_profiles"] == ["vpn-user"]
-    assert client.get("/api/v1/profiles/vpn-user").json()["tunnel_id"] is None
+    assert r_del.json()["unbound_profiles"] == []
 
     # Binary install refuses confirm_download=false
     r_inst = client.post(
@@ -802,35 +814,71 @@ def test_codex_r1_owner_token_fencing_and_launcher_poll_release(monkeypatch):
     mock_tm.release_for_profile.assert_called_once_with("p-exit", owner_token=tok)
 
 
-def test_codex_r1_delete_wireguard_unbind_failure_rolls_back(tmp_path, monkeypatch):
-    """#8: Failed unbind during delete preserves both tunnels.json and profile bindings."""
+def test_codex_r2_delete_wireguard_refuses_assigned_and_persistent_save_error(
+    tmp_path, monkeypatch
+):
+    """R2.2: Deleting an assigned tunnel returns 409; persistent save error returns 500 without losing state."""
     import src.services.profile.manager as pm_mod
     from src.services.profile.manager import ProfileManager
 
+    monkeypatch.setattr(app_config, "PROFILES_FILE", str(tmp_path / "profiles.json"))
+    monkeypatch.setattr(app_config, "DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setattr(app_config, "TUNNEL_HOME", str(tmp_path / "tunnels"))
+    monkeypatch.setattr(app_config, "PROXY_POOL_FILE", str(tmp_path / "proxies.json"))
+    monkeypatch.setattr(app_config, "EXTENSIONS_FILE", str(tmp_path / "extensions.json"))
+    monkeypatch.setattr(app_config, "EXTENSIONS_DIR", str(tmp_path / "extensions_data"))
+    monkeypatch.setattr(app_config, "WARMING_FILE", str(tmp_path / "warming.json"))
+    monkeypatch.setattr(app_config, "TOTP_VAULT_FILE", str(tmp_path / "totp_vault.json"))
+    monkeypatch.setattr(app_config, "SECRETS_VAULT_FILE", str(tmp_path / "secrets_vault.json"))
+    monkeypatch.setattr(app_config, "API_TOKEN", "")
     monkeypatch.setattr(pm_mod, "PROFILES_FILE", str(tmp_path / "profiles.json"))
     monkeypatch.setattr(pm_mod, "DATA_DIR", str(tmp_path / "data"))
-    pm = ProfileManager()
-    tm = TunnelManager(home=tmp_path / "tunnels")
+
+    container = Container()
+    client = TestClient(create_app(container), base_url="http://127.0.0.1")
+    pm = container.profile_manager
+    tm = container.tunnel_manager
     tid = tm.import_wireguard("DelWG", VALID_WG_CONF)["id"]
     pm.add_profile("a", "", "windows", engine="camoufox", tunnel_id=tid)
     pm.add_profile("b", "", "windows", engine="camoufox", tunnel_id=tid)
 
-    real_patch = pm.patch_profile
-    calls = {"n": 0}
+    r_busy = client.delete(f"/api/v1/tunnels/wireguard/{tid}")
+    assert r_busy.status_code == 409
+    assert "a" in r_busy.json()["detail"] and "b" in r_busy.json()["detail"]
 
-    def _fail_second(name, **kw):
-        calls["n"] += 1
-        if calls["n"] == 2 and kw.get("tunnel_id") is None:
-            return False
-        return real_patch(name, **kw)
+    # Reload both stores from disk: nothing changed.
+    reloaded_pm = ProfileManager()
+    reloaded_tm = TunnelManager(home=tmp_path / "tunnels")
+    assert reloaded_tm.has_tunnel(tid) is True
+    assert reloaded_pm.profiles["a"].tunnel_id == tid
+    assert reloaded_pm.profiles["b"].tunnel_id == tid
 
-    monkeypatch.setattr(pm, "patch_profile", _fail_second)
-    with pytest.raises(TunnelError, match="Failed to unbind"):
-        tm.delete_wireguard(tid, pm=pm)
-    assert tm.has_tunnel(tid) is True
-    assert pm.profiles["a"].tunnel_id == tid
-    assert pm.profiles["b"].tunnel_id == tid
+    # Unassign explicitly, then simulate persistent disk-full error on _save_records.
+    assert client.patch("/api/v1/profiles/a", json={"tunnel_id": None}).status_code == 200
+    assert client.patch("/api/v1/profiles/b", json={"tunnel_id": None}).status_code == 200
+    real_save = tm._save_records
+    monkeypatch.setattr(
+        tm, "_save_records", lambda _records: (_ for _ in ()).throw(OSError("disk full"))
+    )
+    r_err = client.delete(f"/api/v1/tunnels/wireguard/{tid}")
+    assert r_err.status_code == 500
+    assert "disk full" in r_err.json()["detail"]
+
+    reloaded_pm2 = ProfileManager()
+    reloaded_tm2 = TunnelManager(home=tmp_path / "tunnels")
+    assert reloaded_tm2.has_tunnel(tid) is True
+    assert reloaded_pm2.profiles["a"].tunnel_id is None
+    assert reloaded_pm2.profiles["b"].tunnel_id is None
+
+    # Restore writes -> delete succeeds cleanly.
+    monkeypatch.setattr(tm, "_save_records", real_save)
+    r_ok = client.delete(f"/api/v1/tunnels/wireguard/{tid}")
+    assert r_ok.status_code == 200
+    assert r_ok.json() == {"deleted": tid, "unbound_profiles": []}
+    assert TunnelManager(home=tmp_path / "tunnels").has_tunnel(tid) is False
     tm.shutdown_all()
+    reloaded_tm.shutdown_all()
+    reloaded_tm2.shutdown_all()
 
 
 def test_codex_r1_ip_check_matches_expected_tunnel_id(tmp_path, monkeypatch):
@@ -1041,3 +1089,388 @@ def mgr_drainer_helper(proc):
         time.sleep(0.02)
     time.sleep(0.05)
     return list(tail)
+
+
+def test_codex_r2_rename_refused_while_launching_and_key_frozen(tmp_path, monkeypatch):
+    """R2.1: Renaming a starting profile returns 409; in-place name mutation still cleans original key."""
+    import src.services.browser.launcher as launch_mod
+    import src.services.profile.manager as pm_mod
+
+    monkeypatch.setattr(app_config, "PROFILES_FILE", str(tmp_path / "profiles.json"))
+    monkeypatch.setattr(app_config, "DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setattr(app_config, "TUNNEL_HOME", str(tmp_path / "tunnels"))
+    monkeypatch.setattr(app_config, "PROXY_POOL_FILE", str(tmp_path / "proxies.json"))
+    monkeypatch.setattr(app_config, "EXTENSIONS_FILE", str(tmp_path / "extensions.json"))
+    monkeypatch.setattr(app_config, "EXTENSIONS_DIR", str(tmp_path / "extensions_data"))
+    monkeypatch.setattr(app_config, "WARMING_FILE", str(tmp_path / "warming.json"))
+    monkeypatch.setattr(app_config, "TOTP_VAULT_FILE", str(tmp_path / "totp_vault.json"))
+    monkeypatch.setattr(app_config, "SECRETS_VAULT_FILE", str(tmp_path / "secrets_vault.json"))
+    monkeypatch.setattr(app_config, "API_TOKEN", "")
+    monkeypatch.setattr(pm_mod, "PROFILES_FILE", str(tmp_path / "profiles.json"))
+    monkeypatch.setattr(pm_mod, "DATA_DIR", str(tmp_path / "data"))
+
+    container = Container()
+    client = TestClient(create_app(container), base_url="http://127.0.0.1")
+    tm = container.tunnel_manager
+    bl = container.browser_launcher
+    tid = tm.import_wireguard("RaceRenameWG", VALID_WG_CONF)["id"]
+    assert client.post("/api/v1/profiles", json={"name": "A", "tunnel_id": tid}).status_code == 201
+
+    entered = threading.Event()
+    release = threading.Event()
+    released_calls: list[tuple[str, str | None]] = []
+
+    def _paused_acquire(pname, _tid, *, owner_token=None):
+        entered.set()
+        assert release.wait(timeout=5)
+        return "http://u:p@127.0.0.1:45678"
+
+    def _record_release(pname, *, owner_token=None):
+        released_calls.append((pname, owner_token))
+
+    monkeypatch.setattr(tm, "acquire_for_profile", _paused_acquire)
+    monkeypatch.setattr(tm, "release_for_profile", _record_release)
+    monkeypatch.setattr(
+        launch_mod,
+        "spawn_browser",
+        lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("spawn boom")),
+    )
+
+    launch_thread = threading.Thread(
+        target=lambda: client.post("/api/v1/browser/A/launch?wait=false")
+    )
+    launch_thread.start()
+    assert entered.wait(timeout=5)
+
+    r_ren = client.patch("/api/v1/profiles/A", json={"name": "B"})
+    assert r_ren.status_code == 409
+    assert "Stop the browser before renaming" in r_ren.json()["detail"]
+
+    release.set()
+    launch_thread.join(timeout=5)
+    assert "A" not in bl._busy
+    assert len(released_calls) == 1 and released_calls[0][0] == "A"
+
+    # Direct start_thread with in-place profile.name mutation during acquire_for_profile.
+    released_direct: list[tuple[str, str | None]] = []
+    direct_tm = MagicMock()
+    direct_bl = BrowserLauncher(tunnel_manager=direct_tm)
+    mut_prof = Profile(name="OrigA", tunnel_id=tid)
+
+    def _mutate_acquire(pname, _tid, *, owner_token=None):
+        mut_prof.name = "MutatedB"
+        return "http://u:p@127.0.0.1:45679"
+
+    direct_tm.acquire_for_profile.side_effect = _mutate_acquire
+    direct_tm.release_for_profile.side_effect = lambda pname, owner_token=None: (
+        released_direct.append((pname, owner_token))
+    )
+
+    assert direct_bl.start_thread(mut_prof, lambda _m: None) is True
+    assert "OrigA" not in direct_bl._busy
+    assert len(released_direct) == 1 and released_direct[0][0] == "OrigA"
+    tm.shutdown_all()
+
+
+def test_codex_r2_strict_inventory_rejects_empty_dict_symlink_bad_fields_with_500(
+    tmp_path, monkeypatch
+):
+    """R2.3: Strict inventory rejects {}, dangling symlinks, and bad field types with 500; bad conf stays 400."""
+    monkeypatch.setattr(app_config, "PROFILES_FILE", str(tmp_path / "profiles.json"))
+    monkeypatch.setattr(app_config, "DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setattr(app_config, "TUNNEL_HOME", str(tmp_path / "tunnels"))
+    monkeypatch.setattr(app_config, "PROXY_POOL_FILE", str(tmp_path / "proxies.json"))
+    monkeypatch.setattr(app_config, "EXTENSIONS_FILE", str(tmp_path / "extensions.json"))
+    monkeypatch.setattr(app_config, "EXTENSIONS_DIR", str(tmp_path / "extensions_data"))
+    monkeypatch.setattr(app_config, "WARMING_FILE", str(tmp_path / "warming.json"))
+    monkeypatch.setattr(app_config, "TOTP_VAULT_FILE", str(tmp_path / "totp_vault.json"))
+    monkeypatch.setattr(app_config, "SECRETS_VAULT_FILE", str(tmp_path / "secrets_vault.json"))
+    monkeypatch.setattr(app_config, "API_TOKEN", "")
+
+    container = Container()
+    client = TestClient(create_app(container), base_url="http://127.0.0.1")
+    tm = container.tunnel_manager
+    store = tm.store_file
+    store.parent.mkdir(parents=True, exist_ok=True)
+
+    # 1. Empty object {} must be rejected with 500 and preserved.
+    store.write_text("{}", encoding="utf-8")
+    r_empty = client.post(
+        "/api/v1/tunnels/wireguard", json={"name": "Empty", "config_text": VALID_WG_CONF}
+    )
+    assert r_empty.status_code == 500
+    assert store.read_text(encoding="utf-8") == "{}"
+
+    # 2. Invalid WireGuard field types (peer_count, created_at, warnings) -> 500 on import, safe GET list.
+    for bad_payload in (
+        {"wireguard": [{"id": "wg_0123456789", "name": "BadPeer", "peer_count": "oops"}]},
+        {"wireguard": [{"id": "wg_0123456789", "name": "BadTime", "created_at": "NaN"}]},
+        {"wireguard": [{"id": "wg_0123456789", "name": "BadWarn", "warnings": "not-a-list"}]},
+        {"wireguard": [{"id": "wg_0123456789", "name": "BoolPeer", "peer_count": True}]},
+    ):
+        raw = json.dumps(bad_payload)
+        store.write_text(raw, encoding="utf-8")
+        r_bad_field = client.post(
+            "/api/v1/tunnels/wireguard", json={"name": "Next", "config_text": VALID_WG_CONF}
+        )
+        assert r_bad_field.status_code == 500
+        assert store.read_text(encoding="utf-8") == raw
+        r_list = client.get("/api/v1/tunnels")
+        assert r_list.status_code == 200
+        assert r_list.json()["wireguard"] == []
+
+    # 3. Dangling symlink must be rejected with 500 and left intact (POSIX).
+    if os.name != "nt":
+        store.unlink()
+        missing_target = tmp_path / "nonexistent-target.json"
+        store.symlink_to(missing_target)
+        r_link = client.post(
+            "/api/v1/tunnels/wireguard", json={"name": "Link", "config_text": VALID_WG_CONF}
+        )
+        assert r_link.status_code == 500
+        assert store.is_symlink()
+        assert Path(os.readlink(store)) == missing_target
+        store.unlink()
+
+    # 4. Invalid config_text still returns 400 (bad input vs 500 store error).
+    r_conf = client.post(
+        "/api/v1/tunnels/wireguard", json={"name": "BadConf", "config_text": "not-a-wg-conf"}
+    )
+    assert r_conf.status_code == 400
+    tm.shutdown_all()
+
+
+def test_codex_r2_win32_job_supervision_fails_closed(tmp_path, monkeypatch):
+    """R2.4: Missing job, missing _handle, or failed AssignProcessToJobObject terminate child & raise TunnelError."""
+    import ctypes
+
+    from src.services.tunnels import manager as mgr_mod
+
+    monkeypatch.setattr(mgr_mod.sys, "platform", "win32")
+    monkeypatch.setattr(mgr_mod.os, "name", "nt")
+
+    def _make_fake_proc(handle=1234):
+        proc = MagicMock(pid=999)
+        proc._handle = handle
+        proc.poll.return_value = None
+        proc.stdin = MagicMock()
+        proc.stdout = MagicMock()
+        return proc
+
+    # (a) Missing job object
+    proc_a = _make_fake_proc(handle=1234)
+    monkeypatch.setattr(mgr_mod.subprocess, "Popen", lambda *_a, **_kw: proc_a)
+    monkeypatch.setattr(mgr_mod, "_ensure_win32_job_object", lambda: None)
+    with pytest.raises(TunnelError, match="Windows Job Object"):
+        mgr_mod._spawn_supervised(["dummy.exe"], cwd=tmp_path, env={})
+    proc_a.terminate.assert_called_once()
+    proc_a.wait.assert_called_once()
+    proc_a.stdin.close.assert_called_once()
+    proc_a.stdout.close.assert_called_once()
+
+    # (b) Missing _handle
+    proc_b = _make_fake_proc(handle=None)
+    monkeypatch.setattr(mgr_mod.subprocess, "Popen", lambda *_a, **_kw: proc_b)
+    monkeypatch.setattr(mgr_mod, "_ensure_win32_job_object", lambda: 777)
+    with pytest.raises(TunnelError, match="handle unavailable"):
+        mgr_mod._spawn_supervised(["dummy.exe"], cwd=tmp_path, env={})
+    proc_b.terminate.assert_called_once()
+    proc_b.wait.assert_called_once()
+    proc_b.stdin.close.assert_called_once()
+    proc_b.stdout.close.assert_called_once()
+
+    # (c) AssignProcessToJobObject returns 0
+    proc_c = _make_fake_proc(handle=1234)
+    monkeypatch.setattr(mgr_mod.subprocess, "Popen", lambda *_a, **_kw: proc_c)
+    monkeypatch.setattr(mgr_mod, "_ensure_win32_job_object", lambda: 777)
+    fake_k32 = MagicMock()
+    fake_k32.AssignProcessToJobObject.return_value = 0
+    monkeypatch.setattr(ctypes, "WinDLL", lambda *_a, **_kw: fake_k32, raising=False)
+    monkeypatch.setattr(ctypes, "get_last_error", lambda: 5, raising=False)
+    with pytest.raises(TunnelError, match="winerr=5"):
+        mgr_mod._spawn_supervised(["dummy.exe"], cwd=tmp_path, env={})
+    proc_c.terminate.assert_called_once()
+    proc_c.wait.assert_called_once()
+    proc_c.stdin.close.assert_called_once()
+    proc_c.stdout.close.assert_called_once()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Native Windows Job Object parent-exit test")
+def test_codex_r2_win32_job_kills_child_on_parent_exit(tmp_path):
+    """R2.4: Hard-killing the parent process on Windows terminates the Job-attached listener."""
+    port_file = tmp_path / "port.txt"
+    child_script = tmp_path / "listener.py"
+    child_script.write_text(
+        f"""import socket, time
+s = socket.socket()
+s.bind(("127.0.0.1", 0))
+s.listen(1)
+open({str(port_file)!r}, "w").write(str(s.getsockname()[1]))
+time.sleep(30)
+""",
+        encoding="utf-8",
+    )
+    parent_script = tmp_path / "parent.py"
+    parent_script.write_text(
+        f"""import os, sys, time
+from pathlib import Path
+from src.services.tunnels.manager import _spawn_supervised
+p = _spawn_supervised([{sys.executable!r}, {str(child_script)!r}], cwd=Path({str(tmp_path)!r}), env=os.environ.copy())
+time.sleep(30)
+""",
+        encoding="utf-8",
+    )
+    repo_root = str(Path(__file__).resolve().parents[1])
+    parent_env = {**os.environ, "PYTHONPATH": repo_root}
+    parent = subprocess.Popen([sys.executable, str(parent_script)], env=parent_env)
+    try:
+        deadline = time.monotonic() + 5
+        while not port_file.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert port_file.exists()
+        port = int(port_file.read_text(encoding="utf-8"))
+        with socket.create_connection(("127.0.0.1", port), timeout=1):
+            pass
+        parent.kill()
+        parent.wait(timeout=3)
+        closed = False
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            try:
+                with socket.create_connection(("127.0.0.1", port), timeout=0.2):
+                    time.sleep(0.1)
+            except OSError:
+                closed = True
+                break
+        assert closed is True, "Supervised child listener stayed alive after parent kill"
+    finally:
+        with contextlib.suppress(Exception):
+            parent.kill()
+
+
+def test_codex_r2_ip_check_snapshot_survives_concurrent_switch_to_direct(tmp_path, monkeypatch):
+    """R2.5: ip-check uses one locked route snapshot when profile switches to Direct mid-request."""
+    import src.api.routes.profiles as profiles_route
+    import src.services.profile.manager as pm_mod
+    from src.services.proxy.geo_check import GeoCheckResult
+
+    monkeypatch.setattr(app_config, "PROFILES_FILE", str(tmp_path / "profiles.json"))
+    monkeypatch.setattr(app_config, "DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setattr(app_config, "TUNNEL_HOME", str(tmp_path / "tunnels"))
+    monkeypatch.setattr(app_config, "PROXY_POOL_FILE", str(tmp_path / "proxies.json"))
+    monkeypatch.setattr(app_config, "EXTENSIONS_FILE", str(tmp_path / "extensions.json"))
+    monkeypatch.setattr(app_config, "EXTENSIONS_DIR", str(tmp_path / "extensions_data"))
+    monkeypatch.setattr(app_config, "WARMING_FILE", str(tmp_path / "warming.json"))
+    monkeypatch.setattr(app_config, "TOTP_VAULT_FILE", str(tmp_path / "totp_vault.json"))
+    monkeypatch.setattr(app_config, "SECRETS_VAULT_FILE", str(tmp_path / "secrets_vault.json"))
+    monkeypatch.setattr(app_config, "API_TOKEN", "")
+    monkeypatch.setattr(pm_mod, "PROFILES_FILE", str(tmp_path / "profiles.json"))
+    monkeypatch.setattr(pm_mod, "DATA_DIR", str(tmp_path / "data"))
+
+    container = Container()
+    client = TestClient(create_app(container), base_url="http://127.0.0.1")
+    pm = container.profile_manager
+    tm = container.tunnel_manager
+    tid = tm.import_wireguard("SnapWG", VALID_WG_CONF)["id"]
+    pm.add_profile("snap-p", "", "windows", engine="camoufox", tunnel_id=tid)
+
+    ephemeral_calls: list[str] = []
+
+    def _lookup_miss_then_switch(_pname, expected_tunnel_id=None):
+        assert expected_tunnel_id == tid
+        pm.patch_profile("snap-p", tunnel_id=None)
+        return None
+
+    @contextlib.contextmanager
+    def _fake_ephemeral(got_tid):
+        ephemeral_calls.append(got_tid)
+        yield "http://u:p@127.0.0.1:44111"
+
+    monkeypatch.setattr(tm, "active_proxy_for_profile", _lookup_miss_then_switch)
+    monkeypatch.setattr(tm, "ephemeral_proxy", _fake_ephemeral)
+    monkeypatch.setattr(
+        profiles_route,
+        "check_geo",
+        lambda *_a, **_kw: GeoCheckResult(
+            exit_ip="203.0.113.10",
+            country="US",
+            auto_timezone="UTC",
+            suggested_locale="en-US",
+            timezone="UTC",
+            timezone_pinned=False,
+            locale="en-US",
+            locale_pinned=False,
+            sources=[],
+            warnings=[],
+        ),
+    )
+
+    resp = client.get("/api/v1/profiles/snap-p/ip-check")
+    assert resp.status_code == 200, resp.text
+    assert ephemeral_calls == [tid]
+    assert pm.profiles["snap-p"].tunnel_id is None
+    tm.shutdown_all()
+
+
+def test_codex_r2_stop_warp_conflict_while_starting(tmp_path, monkeypatch):
+    """R2.6: stop_warp returns TunnelConflictError / HTTP 409 while WARP startup is in flight."""
+    from src.services.tunnels import manager as mgr_mod
+
+    monkeypatch.setattr(app_config, "PROFILES_FILE", str(tmp_path / "profiles.json"))
+    monkeypatch.setattr(app_config, "DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setattr(app_config, "TUNNEL_HOME", str(tmp_path / "tunnels"))
+    monkeypatch.setattr(app_config, "PROXY_POOL_FILE", str(tmp_path / "proxies.json"))
+    monkeypatch.setattr(app_config, "EXTENSIONS_FILE", str(tmp_path / "extensions.json"))
+    monkeypatch.setattr(app_config, "EXTENSIONS_DIR", str(tmp_path / "extensions_data"))
+    monkeypatch.setattr(app_config, "WARMING_FILE", str(tmp_path / "warming.json"))
+    monkeypatch.setattr(app_config, "TOTP_VAULT_FILE", str(tmp_path / "totp_vault.json"))
+    monkeypatch.setattr(app_config, "SECRETS_VAULT_FILE", str(tmp_path / "secrets_vault.json"))
+    monkeypatch.setattr(app_config, "API_TOKEN", "")
+
+    container = Container()
+    client = TestClient(create_app(container), base_url="http://127.0.0.1")
+    tm = container.tunnel_manager
+    tm.warp_dir.mkdir(parents=True, exist_ok=True)
+    tm.warp_config_file.write_text("{}", encoding="utf-8")
+    bin_path = tmp_path / "usque"
+    bin_path.write_text("stub", encoding="utf-8")
+    monkeypatch.setattr(tm, "_require_binary", lambda _tool: bin_path)
+
+    entered = threading.Event()
+    release = threading.Event()
+    fake_proc = MagicMock(pid=505)
+    fake_proc.poll.return_value = None
+    fake_proc.stdout = None
+    monkeypatch.setattr(mgr_mod, "_spawn_supervised", lambda *_a, **_kw: fake_proc)
+
+    def _gated_wait(*_a, **_kw):
+        entered.set()
+        assert release.wait(timeout=5)
+        return True, ""
+
+    monkeypatch.setattr(mgr_mod, "_wait_for_tcp", _gated_wait)
+    monkeypatch.setattr(mgr_mod, "_terminate_proc", lambda *_a: None)
+
+    errors: list[Exception] = []
+
+    def _starter():
+        try:
+            tm.start_warp(accept_tos=True)
+        except Exception as exc:
+            errors.append(exc)
+
+    th = threading.Thread(target=_starter)
+    th.start()
+    assert entered.wait(timeout=5)
+
+    with pytest.raises(TunnelConflictError):
+        tm.stop_warp()
+    r_stop = client.post("/api/v1/tunnels/warp/stop", json={"force": True})
+    assert r_stop.status_code == 409
+
+    release.set()
+    th.join(timeout=5)
+    assert not errors
+    assert tm.warp_status()["running"] is True
+    assert tm.stop_warp()["running"] is False
+    tm.shutdown_all()

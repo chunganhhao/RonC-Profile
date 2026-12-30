@@ -13,6 +13,7 @@ from .errors import (
     TunnelConflictError,
     TunnelError,
     TunnelNotFoundError,
+    TunnelStoreError,
     WireGuardConfigError,
 )
 from .manager import TunnelManager
@@ -32,6 +33,7 @@ __all__ = [
     "TunnelError",
     "TunnelManager",
     "TunnelNotFoundError",
+    "TunnelStoreError",
     "WireGuardConfig",
     "WireGuardConfigError",
     "WireGuardPeer",

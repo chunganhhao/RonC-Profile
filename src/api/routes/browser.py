@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import contextlib
+import dataclasses
 import os
 from typing import TYPE_CHECKING
 
@@ -127,7 +129,10 @@ def launch_browser(
     bl: IBrowserLauncher = Depends(get_browser_launcher),
     bus: EventBus = Depends(get_event_bus),
 ) -> LaunchResponse:
-    profile = require_profile(name, pm)
+    pm_lock = getattr(pm, "_lock", None) or contextlib.nullcontext()
+    with pm_lock:
+        prof = require_profile(name, pm)
+        profile = dataclasses.replace(prof) if dataclasses.is_dataclass(prof) else prof
     if not control:
         _require_no_cdp_launch_supported(profile)
     if bl.is_running(name):
