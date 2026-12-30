@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import socket
 import threading
 import time
@@ -193,6 +194,193 @@ def test_update_notifier_disabled_live_chromium_e2e(tmp_path: Path, monkeypatch)
             assert calls == []
             browser.close()
     finally:
+        server.should_exit = True
+        thread.join(timeout=5)
+
+    assert not errors, f"Browser console/page errors: {errors}"
+
+
+def _make_gated_updates_app(
+    app,
+    *,
+    entered: threading.Event,
+    release: threading.Event,
+    match_query: str | None = None,
+):
+    async def _gated(scope, receive, send):
+        if scope["type"] == "http" and scope.get("path") == "/api/v1/updates":
+            qs = scope.get("query_string", b"").decode("latin-1")
+            if match_query is None or match_query in qs:
+                entered.set()
+                await asyncio.to_thread(release.wait, 5.0)
+        await app(scope, receive, send)
+
+    return _gated
+
+
+def test_update_modal_reopen_during_check_syncs_badge_and_dialog_e2e(tmp_path: Path, monkeypatch):
+    """R2.7: Closing and reopening Updates while Check now is in flight syncs both badge and dialog."""
+    pw_mod = pytest.importorskip("playwright.sync_api")
+    chromium_bin = _find_chromium_binary()
+    if chromium_bin is None:
+        pytest.skip("No Playwright Chromium binary found locally")
+
+    _setup_isolated_env(tmp_path, monkeypatch)
+    next_ver = _bump_patch(APP_VERSION, 1)
+    call_count = 0
+
+    def _fake_github(_url: str, _timeout: float, _ua: str) -> dict:
+        nonlocal call_count
+        call_count += 1
+        if call_count == 1:
+            return {
+                "tag_name": f"v{APP_VERSION}",
+                "html_url": f"https://github.com/{GITHUB_SLUG}/releases/tag/v{APP_VERSION}",
+                "body": "Current release notes",
+            }
+        return {
+            "tag_name": f"v{next_ver}",
+            "html_url": f"https://github.com/{GITHUB_SLUG}/releases/tag/v{next_ver}",
+            "body": "Delayed reopen notes",
+        }
+
+    container = Container()
+    container._instances["uc"] = UpdateCheckerService(
+        current_version=APP_VERSION,
+        enabled=True,
+        fetcher=_fake_github,
+    )
+    entered = threading.Event()
+    release = threading.Event()
+    port = _free_port()
+    base_url = f"http://127.0.0.1:{port}"
+    raw_app = create_app(container, self_url=base_url)
+    app = _make_gated_updates_app(
+        raw_app, entered=entered, release=release, match_query="refresh=true"
+    )
+    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error"))
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    deadline = time.monotonic() + 10
+    while not server.started and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert server.started
+
+    errors: list[str] = []
+    try:
+        with pw_mod.sync_playwright() as p:
+            browser = p.chromium.launch(headless=True, executable_path=chromium_bin)
+            page = browser.new_page()
+            page.on("pageerror", lambda e: errors.append(f"pageerror: {e}"))
+            page.on(
+                "console",
+                lambda m: (
+                    errors.append(f"console.{m.type}: {m.text}") if m.type == "error" else None
+                ),
+            )
+            page.goto(base_url, wait_until="domcontentloaded")
+            page.locator("#update-btn").wait_for(state="visible", timeout=10000)
+            page.locator("#update-btn").click()
+            page.wait_for_function(
+                "() => (document.querySelector('#upd-notes')?.textContent || '').includes('Current release notes')",
+                timeout=5000,
+            )
+            assert page.locator("#update-dot").is_hidden()
+
+            page.locator("#upd-check-btn").click()
+            assert entered.wait(timeout=5), "Delayed refresh=true request never reached server"
+
+            # Close and reopen a brand-new modal before the reply arrives.
+            page.keyboard.press("Escape")
+            page.locator("#updates-modal-body").wait_for(state="hidden", timeout=5000)
+            page.locator("#update-btn").click()
+            page.locator("#updates-modal-body").wait_for(state="visible", timeout=5000)
+
+            release.set()
+            page.wait_for_function(
+                "() => (document.querySelector('#upd-notes')?.textContent || '').includes('Delayed reopen notes')",
+                timeout=5000,
+            )
+            assert page.locator("#update-dot").is_visible()
+            pill_cls = page.locator("#upd-status-pill").get_attribute("class") or ""
+            assert "working" in pill_cls
+            assert page.locator("#upd-check-btn").is_enabled()
+            assert (
+                f"v{APP_VERSION} → v{next_ver}" in page.locator("#updates-modal-body").inner_text()
+            )
+            assert call_count == 2
+            browser.close()
+    finally:
+        release.set()
+        server.should_exit = True
+        thread.join(timeout=5)
+
+    assert not errors, f"Browser console/page errors: {errors}"
+
+
+def test_update_modal_opened_before_disabled_startup_reply_e2e(tmp_path: Path, monkeypatch):
+    """R2.7: Opening Updates before a disabled startup check completes updates pill and button."""
+    pw_mod = pytest.importorskip("playwright.sync_api")
+    chromium_bin = _find_chromium_binary()
+    if chromium_bin is None:
+        pytest.skip("No Playwright Chromium binary found locally")
+
+    _setup_isolated_env(tmp_path, monkeypatch)
+    calls: list[int] = []
+    container = Container()
+    container._instances["uc"] = UpdateCheckerService(
+        current_version=APP_VERSION,
+        enabled=False,
+        fetcher=lambda *_: calls.append(1) or {},
+    )
+    entered = threading.Event()
+    release = threading.Event()
+    port = _free_port()
+    base_url = f"http://127.0.0.1:{port}"
+    raw_app = create_app(container, self_url=base_url)
+    app = _make_gated_updates_app(raw_app, entered=entered, release=release)
+    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error"))
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    deadline = time.monotonic() + 10
+    while not server.started and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert server.started
+
+    errors: list[str] = []
+    try:
+        with pw_mod.sync_playwright() as p:
+            browser = p.chromium.launch(headless=True, executable_path=chromium_bin)
+            page = browser.new_page()
+            page.on("pageerror", lambda e: errors.append(f"pageerror: {e}"))
+            page.on(
+                "console",
+                lambda m: (
+                    errors.append(f"console.{m.type}: {m.text}") if m.type == "error" else None
+                ),
+            )
+            page.goto(base_url, wait_until="domcontentloaded")
+            page.locator("#update-btn").wait_for(state="visible", timeout=10000)
+            assert entered.wait(timeout=5), "Startup update check never reached server"
+
+            # Open modal while startup disabled check is still in flight.
+            page.locator("#update-btn").click()
+            page.locator("#updates-modal-body").wait_for(state="visible", timeout=5000)
+            initial_pill = page.locator("#upd-status-pill").inner_text()
+            assert "disabled" not in initial_pill.lower()
+
+            release.set()
+            page.wait_for_function(
+                "() => document.querySelector('#upd-check-btn')?.disabled === true",
+                timeout=5000,
+            )
+            final_pill = page.locator("#upd-status-pill").inner_text()
+            assert final_pill != initial_pill
+            assert page.locator("#update-dot").is_hidden()
+            assert calls == []
+            browser.close()
+    finally:
+        release.set()
         server.should_exit = True
         thread.join(timeout=5)
 

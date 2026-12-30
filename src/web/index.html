@@ -2286,7 +2286,7 @@ let pageSize = Number((panelPrefs.persist && panelPrefs.page_size) || store.get(
 if (!PAGE_SIZES.includes(pageSize)) pageSize = 20;
 let currentPage = 1;
 let profiles = [], running = new Set(), extensions = [];
-let appVersion = "", lastUpdateState = null, updateCheckSeq = 0;
+let appVersion = "";
 let storageOffline = false, storageError = "";
 let syncOpenCookies = null;
 let filter = "all";
@@ -5299,6 +5299,7 @@ function closeAllModals() {
 }
 function showLogin() {
   authEpoch += 1;
+  resetUpdateState();
   rowProxyChecks.clear();
   lastRender = "";
   clearInterval(listTimer); listTimer = null;
@@ -5467,27 +5468,43 @@ async function openProxyPoolModal({ onPick = null } = {}) {
   }, { wide: true, onClose: () => { poolAlive = false; } });
 }
 
+let lastUpdateState = null, updateCheckSeq = 0, updateFetchInFlight = false, activeUpdateModalRender = null;
+function applyUpdateIndicator(state) {
+  const dot = $("update-dot");
+  const btn = $("update-btn");
+  const hasNew = Boolean(state && state.update_available);
+  if (dot) dot.classList.toggle("hidden", !hasNew);
+  if (btn) {
+    btn.title = (hasNew && state.latest_version) ? t("upd_badge_title", { ver: state.latest_version }) : t("upd_title");
+  }
+}
+function resetUpdateState() {
+  updateCheckSeq += 1;
+  updateFetchInFlight = false;
+  lastUpdateState = null;
+  activeUpdateModalRender = null;
+  applyUpdateIndicator(null);
+}
 async function refreshUpdateStatus(forceRefresh = false) {
   const seq = ++updateCheckSeq;
   const epoch = authEpoch;
+  updateFetchInFlight = true;
   try {
     const state = await api("GET", `/updates?refresh=${forceRefresh ? "true" : "false"}`);
     if (seq !== updateCheckSeq || epoch !== authEpoch) return null;
     lastUpdateState = state;
-    const dot = $("update-dot");
-    const btn = $("update-btn");
-    const hasNew = Boolean(state && state.update_available);
-    if (dot) dot.classList.toggle("hidden", !hasNew);
-    if (btn) {
-      btn.title = (hasNew && state.latest_version) ? t("upd_badge_title", { ver: state.latest_version }) : t("upd_title");
-    }
+    applyUpdateIndicator(state);
+    if (typeof activeUpdateModalRender === "function") activeUpdateModalRender(state);
     return state;
   } catch {
     return null;
+  } finally {
+    if (seq === updateCheckSeq && epoch === authEpoch) updateFetchInFlight = false;
   }
 }
 
 function openUpdatesModal() {
+  let renderCallback = null;
   modal((close) => {
     const bodyEl = h("div", { class: "modal-body", id: "updates-modal-body" });
     const renderState = (st) => {
@@ -5507,7 +5524,7 @@ function openUpdatesModal() {
       const statusKey = `upd_status_${state.status || "unchecked"}`;
       const pillCls = state.status === "update_available" ? "working" : state.status === "offline" ? "dead" : "";
       const isDisabled = state.status === "disabled";
-      const safeUrl = (typeof state.release_url === "string" && state.release_url.startsWith("https://github.com/chunganhhao/RonC-Profile/releases")) ? state.release_url : "https://github.com/chunganhhao/RonC-Profile/releases";
+      const safeUrl = (typeof state.release_url === "string" && (state.release_url === "https://github.com/chunganhhao/RonC-Profile/releases" || state.release_url.startsWith("https://github.com/chunganhhao/RonC-Profile/releases/"))) ? state.release_url : "https://github.com/chunganhhao/RonC-Profile/releases";
       const cmds = state.upgrade_commands || {};
       const cmdRow = (label, cmd) => h("div", { class: "field" },
         h("label", {}, label),
@@ -5530,7 +5547,9 @@ function openUpdatesModal() {
               const b = ev.currentTarget;
               b.disabled = true;
               const next = await refreshUpdateStatus(true);
-              if (bodyEl.isConnected) renderState(next || lastUpdateState || state);
+              if (!next && bodyEl.isConnected && activeUpdateModalRender === renderCallback) {
+                renderState(lastUpdateState || state);
+              }
             } }, icon("reload", true), t("upd_check_btn")),
             h("a", { class: "btn btn-line", href: safeUrl, target: "_blank", rel: "noopener noreferrer" }, icon("docs", true), t("upd_open_release")),
           ),
@@ -5543,9 +5562,11 @@ function openUpdatesModal() {
         ),
       );
     };
+    renderCallback = (st) => { if (bodyEl.isConnected) renderState(st); };
+    activeUpdateModalRender = renderCallback;
     renderState(lastUpdateState);
-    if (!lastUpdateState) {
-      refreshUpdateStatus(false).then((st) => { if (bodyEl.isConnected && st) renderState(st); });
+    if (!lastUpdateState && !updateFetchInFlight) {
+      refreshUpdateStatus(false);
     }
     return h("div", {},
       modalHead(t("upd_title"), t("upd_sub"), close),
@@ -5553,11 +5574,12 @@ function openUpdatesModal() {
       h("div", { class: "modal-foot" },
         h("button", { type: "button", class: "btn btn-line", onclick: close }, t("close"))),
     );
-  });
+  }, { onClose: () => { if (activeUpdateModalRender === renderCallback) activeUpdateModalRender = null; } });
 }
 
 async function showApp(authRequired) {
   const epoch = ++authEpoch;
+  resetUpdateState();
   rowProxyChecks.clear();
   lastRender = "";
   $("login").classList.add("hidden"); $("app").classList.remove("hidden");
