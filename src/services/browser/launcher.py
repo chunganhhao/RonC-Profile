@@ -469,14 +469,16 @@ class BrowserLauncher:
 
         registered = False
         try:
+            # Run pre-spawn guards (e.g. stale profile snapshot check) while
+            # _busy is held, before publishing launch_results or logging start.
+            if on_start:
+                on_start()
             with self._lock:
                 self._launch_results[launch_name] = result
             log_callback(
                 get_string("starting_profile", name=launch_name, os=profile_snapshot.os_type)
             )
             logger.info(f"Starting browser for profile: {launch_name}")
-            if on_start:
-                on_start()
 
             try:
                 spawn_profile = profile_snapshot
@@ -528,8 +530,6 @@ class BrowserLauncher:
                 release_tunnel_once()
                 logger.exception(f"Error starting browser for {launch_name}: {e}")
                 result.settle(False, str(e))
-                with self._lock:
-                    self._busy.discard(launch_name)
                 log_callback(get_string("error_starting", error=e))
                 if on_stop:
                     on_stop()

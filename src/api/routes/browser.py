@@ -36,6 +36,10 @@ def _api_log(msg: str) -> None:
     logger.info("[browser] %s", msg)
 
 
+class _StaleLaunchProfileError(RuntimeError):
+    """Profile was removed, renamed, or modified between snapshot and launch reservation."""
+
+
 def _require_no_cdp_launch_supported(profile: Profile) -> None:
     headless = (
         config._headless(os.environ["FOXPROFILE_HEADLESS"])
@@ -129,14 +133,31 @@ def launch_browser(
     bl: IBrowserLauncher = Depends(get_browser_launcher),
     bus: EventBus = Depends(get_event_bus),
 ) -> LaunchResponse:
+    get_instance_id = getattr(pm, "current_profile_instance_id", None)
     pm_lock = getattr(pm, "_lock", None) or contextlib.nullcontext()
     with pm_lock:
         prof = require_profile(name, pm)
         profile = dataclasses.replace(prof) if dataclasses.is_dataclass(prof) else prof
+        initial_instance_id = get_instance_id(name) if callable(get_instance_id) else None
     if not control:
         _require_no_cdp_launch_supported(profile)
     if bl.is_running(name):
         raise HTTPException(status_code=409, detail="Browser already running")
+
+    def _verify_launch_snapshot() -> None:
+        with pm_lock:
+            current = pm.get_profile(name)
+            current_instance_id = get_instance_id(name) if callable(get_instance_id) else None
+            if (
+                current is None
+                or current.name != name
+                or current_instance_id != initial_instance_id
+                or current.engine != profile.engine
+                or current.proxy != profile.proxy
+                or current.tunnel_id != profile.tunnel_id
+                or current.core_version != profile.core_version
+            ):
+                raise _StaleLaunchProfileError("Profile changed while starting; retry launch")
 
     on_session_ready, record_launch_ready, record_session_stop = create_session_timestamp_hooks(
         pm, bl, name, log=logger
@@ -153,12 +174,15 @@ def launch_browser(
         started = bl.start_thread(
             profile,
             _api_log,
+            on_start=_verify_launch_snapshot,
             on_ready=_on_ready,
             on_stop=_on_stop,
             on_session_ready=on_session_ready,
             on_session_stop=record_session_stop,
             **({} if control else {"control": False}),
         )
+    except _StaleLaunchProfileError as e:
+        raise HTTPException(status_code=409, detail=str(e)) from e
     except ProfileBusyError as e:
         raise HTTPException(status_code=409, detail="Profile is busy") from e
     if not started:

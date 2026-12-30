@@ -1474,3 +1474,181 @@ def test_codex_r2_stop_warp_conflict_while_starting(tmp_path, monkeypatch):
     assert tm.warp_status()["running"] is True
     assert tm.stop_warp()["running"] is False
     tm.shutdown_all()
+
+
+def test_codex_r3_replacement_profile_rejected_instead_of_stale_direct_spawn(tmp_path, monkeypatch):
+    """R3.1: Rename A->B + recreate A(WG) while previous launch cleans up must reject stale Direct launch with 409."""
+    import src.services.browser.launcher as launch_mod
+    import src.services.profile.manager as pm_mod
+
+    monkeypatch.setattr(app_config, "PROFILES_FILE", str(tmp_path / "profiles.json"))
+    monkeypatch.setattr(app_config, "DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setattr(app_config, "TUNNEL_HOME", str(tmp_path / "tunnels"))
+    monkeypatch.setattr(app_config, "PROXY_POOL_FILE", str(tmp_path / "proxies.json"))
+    monkeypatch.setattr(app_config, "EXTENSIONS_FILE", str(tmp_path / "extensions.json"))
+    monkeypatch.setattr(app_config, "EXTENSIONS_DIR", str(tmp_path / "extensions_data"))
+    monkeypatch.setattr(app_config, "WARMING_FILE", str(tmp_path / "warming.json"))
+    monkeypatch.setattr(app_config, "TOTP_VAULT_FILE", str(tmp_path / "totp_vault.json"))
+    monkeypatch.setattr(app_config, "SECRETS_VAULT_FILE", str(tmp_path / "secrets_vault.json"))
+    monkeypatch.setattr(app_config, "API_TOKEN", "")
+    monkeypatch.setattr(pm_mod, "PROFILES_FILE", str(tmp_path / "profiles.json"))
+    monkeypatch.setattr(pm_mod, "DATA_DIR", str(tmp_path / "data"))
+
+    container = Container()
+    client = TestClient(create_app(container), base_url="http://127.0.0.1")
+    tm = container.tunnel_manager
+    bl = container.browser_launcher
+    tid = tm.import_wireguard("ReplaceWG", VALID_WG_CONF)["id"]
+    assert client.post("/api/v1/profiles", json={"name": "A", "tunnel_id": tid}).status_code == 201
+    # Switch A to Direct for next launch while an exited session still needs proxy cleanup.
+    assert client.patch("/api/v1/profiles/A", json={"tunnel_id": None}).status_code == 200
+
+    entered = threading.Event()
+    release = threading.Event()
+    dead_proc = MagicMock(pid=606)
+    dead_proc.poll.return_value = 0
+
+    def _paused_releaser():
+        entered.set()
+        assert release.wait(timeout=5)
+
+    bl._active_sessions["A"] = dead_proc
+    bl._tunnel_releasers["A"] = _paused_releaser
+
+    spawned: list[object] = []
+    acquired: list[tuple[str, str]] = []
+    monkeypatch.setattr(launch_mod, "spawn_browser", lambda p, **_kw: spawned.append(p))
+    monkeypatch.setattr(
+        tm,
+        "acquire_for_profile",
+        lambda pname, t_id, **_kw: acquired.append((pname, t_id)) or "http://127.0.0.1:45555",
+    )
+
+    resp_box: list[object] = []
+
+    def _launch_old_a():
+        resp_box.append(client.post("/api/v1/browser/A/launch?wait=false"))
+
+    th = threading.Thread(target=_launch_old_a)
+    try:
+        th.start()
+        assert entered.wait(timeout=5)
+
+        # Rename A -> B and create a fresh replacement A bound to WireGuard.
+        assert client.patch("/api/v1/profiles/A", json={"name": "B"}).status_code == 200
+        assert (
+            client.post("/api/v1/profiles", json={"name": "A", "tunnel_id": tid}).status_code == 201
+        )
+    finally:
+        release.set()
+        th.join(timeout=5)
+    assert len(resp_box) == 1
+    assert resp_box[0].status_code == 409
+    assert "Profile changed while starting" in resp_box[0].json()["detail"]
+    assert spawned == []
+    assert acquired == []
+    assert "A" not in bl._busy
+    # Also verify legacy profile (instance_id=None) replaced with a new profile of identical fields is rejected (409).
+    pm = container.profile_manager
+    with pm._lock:
+        pm._profile_instance_id.pop("A", None)
+        pm.save_profiles()
+    entered.clear()
+    release.clear()
+    resp_box.clear()
+    bl._active_sessions["A"] = dead_proc
+    bl._tunnel_releasers["A"] = _paused_releaser
+    th_legacy = threading.Thread(target=_launch_old_a)
+    try:
+        th_legacy.start()
+        assert entered.wait(timeout=5)
+        assert client.patch("/api/v1/profiles/A", json={"name": "C"}).status_code == 200
+        assert (
+            client.post("/api/v1/profiles", json={"name": "A", "tunnel_id": tid}).status_code == 201
+        )
+    finally:
+        release.set()
+        th_legacy.join(timeout=5)
+    assert len(resp_box) == 1
+    assert resp_box[0].status_code == 409
+    assert spawned == []
+    assert acquired == []
+    assert "A" not in bl._busy
+    tm.shutdown_all()
+
+
+def test_codex_r3_failed_launch_cleanup_does_not_release_retry_reservation(tmp_path, monkeypatch):
+    """R3.2: Failed pre-registration launch keeps _busy until finally (single release) so retries cannot lose it."""
+    import src.services.profile.manager as pm_mod
+    from src.services.browser.launcher import ProfileBusyError
+
+    monkeypatch.setattr(app_config, "PROFILES_FILE", str(tmp_path / "profiles.json"))
+    monkeypatch.setattr(app_config, "DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setattr(app_config, "TUNNEL_HOME", str(tmp_path / "tunnels"))
+    monkeypatch.setattr(app_config, "PROXY_POOL_FILE", str(tmp_path / "proxies.json"))
+    monkeypatch.setattr(app_config, "EXTENSIONS_FILE", str(tmp_path / "extensions.json"))
+    monkeypatch.setattr(app_config, "EXTENSIONS_DIR", str(tmp_path / "extensions_data"))
+    monkeypatch.setattr(app_config, "WARMING_FILE", str(tmp_path / "warming.json"))
+    monkeypatch.setattr(app_config, "TOTP_VAULT_FILE", str(tmp_path / "totp_vault.json"))
+    monkeypatch.setattr(app_config, "SECRETS_VAULT_FILE", str(tmp_path / "secrets_vault.json"))
+    monkeypatch.setattr(app_config, "API_TOKEN", "")
+    monkeypatch.setattr(pm_mod, "PROFILES_FILE", str(tmp_path / "profiles.json"))
+    monkeypatch.setattr(pm_mod, "DATA_DIR", str(tmp_path / "data"))
+
+    container = Container()
+    client = TestClient(create_app(container), base_url="http://127.0.0.1")
+    tm = container.tunnel_manager
+    bl = container.browser_launcher
+    tid = tm.import_wireguard("BusyRetryWG", VALID_WG_CONF)["id"]
+    assert client.post("/api/v1/profiles", json={"name": "A", "tunnel_id": tid}).status_code == 201
+
+    err_log_entered = threading.Event()
+    err_log_release = threading.Event()
+    retry_entered = threading.Event()
+    retry_release = threading.Event()
+    attempt = {"n": 0}
+
+    def _acq(_pname, _tid, **_kw):
+        attempt["n"] += 1
+        if attempt["n"] == 1:
+            raise RuntimeError("acq boom")
+        retry_entered.set()
+        assert retry_release.wait(timeout=5)
+        raise RuntimeError("retry done")
+
+    def _log(msg: str):
+        if "acq boom" in msg:
+            err_log_entered.set()
+            assert err_log_release.wait(timeout=5)
+
+    monkeypatch.setattr(tm, "acquire_for_profile", _acq)
+    prof = container.profile_manager.get_profile("A")
+    assert prof is not None
+
+    t1 = threading.Thread(target=lambda: bl.start_thread(prof, _log))
+    try:
+        t1.start()
+        assert err_log_entered.wait(timeout=5)
+
+        # Attempt 1 is still unwinding inside error_starting log_callback: _busy must stay held.
+        assert "A" in bl._busy
+        with pytest.raises(ProfileBusyError):
+            bl.start_thread(prof, lambda _m: None)
+        assert client.patch("/api/v1/profiles/A", json={"name": "B"}).status_code == 409
+    finally:
+        err_log_release.set()
+        t1.join(timeout=5)
+    assert "A" not in bl._busy
+
+    # Now Attempt 2 holds _busy while blocked in acquire_for_profile; rename is still refused.
+    t2 = threading.Thread(target=lambda: bl.start_thread(prof, lambda _m: None))
+    try:
+        t2.start()
+        assert retry_entered.wait(timeout=5)
+        assert "A" in bl._busy
+        assert client.patch("/api/v1/profiles/A", json={"name": "B"}).status_code == 409
+    finally:
+        retry_release.set()
+        t2.join(timeout=5)
+    assert "A" not in bl._busy
+    tm.shutdown_all()
