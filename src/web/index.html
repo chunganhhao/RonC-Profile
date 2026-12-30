@@ -1345,12 +1345,13 @@ Object.assign(I18N.en, {
   upd_status_update_available: "Update available",
   upd_status_up_to_date: "Up to date",
   upd_status_offline: "Offline / unavailable",
-  upd_status_disabled: "Auto-check disabled",
+  upd_status_disabled: "Update check disabled",
   upd_status_unchecked: "Not checked yet",
   upd_check_btn: "Check now",
   upd_open_release: "View release on GitHub",
   upd_upgrade_git: "Git source",
-  upd_upgrade_docker: "Docker Compose",
+  upd_upgrade_docker_build: "Docker Compose (source build / default example)",
+  upd_upgrade_docker_ghcr: "Docker Compose (prebuilt GHCR — update pinned tag first)",
   upd_copied: "Copied command",
   upd_badge_title: "Update available: v{ver}",
   folder_tag_label: "Folder / Tag", folder_tag_hint: "Comma-separated tags (e.g. Gmail, Work)",
@@ -1840,12 +1841,13 @@ Object.assign(I18N.vi, {
   upd_status_update_available: "Có bản mới",
   upd_status_up_to_date: "Đang ở bản mới nhất",
   upd_status_offline: "Không kết nối được",
-  upd_status_disabled: "Đã tắt tự kiểm tra",
+  upd_status_disabled: "Đã tắt kiểm tra cập nhật",
   upd_status_unchecked: "Chưa kiểm tra",
   upd_check_btn: "Kiểm tra ngay",
   upd_open_release: "Xem bản phát hành trên GitHub",
   upd_upgrade_git: "Cập nhật từ Git",
-  upd_upgrade_docker: "Docker Compose",
+  upd_upgrade_docker_build: "Docker Compose (build từ source / mặc định)",
+  upd_upgrade_docker_ghcr: "Docker Compose (GHCR dựng sẵn — đổi tag trước khi pull)",
   upd_copied: "Đã chép lệnh",
   upd_badge_title: "Có bản mới: v{ver}",
   folder_tag_label: "Thư mục / Nhãn", folder_tag_hint: "Ngăn cách bằng dấu phẩy (VD: Gmail, Work)",
@@ -2284,7 +2286,7 @@ let pageSize = Number((panelPrefs.persist && panelPrefs.page_size) || store.get(
 if (!PAGE_SIZES.includes(pageSize)) pageSize = 20;
 let currentPage = 1;
 let profiles = [], running = new Set(), extensions = [];
-let appVersion = "", lastUpdateState = null;
+let appVersion = "", lastUpdateState = null, updateCheckSeq = 0;
 let storageOffline = false, storageError = "";
 let syncOpenCookies = null;
 let filter = "all";
@@ -5466,15 +5468,18 @@ async function openProxyPoolModal({ onPick = null } = {}) {
 }
 
 async function refreshUpdateStatus(forceRefresh = false) {
+  const seq = ++updateCheckSeq;
+  const epoch = authEpoch;
   try {
     const state = await api("GET", `/updates?refresh=${forceRefresh ? "true" : "false"}`);
+    if (seq !== updateCheckSeq || epoch !== authEpoch) return null;
     lastUpdateState = state;
     const dot = $("update-dot");
     const btn = $("update-btn");
     const hasNew = Boolean(state && state.update_available);
     if (dot) dot.classList.toggle("hidden", !hasNew);
-    if (btn && hasNew && state.latest_version) {
-      btn.title = t("upd_badge_title", { ver: state.latest_version });
+    if (btn) {
+      btn.title = (hasNew && state.latest_version) ? t("upd_badge_title", { ver: state.latest_version }) : t("upd_title");
     }
     return state;
   } catch {
@@ -5486,10 +5491,23 @@ function openUpdatesModal() {
   modal((close) => {
     const bodyEl = h("div", { class: "modal-body", id: "updates-modal-body" });
     const renderState = (st) => {
-      const state = st || { status: "unchecked", current_version: appVersion || "—", latest_version: null, update_available: false, release_url: "https://github.com/chunganhhao/RonC-Profile/releases", notes: "", upgrade_commands: { git: "git pull && pip install -r requirements.txt", docker: "docker compose pull && docker compose up -d" } };
+      const state = st || {
+        status: "unchecked",
+        current_version: appVersion || "—",
+        latest_version: null,
+        update_available: false,
+        release_url: "https://github.com/chunganhhao/RonC-Profile/releases",
+        notes: "",
+        upgrade_commands: {
+          git: "git pull && pip install -r requirements.txt",
+          docker_build: "git pull && docker compose build && docker compose up -d --pull never --wait",
+          docker_ghcr: "docker compose pull && docker compose up -d --pull never --wait",
+        },
+      };
       const statusKey = `upd_status_${state.status || "unchecked"}`;
       const pillCls = state.status === "update_available" ? "working" : state.status === "offline" ? "dead" : "";
-      const safeUrl = (typeof state.release_url === "string" && state.release_url.startsWith("https://github.com/")) ? state.release_url : "https://github.com/chunganhhao/RonC-Profile/releases";
+      const isDisabled = state.status === "disabled";
+      const safeUrl = (typeof state.release_url === "string" && state.release_url.startsWith("https://github.com/chunganhhao/RonC-Profile/releases")) ? state.release_url : "https://github.com/chunganhhao/RonC-Profile/releases";
       const cmds = state.upgrade_commands || {};
       const cmdRow = (label, cmd) => h("div", { class: "field" },
         h("label", {}, label),
@@ -5508,11 +5526,11 @@ function openUpdatesModal() {
           ),
           state.error ? h("div", { class: "minor data", style: "font-size:11.5px" }, state.error) : null,
           h("div", { class: "inline-btns", style: "margin-top:0" },
-            h("button", { type: "button", class: "btn btn-act", id: "upd-check-btn", onclick: async (ev) => {
+            h("button", { type: "button", class: "btn btn-act", id: "upd-check-btn", disabled: isDisabled, onclick: async (ev) => {
               const b = ev.currentTarget;
               b.disabled = true;
               const next = await refreshUpdateStatus(true);
-              renderState(next || state);
+              if (bodyEl.isConnected) renderState(next || lastUpdateState || state);
             } }, icon("reload", true), t("upd_check_btn")),
             h("a", { class: "btn btn-line", href: safeUrl, target: "_blank", rel: "noopener noreferrer" }, icon("docs", true), t("upd_open_release")),
           ),
@@ -5520,7 +5538,8 @@ function openUpdatesModal() {
         state.notes ? h("pre", { class: "upd-notes", id: "upd-notes" }, state.notes) : null,
         h("div", { class: "upd-card" },
           cmds.git ? cmdRow(t("upd_upgrade_git"), cmds.git) : null,
-          cmds.docker ? cmdRow(t("upd_upgrade_docker"), cmds.docker) : null,
+          cmds.docker_build ? cmdRow(t("upd_upgrade_docker_build"), cmds.docker_build) : null,
+          cmds.docker_ghcr ? cmdRow(t("upd_upgrade_docker_ghcr"), cmds.docker_ghcr) : null,
         ),
       );
     };

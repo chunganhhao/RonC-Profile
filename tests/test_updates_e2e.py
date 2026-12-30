@@ -13,7 +13,7 @@ import uvicorn
 from src.api.app import create_app
 from src.core import config as app_config
 from src.core.container import Container
-from src.core.version import APP_VERSION, GITHUB_SLUG
+from src.core.version import APP_VERSION, GITHUB_SLUG, parse_semver
 from src.services.updates import UpdateCheckerService
 from tests.test_vault_live_e2e import _find_chromium_binary
 
@@ -24,12 +24,13 @@ def _free_port() -> int:
         return int(s.getsockname()[1])
 
 
-def test_update_notifier_live_chromium_e2e(tmp_path: Path, monkeypatch):
-    pw_mod = pytest.importorskip("playwright.sync_api")
-    chromium_bin = _find_chromium_binary()
-    if chromium_bin is None:
-        pytest.skip("No Playwright Chromium binary found locally")
+def _bump_patch(version: str, delta: int = 1) -> str:
+    parsed = parse_semver(version)
+    assert parsed is not None
+    return f"{parsed[0]}.{parsed[1]}.{parsed[2] + delta}"
 
+
+def _setup_isolated_env(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setattr(app_config, "PROFILES_FILE", str(tmp_path / "profiles.json"))
     monkeypatch.setattr(app_config, "DATA_DIR", str(tmp_path / "data"))
     monkeypatch.setattr(app_config, "PROXY_POOL_FILE", str(tmp_path / "proxies.json"))
@@ -45,15 +46,31 @@ def test_update_notifier_live_chromium_e2e(tmp_path: Path, monkeypatch):
     monkeypatch.setattr(pm_mod, "PROFILES_FILE", str(tmp_path / "profiles.json"))
     monkeypatch.setattr(pm_mod, "DATA_DIR", str(tmp_path / "data"))
 
+
+def test_update_notifier_live_chromium_e2e(tmp_path: Path, monkeypatch):
+    pw_mod = pytest.importorskip("playwright.sync_api")
+    chromium_bin = _find_chromium_binary()
+    if chromium_bin is None:
+        pytest.skip("No Playwright Chromium binary found locally")
+
+    _setup_isolated_env(tmp_path, monkeypatch)
+    next_ver_1 = _bump_patch(APP_VERSION, 1)
+    next_ver_2 = _bump_patch(APP_VERSION, 2)
     call_count = 0
 
     def _fake_github(_url: str, _timeout: float, _ua: str) -> dict:
         nonlocal call_count
         call_count += 1
+        if call_count == 1:
+            return {
+                "tag_name": f"v{next_ver_1}",
+                "html_url": f"https://github.com/{GITHUB_SLUG}/releases/tag/v{next_ver_1}",
+                "body": "First release notes",
+            }
         return {
-            "tag_name": "v2.7.0",
-            "html_url": f"https://github.com/{GITHUB_SLUG}/releases/tag/v2.7.0",
-            "body": "E2E release notes line",
+            "tag_name": f"v{next_ver_2}",
+            "html_url": f"https://github.com/{GITHUB_SLUG}/releases/tag/v{next_ver_2}",
+            "body": "Refreshed release notes",
         }
 
     container = Container()
@@ -98,20 +115,82 @@ def test_update_notifier_live_chromium_e2e(tmp_path: Path, monkeypatch):
             page.locator("#update-btn").click()
             page.locator("#updates-modal-body").wait_for(state="visible", timeout=5000)
             body_text = page.locator("#updates-modal-body").inner_text()
-            assert f"v{APP_VERSION} → v2.7.0" in body_text
-            assert "E2E release notes line" in body_text
-            assert "docker compose pull && docker compose up -d" in body_text
+            assert f"v{APP_VERSION} → v{next_ver_1}" in body_text
+            assert "First release notes" in body_text
+            assert (
+                "git pull && docker compose build && docker compose up -d --pull never --wait"
+                in body_text
+            )
+            assert "docker compose pull && docker compose up -d --pull never --wait" in body_text
             assert "git pull && pip install -r requirements.txt" in body_text
 
-            # Check now triggers refresh=true against backend.
-            before = call_count
+            # Check now triggers refresh=true and deterministically renders the new notes.
             page.locator("#upd-check-btn").click()
-            page.wait_for_function("() => document.querySelector('#upd-status-pill') !== null")
-            time.sleep(0.2)
-            assert call_count > before
+            page.wait_for_function(
+                "() => (document.querySelector('#upd-notes')?.textContent || '').includes('Refreshed release notes')",
+                timeout=5000,
+            )
+            refreshed_text = page.locator("#updates-modal-body").inner_text()
+            assert f"v{APP_VERSION} → v{next_ver_2}" in refreshed_text
+            assert call_count == 2
 
             page.keyboard.press("Escape")
             page.locator("#updates-modal-body").wait_for(state="hidden", timeout=5000)
+            browser.close()
+    finally:
+        server.should_exit = True
+        thread.join(timeout=5)
+
+    assert not errors, f"Browser console/page errors: {errors}"
+
+
+def test_update_notifier_disabled_live_chromium_e2e(tmp_path: Path, monkeypatch):
+    pw_mod = pytest.importorskip("playwright.sync_api")
+    chromium_bin = _find_chromium_binary()
+    if chromium_bin is None:
+        pytest.skip("No Playwright Chromium binary found locally")
+
+    _setup_isolated_env(tmp_path, monkeypatch)
+    calls: list[int] = []
+    container = Container()
+    container._instances["uc"] = UpdateCheckerService(
+        current_version=APP_VERSION,
+        enabled=False,
+        fetcher=lambda *_: calls.append(1) or {},
+    )
+
+    port = _free_port()
+    base_url = f"http://127.0.0.1:{port}"
+    app = create_app(container, self_url=base_url)
+    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error"))
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    deadline = time.monotonic() + 10
+    while not server.started and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert server.started
+
+    errors: list[str] = []
+    try:
+        with pw_mod.sync_playwright() as p:
+            browser = p.chromium.launch(headless=True, executable_path=chromium_bin)
+            page = browser.new_page()
+            page.on("pageerror", lambda e: errors.append(f"pageerror: {e}"))
+            page.on(
+                "console",
+                lambda m: (
+                    errors.append(f"console.{m.type}: {m.text}") if m.type == "error" else None
+                ),
+            )
+            page.goto(base_url, wait_until="domcontentloaded")
+            page.locator("#update-btn").wait_for(state="visible", timeout=10000)
+            page.locator("#update-btn").click()
+            page.locator("#updates-modal-body").wait_for(state="visible", timeout=5000)
+            page.wait_for_function(
+                "() => document.querySelector('#upd-check-btn')?.disabled === true",
+                timeout=5000,
+            )
+            assert calls == []
             browser.close()
     finally:
         server.should_exit = True

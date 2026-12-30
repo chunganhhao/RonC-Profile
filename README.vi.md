@@ -321,7 +321,7 @@ curl "http://127.0.0.1:8000/api/v1/profiles/tiktok-us-02/cookies?format=netscape
 | **Warming** | `GET` / `POST /warming/tasks`, `POST /warming/tasks/{id}/{run,stop}`, `DELETE /warming/tasks/{id}` | Lịch ngâm profile tự động |
 | **Core** | `GET /cores`, `POST /cores/{stage,activate,prune}` | Staging &amp; kích hoạt core an toàn |
 | **MCP** | `GET /mcp/setup?base_url=...` | Cấu hình MCP dán sẵn cho từng AI app |
-| **Cập nhật** | `GET /updates?refresh=false` | Kiểm tra bản mới read-only qua GitHub Releases (cache 6h; tắt bằng `FOXPROFILE_UPDATE_CHECK=false`) |
+| **Cập nhật** | `GET /updates?refresh=false` | Kiểm tra bản mới read-only qua GitHub Releases (cache 6h; `FOXPROFILE_UPDATE_CHECK=false` tắt cả tự động lẫn thủ công) |
 
 </details>
 

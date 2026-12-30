@@ -9,10 +9,42 @@ import sys
 from pathlib import Path
 
 _TAG_RE = re.compile(r"^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$")
-_PYPROJECT_VER_RE = re.compile(r'^version\s*=\s*"([^"]+)"', flags=re.MULTILINE)
 _APP_VER_RE = re.compile(r'^APP_VERSION\s*=\s*"([^"]+)"', flags=re.MULTILINE)
+_PROJECT_HEADER_RE = re.compile(r"^\[project\]\s*$")
+_SECTION_HEADER_RE = re.compile(r"^\[")
+_VER_LINE_RE = re.compile(r'^version\s*=\s*"([^"]+)"\s*$')
 _HEADING_RE = re.compile(r"^##\s+")
 _GHCR_IMAGE = "ghcr.io/chunganhhao/ronc-profile"
+
+
+def read_pyproject_version(pyproject_path: Path) -> str:
+    """Read `[project].version` using stdlib tomllib (3.11+) or section-scoped fallback (3.10)."""
+    raw = pyproject_path.read_text(encoding="utf-8")
+    if sys.version_info >= (3, 11):
+        import tomllib
+
+        project = tomllib.loads(raw).get("project")
+        ver = project.get("version") if isinstance(project, dict) else None
+        if isinstance(ver, str) and ver.strip():
+            return ver.strip()
+        raise ValueError("Could not locate [project].version in pyproject.toml")
+
+    in_project = False
+    for line in raw.splitlines():
+        stripped = line.split("#", 1)[0].strip()
+        if not stripped:
+            continue
+        if _PROJECT_HEADER_RE.match(stripped):
+            in_project = True
+            continue
+        if _SECTION_HEADER_RE.match(stripped):
+            in_project = False
+            continue
+        if in_project:
+            match = _VER_LINE_RE.match(stripped)
+            if match:
+                return match.group(1).strip()
+    raise ValueError("Could not locate [project].version in pyproject.toml")
 
 
 def validate_tag(tag: str) -> str:
@@ -30,14 +62,11 @@ def verify_repo_version(repo_root: Path, version: str) -> None:
     if not version_py_path.is_file():
         raise ValueError(f"Missing {version_py_path}")
 
-    pyproject_match = _PYPROJECT_VER_RE.search(pyproject_path.read_text(encoding="utf-8"))
+    pyproject_ver = read_pyproject_version(pyproject_path)
     app_match = _APP_VER_RE.search(version_py_path.read_text(encoding="utf-8"))
-    if not pyproject_match:
-        raise ValueError("Could not locate version in pyproject.toml")
     if not app_match:
         raise ValueError("Could not locate APP_VERSION in src/core/version.py")
 
-    pyproject_ver = pyproject_match.group(1).strip()
     app_ver = app_match.group(1).strip()
     if pyproject_ver != version:
         raise ValueError(f"pyproject.toml version ({pyproject_ver}) does not match tag ({version})")
@@ -95,6 +124,8 @@ def build_release_notes(repo_root: Path, tag: str, *, verify_version: bool = Fal
             "",
             "### Docker Image (Linux amd64)",
             "",
+            "Published separately by the `Docker image` workflow once it succeeds for this stable tag:",
+            "",
             "```bash",
             f"docker pull {_GHCR_IMAGE}:{version}",
             "```",
@@ -102,7 +133,8 @@ def build_release_notes(repo_root: Path, tag: str, *, verify_version: bool = Fal
             "### Upgrade / Cập nhật",
             "",
             "- **Git:** `git pull && pip install -r requirements.txt`",
-            "- **Docker Compose:** `docker compose pull && docker compose up -d`",
+            "- **Docker Compose (source build / default `docker-compose.example.yml`):** `git pull && docker compose build && docker compose up -d --pull never --wait`",
+            f"- **Docker Compose (prebuilt GHCR image):** set `image: {_GHCR_IMAGE}:{version}` in `docker-compose.yml` (remove `build:`), then `docker compose pull && docker compose up -d --pull never --wait`",
             "",
         ]
     )

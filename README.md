@@ -321,7 +321,7 @@ curl "http://127.0.0.1:8000/api/v1/profiles/tiktok-us-02/cookies?format=netscape
 | **Warming** | `GET` / `POST /warming/tasks`, `POST /warming/tasks/{id}/{run,stop}`, `DELETE /warming/tasks/{id}` | Scheduled profile warming |
 | **Cores** | `GET /cores`, `POST /cores/{stage,activate,prune}` | Safe core staging &amp; activation |
 | **MCP** | `GET /mcp/setup?base_url=...` | Ready-to-paste MCP configs for AI clients |
-| **Updates** | `GET /updates?refresh=false` | Read-only GitHub Releases update check (6h cache; disable with `FOXPROFILE_UPDATE_CHECK=false`) |
+| **Updates** | `GET /updates?refresh=false` | Read-only GitHub Releases update check (6h cache; `FOXPROFILE_UPDATE_CHECK=false` disables automatic &amp; manual checks) |
 
 </details>
 
