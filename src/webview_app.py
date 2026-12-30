@@ -351,9 +351,10 @@ class _DesktopBridge:
             with contextlib.suppress(Exception):
                 set_data(empty, marker)
 
-    def clipboard_write(self, text: str) -> dict[str, Any]:
-        """Write text to macOS NSPasteboard and track it for exact-match cleanup."""
+    def clipboard_write(self, text: str, secret: bool = True) -> dict[str, Any]:
+        """Write text to macOS NSPasteboard; conceal and track for cleanup when secret."""
         val = str(text)
+        is_secret = secret is not False
         with self._clipboard_lock:
             if self._closed:
                 return {"supported": True, "ok": False}
@@ -365,8 +366,11 @@ class _DesktopBridge:
                 pb.clearContents()
                 ok = bool(pb.setString_forType_(val, str_type))
                 if ok:
-                    self._mark_macos_pasteboard_secret(pb)
-                    self._last_secret = val
+                    if is_secret:
+                        self._mark_macos_pasteboard_secret(pb)
+                        self._last_secret = val
+                    else:
+                        self._last_secret = None
                 return {"supported": True, "ok": ok}
             except Exception:
                 return {"supported": True, "ok": False}

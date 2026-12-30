@@ -372,6 +372,61 @@ def test_desktop_bridge_exposes_only_expected_js_api_methods():
     assert "bind" not in public_attrs
 
 
+def test_desktop_bridge_clipboard_write_non_secret_mode():
+    state = {"value": None, "markers": []}
+
+    class FakePasteboard:
+        def clearContents(self):
+            state["value"] = None
+            state["markers"].clear()
+
+        def setString_forType_(self, val, _t):
+            state["value"] = val
+            return True
+
+        def setData_forType_(self, _data, ptype):
+            state["markers"].append(ptype)
+            return True
+
+        def stringForType_(self, _t):
+            return state["value"]
+
+    fake_appkit = SimpleNamespace(NSPasteboardTypeString="public.utf8-plain-text")
+    pb = FakePasteboard()
+    bridge = webview_app._DesktopBridge(_appkit=fake_appkit, _pasteboard_factory=lambda: pb)
+
+    # Default secret=True sets ConcealedType + TransientType and tracks _last_secret
+    assert bridge.clipboard_write("secret-A") == {"supported": True, "ok": True}
+    assert state["value"] == "secret-A"
+    assert state["markers"] == [
+        "org.nspasteboard.ConcealedType",
+        "org.nspasteboard.TransientType",
+    ]
+    assert bridge._last_secret == "secret-A"
+
+    # Non-secret write sets no concealed markers and clears _last_secret so exit preserves it
+    assert bridge.clipboard_write("user@gmail.com", False) == {"supported": True, "ok": True}
+    assert state["value"] == "user@gmail.com"
+    assert state["markers"] == []
+    assert bridge._last_secret is None
+
+    # secret=None fails safe as secret
+    assert bridge.clipboard_write("secret-None", None) == {"supported": True, "ok": True}
+    assert state["value"] == "secret-None"
+    assert state["markers"] == [
+        "org.nspasteboard.ConcealedType",
+        "org.nspasteboard.TransientType",
+    ]
+    assert bridge._last_secret == "secret-None"
+
+    # Subsequent non-secret write followed by shutdown cleanup preserves clipboard content
+    assert bridge.clipboard_write("user@gmail.com", False) == {"supported": True, "ok": True}
+    bridge._cleanup_clipboard()
+    assert state["value"] == "user@gmail.com"
+    assert state["markers"] == []
+    assert bridge._last_secret is None
+
+
 def test_legacy_upgrade_and_restore_to_fresh_store(tmp_path, monkeypatch):
     source = tmp_path / "source"
     source.mkdir()
