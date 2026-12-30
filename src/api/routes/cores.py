@@ -17,6 +17,11 @@ class StageRequest(BaseModel):
     confirm_download: StrictBool = False
 
 
+class CancelStageRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    job_id: str | None = None
+
+
 @router.get("")
 def inventory() -> dict:
     return cores.inventory()
@@ -30,6 +35,26 @@ def stage(request: StageRequest) -> dict:
         )
     except (ValueError, OSError, FetchError) as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@router.post("/stage/start")
+def start_stage(request: StageRequest) -> dict:
+    try:
+        return cores.start_stage(
+            request.engine, request.version, confirm_download=request.confirm_download
+        )
+    except (ValueError, OSError, FetchError) as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@router.get("/stage/status")
+def stage_status() -> dict:
+    return cores.stage_status()
+
+
+@router.post("/stage/cancel")
+def cancel_stage(request: CancelStageRequest | None = None) -> dict:
+    return cores.cancel_stage(request.job_id if request else None)
 
 
 class ApplyRequest(StageRequest):

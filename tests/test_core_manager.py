@@ -139,6 +139,7 @@ def test_marker_escape_or_wrong_hash_is_not_installed(tmp_path, fixture_core):
 def test_camoufox_inventory_does_not_use_mutable_resolver(tmp_path, monkeypatch):
     from camoucat import multiversion, pkgman
 
+    monkeypatch.setenv("FOXPROFILE_CORE_HOME", str(tmp_path / "staging"))
     config = tmp_path / "config.json"
     config.write_text("{}")
     monkeypatch.setattr(multiversion, "CONFIG_FILE", config)
@@ -1298,6 +1299,8 @@ def _camoufox_test_env(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "PROFILES_FILE", str(store))
     monkeypatch.setenv("FOXPROFILE_CORE_HOME", str(staging))
     monkeypatch.setenv("FOXPROFILE_CORE_BACKUP_HOME", str(backups))
+    monkeypatch.delenv("CAMOUCAT_EXECUTABLE_PATH", raising=False)
+    monkeypatch.delenv("CAMOUFOX_EXECUTABLE_PATH", raising=False)
     monkeypatch.setattr(cores, "_stack", lambda: dict(cores.PAIRED_STACK))
     monkeypatch.setattr(cores, "host_platform", lambda: "macos")
     monkeypatch.setattr(cores.platform, "machine", lambda: "arm64")
@@ -1305,20 +1308,20 @@ def _camoufox_test_env(tmp_path, monkeypatch):
 
     def _stage_bundle(ver: str) -> Path:
         root = staging / "camoufox" / ver
-        exe = root / "Camoucat.app" / "Contents" / "MacOS" / "camoucat"
-        res = root / "Camoucat.app" / "Contents" / "Resources"
+        asset = cores.CAMOUFOX_RELEASES[ver].asset_for("macos")
+        exe = root / asset.executable
+        res = exe.parent.parent / "Resources"
         exe.parent.mkdir(parents=True, exist_ok=True)
         res.mkdir(parents=True, exist_ok=True)
         exe.write_bytes(f"bin-{ver}".encode())
         (res / "application.ini").write_text(f"[App]\nVersion={ver}\n", encoding="utf-8")
-        marker = root / ".ronc-core.json"
-        rel = cores.CAMOUFOX_RELEASES[ver]
+        marker = root / fetch.MARKER
         marker.write_text(
             json.dumps(
                 {
                     "version": ver,
-                    "sha256": rel.asset_for("macos").sha256,
-                    "executable": "Camoucat.app/Contents/MacOS/camoucat",
+                    "sha256": asset.sha256,
+                    "executable": asset.executable,
                 }
             )
         )
@@ -1326,25 +1329,7 @@ def _camoufox_test_env(tmp_path, monkeypatch):
 
     exe_158 = _stage_bundle(cores.CAMOUFOX_LEGACY_VERSION)
     exe_159 = _stage_bundle(cores.CAMOUFOX_VERSION)
-    monkeypatch.setattr(
-        cores,
-        "fetch",
-        type(
-            "F",
-            (),
-            {
-                "engine_home": staticmethod(lambda: tmp_path / "chrome_home"),
-                "installed_executable": staticmethod(lambda ver=None: None),
-                "installed_release": staticmethod(
-                    lambda rel, sroot: (
-                        (sroot / rel.version / "Camoucat.app/Contents/MacOS/camoucat")
-                        if (sroot / rel.version / ".ronc-core.json").is_file()
-                        else None
-                    )
-                ),
-            },
-        ),
-    )
+    monkeypatch.setenv("FOXPROFILE_CHROME_HOME", str(tmp_path / "chrome_home"))
     monkeypatch.setattr(
         cores, "_camoufox_cache_dirs", lambda: (tmp_path / "cc_empty", tmp_path / "cf_empty")
     )
@@ -1410,6 +1395,124 @@ def test_camoufox_strict_provenance_and_stage_marker_mismatch(tmp_path, monkeypa
     ini.write_text("[App]\nVersion=158.0.1-beta.41\n")
     with pytest.raises(cores.CoreError, match="does not match expected"):
         cores.bound_executable("camoufox", cores.CAMOUFOX_VERSION)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="No pruning on Windows")
+def test_foreign_stage_survives_prune_for_unbound_profiles(tmp_path, monkeypatch):
+    from chrome_engine import release
+    from src.models.profile import Profile
+
+    pm, bl, data, _, staging, _, mac, _ = _camoufox_test_env(tmp_path, monkeypatch)
+    old = cores.CAMOUFOX_LEGACY_VERSION
+    assert cores.resolve_camoufox_executable(version=old) == (mac, old)
+    for engine in ("camoufox", "chrome"):
+        pm.profiles[engine] = Profile(engine, os_type="macos", engine=engine)
+        (data / engine).mkdir()
+    pm.save_profiles(strict=True)
+    (data / "camoufox/compatibility.ini").write_text(f"[Compatibility]\nLastVersion={old}_1/1\n")
+    ver = release.LEGACY_148_VERSION
+    (data / "chrome/Default").mkdir()
+    (data / "chrome/Default/Preferences").write_text(
+        json.dumps({"extensions": {"last_chrome_version": ver}})
+    )
+    (data / "chrome/Default/Cookies").write_bytes(b"fixture")
+    asset = cores.RELEASES[ver].asset_for("macos")
+    root = staging / "chrome" / ver
+    exe = root / asset.executable
+    exe.parent.mkdir(parents=True)
+    exe.write_bytes(b"fixture")
+    (root / fetch.MARKER).write_text(
+        json.dumps(dict(version=ver, sha256=asset.sha256, executable=asset.executable))
+    )
+    with monkeypatch.context() as mp:
+        mp.setattr(cores, "host_platform", lambda: "linux-x64")
+        mp.setattr(release, "default_version", lambda: "158.0.8127.89")
+        assert cores.resolve_camoufox_executable(version=old) == (None, None)
+        assert cores.resolve_legacy_unbound_chrome_executable(ver) is None
+        result = cores.prune_unused(pm, bl, confirm_prune=True)
+        assert result["removed_cores"] == [f"camoufox:{cores.CAMOUFOX_VERSION}"]
+    assert cores.resolve_camoufox_executable(version=old) == (mac, old)
+    assert fetch.installed_release(cores.RELEASES[ver], root.parent) == exe
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="No pruning on Windows")
+def test_prune_skips_unstaged_other_host_chrome_version(tmp_path, monkeypatch):
+    from chrome_engine import release
+    from src.models.profile import Profile
+
+    pm, bl, data, _, staging, _, _, _ = _camoufox_test_env(tmp_path, monkeypatch)
+    # Mac-created unbound Fury 158 profile (macOS-only release, active cache only, not staged).
+    pdir = data / "mac_fury_158"
+    (pdir / "Default").mkdir(parents=True)
+    (pdir / "Last Version").write_text("158.0.8127.89", encoding="utf-8")
+    (pdir / "Default" / "Preferences").write_text(
+        json.dumps({"extensions": {"last_chrome_version": "158.0.8127.89"}}), encoding="utf-8"
+    )
+    (pdir / "Default" / "Cookies").write_bytes(b"fixture")
+    pm.profiles["mac_fury_158"] = Profile("mac_fury_158", os_type="macos", engine="chrome")
+    pm.save_profiles(strict=True)
+
+    unused = staging / "chrome" / "148.0.7778.215"
+    unused.mkdir(parents=True)
+    (unused / "chrome").write_bytes(b"fixture")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(cores, "host_platform", lambda: "linux-x64")
+        mp.setattr(release, "host_platform", lambda: "linux-x64")
+        assert cores.resolve_legacy_unbound_chrome_executable("158.0.8127.89") is None
+        result = cores.prune_unused(pm, bl, confirm_prune=True)
+        assert "chrome:148.0.7778.215" in result["removed_cores"]
+    assert not unused.exists()
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+def test_staged_camoufox_stack_drift_blocks_launch_not_retention(tmp_path, monkeypatch, explicit):
+    from src.models.profile import Profile
+    from src.services.browser.lease import profile_lease
+
+    pm, bl, data, _, _, _, _, exe = _camoufox_test_env(tmp_path, monkeypatch)
+    pm.profiles["qa"] = Profile("qa", os_type="macos", engine="camoufox")
+    pm.save_profiles(strict=True)
+    profile = data / "qa"
+    profile.mkdir()
+    if explicit:
+        (profile / "compatibility.ini").write_text(
+            f"[Compatibility]\nLastVersion={cores.CAMOUFOX_VERSION}_1/1\n"
+        )
+    monkeypatch.setattr(cores, "_stack", lambda: dict(cores.PAIRED_STACK, camoucore="0.10.0"))
+    with profile_lease(profile), pytest.raises(cores.CoreError, match="reviewed runtime stack"):
+        cores.resolve_camoufox_launch_target("qa", profile, "")
+    if sys.platform != "win32":
+        cores.prune_unused(pm, bl, confirm_prune=True)
+        assert exe.is_file()
+
+
+def test_invalid_camoufox_ini_blocks_inventory_sync_and_async_reuse(tmp_path, monkeypatch):
+    import time
+
+    _, _, _, _, _, _, _, exe = _camoufox_test_env(tmp_path, monkeypatch)
+    monkeypatch.setattr(cores, "_camoufox_inventory", lambda: {"engine": "camoufox"})
+    monkeypatch.setattr(cores, "_STAGE_JOB", None)
+    monkeypatch.setattr(cores, "_STAGE_CANCEL", None)
+    monkeypatch.setattr(fetch, "download", lambda *a, **kw: pytest.fail("unexpected download"))
+    version = cores.CAMOUFOX_VERSION
+    ini = exe.parent.parent / "Resources/application.ini"
+    ini.write_text("[App]\nVersion=158.0.1-beta.41\n")
+    row = cores.inventory()["candidates"][0]
+    assert not row["staged"] and not row["can_stage"] and not row["can_activate"]
+    assert "does not match expected" in row["blocked_reason"]
+    with pytest.raises(cores.CoreError, match="does not match expected"):
+        cores.stage("camoufox", version, confirm_download=True)
+    cores.start_stage("camoufox", version, confirm_download=True)
+    deadline = time.monotonic() + 3
+    while cores._STAGE_LOCK.locked() and time.monotonic() < deadline:
+        time.sleep(0.01)
+    job = cores.stage_status()["job"]
+    assert job["status"] == "error" and not job["staged"]
+    assert "does not match expected" in job["error"]
+    assert exe.is_file()
+    ini.write_text(f"[App]\nVersion={version}\n")
+    assert cores.stage("camoufox", version, confirm_download=True)["staged"]
 
 
 @pytest.mark.skipif(
@@ -1770,6 +1873,7 @@ def test_managed_runners_fail_closed_on_missing_store(tmp_path, monkeypatch):
 def test_camoufox_cache_shadow_and_linux_binary_resolution(tmp_path, monkeypatch):
     from src.services.browser import cores as c
 
+    monkeypatch.setenv("FOXPROFILE_CORE_HOME", str(tmp_path / "staging"))
     monkeypatch.delenv("CAMOUCAT_EXECUTABLE_PATH", raising=False)
     monkeypatch.delenv("CAMOUFOX_EXECUTABLE_PATH", raising=False)
     monkeypatch.setattr(c.platform, "system", lambda: "Darwin")
@@ -2007,3 +2111,685 @@ def test_backup_and_apply_rejects_symlinked_backup_home(tmp_path, monkeypatch):
     assert list(real_bkp.iterdir()) == []
     assert not backups.exists() or list(backups.iterdir()) == []
     assert json.loads(store.read_text())["sym"]["core_version"] is None
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="Core apply/prune is blocked on Windows until backup ACL verification is supported",
+)
+@pytest.mark.parametrize("override", [False, True])
+def test_camoufox_apply_refuses_unknown_previous_version(tmp_path, monkeypatch, override):
+    from src.models.profile import Profile
+
+    pm, bl, data, store, _, backups, _, _ = _camoufox_test_env(tmp_path, monkeypatch)
+    pm.profiles["qa"] = Profile("qa", os_type="macos", engine="camoufox")
+    pm.save_profiles(strict=True)
+    (data / "qa").mkdir()
+    before = store.read_bytes()
+    cache = tmp_path / "cc_empty/browsers/official/current"
+    exe = cache / "Camoucat.app/Contents/MacOS/camoucat"
+    exe.parent.mkdir(parents=True)
+    exe.write_bytes(b"fixture")
+    if override:
+        monkeypatch.setenv("CAMOUCAT_EXECUTABLE_PATH", str(exe))
+    else:
+        (cache / "version.json").write_text("{}")
+        ini = exe.parent.parent / "Resources/application.ini"
+        ini.parent.mkdir()
+        ini.write_text("not an INI")
+    assert cores.resolve_camoufox_executable() == (exe, None)
+    with pytest.raises(cores.CoreError, match="Cannot establish current/target"):
+        cores.backup_and_apply(
+            pm,
+            bl,
+            "qa",
+            "camoufox",
+            cores.CAMOUFOX_VERSION,
+            confirm_backup=True,
+            confirm_apply=True,
+        )
+    assert pm.profiles["qa"].core_version is None
+    assert store.read_bytes() == before
+    assert not list(backups.glob("core-*"))
+    assert cores.prune_unused(pm, bl, confirm_prune=True)["removed_backups"] == 0
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="Core apply/prune is blocked on Windows until backup ACL verification is supported",
+)
+def test_camoufox_legacy_158_backup_and_apply_allowed_without_old_binary(tmp_path, monkeypatch):
+    import shutil
+
+    from src.models.profile import Profile
+    from src.services.browser.lease import profile_lease
+
+    pm, bl, data, _, staging, backups, _, _ = _camoufox_test_env(tmp_path, monkeypatch)
+    # Remove legacy 158 runtime to mirror a host that only has Camoucat 159.
+    shutil.rmtree(staging / "camoufox" / cores.CAMOUFOX_LEGACY_VERSION)
+    pm.profiles["legacy_user"] = Profile(
+        "legacy_user", os_type="macos", engine="camoufox", core_version=None
+    )
+    pm._profile_instance_id["legacy_user"] = "inst-legacy"
+    pm.save_profiles(strict=True)
+    pdir = data / "legacy_user"
+    pdir.mkdir()
+    (pdir / "compatibility.ini").write_text("[Compatibility]\nLastVersion=158.0.1-beta.41_1/1\n")
+    (pdir / "prefs.js").write_text("legacy-prefs")
+
+    # Direct launch still refuses silent 158->159 upgrade with actionable guidance.
+    with profile_lease(pdir), pytest.raises(cores.CoreError) as exc_info:
+        cores.resolve_camoufox_launch_target("legacy_user", pdir, "")
+    msg = str(exc_info.value)
+    assert "Required Camoufox runtime (158.0.1-beta.41) is not installed" in msg
+    assert "Browser cores" in msg
+    assert cores.CAMOUFOX_VERSION in msg
+
+    # Windows gives accurate guidance instead of pointing to a disabled Back up and apply action.
+    with profile_lease(pdir), monkeypatch.context() as mp:
+        mp.setattr(cores, "resolve_camoufox_executable", lambda **_kw: (None, None))
+        mp.setattr(cores.os, "name", "nt")
+        with pytest.raises(cores.CoreError) as win_exc:
+            cores.resolve_camoufox_launch_target("legacy_user", pdir, "")
+    win_msg = str(win_exc.value)
+    assert "Required Camoufox runtime (158.0.1-beta.41) is not installed" in win_msg
+    assert "Back up and apply" not in win_msg
+    assert "Windows" in win_msg
+    assert "Staging alone" in win_msg
+
+    # Backed-up upgrade to 159 succeeds and writes a valid receipt with previous_executable=None.
+    res = cores.backup_and_apply(
+        pm,
+        bl,
+        "legacy_user",
+        "camoufox",
+        cores.CAMOUFOX_VERSION,
+        confirm_backup=True,
+        confirm_apply=True,
+    )
+    assert res["applied"] is True
+    receipt = json.loads(Path(res["recovery_manifest"]).read_text(encoding="utf-8"))
+    assert receipt["previous_core"] == cores.CAMOUFOX_LEGACY_VERSION
+    assert receipt["target_core"] == cores.CAMOUFOX_VERSION
+    assert receipt["previous_executable"] is None
+    assert Path(res["backup_path"]).is_file()
+
+    # Pending migration launch guard and prune both accept previous_executable=None.
+    with profile_lease(pdir):
+        cores.verify_pending_camoufox_migration(
+            "legacy_user", pdir, cores.CAMOUFOX_LEGACY_VERSION, cores.CAMOUFOX_VERSION
+        )
+    pruned = cores.prune_unused(pm, bl, confirm_prune=True)
+    assert pruned["removed_backups"] == 0
+    assert len(list(backups.glob("core-*"))) == 1
+
+
+def test_camoufox_new_user_staged_fallback_without_overriding_active_or_legacy(
+    tmp_path, monkeypatch
+):
+    from camoucat import multiversion
+
+    from src.services.browser.lease import profile_lease
+
+    _, _, data, _, staging, _, exe_158, exe_159 = _camoufox_test_env(tmp_path, monkeypatch)
+    # Isolate camoucat.multiversion from host ~/Library/Caches/camoucat.
+    empty_mv = tmp_path / "cc_empty"
+    empty_mv.mkdir(exist_ok=True)
+    monkeypatch.setattr(multiversion, "CONFIG_FILE", empty_mv / "config.json")
+    monkeypatch.setattr(multiversion, "BROWSERS_DIR", empty_mv / "browsers")
+    monkeypatch.setattr(multiversion, "list_installed", lambda: [])
+    monkeypatch.delenv("CAMOUCAT_EXECUTABLE_PATH", raising=False)
+    monkeypatch.delenv("CAMOUFOX_EXECUTABLE_PATH", raising=False)
+    # Empty active caches, only staged 159 present.
+    import shutil
+
+    shutil.rmtree(staging / "camoufox" / cores.CAMOUFOX_LEGACY_VERSION)
+    inv = cores._camoufox_inventory()
+    assert inv["installed"] is True
+    assert inv["selected_version"] == cores.CAMOUFOX_VERSION
+    assert Path(inv["executable"]) == exe_159
+
+    # New empty profile resolves to staged 159.
+    new_dir = data / "brand_new"
+    new_dir.mkdir()
+    with profile_lease(new_dir):
+        resolved, pending = cores.resolve_camoufox_launch_target("brand_new", new_dir, "")
+    assert resolved == exe_159
+    assert pending is False
+
+    # Legacy 158 profile STILL refuses silent fallback to staged 159.
+    old_dir = data / "old_158"
+    old_dir.mkdir()
+    (old_dir / "compatibility.ini").write_text("[Compatibility]\nLastVersion=158.0.1-beta.41_1/1\n")
+    with profile_lease(old_dir), pytest.raises(cores.CoreError, match="158.0.1-beta.41"):
+        cores.resolve_camoufox_launch_target("old_158", old_dir, "")
+
+    # Active cache always takes priority over staged fallback.
+    fox = tmp_path / "cf_active"
+    ver_dir = fox / "browsers" / "official" / "158.0.1-beta.41-9038f86d"
+    act_exe = ver_dir / "Camoufox.app" / "Contents" / "MacOS" / "camoufox"
+    act_res = ver_dir / "Camoufox.app" / "Contents" / "Resources"
+    act_exe.parent.mkdir(parents=True)
+    act_res.mkdir(parents=True)
+    act_exe.write_bytes(b"active-158")
+    (ver_dir / "version.json").write_text('{"version": "158.0.1", "build": "beta.41"}')
+    (act_res / "application.ini").write_text("[App]\nVersion=158.0.1-beta.41\n")
+    (fox / "config.json").write_text(
+        json.dumps({"active_version": "browsers/official/158.0.1-beta.41-9038f86d"})
+    )
+    monkeypatch.setattr(cores, "_camoufox_cache_dirs", lambda: (tmp_path / "cc_empty", fox))
+    assert cores.resolve_camoufox_executable() == (act_exe, cores.CAMOUFOX_LEGACY_VERSION)
+
+
+@pytest.mark.parametrize(
+    "plat,expected_exe,expected_size",
+    [
+        ("macos", "Camoucat.app/Contents/MacOS/camoucat", 1329434980),
+        ("windows-x64", "camoucat.exe", 1354248940),
+        ("linux-x64", "camoucat-bin", 1339237509),
+    ],
+)
+def test_camoufox_cross_os_staging_assets_win_and_linux(
+    tmp_path, monkeypatch, plat, expected_exe, expected_size
+):
+    monkeypatch.setenv("FOXPROFILE_CORE_HOME", str(tmp_path / "staging"))
+    monkeypatch.setenv("FOXPROFILE_CHROME_HOME", str(tmp_path / "chrome"))
+    monkeypatch.setattr(cores, "host_platform", lambda: plat)
+    monkeypatch.setattr(cores, "_stack", lambda: dict(cores.PAIRED_STACK))
+    monkeypatch.setattr(
+        cores,
+        "_camoufox_inventory",
+        lambda: {"engine": "camoufox", "selected_version": None, "installed": False},
+    )
+    monkeypatch.setattr(fetch, "installed_executable", lambda: None)
+    data = cores.inventory()
+    cam = next(c for c in data["candidates"] if c["engine"] == "camoufox")
+    assert cam["can_stage"] is True
+    assert cam["blocked_reason"] is None
+    assert cam["size_bytes"] == expected_size
+    assert cores.CAMOUFOX_RELEASE.asset_for(plat).executable == expected_exe
+
+
+def test_async_stage_job_progress_cancel_and_api_endpoints(tmp_path, monkeypatch, fixture_core):
+    import threading
+    import time
+    from unittest.mock import patch
+
+    from src.api import app, auth
+    from src.core import config
+    from src.core.container import Container
+    from src.services.profile import manager
+
+    for module in (config, manager):
+        monkeypatch.setattr(module, "PROFILES_FILE", str(tmp_path / "profiles.json"))
+        monkeypatch.setattr(module, "DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("FOXPROFILE_CORE_BACKUP_HOME", str(tmp_path / "backups"))
+    release, asset = fixture_core
+    token = "z" * 32
+    monkeypatch.setattr(app, "API_TOKEN", token)
+    monkeypatch.setattr(auth, "API_TOKEN", token)
+    monkeypatch.setattr(fetch, "installed_executable", lambda: None)
+    monkeypatch.setattr(cores, "_STAGE_JOB", None)
+    monkeypatch.setattr(cores, "_STAGE_CANCEL", None)
+
+    started_ev = threading.Event()
+    allow_finish_ev = threading.Event()
+    mode = {"cancel": False}
+
+    def fake_install_release(rel, ast, dest, *, prepare=None, progress=None, cancel_event=None):
+        if progress:
+            progress(ast.size // 2, ast.size)
+        started_ev.set()
+        if mode["cancel"]:
+            assert cancel_event is not None
+            assert cancel_event.wait(timeout=3.0)
+            raise fetch.InstallCancelled("cancelled")
+        allow_finish_ev.wait(timeout=3.0)
+        if progress:
+            progress(ast.size, ast.size)
+        exe = dest / rel.version / ast.executable
+        exe.parent.mkdir(parents=True, exist_ok=True)
+        exe.write_bytes(b"bin")
+        if prepare:
+            prepare(dest / rel.version, exe)
+        return exe
+
+    monkeypatch.setattr(fetch, "install_release", fake_install_release)
+    client = TestClient(app.create_app(Container()))
+    headers = {"Authorization": f"Bearer {token}"}
+
+    # Auth guard + validation errors.
+    assert client.get("/api/v1/cores/stage/status").status_code == 401
+    assert (
+        client.post(
+            "/api/v1/cores/stage/start",
+            headers=headers,
+            json={"engine": "chrome", "version": release.version, "confirm_download": False},
+        ).status_code
+        == 409
+    )
+
+    # 1. Start async stage -> poll mid-flight progress -> complete.
+    r_start = client.post(
+        "/api/v1/cores/stage/start",
+        headers=headers,
+        json={"engine": "chrome", "version": release.version, "confirm_download": True},
+    )
+    assert r_start.status_code == 200
+    job = r_start.json()
+    assert job["status"] == "running"
+    assert job["total_bytes"] == asset.size
+    assert started_ev.wait(timeout=3.0)
+
+    mid = client.get("/api/v1/cores/stage/status", headers=headers).json()
+    assert mid["active"] is True
+    assert mid["job"]["job_id"] == job["job_id"]
+    assert mid["job"]["downloaded_bytes"] == asset.size // 2
+    assert mid["job"]["percent"] > 0
+
+    allow_finish_ev.set()
+    for _ in range(50):
+        st = client.get("/api/v1/cores/stage/status", headers=headers).json()
+        if not st["active"]:
+            break
+        time.sleep(0.02)
+    assert st["active"] is False
+    assert st["job"]["status"] == "done"
+    assert st["job"]["percent"] == 100.0
+    assert st["job"]["staged"] is True
+
+    # 2. Start another async stage -> cancel cleanly (plus wrong-ID, empty-body, stale-ID, 422).
+    started_ev.clear()
+    mode["cancel"] = True
+    r_start2 = client.post(
+        "/api/v1/cores/stage/start",
+        headers=headers,
+        json={"engine": "chrome", "version": release.version, "confirm_download": True},
+    )
+    assert r_start2.status_code == 200
+    job2 = r_start2.json()
+    assert started_ev.wait(timeout=3.0)
+    # Wrong job_id is a no-op; running job remains active.
+    r_wrong = client.post(
+        "/api/v1/cores/stage/cancel",
+        headers=headers,
+        json={"job_id": "wrong-job-id"},
+    )
+    assert r_wrong.status_code == 200
+    assert r_wrong.json()["cancelling"] is False
+    assert client.get("/api/v1/cores/stage/status", headers=headers).json()["active"] is True
+    # Unknown field rejected with 422; non-strict confirm_download rejected with 422.
+    assert (
+        client.post(
+            "/api/v1/cores/stage/cancel",
+            headers=headers,
+            json={"extra": 1},
+        ).status_code
+        == 422
+    )
+    assert (
+        client.post(
+            "/api/v1/cores/stage/start",
+            headers=headers,
+            json={"engine": "chrome", "version": release.version, "confirm_download": "true"},
+        ).status_code
+        == 422
+    )
+    # Empty body cancels the currently running job via the API's optional-body contract.
+    r_cancel = client.post("/api/v1/cores/stage/cancel", headers=headers)
+    assert r_cancel.status_code == 200
+    assert r_cancel.json()["cancelling"] is True
+    for _ in range(50):
+        st2 = client.get("/api/v1/cores/stage/status", headers=headers).json()
+        if not st2["active"]:
+            break
+        time.sleep(0.02)
+    assert st2["active"] is False
+    assert st2["job"]["status"] == "cancelled"
+    # Stale job_id after completion is a no-op.
+    r_stale = client.post(
+        "/api/v1/cores/stage/cancel",
+        headers=headers,
+        json={"job_id": job2["job_id"]},
+    )
+    assert r_stale.status_code == 200
+    assert r_stale.json()["cancelling"] is False
+
+    # Setup exceptions must not publish a phantom worker or block Prune/Start.
+    with patch.object(cores, "uuid") as ids:
+        ids.uuid4.side_effect = OSError("UUID unavailable")
+        failure = client.post(
+            "/api/v1/cores/stage/start",
+            headers=headers,
+            json={"engine": "chrome", "version": release.version, "confirm_download": True},
+        )
+        assert failure.status_code == 409 and "UUID unavailable" in failure.json()["detail"]
+    assert not cores._STAGE_LOCK.locked()
+    with patch.object(cores, "time", wraps=time) as clock:
+        clock.monotonic.side_effect = KeyboardInterrupt
+        with pytest.raises(KeyboardInterrupt):
+            cores.start_stage("chrome", release.version, confirm_download=True)
+    assert cores.stage_status() == st2
+    if sys.platform != "win32":
+        assert (
+            client.post(
+                "/api/v1/cores/prune", headers=headers, json={"confirm_prune": True}
+            ).status_code
+            == 200
+        )
+
+    # 3. One-shot Thread.start() RuntimeError maps to HTTP 409, releases lock, allows retry.
+    orig_start = threading.Thread.start
+    injected = {"boom": True}
+
+    def flaky_start(self):
+        if injected["boom"] and self.name.startswith("core-stage-"):
+            injected["boom"] = False
+            raise RuntimeError("can't start new thread")
+        return orig_start(self)
+
+    monkeypatch.setattr(threading.Thread, "start", flaky_start)
+    r_fail = client.post(
+        "/api/v1/cores/stage/start",
+        headers=headers,
+        json={"engine": "chrome", "version": release.version, "confirm_download": True},
+    )
+    assert r_fail.status_code == 409
+    assert "can't start new thread" in r_fail.json()["detail"]
+    st_fail = client.get("/api/v1/cores/stage/status", headers=headers).json()
+    assert st_fail["active"] is False
+    assert st_fail["job"]["status"] == "error"
+
+    mode["cancel"] = False
+    allow_finish_ev.set()
+    r_retry = client.post(
+        "/api/v1/cores/stage/start",
+        headers=headers,
+        json={"engine": "chrome", "version": release.version, "confirm_download": True},
+    )
+    assert r_retry.status_code == 200
+    for _ in range(50):
+        st_retry = client.get("/api/v1/cores/stage/status", headers=headers).json()
+        if not st_retry["active"]:
+            break
+        time.sleep(0.02)
+    assert st_retry["job"]["status"] == "done"
+
+
+@pytest.mark.parametrize("worker_first", [False, True])
+def test_interrupted_stage_start_has_one_lock_owner(fixture_core, monkeypatch, worker_first):
+    import threading
+
+    release, _ = fixture_core
+    entered = threading.Event()
+    resume = threading.Event()
+    workers = []
+    start = threading.Thread.start
+
+    def execute(*args, **kwargs):
+        entered.set()
+        assert resume.wait(5)
+        raise fetch.InstallCancelled("fixture")
+
+    def interrupted_start(thread):
+        workers.append(thread)
+        if worker_first:
+            start(thread)
+            assert entered.wait(5)
+        raise KeyboardInterrupt
+
+    lock = threading.Lock()
+    monkeypatch.setattr(cores, "_STAGE_LOCK", lock)
+    monkeypatch.setattr(cores, "_STAGE_JOB", None)
+    monkeypatch.setattr(cores, "_STAGE_CANCEL", None)
+    monkeypatch.setattr(cores, "_execute_stage_locked", execute)
+    monkeypatch.setattr(threading.Thread, "start", interrupted_start)
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            cores.start_stage("chrome", release.version, confirm_download=True)
+        assert cores.stage_status()["active"] is worker_first
+        assert lock.locked() is worker_first
+        if not worker_first:
+            # A subsequent operation owns the lock before the late worker runs.
+            assert lock.acquire(blocking=False)
+            start(workers[0])
+    finally:
+        resume.set()
+        if workers and workers[0].ident is not None:
+            workers[0].join(5)
+            assert not workers[0].is_alive()
+    assert entered.is_set() is worker_first
+    assert lock.locked() is not worker_first
+    assert cores.stage_status()["job"]["status"] == ("cancelled" if worker_first else "error")
+
+
+def test_camoufox_real_marker_rejects_foreign_os_and_protects_prune(tmp_path, monkeypatch):
+    from camoucat import multiversion
+
+    from src.core import config
+    from src.models.profile import Profile
+    from src.services.browser.launcher import BrowserLauncher
+    from src.services.profile import manager
+
+    data = tmp_path / "data"
+    store = tmp_path / "profiles.json"
+    staging = tmp_path / "staging"
+    backups = tmp_path / "backups"
+    empty_mv = tmp_path / "cc_empty"
+    data.mkdir()
+    empty_mv.mkdir()
+    monkeypatch.setattr(manager, "DATA_DIR", str(data))
+    monkeypatch.setattr(manager, "PROFILES_FILE", str(store))
+    monkeypatch.setattr(config, "DATA_DIR", str(data))
+    monkeypatch.setattr(config, "PROFILES_FILE", str(store))
+    monkeypatch.setenv("FOXPROFILE_CORE_HOME", str(staging))
+    monkeypatch.setenv("FOXPROFILE_CORE_BACKUP_HOME", str(backups))
+    monkeypatch.setenv("FOXPROFILE_CHROME_HOME", str(tmp_path / "chrome_home"))
+    monkeypatch.delenv("CAMOUCAT_EXECUTABLE_PATH", raising=False)
+    monkeypatch.delenv("CAMOUFOX_EXECUTABLE_PATH", raising=False)
+    monkeypatch.setattr(cores, "_stack", lambda: dict(cores.PAIRED_STACK))
+    monkeypatch.setattr(cores, "_camoufox_cache_dirs", lambda: (empty_mv, tmp_path / "cf_empty"))
+    monkeypatch.setattr(multiversion, "CONFIG_FILE", empty_mv / "config.json")
+    monkeypatch.setattr(multiversion, "BROWSERS_DIR", empty_mv / "browsers")
+    monkeypatch.setattr(multiversion, "list_installed", lambda: [])
+    monkeypatch.setattr(fetch, "installed_executable", lambda ver=None: None)
+
+    def _write_real_stage(plat: str) -> tuple[Path, Path]:
+        rel = cores.CAMOUFOX_RELEASE
+        asset = rel.asset_for(plat)
+        root = staging / "camoufox" / rel.version
+        if root.exists():
+            import shutil
+
+            shutil.rmtree(root)
+        exe = root / asset.executable
+        exe.parent.mkdir(parents=True, exist_ok=True)
+        exe.write_bytes(f"bin-{plat}".encode())
+        (root / "application.ini").write_text(f"[App]\nVersion={rel.version}\n", encoding="utf-8")
+        marker = root / fetch.MARKER
+        marker.write_text(
+            json.dumps(
+                {
+                    "version": rel.version,
+                    "sha256": asset.sha256,
+                    "executable": asset.executable,
+                }
+            ),
+            encoding="utf-8",
+        )
+        return exe, marker
+
+    # 1. Stage valid Windows 159 build (real .installed marker), then inspect from Linux.
+    win_exe, win_marker = _write_real_stage("windows-x64")
+    monkeypatch.setattr(cores, "host_platform", lambda: "linux-x64")
+    monkeypatch.setattr(cores.platform, "system", lambda: "Linux")
+
+    assert cores.resolve_camoufox_executable() == (None, None)
+    assert cores.resolve_camoufox_executable(version=cores.CAMOUFOX_VERSION) == (None, None)
+    inv_foreign = cores.inventory()
+    cam_foreign = next(c for c in inv_foreign["candidates"] if c["engine"] == "camoufox")
+    assert cam_foreign["staged"] is False
+    assert cam_foreign["can_stage"] is False
+    assert "another operating system" in (cam_foreign["blocked_reason"] or "")
+
+    with pytest.raises(cores.CoreError, match="another operating system"):
+        cores.bound_executable("camoufox", cores.CAMOUFOX_VERSION)
+
+    download_called = {"n": 0}
+    monkeypatch.setattr(
+        fetch,
+        "download",
+        lambda *a, **kw: download_called.__setitem__("n", download_called["n"] + 1),
+    )
+    with pytest.raises(cores.CoreError, match="another operating system"):
+        cores.stage("camoufox", cores.CAMOUFOX_VERSION, confirm_download=True)
+    assert download_called["n"] == 0
+    assert win_exe.is_file() and win_marker.is_file()
+
+    # 2. Matching Linux build with real .installed marker resolves, reuses, and is protected on prune.
+    lin_exe, _ = _write_real_stage("linux-x64")
+    inv_ok = cores.inventory()
+    cam_ok = next(c for c in inv_ok["candidates"] if c["engine"] == "camoufox")
+    assert cam_ok["staged"] is True
+    assert cam_ok["can_stage"] is True
+    assert cores.resolve_camoufox_executable() == (lin_exe.resolve(), cores.CAMOUFOX_VERSION)
+    assert cores.resolve_camoufox_executable(version=cores.CAMOUFOX_VERSION) == (
+        lin_exe.resolve(),
+        cores.CAMOUFOX_VERSION,
+    )
+    reused = cores.stage("camoufox", cores.CAMOUFOX_VERSION, confirm_download=True)
+    assert reused["staged"] is True
+    assert download_called["n"] == 0
+
+    if sys.platform != "win32":
+        pm = manager.ProfileManager()
+        bl = BrowserLauncher()
+        pm.profiles["new_unbound"] = Profile(
+            "new_unbound", os_type="linux", engine="camoufox", core_version=None
+        )
+        pm.save_profiles(strict=True)
+        (data / "new_unbound").mkdir()
+        kept = cores.prune_unused(pm, bl, confirm_prune=True)
+        assert kept["removed_cores"] == []
+        assert lin_exe.is_file()
+
+        del pm.profiles["new_unbound"]
+        pm.save_profiles(strict=True)
+        removed = cores.prune_unused(pm, bl, confirm_prune=True)
+        assert removed["removed_cores"] == [f"camoufox:{cores.CAMOUFOX_VERSION}"]
+        assert not lin_exe.exists()
+
+
+def test_camoufox_active_cache_wins_over_staged_for_unbound_and_allows_prune(tmp_path, monkeypatch):
+    import shutil
+
+    from camoucat import multiversion
+
+    from src.models.profile import Profile
+    from src.services.browser.lease import profile_lease
+
+    pm, bl, data, _, staging, _, _, stg_159 = _camoufox_test_env(tmp_path, monkeypatch)
+    shutil.rmtree(staging / "camoufox" / cores.CAMOUFOX_LEGACY_VERSION)
+    ver = cores.CAMOUFOX_VERSION
+    cc_active = tmp_path / "cc_active"
+    ver_dir = cc_active / "browsers" / "official" / f"{ver}-active"
+    act_exe = ver_dir / "Camoucat.app" / "Contents" / "MacOS" / "camoucat"
+    act_res = ver_dir / "Camoucat.app" / "Contents" / "Resources"
+    act_exe.parent.mkdir(parents=True)
+    act_res.mkdir(parents=True)
+    act_exe.write_bytes(b"active-159")
+    (ver_dir / "version.json").write_text('{"version": "159.0", "build": "beta.48"}')
+    (act_res / "application.ini").write_text(f"[App]\nVersion={ver}\n")
+    (cc_active / "config.json").write_text(
+        json.dumps({"active_version": f"browsers/official/{ver}-active"})
+    )
+    monkeypatch.setattr(cores, "_camoufox_cache_dirs", lambda: (cc_active, tmp_path / "cf_empty"))
+    monkeypatch.setattr(multiversion, "CONFIG_FILE", cc_active / "config.json")
+    monkeypatch.setattr(multiversion, "BROWSERS_DIR", cc_active / "browsers")
+    monkeypatch.setattr(multiversion, "list_installed", lambda: [])
+
+    pdir = data / "unbound_159"
+    pdir.mkdir()
+    (pdir / "compatibility.ini").write_text(f"[Compatibility]\nLastVersion={ver}_1/1\n")
+    pm.profiles["unbound_159"] = Profile(
+        "unbound_159", os_type="macos", engine="camoufox", core_version=None
+    )
+    pm.save_profiles(strict=True)
+
+    # Active cache wins over staged copy for explicit version, even under stack drift.
+    with monkeypatch.context() as mp:
+        mp.setattr(cores, "_stack", lambda: dict(cores.PAIRED_STACK, camoucore="0.10.0"))
+        assert cores.resolve_camoufox_executable(version=ver) == (act_exe, ver)
+        with profile_lease(pdir):
+            resolved, pending = cores.resolve_camoufox_launch_target("unbound_159", pdir, "")
+        assert resolved == act_exe
+        assert pending is False
+
+    # Because active cache serves the unbound profile, prune can reclaim unused staged 159.
+    if sys.platform != "win32":
+        pruned = cores.prune_unused(pm, bl, confirm_prune=True)
+        assert pruned["removed_cores"] == [f"camoufox:{ver}"]
+        assert not stg_159.exists()
+        assert act_exe.is_file()
+
+        # Without active cache, staged 159 still serves unbound 159 and is protected on prune.
+        shutil.rmtree(cc_active)
+        asset = cores.CAMOUFOX_RELEASE.asset_for("macos")
+        root = staging / "camoufox" / ver
+        exe = root / asset.executable
+        res = exe.parent.parent / "Resources"
+        exe.parent.mkdir(parents=True)
+        res.mkdir(parents=True)
+        exe.write_bytes(b"staged-159")
+        (res / "application.ini").write_text(f"[App]\nVersion={ver}\n")
+        (root / fetch.MARKER).write_text(
+            json.dumps({"version": ver, "sha256": asset.sha256, "executable": asset.executable})
+        )
+        with profile_lease(pdir):
+            assert cores.resolve_camoufox_launch_target("unbound_159", pdir, "") == (
+                exe.resolve(),
+                False,
+            )
+        kept = cores.prune_unused(pm, bl, confirm_prune=True)
+        assert kept["removed_cores"] == []
+        assert exe.is_file()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="No pruning on Windows")
+def test_chrome_unbound_staged_stack_drift_retains_on_prune(tmp_path, monkeypatch):
+    from chrome_engine import release
+    from src.models.profile import Profile
+
+    pm, bl, data, _, staging, _, _, _ = _camoufox_test_env(tmp_path, monkeypatch)
+    ver = release.LEGACY_148_VERSION
+    pdir = data / "unbound_chrome_148"
+    (pdir / "Default").mkdir(parents=True)
+    (pdir / "Default" / "Preferences").write_text(
+        json.dumps({"extensions": {"last_chrome_version": ver}})
+    )
+    (pdir / "Default" / "Cookies").write_bytes(b"fixture")
+    pm.profiles["unbound_chrome_148"] = Profile(
+        "unbound_chrome_148", os_type="macos", engine="chrome", core_version=None
+    )
+    pm.save_profiles(strict=True)
+
+    asset = cores.RELEASES[ver].asset_for("macos")
+    root = staging / "chrome" / ver
+    exe = root / asset.executable
+    exe.parent.mkdir(parents=True)
+    exe.write_bytes(b"bin-148")
+    (root / fetch.MARKER).write_text(
+        json.dumps({"version": ver, "sha256": asset.sha256, "executable": asset.executable})
+    )
+    unused = staging / "chrome" / release.FURY_159_VERSION
+    unused.mkdir(parents=True)
+    (unused / "chrome").write_bytes(b"unused")
+
+    monkeypatch.setattr(cores, "_stack", lambda: dict(cores.PAIRED_STACK, camoucore="0.10.0"))
+    monkeypatch.setattr(fetch, "installed_executable", lambda *_a, **_k: None)
+    res = cores.prune_unused(pm, bl, confirm_prune=True)
+    assert res["pruned"] is True
+    assert f"chrome:{ver}" not in res["removed_cores"]
+    assert f"chrome:{release.FURY_159_VERSION}" in res["removed_cores"]
+    assert exe.is_file()
+    assert not unused.exists()

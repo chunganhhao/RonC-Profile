@@ -92,7 +92,7 @@ Cả app desktop native (`pywebview`) lẫn web panel VPS đều dùng chung gia
 
 - **Python 3.10 trở lên**
 - **Windows, macOS hoặc Linux** (CI kiểm thử tự động cả ba hệ điều hành)
-- Dung lượng trống: vài trăm MB cho Camoufox/Camoucat + GeoIP, thêm ~110–190 MB nếu dùng engine Chrome
+- Dung lượng trống: riêng tệp ZIP Camoucat 159 khoảng 1,33–1,35 GB tùy nền tảng. Cần thêm chỗ để giải nén, lưu GeoIP và sao lưu profile, cộng khoảng 110–190 MB nếu tải Chrome.
 
 ## Bắt đầu nhanh
 
@@ -225,9 +225,15 @@ Giới hạn đã biết:
 
 Mở **Quản lý core** ở thanh bên. Danh sách kiểm kê chỉ đọc. Tải staging chỉ dùng các bản nằm trong allowlist đã duyệt, kiểm SHA-256 và lưu tách biệt — không tự kích hoạt hay nhận URL/`latest` tùy ý.
 
-Muốn áp dụng cần **profile đã dừng**, core đã staging **cùng engine** và xác nhận riêng **backup cục bộ** lẫn **áp dụng**. App kiểm tra backup trước rồi chỉ đổi trường `core_version` cho lần mở sau; không khởi chạy browser hay reset fingerprint. Từ chối khi profile đang bận, có file khóa, dữ liệu đổi giữa chừng, thiếu runtime phục hồi hoặc hạ phiên bản.
+Muốn áp dụng cần **profile đã dừng**, core đã staging **cùng engine** và xác nhận riêng **backup cục bộ** lẫn **áp dụng**. App kiểm tra backup trước rồi chỉ đổi trường `core_version` cho lần mở sau; không khởi chạy browser hay reset fingerprint. App từ chối khi profile đang bận, có file khóa, dữ liệu đổi giữa chừng hoặc bạn chọn hạ phiên bản.
 
-Backup chứa cookie và dữ liệu đăng nhập — tuyệt đối không commit hay tải lên cloud (`core-backups` nằm cạnh cache engine với thư mục `0700` / tệp `0600` trên POSIX; đổi đường dẫn bằng `FOXPROFILE_CORE_HOME` và `FOXPROFILE_CORE_BACKUP_HOME`, ngoài thư mục dữ liệu profile/cache đang dùng). Phục hồi cần **snapshot cũ + runtime cũ tương ứng**; không có tự động rollback. Camoufox/Camoucat staging hiện hỗ trợ bộ macOS arm64 đã duyệt. Profile đã gắn `core_version` sẽ fail-closed nếu thiếu runtime. Windows hiện chỉ hỗ trợ xem/tải staging cho tới khi có kiểm tra ACL backup riêng tư.
+Camoufox/Camoucat hỗ trợ tải core trên macOS arm64, Linux x64 và Windows x64. Dùng thư mục `FOXPROFILE_CORE_HOME` riêng cho từng máy. Khi cache đang dùng trống, profile mới chưa gắn phiên bản có thể dùng core mặc định đã xác minh trong thư mục staging. Profile đã gắn `core_version` sẽ không tự chuyển sang bản khác nếu thiếu runtime. **Windows chỉ hỗ trợ xem và tải core** cho đến khi app kiểm tra được quyền riêng tư của bản backup.
+
+**Thiếu Camoufox 158:** Trên macOS/Linux, nếu profile **chưa gắn phiên bản** và `compatibility.ini` ghi nhận `158.0.1-beta.41`, bạn có thể chọn **Backup và áp dụng** để chuyển sang `159.0-beta.48` đã tải, ngay cả khi không còn tệp thực thi cũ. Chỉ tải core thì dữ liệu chưa chuyển. Giữ nguyên dữ liệu đến lần mở đầu tiên. Muốn phục hồi thủ công vẫn cần **snapshot cũ và runtime cũ tương ứng**.
+
+Backup chứa cookie và dữ liệu đăng nhập — tuyệt đối không commit hay tải lên cloud. Đặt backup tách biệt với staging, cache đang dùng và dữ liệu profile. Trên POSIX, thư mục backup có quyền `0700`, tệp có quyền `0600`. Bạn cần khôi phục thủ công.
+
+`FOXPROFILE_CORE_HOME` và `FOXPROFILE_CORE_BACKUP_HOME` cho phép đặt riêng đường dẫn staging và backup. Với đường dẫn chưa đặt, ứng dụng dùng thư mục tương ứng (`core-staging` hoặc `core-backups`) trong `/Volumes/KINGSTON/RonC-Profile-Storage/` nếu chưa đặt `FOXPROFILE_CHROME_HOME` và có quyền ghi vào `/Volumes/KINGSTON`. Nếu không, thư mục đó nằm cạnh cache của engine Chrome. Xem đường dẫn thực tế trong `storage_home` và `backup_home` của `GET /api/v1/cores`.
 
 ## Cookie và fingerprint
 
@@ -258,7 +264,7 @@ Mọi biến đều tùy chọn. Sao chép `.env.example` thành `.env` để gh
 | `FOXPROFILE_RESTORE_TABS` | `true` | Mở lại các tab của phiên trước |
 | `FOXPROFILE_API_TOKEN` | *(trống)* | Token chung cho API, web panel và MCP (bắt buộc khi bind ngoài `127.0.0.1`) |
 | `FOXPROFILE_API_HOST` / `FOXPROFILE_API_PORT` | `127.0.0.1` / `8000` | Địa chỉ và cổng API |
-| `FOXPROFILE_CORE_HOME` / `FOXPROFILE_CORE_BACKUP_HOME` | *(cạnh cache engine)* | Đổi vị trí staging và backup riêng tư của core |
+| `FOXPROFILE_CORE_HOME` / `FOXPROFILE_CORE_BACKUP_HOME` | *(KINGSTON hoặc cạnh cache engine)* | Đổi vị trí staging và backup riêng tư của core |
 
 **Định dạng proxy:** `host:port`, `http://`, `https://`, `socks4://`, `socks5://` (kèm `user:pass@`), hoặc `host:port:user:pass`. Để trống là kết nối trực tiếp.
 
@@ -319,7 +325,8 @@ curl "http://127.0.0.1:8000/api/v1/profiles/tiktok-us-02/cookies?format=netscape
 | | `POST /totp/{lock,unlock,password,password/cancel,backup/export,backup/import}` | Khóa/sao lưu kho 2FA độc lập |
 | **Tiện ích** | `GET /extensions`, `POST /extensions/upload`, `PATCH` / `DELETE /extensions/{id}` | Extension Chromium `.zip` cục bộ |
 | **Warming** | `GET` / `POST /warming/tasks`, `POST /warming/tasks/{id}/{run,stop}`, `DELETE /warming/tasks/{id}` | Lịch ngâm profile tự động |
-| **Core** | `GET /cores`, `POST /cores/{stage,activate,prune}` | Staging &amp; kích hoạt core an toàn |
+| **Core** | `GET /cores`, `POST /cores/{stage,activate,prune}` | Kiểm kê, tải đồng bộ, backup và áp dụng, dọn dẹp |
+| **Tải core chạy nền** | `POST /cores/stage/start`, `GET /cores/stage/status`, `POST /cores/stage/cancel` | Dùng cùng nội dung yêu cầu như Stage. Đối chiếu ID khi xem trạng thái và gửi `{"job_id":"<id>"}` để chỉ hủy đúng lượt tải. Nếu bỏ trống nội dung yêu cầu hủy, app sẽ hủy lượt đang chạy, kể cả lượt do tab khác bắt đầu. |
 | **MCP** | `GET /mcp/setup?base_url=...` | Cấu hình MCP dán sẵn cho từng AI app |
 
 </details>

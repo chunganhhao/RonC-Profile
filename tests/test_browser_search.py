@@ -126,6 +126,7 @@ def test_env_override_empty_camoucat_shadows_legacy_camoufox(tmp_path, monkeypat
     legacy_exe = tmp_path / "legacy" / "Camoufox.app" / "Contents" / "MacOS" / "camoufox"
     legacy_exe.parent.mkdir(parents=True)
     legacy_exe.write_bytes(b"bin")
+    monkeypatch.setenv("FOXPROFILE_CORE_HOME", str(tmp_path / "staging"))
     monkeypatch.setenv("CAMOUFOX_EXECUTABLE_PATH", str(legacy_exe))
     monkeypatch.setenv("CAMOUCAT_EXECUTABLE_PATH", "")
     assert PRODUCT.getenv("EXECUTABLE_PATH") == ""
