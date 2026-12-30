@@ -440,8 +440,39 @@ main { min-width: 0; padding: 22px 26px 36px; }
 .core-section .check { margin-top: 2px; }
 .core-section .note { margin-top: 2px; }
 .core-act-row { display: flex; align-items: center; justify-content: flex-end; gap: 8px; flex-wrap: wrap; margin-top: 2px; }
-.core-result-box { margin: 12px 0 0; padding: 10px 12px; border-radius: 8px; border: 1px solid var(--rule); background: var(--paper-sunk); font-size: 12.5px; color: var(--ink); overflow-wrap: anywhere; }
+.core-status-dock { position: sticky; top: 0; z-index: 6; margin: 12px 0 4px; padding: 12px 24px; border-radius: 0; border: 0; border-top: 1px solid var(--rule); border-bottom: 1px solid var(--rule); background: var(--paper-sunk); color: var(--ink); display: flex; flex-direction: column; gap: 8px; box-shadow: var(--shadow-sm); }
+.core-status-dock.hidden { display: none; }
+.core-status-dock.is-running { background: var(--chrome-bg); border-color: var(--chrome-border); color: var(--chrome-ink); }
+.core-status-dock.is-ok { background: var(--green-bg); border-color: var(--green-bdr); color: var(--green-ink); }
+.core-status-dock.is-err { background: var(--err-tint); border-color: var(--err); color: var(--err-ink); }
+.core-status-dock.is-warn { background: var(--warn-tint); border-color: var(--warn); color: var(--warn-ink); }
+.core-status-head { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.core-status-ico { display: inline-grid; place-items: center; width: 20px; height: 20px; flex: none; }
+.core-status-meta { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.core-status-title-row { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.core-status-title { font-size: 13px; font-weight: 600; color: inherit; }
+.core-status-stats { font-family: var(--data); font-size: 11.5px; font-variant-numeric: tabular-nums; color: inherit; opacity: .92; white-space: nowrap; }
+.core-status-hint { font-size: 11.5px; color: inherit; opacity: .88; line-height: 1.4; }
+.core-status-acts { display: flex; align-items: center; gap: 6px; flex: none; }
+.core-cancel-btn { height: 28px; padding: 0 10px; font-size: 12px; border-color: currentColor; background: var(--paper-raised); color: var(--ink); }
+.core-dismiss-btn { width: 28px; height: 28px; padding: 0; display: inline-grid; place-items: center; border-radius: 7px; border: 1px solid transparent; background: transparent; color: inherit; cursor: pointer; }
+.core-dismiss-btn:hover { background: var(--paper-raised); border-color: var(--rule); color: var(--ink); }
+.core-progress-track { position: relative; width: 100%; height: 6px; border-radius: 999px; background: var(--paper-raised); border: 1px solid var(--rule); overflow: hidden; }
+.core-progress-fill { height: 100%; width: 0%; border-radius: 999px; background: var(--accent); transition: width .22s linear; }
+.core-status-dock.is-ok .core-progress-fill { background: var(--ok); width: 100%; }
+.core-status-dock.is-err .core-progress-fill { background: var(--err); }
+.core-status-dock.is-warn .core-progress-fill { background: var(--warn); }
+.core-progress-fill.is-indeterminate { position: absolute; top: 0; left: 0; width: 38%; animation: core-indet 1.25s ease-in-out infinite; }
+@keyframes core-indet { 0% { transform: translateX(-110%); } 100% { transform: translateX(280%); } }
+.core-phases { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.core-phase-pill { display: inline-flex; align-items: center; gap: 5px; padding: 2px 9px; border-radius: 999px; font-size: 11px; font-weight: 500; border: 1px solid var(--rule); background: var(--paper-raised); color: var(--ink-2); white-space: nowrap; }
+.core-phase-pill.is-active { border-color: var(--chrome-border); background: var(--paper-raised); color: var(--chrome-ink); font-weight: 600; }
+.core-phase-pill.is-done { border-color: var(--green-bdr); background: var(--green-bg); color: var(--green-ink); }
+.core-phase-dot { width: 6px; height: 6px; border-radius: 999px; background: currentColor; flex: none; }
+.core-spin { animation: spin .9s linear infinite; }
+.core-result-box { margin: 0; padding: 0; border: 0; background: transparent; font-size: 12.5px; line-height: 1.45; color: inherit; overflow-wrap: anywhere; }
 .core-result-box:empty { display: none; }
+.core-status-dock .core-result-box { font-weight: 500; }
 .core-onboard-acts { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 6px; }
 .core-cli-code { font-family: var(--data); font-size: 11.5px; padding: 2px 7px; border-radius: 5px; background: var(--paper-raised); border: 1px solid var(--rule); color: var(--ink); }
 .core-onboard-btn { height: 28px; padding: 0 10px; font-size: 12px; }
@@ -1080,6 +1111,35 @@ const I18N = {
     "core_engine_mismatch": "Profile đang chọn dùng engine {pEngine}, không khớp với {cEngine}.",
     "core_preview_friendly": "Bản thử nghiệm: chỉ cho tải trước vào staging, chưa mở kích hoạt cho profile.",
     "core_no_stopped_profiles": "Không có profile nào đang dừng",
+    "core_stage_cancelled": "Đã huỷ tải. Core đang dùng và profile hiện tại giữ nguyên.",
+    "core_stage_failed": "Không tải được core. Xem chi tiết lỗi rồi thử lại.",
+    "core_cancel_download": "Huỷ tải",
+    "core_cancelling": "Đang huỷ…",
+    "core_bg_hint": "Bạn có thể đóng cửa sổ này; quá trình tải vẫn chạy nền và sẽ tự hiện lại khi mở lại.",
+    "core_phase_download": "1. Tải xuống",
+    "core_phase_extract": "2. Kiểm tra & giải nén",
+    "core_phase_ready": "3. Sẵn sàng",
+    "core_status_downloading_title": "Đang tải {label}",
+    "core_status_extracting_title": "Đang kiểm checksum & giải nén {label}",
+    "core_status_preparing_title": "Đang hoàn tất cấu hình {label}",
+    "core_status_cancelling_title": "Đang huỷ tải {label}",
+    "core_status_done_title": "Đã tải xong {label}",
+    "core_status_cancelled_title": "Đã huỷ tải {label}",
+    "core_status_err_title": "Lỗi thao tác",
+    "core_status_applying_title": "Đang backup & áp dụng core",
+    "core_status_applied_title": "Đã áp dụng core",
+    "core_already_bound": "Profile đã dùng phiên bản này",
+    "core_no_new_backup": "Không có thay đổi. Không tạo bản backup mới.",
+    "core_result_unavailable": "Không xác định được kết quả tải",
+    "core_inventory_refreshed": "Đã cập nhật danh sách core. Kiểm tra trạng thái staging bên dưới.",
+    "core_status_pruning_title": "Đang dọn dẹp dung lượng",
+    "core_status_pruned_title": "Đã dọn dẹp xong",
+    "core_status_refresh_stale": "Trạng thái chưa cập nhật — nhấn Làm mới để kiểm tra.",
+    "core_btn_downloading": "Đang tải…",
+    "core_btn_extracting": "Đang giải nén…",
+    "core_btn_applying": "Đang áp dụng…",
+    "core_btn_pruning": "Đang dọn…",
+    "core_eta_left": "Còn ~{time}",
     "onboard_camoufox_missing": "Chưa cài core Camoufox — profile Camoufox sẽ chưa thể mở cho đến khi cài core.",
     "onboard_camoufox_ready": "Core Camoufox {ver} đã cài và sẵn sàng.",
     "onboard_chrome_ready": "Core Chrome {ver} đã cài và sẵn sàng. Nên chọn đúng OS của máy để tránh lộ font.",
@@ -1187,6 +1247,35 @@ const I18N = {
     "core_engine_mismatch": "Selected profile uses {pEngine}, which does not match {cEngine}.",
     "core_preview_friendly": "Preview build: available for staging download, per-profile activation is not unlocked yet.",
     "core_no_stopped_profiles": "No stopped profiles available",
+    "core_stage_cancelled": "Download cancelled. Active cores and profiles are unchanged.",
+    "core_stage_failed": "Couldn’t download the core. Review the error below and try again.",
+    "core_cancel_download": "Cancel",
+    "core_cancelling": "Cancelling…",
+    "core_bg_hint": "You can close this dialog; the download continues in the background and reconnects when reopened.",
+    "core_phase_download": "1. Download",
+    "core_phase_extract": "2. Verify & extract",
+    "core_phase_ready": "3. Ready",
+    "core_status_downloading_title": "Downloading {label}",
+    "core_status_extracting_title": "Verifying checksum & extracting {label}",
+    "core_status_preparing_title": "Finalizing {label}",
+    "core_status_cancelling_title": "Cancelling {label}",
+    "core_status_done_title": "Staged {label}",
+    "core_status_cancelled_title": "Cancelled {label}",
+    "core_status_err_title": "Operation failed",
+    "core_status_applying_title": "Backing up & applying core",
+    "core_status_applied_title": "Core applied",
+    "core_already_bound": "Core already bound",
+    "core_no_new_backup": "No changes were made. No new backup was created.",
+    "core_result_unavailable": "Download result unavailable",
+    "core_inventory_refreshed": "Inventory refreshed. Check the staging status below.",
+    "core_status_pruning_title": "Pruning unused data",
+    "core_status_pruned_title": "Cleanup complete",
+    "core_status_refresh_stale": "Status may be outdated — click Refresh to verify.",
+    "core_btn_downloading": "Downloading…",
+    "core_btn_extracting": "Extracting…",
+    "core_btn_applying": "Applying…",
+    "core_btn_pruning": "Pruning…",
+    "core_eta_left": "~{time} left",
     "onboard_camoufox_missing": "Camoufox core is not installed yet — profiles using Camoufox cannot launch until it is installed.",
     "onboard_camoufox_ready": "Camoufox {ver} is installed and ready.",
     "onboard_chrome_ready": "Chrome {ver} is installed and ready. Match OS to this machine to avoid font leaks.",
@@ -5455,6 +5544,7 @@ $("login-form").onsubmit = async (e) => {
 };
 $("logout-btn").onclick = () => { loginSeq += 1; token = ""; store.set("foxprofile.token", null); showLogin(); };
 let _openCoresOnClose = null;
+let _dismissedStageError = null;
 function openCoresWithCallback(onClose) {
   _openCoresOnClose = typeof onClose === "function" ? onClose : null;
   return openCores();
@@ -5466,6 +5556,16 @@ function formatDiskBytes(bytes) {
   while (val >= 1024 && idx < units.length - 1) { val /= 1024; idx += 1; }
   return `${val >= 10 || idx === 0 ? val.toFixed(0) : val.toFixed(1)} ${units[idx]}`;
 }
+function formatEta(seconds) {
+  if (typeof seconds !== "number" || !Number.isFinite(seconds) || seconds < 0) return "";
+  const s = Math.max(0, Math.round(seconds));
+  if (s < 60) return `${s}s`;
+  const m = Math.floor(s / 60);
+  const rem = s % 60;
+  if (m < 60) return rem ? `${m}m ${rem}s` : `${m}m`;
+  const hr = Math.floor(m / 60);
+  return `${hr}h ${m % 60}m`;
+}
 async function openCores() {
   if (pendingModals.has("cores")) { _openCoresOnClose = null; return; }
   const onCloseCb = _openCoresOnClose;
@@ -5474,14 +5574,81 @@ async function openCores() {
   const parent = $("modal-root").lastElementChild;
   const epoch = authEpoch;
   pendingModals.add("cores");
-  let data, list;
+  let modalAlive = true;
+  const isRunningJob = (job) => job?.status === "running" && typeof job.job_id === "string" && job.job_id.trim() !== "";
+  const isErrorJob = (job) => job?.status === "error" && typeof job.job_id === "string" && job.job_id.trim() !== "";
+  const isDismissedError = (jobId) => Boolean(jobId && _dismissedStageError?.epoch === epoch && _dismissedStageError?.jobId === jobId);
+  const read = (path) => api("GET", path, undefined, { signal: globalThis.AbortSignal?.timeout?.(10000) });
+  const readStatus = async () => {
+    const st = await read("/cores/stage/status").catch(() => null);
+    if (st?.active === true && isRunningJob(st.job)) return st;
+    if (st?.active === false && (st.job === null || ["done", "error", "cancelled"].includes(st.job?.status))) return st;
+    return null;
+  };
+  const readPanel = async (withStatus) => {
+    let [inventory, profiles, st] = await Promise.all([
+      read("/cores"), read("/profiles"), withStatus ? readStatus() : undefined,
+    ]);
+    // A download can finish between the parallel reads. Prune can also win:
+    // trust a single fresh inventory, never infer availability from a receipt.
+    const job = st?.job;
+    if (modalAlive && epoch === authEpoch && job?.status === "done" && job.staged &&
+        !(inventory.candidates || []).some(c => c.engine === job.engine && c.version === job.version && c.staged)) {
+      try { inventory = await read("/cores"); }
+      catch { st = null; }
+    }
+    return [inventory, profiles, st];
+  };
+  let data, list, initialStageStatus = null;
   try {
-    [data, list] = await Promise.all([api("GET", "/cores"), api("GET", "/profiles")]);
+    [data, list, initialStageStatus] = await readPanel(true);
   } catch (e) { return toast(e.message, true); }
   finally { pendingModals.delete("cores"); }
   if (epoch !== authEpoch || parent !== $("modal-root").lastElementChild) return;
+  let stagePollTimer = null;
+  const stopStagePoll = () => {
+    if (stagePollTimer !== null && typeof clearTimeout === "function") {
+      clearTimeout(stagePollTimer);
+    }
+    stagePollTimer = null;
+  };
+  let shownErrorJobId = null;
+  const markErrorDismissed = (jobId = shownErrorJobId) => {
+    if (typeof jobId === "string" && jobId.trim() !== "") {
+      _dismissedStageError = { epoch, jobId };
+    }
+    shownErrorJobId = null;
+  };
   modal((close) => {
       const result = h("p", { role: "status", "aria-live": "polite", class: "core-result-box", id: "core-result" });
+      const dockIco = h("span", { class: "core-status-ico", "aria-hidden": "true" });
+      const dockTitle = h("span", { class: "core-status-title", id: "core-status-title" });
+      const dockStats = h("span", { class: "core-status-stats", id: "core-status-stats" });
+      const dockHint = h("div", { class: "core-status-hint hidden", id: "core-status-hint" });
+      const dockActs = h("div", { class: "core-status-acts" });
+      const progressFill = h("div", { class: "core-progress-fill", id: "core-progress-fill" });
+      const progressTrack = h("div", {
+        class: "core-progress-track hidden",
+        id: "core-progress-track",
+        role: "progressbar",
+        "aria-valuemin": "0",
+        "aria-valuemax": "100",
+        "aria-label": t("core_stage"),
+      }, progressFill);
+      const phasesRow = h("div", { class: "core-phases hidden", id: "core-phases" });
+      const statusDock = h("div", { class: "core-status-dock hidden", id: "core-status-dock" },
+        h("div", { class: "core-status-head" },
+          dockIco,
+          h("div", { class: "core-status-meta" },
+            h("div", { class: "core-status-title-row" }, dockTitle, dockStats),
+            result,
+          ),
+          dockActs,
+        ),
+        progressTrack,
+        phasesRow,
+        dockHint,
+      );
       const cardsGrid = h("div", { class: "core-grid" });
       const metaBar = h("div", { class: "core-meta-bar hidden" });
       const candidateNote = h("div", { class: "note hidden", id: "core-candidate-note" });
@@ -5489,13 +5656,16 @@ async function openCores() {
       const policyNote = h("div", { class: "note calm", id: "core-policy-note" }, icon("shield", true), h("span", {}));
       let candidates = new Map();
       let installedByEngine = new Map();
+      let activeJobId = null;
+      let cancelRequested = false;
+      const engDisplay = (eng) => (eng === "chrome" ? "Chrome" : "Camoufox");
       const friendlyReason = (text) => {
         if (!text) return "";
         if (/wave\s*3|signoff/i.test(text)) return t("core_preview_friendly");
         return text;
       };
       const optionLabel = (c) => {
-        const engLabel = c.engine === "chrome" ? "Chrome" : "Camoufox";
+        const engLabel = engDisplay(c.engine);
         const activeInfo = installedByEngine.get(c.engine);
         const roleTag = activeInfo?.selected_version === c.version
           ? t("core_tag_default")
@@ -5507,7 +5677,10 @@ async function openCores() {
           : ((activeInfo?.installed && activeInfo?.selected_version === c.version)
             ? t("core_active_not_staged")
             : t("core_not_staged"));
-        return `${engLabel} ${c.version}${roleTag ? ` (${roleTag})` : ""} · ${stateText}`;
+        const sizeText = (typeof c.size_bytes === "number" && c.size_bytes > 0)
+          ? ` · ~${formatDiskBytes(c.size_bytes)}`
+          : "";
+        return `${engLabel} ${c.version}${roleTag ? ` (${roleTag})` : ""} · ${stateText}${sizeText}`;
       };
       const select = h("select", { id: "core-choice", "aria-label": t("core_candidate") });
       const profileSelect = h("select", { id: "core-profile", "aria-label": t("core_profile") });
@@ -5519,7 +5692,170 @@ async function openCores() {
       const apply = h("button", { type: "button", class: "btn btn-line", id: "core-apply", disabled: true }, t("core_apply"));
       const pruneBtn = h("button", { type: "button", class: "btn btn-line", id: "core-prune", disabled: true }, t("core_prune_btn"));
       const refreshBtn = h("button", { type: "button", class: "btn btn-ghost", id: "core-refresh" }, icon("reload", true), t("core_refresh"));
+      let cancelStageBtn;
+      const dismissDockBtn = h("button", { type: "button", class: "core-dismiss-btn", id: "core-dismiss-status", title: t("close"), "aria-label": t("close") }, icon("x", true));
       let working = false;
+      let refreshSeq = 0;
+      const clearDock = () => {
+        shownErrorJobId = null;
+        statusDock.className = "core-status-dock hidden";
+        dockIco.replaceChildren();
+        dockTitle.textContent = "";
+        dockStats.textContent = "";
+        result.textContent = "";
+        dockHint.className = "core-status-hint hidden";
+        dockHint.textContent = "";
+        dockActs.replaceChildren();
+        progressTrack.className = "core-progress-track hidden";
+        progressTrack.removeAttribute("aria-valuenow");
+        progressFill.className = "core-progress-fill";
+        progressFill.style.width = "0%";
+        phasesRow.className = "core-phases hidden";
+        phasesRow.replaceChildren();
+      };
+      dismissDockBtn.onclick = () => {
+        if (!working) { markErrorDismissed(); clearDock(); }
+      };
+      const renderPhases = (phase) => {
+        const order = { downloading: 0, extracting: 1, preparing: 1, done: 3 };
+        const stepIdx = phase in order ? order[phase] : -1;
+        if (stepIdx < 0) {
+          phasesRow.className = "core-phases hidden";
+          phasesRow.replaceChildren();
+          return;
+        }
+        const defs = [
+          [0, t("core_phase_download")],
+          [1, t("core_phase_extract")],
+          [2, t("core_phase_ready")],
+        ];
+        phasesRow.className = "core-phases";
+        phasesRow.replaceChildren(...defs.map(([idx, lbl]) => {
+          const isDone = stepIdx > idx || stepIdx === 3;
+          const isActive = !isDone && stepIdx === idx;
+          const cls = "core-phase-pill" + (isDone ? " is-done" : (isActive ? " is-active" : ""));
+          const lead = isDone
+            ? icon("check", true)
+            : h("span", { class: "core-phase-dot", "aria-hidden": "true" });
+          return h("span", { class: cls }, lead, lbl);
+        }));
+      };
+      const setButtonBusy = (btn, busy, busyLabel, idleNodes) => {
+        if (busy) {
+          btn.setAttribute("aria-busy", "true");
+          const spin = icon("reload", true);
+          spin.setAttribute("class", "i sm core-spin");
+          btn.replaceChildren(spin, busyLabel);
+        } else {
+          btn.removeAttribute("aria-busy");
+          btn.replaceChildren(...idleNodes);
+        }
+      };
+      const resetButtonsIdle = () => {
+        setButtonBusy(download, false, "", [icon("download", true), t("core_stage")]);
+        setButtonBusy(apply, false, "", [t("core_apply")]);
+        setButtonBusy(pruneBtn, false, "", [t("core_prune_btn")]);
+      };
+      const showDockState = (tone, titleText, msgText, { statsText = "", showProgress = false, indeterminate = false, percent = 0, phase = null, showCancel = false, showHint = false } = {}) => {
+        shownErrorJobId = null;
+        statusDock.className = `core-status-dock is-${tone}`;
+        const icoName = tone === "running" ? "reload" : (tone === "ok" ? "check-circle" : (tone === "err" ? "alert-circle" : "alert"));
+        const icoEl = icon(icoName, true);
+        if (tone === "running") icoEl.setAttribute("class", "i sm core-spin");
+        dockIco.replaceChildren(icoEl);
+        dockTitle.textContent = titleText;
+        dockStats.textContent = statsText;
+        result.textContent = msgText;
+        if (showProgress) {
+          progressTrack.className = "core-progress-track";
+          if (indeterminate) {
+            progressFill.className = "core-progress-fill is-indeterminate";
+            progressFill.style.width = "";
+            progressTrack.removeAttribute("aria-valuenow");
+          } else {
+            const pct = Math.max(0, Math.min(100, Number(percent) || 0));
+            progressFill.className = "core-progress-fill";
+            progressFill.style.width = `${pct.toFixed(1)}%`;
+            progressTrack.setAttribute("aria-valuenow", String(Math.round(pct)));
+          }
+        } else {
+          progressTrack.className = "core-progress-track hidden";
+          progressTrack.removeAttribute("aria-valuenow");
+          progressFill.className = "core-progress-fill";
+          progressFill.style.width = "0%";
+        }
+        if (phase) renderPhases(phase);
+        else {
+          phasesRow.className = "core-phases hidden";
+          phasesRow.replaceChildren();
+        }
+        if (showHint) {
+          dockHint.className = "core-status-hint";
+          dockHint.textContent = t("core_bg_hint");
+        } else {
+          dockHint.className = "core-status-hint hidden";
+          dockHint.textContent = "";
+        }
+        if (showCancel) {
+          cancelStageBtn.disabled = cancelRequested;
+          cancelStageBtn.textContent = t(cancelRequested ? "core_cancelling" : "core_cancel_download");
+          if (dockActs.children[0] !== cancelStageBtn) dockActs.replaceChildren(cancelStageBtn);
+        } else if (tone !== "running") {
+          dockActs.replaceChildren(dismissDockBtn);
+        } else {
+          dockActs.replaceChildren();
+        }
+      };
+      const renderStageJob = (job) => {
+        if (!job) return;
+        const label = `${engDisplay(job.engine)} ${job.version}`;
+        if (job.status === "running") {
+          const pct = Math.max(0, Math.min(100, Number(job.percent) || 0));
+          const isExtracting = job.phase === "extracting" || job.phase === "preparing";
+          const statsParts = [];
+          if (job.total_bytes > 0) {
+            const doneStr = formatDiskBytes(job.downloaded_bytes || 0) || "0 B";
+            const totalStr = formatDiskBytes(job.total_bytes);
+            statsParts.push(`${doneStr} / ${totalStr}`);
+          }
+          if (!isExtracting && job.speed_bps > 1024) {
+            statsParts.push(`${formatDiskBytes(job.speed_bps)}/s`);
+          }
+          if (!isExtracting && typeof job.eta_seconds === "number" && job.eta_seconds > 0) {
+            statsParts.push(t("core_eta_left", { time: formatEta(job.eta_seconds) }));
+          }
+          const titleKey = cancelRequested
+            ? "core_status_cancelling_title"
+            : (job.phase === "preparing"
+              ? "core_status_preparing_title"
+              : (job.phase === "extracting" ? "core_status_extracting_title" : "core_status_downloading_title"));
+          showDockState("running", t(titleKey, { label }), t("core_downloading"), {
+            statsText: statsParts.join(" · "),
+            showProgress: true,
+            indeterminate: isExtracting,
+            percent: pct,
+            phase: job.phase || "downloading",
+            showCancel: true,
+            showHint: true,
+          });
+          const btnLbl = isExtracting
+            ? t("core_btn_extracting")
+            : (pct > 0 ? `${t("core_btn_downloading")} ${Math.round(pct)}%` : t("core_btn_downloading"));
+          setButtonBusy(download, true, btnLbl, []);
+        } else if (job.status === "done") {
+          showDockState("ok", t("core_status_done_title", { label }), t("core_stage_done"), {
+            statsText: job.total_bytes > 0 ? formatDiskBytes(job.total_bytes) : "",
+            showProgress: true,
+            percent: 100,
+            phase: "done",
+          });
+        } else if (job.status === "cancelled") {
+          showDockState("warn", t("core_status_cancelled_title", { label }), t("core_stage_cancelled"));
+        } else if (job.status === "error") {
+          showDockState("err", t("core_status_err_title"), job.error || t("core_stage_failed"));
+          shownErrorJobId = isErrorJob(job) ? job.job_id : null;
+        }
+      };
       const syncOptions = () => {
         for (const opt of select.options) {
           if (opt.value && candidates.has(opt.value)) opt.textContent = optionLabel(candidates.get(opt.value));
@@ -5553,6 +5889,18 @@ async function openCores() {
       const renderMeta = () => {
         cardsGrid.replaceChildren(...(data.cores || []).map((c) => {
           const engTitle = c.engine === "chrome" ? t("core_engine_chrome") : t("core_engine_camoufox");
+          const engineCands = [...candidates.values()].filter((item) => item.engine === c.engine);
+          const hasStageable = engineCands.some((item) => item.can_stage);
+          const groupedReasons = new Map();
+          for (const item of engineCands) {
+            if (item.can_stage || !item.blocked_reason) continue;
+            if (hasStageable && /\bhas no build for\b/i.test(item.blocked_reason)) continue;
+            if (!groupedReasons.has(item.blocked_reason)) groupedReasons.set(item.blocked_reason, []);
+            groupedReasons.get(item.blocked_reason).push(item.version);
+          }
+          const cardErrors = [...groupedReasons.entries()].map(([reason, versions]) =>
+            h("div", { class: "core-stat-err" }, versions.length === 1 ? `${versions[0]}: ${reason}` : reason),
+          );
           return h("div", { class: "core-stat-card", "data-core": c.engine },
             h("div", { class: "core-stat-top" },
               h("span", { class: "core-stat-name" }, engTitle),
@@ -5563,6 +5911,7 @@ async function openCores() {
             ),
             h("div", { class: "core-stat-ver", title: c.selected_version || "—" }, c.selected_version || "—"),
             c.error ? h("div", { class: "core-stat-err" }, c.error) : null,
+            ...cardErrors,
           );
         }));
         const parts = [];
@@ -5596,7 +5945,11 @@ async function openCores() {
           h("option", { value: "" }, t("core_candidate")),
           ...[...candidates].map(([key, c]) => h("option", { value: key, disabled: !c.can_stage }, optionLabel(c))),
         );
-        if (prevCore && candidates.has(prevCore)) select.value = prevCore;
+        if (prevCore && candidates.get(prevCore)?.can_stage) select.value = prevCore;
+        else if (prevCore) {
+          select.value = "";
+          confirm.checked = backup.checked = applyAck.checked = pruneAck.checked = false;
+        }
         const stopped = (list.profiles || []).filter((p) => !p.is_running);
         profileSelect.replaceChildren(
           h("option", { value: "" }, stopped.length ? t("core_profile") : t("core_no_stopped_profiles")),
@@ -5608,8 +5961,8 @@ async function openCores() {
         renderMismatchNote();
       };
       const changed = () => {
-        download.disabled = working || !select.value || !confirm.checked;
         const c = candidates.get(select.value);
+        download.disabled = working || !c?.can_stage || !confirm.checked;
         const p = (list.profiles || []).find((row) => row.name === profileSelect.value);
         apply.disabled = working || !data.activation_allowed || !c?.staged || !c?.can_stage || c?.can_activate === false || !p || p.is_running || p.engine !== c.engine || !backup.checked || !applyAck.checked;
         pruneBtn.disabled = working || !data.activation_allowed || !pruneAck.checked;
@@ -5618,70 +5971,217 @@ async function openCores() {
       };
       select.onchange = profileSelect.onchange = () => {
         confirm.checked = backup.checked = applyAck.checked = pruneAck.checked = false;
-        result.textContent = "";
+        if (!working) { markErrorDismissed(); clearDock(); }
         changed();
       };
       confirm.onchange = backup.onchange = applyAck.onchange = pruneAck.onchange = changed;
       const setControlsDisabled = (flag) => {
         for (const el of [select, profileSelect, confirm, backup, applyAck, pruneAck, refreshBtn]) el.disabled = flag;
       };
+      const refreshState = async (withStatus = false) => {
+        const seq = ++refreshSeq;
+        const [nextData, nextList, st] = await readPanel(withStatus);
+        if (!modalAlive || !select.isConnected || epoch !== authEpoch || seq !== refreshSeq) return;
+        hydrate(nextData, nextList);
+        return st;
+      };
+      const selectJobCandidate = (job) => {
+        const jKey = job && job.engine && job.version ? `${job.engine}:${job.version}` : "";
+        select.value = jKey && candidates.has(jKey) ? jKey : "";
+        confirm.checked = backup.checked = applyAck.checked = pruneAck.checked = false;
+        changed();
+      };
+      const showStale = () => showDockState("warn", t("core_result_unavailable"), t("core_status_refresh_stale"));
+      const showStaleHint = () => {
+        dockHint.className = "core-status-hint";
+        dockHint.textContent = t("core_status_refresh_stale");
+      };
+      const finishStageJob = async (job, stale = false) => {
+        stopStagePoll();
+        activeJobId = null;
+        cancelRequested = false;
+        cancelStageBtn.disabled = true;
+        dockActs.replaceChildren();
+        // Status holds only the latest job. Another tab can finish between polls.
+        try { await refreshState(); }
+        catch { stale = true; }
+        working = false;
+        if (!modalAlive || !select.isConnected || epoch !== authEpoch) return;
+        confirm.checked = backup.checked = applyAck.checked = pruneAck.checked = false;
+        resetButtonsIdle();
+        setControlsDisabled(false);
+        if (job) {
+          renderStageJob(job);
+          if (stale) showStaleHint();
+        } else {
+          showDockState("warn", t("core_result_unavailable"),
+            t(stale ? "core_status_refresh_stale" : "core_inventory_refreshed"));
+        }
+        changed();
+      };
+      const scheduleStagePoll = (failures = 0) => {
+        stopStagePoll();
+        if (!modalAlive || epoch !== authEpoch || typeof setTimeout !== "function") return;
+        stagePollTimer = setTimeout(async () => {
+          stagePollTimer = null;
+          if (!modalAlive || !select.isConnected || epoch !== authEpoch) return;
+          const st = await readStatus();
+          if (!modalAlive || !select.isConnected || epoch !== authEpoch) return;
+          if (!st) {
+            if (failures >= 2) return finishStageJob(null, true);
+            return scheduleStagePoll(failures + 1);
+          }
+          const job = st.job;
+          if (!st.active) return finishStageJob(job?.job_id === activeJobId ? job : null);
+          if (activeJobId !== job.job_id) return attachRunningJob(job);
+          renderStageJob(job);
+          scheduleStagePoll();
+        }, 400);
+      };
+      const attachRunningJob = (job) => {
+        activeJobId = job.job_id;
+        cancelRequested = false;
+        // One button per job: preserve focus across polls, not across adoption.
+        cancelStageBtn = h("button", {
+          type: "button", class: "btn btn-line core-cancel-btn", id: "core-cancel-stage",
+          onclick: () => cancelStage(job.job_id),
+        });
+        working = true;
+        setControlsDisabled(true);
+        selectJobCandidate(job);
+        renderStageJob(job);
+        scheduleStagePoll();
+      };
+      const cancelStage = async (targetJobId) => {
+        if (!modalAlive || epoch !== authEpoch || !working || cancelRequested || targetJobId !== activeJobId) return;
+        cancelRequested = true;
+        cancelStageBtn.disabled = true;
+        cancelStageBtn.textContent = t("core_cancelling");
+        try {
+          await api("POST", "/cores/stage/cancel", { job_id: targetJobId });
+        } catch {
+          if (modalAlive && select.isConnected && epoch === authEpoch && working && activeJobId === targetJobId) {
+            cancelRequested = false;
+            if (cancelStageBtn.isConnected) {
+              cancelStageBtn.disabled = false;
+              cancelStageBtn.textContent = t("core_cancel_download");
+            }
+          }
+        }
+      };
       refreshBtn.onclick = async () => {
         if (working) return;
         working = true;
         setControlsDisabled(true);
         changed();
+        let handedOff = false;
         try {
-          const [nextData, nextList] = await Promise.all([api("GET", "/cores"), api("GET", "/profiles")]);
-          if (!select.isConnected || epoch !== authEpoch) return;
-          hydrate(nextData, nextList);
+          const st = await refreshState(true);
+          if (modalAlive && select.isConnected && epoch === authEpoch && st !== undefined) {
+            if (!st) {
+              showStale();
+            } else if (st.active) {
+              attachRunningJob(st.job);
+              handedOff = true;
+            } else {
+              markErrorDismissed();
+              if (isErrorJob(st.job)) markErrorDismissed(st.job.job_id);
+              clearDock();
+            }
+          }
         } catch (e) {
-          if (select.isConnected && epoch === authEpoch) result.textContent = e.message;
+          if (modalAlive && select.isConnected && epoch === authEpoch) {
+            showDockState("err", t("core_status_err_title"), e.message);
+          }
         } finally {
-          working = false;
-          if (select.isConnected && epoch === authEpoch) {
-            setControlsDisabled(false);
-            changed();
+          if (!handedOff) {
+            working = false;
+            if (modalAlive && select.isConnected && epoch === authEpoch) {
+              setControlsDisabled(false);
+              changed();
+            }
           }
         }
       };
       const perform = async (mode) => {
         if (mode === "apply" ? apply.disabled : (mode === "prune" ? pruneBtn.disabled : download.disabled)) return;
+        markErrorDismissed();
         working = true;
         changed();
         setControlsDisabled(true);
-        result.textContent = t(mode === "prune" ? "core_pruning" : (mode === "apply" ? "core_applying" : "core_downloading"));
+        if (mode === "prune") {
+          setButtonBusy(pruneBtn, true, t("core_btn_pruning"), []);
+          showDockState("running", t("core_status_pruning_title"), t("core_pruning"), { showProgress: true, indeterminate: true });
+        } else if (mode === "apply") {
+          setButtonBusy(apply, true, t("core_btn_applying"), []);
+          showDockState("running", t("core_status_applying_title"), t("core_applying"), { showProgress: true, indeterminate: true });
+        } else {
+          const [eng, ver] = select.value.split(":");
+          const label = `${engDisplay(eng)} ${ver}`;
+          setButtonBusy(download, true, t("core_btn_downloading"), []);
+          showDockState("running", t("core_status_downloading_title", { label }), t("core_downloading"), {
+            showProgress: true,
+            indeterminate: true,
+            phase: "downloading",
+            showHint: true,
+          });
+        }
+        let handedOffToPoll = false;
         try {
           if (mode === "prune") {
             const response = await api("POST", "/cores/prune", { confirm_prune: pruneAck.checked });
-            if (!select.isConnected || epoch !== authEpoch) return;
-            for (const key of (response.removed_cores || [])) {
-              if (candidates.has(key)) candidates.get(key).staged = false;
+            if (!modalAlive || !select.isConnected || epoch !== authEpoch) return;
+            showDockState("ok", t("core_status_pruned_title"), t("core_pruned", { cores: (response.removed_cores || []).length, backups: response.removed_backups || 0 }));
+            try { await refreshState(); }
+            catch {
+              for (const key of (response.removed_cores || [])) {
+                if (candidates.has(key)) candidates.get(key).staged = false;
+                const [eng, ver] = key.split(":");
+                const activeInfo = installedByEngine.get(eng);
+                if (activeInfo && activeInfo.installed && activeInfo.selected_version === ver) {
+                  activeInfo.installed = false;
+                  activeInfo.error = t("core_status_refresh_stale");
+                }
+              }
+              renderMeta();
+              syncOptions();
+              showStaleHint();
             }
-            syncOptions();
-            result.textContent = t("core_pruned", { cores: (response.removed_cores || []).length, backups: response.removed_backups || 0 });
           } else {
             const [engine, version] = select.value.split(":");
             if (mode === "apply") {
               const response = await api("POST", "/cores/activate", { name: profileSelect.value, engine, version, confirm_backup: backup.checked, confirm_apply: applyAck.checked });
-              if (!select.isConnected || epoch !== authEpoch) return;
-              result.textContent = t("core_applied", { path: response.backup_path || response.reason || "" });
+              if (!modalAlive || !select.isConnected || epoch !== authEpoch) return;
+              if (response?.applied === true && response.backup_path) {
+                showDockState("ok", t("core_status_applied_title"), t("core_applied", { path: response.backup_path }));
+              } else if (response?.applied === false) {
+                showDockState("warn", t("core_already_bound"), t("core_no_new_backup"));
+              } else {
+                throw new Error(t("core_status_refresh_stale"));
+              }
+              try { await refreshState(); } catch { showStaleHint(); }
             } else {
-              await api("POST", "/cores/stage", { engine, version, confirm_download: confirm.checked });
-              if (!select.isConnected || epoch !== authEpoch) return;
-              candidates.get(select.value).staged = true;
-              syncOptions();
-              result.textContent = t("core_stage_done");
+              const startRes = await api("POST", "/cores/stage/start", { engine, version, confirm_download: confirm.checked });
+              if (!modalAlive || !select.isConnected || epoch !== authEpoch) return;
+              if (!isRunningJob(startRes)) throw new Error(t("core_stage_failed"));
+              attachRunningJob(startRes);
+              handedOffToPoll = true;
             }
           }
         } catch (e) {
-          if (select.isConnected && epoch === authEpoch) result.textContent = e.message;
+          if (modalAlive && select.isConnected && epoch === authEpoch) {
+            showDockState("err", t("core_status_err_title"), e.message || t("core_stage_failed"));
+          }
         }
         finally {
-          working = false;
-          if (select.isConnected && epoch === authEpoch) {
-            confirm.checked = backup.checked = applyAck.checked = pruneAck.checked = false;
-            setControlsDisabled(false);
-            changed();
+          if (!handedOffToPoll) {
+            working = false;
+            if (modalAlive && select.isConnected && epoch === authEpoch) {
+              confirm.checked = backup.checked = applyAck.checked = pruneAck.checked = false;
+              resetButtonsIdle();
+              setControlsDisabled(false);
+              changed();
+            }
           }
         }
       };
@@ -5690,8 +6190,14 @@ async function openCores() {
       pruneBtn.onclick = () => perform("prune");
       hydrate(data, list);
       changed();
+      if (!initialStageStatus) showStale();
+      else if (initialStageStatus.active) attachRunningJob(initialStageStatus.job);
+      else if (isErrorJob(initialStageStatus.job) && !isDismissedError(initialStageStatus.job.job_id)) {
+        renderStageJob(initialStageStatus.job);
+      }
       return h("div", {},
         modalHead(t("core_manager"), t("core_safety"), close),
+        statusDock,
         h("div", { class: "modal-body" },
           cardsGrid,
           metaBar,
@@ -5726,7 +6232,6 @@ async function openCores() {
             h("label", { class: "check" }, pruneAck, h("span", {}, t("core_prune_confirm"))),
             h("div", { class: "core-act-row" }, pruneBtn),
           ),
-          result,
         ),
         h("div", { class: "modal-foot" },
           h("div", { class: "core-footer-acts" },
@@ -5735,7 +6240,16 @@ async function openCores() {
           ),
         ),
       );
-  }, { opener, wide: true, onClose: onCloseCb });
+  }, {
+    opener,
+    wide: true,
+    onClose: () => {
+      markErrorDismissed();
+      modalAlive = false;
+      stopStagePoll();
+      if (typeof onCloseCb === "function") onCloseCb();
+    },
+  });
 }
 function openExtensionSettingsModal(extEntry, onSaved) {
   modal((close) => {

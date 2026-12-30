@@ -15,8 +15,10 @@ import os
 import platform
 import re
 import threading
+import time
 import uuid
 import zipfile
+from collections.abc import Callable
 from pathlib import Path
 
 from chrome_engine import fetch
@@ -35,12 +37,26 @@ CAMOUFOX_RELEASES: dict[str, Release] = {
         CAMOUFOX_LEGACY_VERSION,
         {
             "macos": Asset(
-                "https://github.com/daijro/camoufox/releases/download/v158.0.1-beta.41/camoufox-158.0.1-beta.41-mac.arm64.zip",
+                "https://github.com/daijro/camoucat/releases/download/v158.0.1-beta.41/camoufox-158.0.1-beta.41-mac.arm64.zip",
                 CAMOUFOX_LEGACY_SHA,
                 1297694189,
                 "zip",
                 "Camoufox.app/Contents/MacOS/camoufox",
-            )
+            ),
+            "windows-x64": Asset(
+                "https://github.com/daijro/camoucat/releases/download/v158.0.1-beta.41/camoufox-158.0.1-beta.41-win.x86_64.zip",
+                "2644bd14f1cc345c768f6a70b576bcc87eb3d0bf0df54856d6fe0bbc3027515f",
+                1320075455,
+                "zip",
+                "camoufox.exe",
+            ),
+            "linux-x64": Asset(
+                "https://github.com/daijro/camoucat/releases/download/v158.0.1-beta.41/camoufox-158.0.1-beta.41-lin.x86_64.zip",
+                "3f2eb1d0451fa58e45e43e55f5e6181565069791ae60c0574f0ceb1f01341c33",
+                1303577033,
+                "zip",
+                "camoufox-bin",
+            ),
         },
     ),
     CAMOUFOX_VERSION: Release(
@@ -52,14 +68,34 @@ CAMOUFOX_RELEASES: dict[str, Release] = {
                 1329434980,
                 "zip",
                 "Camoucat.app/Contents/MacOS/camoucat",
-            )
+            ),
+            "windows-x64": Asset(
+                "https://github.com/daijro/camoucat/releases/download/v159.0-beta.48/camoucat-159.0-beta.48-win.x86_64.zip",
+                "680adb4fe1f55bfd558a37fe7066ec9f1fa399f618b48e8c0387a24e59661e03",
+                1354248940,
+                "zip",
+                "camoucat.exe",
+            ),
+            "linux-x64": Asset(
+                "https://github.com/daijro/camoucat/releases/download/v159.0-beta.48/camoucat-159.0-beta.48-lin.x86_64.zip",
+                "712e6b1c7485e040ac12b37444730c59623b79276260b99bb7c77295ac6d170b",
+                1339237509,
+                "zip",
+                "camoucat-bin",
+            ),
         },
     ),
 }
 CAMOUFOX_RELEASE = CAMOUFOX_RELEASES[CAMOUFOX_VERSION]
 PAIRED_STACK = {"camoucat": "0.5.12", "camoucore": "0.8.3", "playwright": "1.62.0"}
+_STAGED_STACK_ERROR = (
+    "Staged Camoufox requires its reviewed runtime stack; restore the pinned libraries"
+)
 EXTERNAL_STORAGE_ROOT = Path("/Volumes/KINGSTON/RonC-Profile-Storage")
 _STAGE_LOCK = threading.Lock()
+_STAGE_JOB_LOCK = threading.Lock()
+_STAGE_JOB: dict | None = None
+_STAGE_CANCEL: threading.Event | None = None
 _LAUNCH_BINDING_WAIT_SECONDS = 5.0
 _PERSISTENT_LOCKFILES = frozenset({".parentlock", "parent.lock"})
 _TRANSIENT_LOCKFILES = ("lock", "SingletonLock", "SingletonCookie", "SingletonSocket")
@@ -145,14 +181,30 @@ def _host_asset(engine: str, release: Release) -> Asset:
         host = host_platform()
     except UnsupportedPlatformError as exc:
         raise CoreError(str(exc)) from exc
-    if engine == "camoufox" and (
-        host != "macos" or platform.machine().lower() not in {"arm64", "aarch64"}
-    ):
-        raise CoreError("This paired Camoufox staging asset is approved for macOS arm64 only")
     try:
         return release.asset_for(host)
     except UnsupportedPlatformError as exc:
         raise CoreError(str(exc)) from exc
+
+
+def _host_release_view(release: Release, asset: Asset) -> Release:
+    host_keys = [k for k, v in release.assets.items() if v == asset]
+    key = host_keys[0] if host_keys else "host"
+    return Release(release.version, {key: asset}, release.activation_blocked_reason)
+
+
+def _foreign_staged_error(
+    engine: str, release: Release, host_rel: Release, stage_root: Path
+) -> str | None:
+    if fetch.installed_release(host_rel, stage_root) is not None:
+        return None
+    if fetch.installed_release(release, stage_root) is not None:
+        return (
+            f"Staged {engine} {release.version} belongs to another operating system; "
+            f"remove '{stage_root / release.version}' or set a host-specific "
+            "FOXPROFILE_CORE_HOME before staging again"
+        )
+    return None
 
 
 def _stack() -> dict[str, str]:
@@ -210,13 +262,33 @@ def _read_camoufox_app_version(exe: Path) -> str | None:
     ini = build_file(exe, "application.ini")
     if not ini.is_file() or ini.is_symlink():
         return None
-    parser = configparser.ConfigParser()
+    parser = configparser.ConfigParser(interpolation=None)
     try:
         parser.read(ini, encoding="utf-8")
     except (configparser.Error, OSError, UnicodeDecodeError):
         return None
     ver = parser.get("App", "Version", fallback=None)
     return ver.strip() if isinstance(ver, str) and ver.strip() else None
+
+
+def _check_staged_camoufox(exe: Path, version: str) -> None:
+    actual = _read_camoufox_app_version(exe)
+    if actual != version:
+        raise CoreError(
+            f"Staged Camoufox binary version {actual!r} does not match expected {version!r}. "
+            "Move the damaged version folder out of staging and download again."
+        )
+
+
+def _staged_camoufox(version: str) -> Path | None:
+    release = CAMOUFOX_RELEASES.get(version)
+    if release is None:
+        return None
+    try:
+        asset = _host_asset("camoufox", release)
+    except CoreError:
+        return None
+    return fetch.installed_release(_host_release_view(release, asset), staging_home() / "camoufox")
 
 
 def _camoufox_override_raw() -> str | None:
@@ -339,13 +411,7 @@ def resolve_camoufox_executable(
 
     cache_dirs = _camoufox_cache_dirs()
     if version is not None:
-        # Check verified staging first if the requested release is staged.
-        stage_dir = staging_home() / "camoufox" / version
-        if stage_dir.is_dir() and not stage_dir.is_symlink():
-            staged_exe = _find_camoufox_binary(stage_dir)
-            if staged_exe is not None and _read_camoufox_app_version(staged_exe) == version:
-                return staged_exe, version
-        # Scan both camoucat and camoufox cache dirs read-only for an exact INI match.
+        # Scan active camoucat and camoufox cache dirs first so staging never shadows active caches.
         for idx, cdir in enumerate(cache_dirs):
             config, entries = _scan_cache_entries(
                 cdir, use_multiversion=(use_multiversion_module and idx == 0)
@@ -372,22 +438,30 @@ def resolve_camoufox_executable(
                 exe = _find_camoufox_binary(path)
                 if exe is not None and _read_camoufox_app_version(exe) == version:
                     return exe, version
-        return None, None
+    else:
+        # No specific version requested: check camoucat cache, then camoufox cache (skip empty shadow).
+        for idx, cdir in enumerate(cache_dirs):
+            use_mv = use_multiversion_module and idx == 0
+            bdir: Path | None = None
+            cdir_eff = cdir
+            if use_mv:
+                from camoucat import multiversion
 
-    # No specific version requested: check camoucat cache, then camoufox cache (skip empty shadow).
-    for idx, cdir in enumerate(cache_dirs):
-        use_mv = use_multiversion_module and idx == 0
-        bdir: Path | None = None
-        cdir_eff = cdir
-        if use_mv:
-            from camoucat import multiversion
+                bdir = Path(multiversion.BROWSERS_DIR)
+                cdir_eff = Path(multiversion.CONFIG_FILE).parent
+            config, entries = _scan_cache_entries(cdir, use_multiversion=use_mv)
+            exe = _select_active_from_cache(cdir_eff, config, entries, browsers_dir=bdir)
+            if exe is not None:
+                return exe, _read_camoufox_app_version(exe)
 
-            bdir = Path(multiversion.BROWSERS_DIR)
-            cdir_eff = Path(multiversion.CONFIG_FILE).parent
-        config, entries = _scan_cache_entries(cdir, use_multiversion=use_mv)
-        exe = _select_active_from_cache(cdir_eff, config, entries, browsers_dir=bdir)
-        if exe is not None:
-            return exe, _read_camoufox_app_version(exe)
+    # Fall back to a verified staged copy only when no active cache matches.
+    fallback_ver = version if version is not None else CAMOUFOX_VERSION
+    staged_exe = _staged_camoufox(fallback_ver)
+    if staged_exe is not None:
+        if _stack() != PAIRED_STACK:
+            raise CoreError(_STAGED_STACK_ERROR)
+        if _read_camoufox_app_version(staged_exe) == fallback_ver:
+            return staged_exe, fallback_ver
     return None, None
 
 
@@ -649,6 +723,17 @@ def resolve_camoufox_launch_target(
         exe, target_ver = resolve_camoufox_executable(version=data_ver)
     if exe is None or not target_ver:
         needed = data_ver or "default"
+        if data_ver == CAMOUFOX_LEGACY_VERSION and not bound_core:
+            if os.name == "nt":
+                raise CoreError(
+                    f"Required Camoufox runtime ({needed}) is not installed. "
+                    "Staging alone cannot migrate this profile on Windows; "
+                    f"install the matching {needed} runtime until backed-up migration is supported."
+                )
+            raise CoreError(
+                f"Required Camoufox runtime ({needed}) is not installed. "
+                f"Open Browser cores -> Back up and apply ({CAMOUFOX_VERSION}) to safely upgrade this profile."
+            )
         raise CoreError(f"Required Camoufox runtime ({needed}) is not installed")
 
     if target_ver not in CAMOUFOX_RELEASES:
@@ -737,8 +822,21 @@ def inventory() -> dict:
     for engine, releases in (("camoufox", [CAMOUFOX_RELEASE]), ("chrome", RELEASES.values())):
         for release in releases:
             reason = None
+            size_bytes: int | None = None
+            staged = False
             try:
-                _host_asset(engine, release)
+                asset = _host_asset(engine, release)
+                size_bytes = asset.size
+                host_rel = _host_release_view(release, asset)
+                stage_root = staging_home() / engine
+                exe = fetch.installed_release(host_rel, stage_root)
+                if exe is not None and engine == "camoufox":
+                    _check_staged_camoufox(exe, release.version)
+                staged = exe is not None
+                if not staged:
+                    foreign_err = _foreign_staged_error(engine, release, host_rel, stage_root)
+                    if foreign_err:
+                        raise CoreError(foreign_err)
                 if stack != PAIRED_STACK:
                     raise CoreError(
                         "Runtime libraries differ from the reviewed stack; re-review required"
@@ -750,7 +848,8 @@ def inventory() -> dict:
                 {
                     "engine": engine,
                     "version": release.version,
-                    "staged": fetch.installed_release(release, staging_home() / engine) is not None,
+                    "size_bytes": size_bytes,
+                    "staged": staged,
                     "can_stage": reason is None,
                     "blocked_reason": reason,
                     "can_activate": reason is None and os.name != "nt" and act_blocked is None,
@@ -772,7 +871,9 @@ def inventory() -> dict:
     }
 
 
-def stage(engine: str, version: str, *, confirm_download: bool = False) -> dict:
+def _prepare_stage_target(
+    engine: str, version: str, *, confirm_download: bool = False
+) -> tuple[Release, Asset, Path, Path]:
     if not confirm_download:
         raise CoreError("Explicit download confirmation is required")
     if engine == "camoufox" and version == CAMOUFOX_LEGACY_VERSION:
@@ -803,43 +904,275 @@ def stage(engine: str, version: str, *, confirm_download: bool = False) -> dict:
             )
     if _stack() != PAIRED_STACK:
         raise CoreError("Runtime libraries differ from the reviewed stack; re-review required")
-    if not _STAGE_LOCK.acquire(blocking=False):
-        raise CoreError("Another core download is already running; refresh before retrying")
-    try:
+    host_rel = _host_release_view(release, asset)
+    foreign_err = _foreign_staged_error(engine, release, host_rel, destination)
+    if foreign_err:
+        raise CoreError(foreign_err)
+    return release, asset, home, destination
 
-        def prepare_camoufox(root, executable):
+
+def _execute_stage_locked(
+    engine: str,
+    version: str,
+    release: Release,
+    asset: Asset,
+    home: Path,
+    destination: Path,
+    *,
+    progress: Callable[[int, int], None] | None = None,
+    on_phase: Callable[[str], None] | None = None,
+    cancel_event: threading.Event | None = None,
+) -> Path:
+    def _prepare(root: Path, executable: Path) -> None:
+        if on_phase is not None:
+            on_phase("preparing")
+        if engine == "camoufox":
             # Camoucat's own installer grants execute bits to bundled helpers;
             # ZipFile does not preserve them. Only touch this unactivated tree.
-            for file in root.rglob("*"):
-                if file.is_file():
-                    file.chmod(file.stat().st_mode | 0o111)
+            if os.name != "nt":
+                for file in root.rglob("*"):
+                    if file.is_file():
+                        file.chmod(file.stat().st_mode | 0o111)
             from .search import ensure_google_search
 
             ensure_google_search(str(executable))
 
-        # Prune in another desktop/API process must not remove a live download.
-        with profile_lease(home):
-            exe = fetch.install_release(
-                release,
-                asset,
-                destination,
-                prepare=prepare_camoufox if engine == "camoufox" else None,
-            )
+    # Prune in another desktop/API process must not remove a live download.
+    with profile_lease(home):
+        host_rel = _host_release_view(release, asset)
+        foreign_err = _foreign_staged_error(engine, release, host_rel, destination)
+        if foreign_err:
+            raise CoreError(foreign_err)
+        kwargs: dict = {"prepare": _prepare}
+        if progress is not None:
+            kwargs["progress"] = progress
+        if cancel_event is not None:
+            kwargs["cancel_event"] = cancel_event
+        exe = fetch.install_release(host_rel, asset, destination, **kwargs)
+        if engine == "camoufox":
+            _check_staged_camoufox(exe, version)
+        return exe
+
+
+def stage(engine: str, version: str, *, confirm_download: bool = False) -> dict:
+    release, asset, home, destination = _prepare_stage_target(
+        engine, version, confirm_download=confirm_download
+    )
+    if not _STAGE_LOCK.acquire(blocking=False):
+        raise CoreError("Another core download is already running; refresh before retrying")
+    try:
+        exe = _execute_stage_locked(engine, version, release, asset, home, destination)
         return {"engine": engine, "version": version, "staged": exe.is_file(), "activated": False}
     finally:
         _STAGE_LOCK.release()
 
 
+def _copy_stage_job(job: dict | None) -> dict | None:
+    return dict(job) if job is not None else None
+
+
+def start_stage(engine: str, version: str, *, confirm_download: bool = False) -> dict:
+    global _STAGE_JOB, _STAGE_CANCEL
+    release, asset, home, destination = _prepare_stage_target(
+        engine, version, confirm_download=confirm_download
+    )
+    cancel_event = threading.Event()
+    now = time.time()
+    job_id = uuid.uuid4().hex
+    job: dict = {
+        "job_id": job_id,
+        "engine": engine,
+        "version": version,
+        "status": "running",
+        "phase": "downloading",
+        "downloaded_bytes": 0,
+        "total_bytes": int(asset.size),
+        "percent": 0.0,
+        "speed_bps": 0.0,
+        "eta_seconds": None,
+        "started_at": now,
+        "finished_at": None,
+        "error": None,
+        "staged": False,
+    }
+    snapshot = dict(job)
+    last_sample = [time.monotonic(), 0, 0.0]
+
+    def _update(**fields) -> None:
+        with _STAGE_JOB_LOCK:
+            if _STAGE_JOB is not None and _STAGE_JOB.get("job_id") == job_id:
+                _STAGE_JOB.update(fields)
+
+    def _fail_job(exc: BaseException) -> str:
+        msg = str(exc) or type(exc).__name__
+        _update(
+            status="error",
+            phase="error",
+            speed_bps=0.0,
+            eta_seconds=None,
+            error=msg,
+            finished_at=time.time(),
+        )
+        return msg
+
+    def _on_progress(done: int, total: int) -> None:
+        eff_total = max(int(total or 0), int(asset.size or 0))
+        eff_done = max(0, int(done or 0))
+        now_m = time.monotonic()
+        dt = now_m - last_sample[0]
+        updates: dict = {
+            "downloaded_bytes": eff_done,
+            "total_bytes": eff_total,
+            "percent": round(min(100.0, (eff_done * 100.0 / eff_total)), 1)
+            if eff_total > 0
+            else 0.0,
+        }
+        if dt >= 0.08 and eff_done >= last_sample[1]:
+            inst_speed = (eff_done - last_sample[1]) / dt
+            prev_speed = last_sample[2]
+            speed = inst_speed if prev_speed <= 0 else (0.3 * inst_speed + 0.7 * prev_speed)
+            updates["speed_bps"] = round(speed, 1)
+            remaining = max(0, eff_total - eff_done)
+            updates["eta_seconds"] = round(remaining / speed, 1) if speed > 1 else None
+            last_sample[0] = now_m
+            last_sample[1] = eff_done
+            last_sample[2] = speed
+        with _STAGE_JOB_LOCK:
+            if _STAGE_JOB is not None and _STAGE_JOB.get("job_id") == job_id:
+                if (
+                    eff_total > 0
+                    and eff_done >= eff_total
+                    and _STAGE_JOB.get("phase") == "downloading"
+                ):
+                    updates["phase"] = "extracting"
+                _STAGE_JOB.update(updates)
+
+    def _on_phase(phase_name: str) -> None:
+        _update(phase=phase_name)
+
+    # Thread.start() can be interrupted after spawning. Only the first claimant
+    # may run or fail this job and release the stage lock, even after a retry.
+    claimed = False
+
+    def _claim_job() -> bool:
+        nonlocal claimed
+        with _STAGE_JOB_LOCK:
+            if claimed:
+                return False
+            claimed = True
+            return True
+
+    def _run() -> None:
+        if not _claim_job():
+            return
+        try:
+            exe = _execute_stage_locked(
+                engine,
+                version,
+                release,
+                asset,
+                home,
+                destination,
+                progress=_on_progress,
+                on_phase=_on_phase,
+                cancel_event=cancel_event,
+            )
+            eff_total = int(asset.size or 0)
+            with _STAGE_JOB_LOCK:
+                prev_done = (
+                    int(_STAGE_JOB.get("downloaded_bytes") or 0)
+                    if _STAGE_JOB and _STAGE_JOB.get("job_id") == job_id
+                    else 0
+                )
+            _update(
+                status="done",
+                phase="done",
+                percent=100.0,
+                downloaded_bytes=max(prev_done, eff_total),
+                total_bytes=eff_total,
+                speed_bps=0.0,
+                eta_seconds=0.0,
+                staged=exe.is_file(),
+                error=None,
+                finished_at=time.time(),
+            )
+        except fetch.InstallCancelled:
+            _update(
+                status="cancelled",
+                phase="cancelled",
+                speed_bps=0.0,
+                eta_seconds=None,
+                error=None,
+                finished_at=time.time(),
+            )
+        except (ValueError, OSError, fetch.FetchError, RuntimeError) as exc:
+            _fail_job(exc)
+        except BaseException as exc:
+            _fail_job(exc)
+            raise
+        finally:
+            _STAGE_LOCK.release()
+
+    if not _STAGE_LOCK.acquire(blocking=False):
+        raise CoreError("Another core download is already running; refresh before retrying")
+    try:
+        with _STAGE_JOB_LOCK:
+            _STAGE_JOB = job
+            _STAGE_CANCEL = cancel_event
+        threading.Thread(target=_run, daemon=True, name=f"core-stage-{engine}").start()
+    except BaseException as exc:
+        if _claim_job():
+            try:
+                msg = _fail_job(exc)
+            finally:
+                _STAGE_LOCK.release()
+        else:
+            msg = str(exc) or type(exc).__name__
+        if isinstance(exc, RuntimeError):
+            raise CoreError(msg) from exc
+        raise
+    return snapshot
+
+
+def stage_status() -> dict:
+    with _STAGE_JOB_LOCK:
+        job = _copy_stage_job(_STAGE_JOB)
+    return {
+        "active": bool(job and job.get("status") == "running"),
+        "job": job,
+    }
+
+
+def cancel_stage(job_id: str | None = None) -> dict:
+    with _STAGE_JOB_LOCK:
+        job = _STAGE_JOB
+        ev = _STAGE_CANCEL
+        can_cancel = bool(
+            job
+            and job.get("status") == "running"
+            and ev is not None
+            and (job_id is None or job.get("job_id") == job_id)
+        )
+        if can_cancel and ev is not None:
+            ev.set()
+        snapshot = _copy_stage_job(job)
+    return {"cancelling": can_cancel, "job": snapshot}
+
+
 def bound_executable(engine: str, version: str, *, allow_unreleased: bool = False) -> Path:
     release = approved(engine, version)
-    _host_asset(engine, release)
+    asset = _host_asset(engine, release)
     if release.activation_blocked_reason and not allow_unreleased:
         raise CoreError(release.activation_blocked_reason)
     if _stack() != PAIRED_STACK:
         raise CoreError("Bound core requires its reviewed runtime stack; refusing fallback")
     stage_root = staging_home() / engine
-    exe = fetch.installed_release(release, stage_root)
+    host_rel = _host_release_view(release, asset)
+    exe = fetch.installed_release(host_rel, stage_root)
     if exe is None:
+        foreign_err = _foreign_staged_error(engine, release, host_rel, stage_root)
+        if foreign_err:
+            raise CoreError(foreign_err)
         raise CoreError("Approved core is not staged; download and verify it first")
     if engine == "chrome":
         from chrome_engine.fury import verify_release_executable
@@ -849,11 +1182,7 @@ def bound_executable(engine: str, version: str, *, allow_unreleased: bool = Fals
         except (OSError, ValueError, RuntimeError) as exc:
             raise CoreError(str(exc)) from exc
     elif engine == "camoufox":
-        app_ver = _read_camoufox_app_version(exe)
-        if app_ver != release.version:
-            raise CoreError(
-                f"Staged Camoufox binary version {app_ver!r} does not match expected {release.version!r}"
-            )
+        _check_staged_camoufox(exe, release.version)
     return exe
 
 
@@ -864,7 +1193,15 @@ def resolve_legacy_unbound_chrome_executable(version: str) -> Path | None:
         return active
     if version not in RELEASES:
         return None
-    if fetch.installed_release(RELEASES[version], staging_home() / "chrome") is None:
+    release = RELEASES[version]
+    try:
+        asset = _host_asset("chrome", release)
+    except CoreError:
+        return None
+    if (
+        fetch.installed_release(_host_release_view(release, asset), staging_home() / "chrome")
+        is None
+    ):
         return None
     return bound_executable("chrome", version)
 
@@ -1069,7 +1406,16 @@ def backup_and_apply(
 
         with profile_lease(source), native_profile_guard(source, engine):
             before = snapshot()
-            if before and not (previous_exe and previous_exe.is_file()):
+            # Legacy 158.0.1-beta.41 is a checksum-pinned official release; allow
+            # backed-up upgrade to 159 even if the old cache was already removed.
+            allow_missing_legacy_camoufox = (
+                engine == "camoufox" and current == CAMOUFOX_LEGACY_VERSION
+            )
+            if (
+                before
+                and not (previous_exe and previous_exe.is_file())
+                and not allow_missing_legacy_camoufox
+            ):
                 raise CoreError(
                     "Previous core binary is missing; safe recovery cannot be established"
                 )
@@ -1238,6 +1584,17 @@ def _staged_core_for_executable(
     return None
 
 
+def _retain_other_host_stage(engine: str, release: Release, root: Path) -> bool:
+    """An installation unusable on this host may still be needed on the original host."""
+    try:
+        asset = _host_asset(engine, release)
+    except CoreError:
+        return fetch.installed_release(release, root) is not None
+    return (
+        _foreign_staged_error(engine, release, _host_release_view(release, asset), root) is not None
+    )
+
+
 def prune_unused(pm, bl, *, confirm_prune: bool = False) -> dict:
     """Remove unbound staged cores and superseded/orphaned backup snapshots."""
     import shutil
@@ -1304,6 +1661,12 @@ def prune_unused(pm, bl, *, confirm_prune: bool = False) -> dict:
             unbound_chrome = [
                 p for p in pm.profiles.values() if p.engine == "chrome" and not p.core_version
             ]
+            unbound_camoufox = [
+                p for p in pm.profiles.values() if p.engine == "camoufox" and not p.core_version
+            ]
+            stack_blocked = (
+                _stack() != PAIRED_STACK if (unbound_chrome or unbound_camoufox) else False
+            )
             if unbound_chrome:
                 from chrome_engine.release import default_version, infer_unbound_chrome_version
 
@@ -1323,14 +1686,18 @@ def prune_unused(pm, bl, *, confirm_prune: bool = False) -> dict:
                         raise CoreError(
                             f"Cannot determine effective core for unbound profile {p.name!r}: {exc}; inspect before pruning"
                         ) from exc
-                    if eff_ver != default_ver:
+                    rel = RELEASES.get(eff_ver)
+                    if rel and _retain_other_host_stage("chrome", rel, stage_resolved / "chrome"):
+                        protected_cores.add(("chrome", eff_ver))
+                    elif eff_ver != default_ver:
+                        if stack_blocked:
+                            if fetch.installed_executable(eff_ver) is None:
+                                protected_cores.add(("chrome", eff_ver))
+                            continue
                         exe = resolve_legacy_unbound_chrome_executable(eff_ver)
                         if exe is not None and exe.resolve().is_relative_to(stage_resolved):
                             protected_cores.add(("chrome", eff_ver))
 
-            unbound_camoufox = [
-                p for p in pm.profiles.values() if p.engine == "camoufox" and not p.core_version
-            ]
             if unbound_camoufox:
                 from ...core.config import StorageVolumeUnmountedError, require_data_dir_mounted
 
@@ -1345,6 +1712,14 @@ def prune_unused(pm, bl, *, confirm_prune: bool = False) -> dict:
                         raise CoreError(
                             f"Cannot determine effective core for unbound profile {p.name!r}: {exc}; inspect before pruning"
                         ) from exc
+                    candidate = eff_ver or CAMOUFOX_VERSION
+                    if ("camoufox", candidate) in protected_cores:
+                        continue
+                    if stack_blocked or _retain_other_host_stage(
+                        "camoufox", CAMOUFOX_RELEASES[candidate], stage_resolved / "camoufox"
+                    ):
+                        protected_cores.add(("camoufox", candidate))
+                        continue
                     exe, _ = resolve_camoufox_executable(version=eff_ver)
                     if exe is not None:
                         ref = _staged_core_for_executable(str(exe), stage_resolved)

@@ -10062,21 +10062,25 @@ def test_core_manager_obra_nova_and_onboarding():
             {{ engine: 'chrome', selected_version: '158.0.8127.89', installed: true }},
           ],
           candidates: [
-            {{ engine: 'camoufox', version: '159.0-beta.48', staged: false, can_stage: true, can_activate: true, blocked_reason: null, activation_blocked_reason: null }},
-            {{ engine: 'chrome', version: '148.0.7778.215', staged: false, can_stage: true, can_activate: true, blocked_reason: null, activation_blocked_reason: null }},
-            {{ engine: 'chrome', version: '158.0.8127.89', staged: true, can_stage: true, can_activate: true, blocked_reason: null, activation_blocked_reason: null }},
-            {{ engine: 'chrome', version: '159.0.8154.59', staged: false, can_stage: true, can_activate: false, blocked_reason: null, activation_blocked_reason: 'Fury 159 is staged for live Windows/macOS audit; Core Manager activation unlocks after Wave 3 signoff' }},
+            {{ engine: 'camoufox', version: '159.0-beta.48', size_bytes: 1329434980, staged: false, can_stage: true, can_activate: true, blocked_reason: null, activation_blocked_reason: null }},
+            {{ engine: 'chrome', version: '148.0.7778.215', size_bytes: 140187500, staged: false, can_stage: true, can_activate: true, blocked_reason: null, activation_blocked_reason: null }},
+            {{ engine: 'chrome', version: '158.0.8127.89', size_bytes: 109460412, staged: true, can_stage: true, can_activate: true, blocked_reason: null, activation_blocked_reason: null }},
+            {{ engine: 'chrome', version: '159.0.8154.59', size_bytes: 109902420, staged: false, can_stage: true, can_activate: false, blocked_reason: null, activation_blocked_reason: 'Fury 159 is staged for live Windows/macOS audit; Core Manager activation unlocks after Wave 3 signoff' }},
           ],
           storage_home: '/tmp/ronc-core-staging',
           free_bytes: 53687091200,
           activation_allowed: true,
           activation_blocked_reason: null,
         }};
+        let stageStatusResponse = {{ active: false, job: null }};
         let failCores = false;
         const api = async (method, path) => {{
           if (path === '/cores') {{
             if (failCores) throw new Error('offline');
             return JSON.parse(JSON.stringify(coresResponse));
+          }}
+          if (path === '/cores/stage/status') {{
+            return JSON.parse(JSON.stringify(stageStatusResponse));
           }}
           if (path === '/profiles') {{
             return {{ profiles: [{{ name: 'shop-1', engine: 'camoufox', is_running: false }}, {{ name: 'ads-1', engine: 'chrome', is_running: false }}] }};
@@ -10115,7 +10119,39 @@ def test_core_manager_obra_nova_and_onboarding():
           const mismatchHidden = byId['core-mismatch-note'].className.includes('hidden');
           const pruneVisible = Boolean(byId['core-prune-ack'] && byId['core-prune']);
           const wideModal = Boolean(lastModalOpts && lastModalOpts.wide);
+          const dockIdx = modalTree.children.findIndex((c) => c.attrs && c.attrs.id === 'core-status-dock');
+          const bodyIdx = modalTree.children.findIndex((c) => c.className === 'modal-body');
+          const dockAboveBody = dockIdx >= 0 && bodyIdx >= 0 && dockIdx < bodyIdx;
+          const dockHiddenInitially = byId['core-status-dock'].className.includes('hidden');
           modalRoot.lastElementChild = null;
+
+          // 1b. Reopening Browser Cores while a background stage job runs reconnects live dock & cancel button
+          byId = {{}};
+          stageStatusResponse = {{
+            active: true,
+            job: {{
+              job_id: 'job-live-1',
+              engine: 'camoufox',
+              version: '159.0-beta.48',
+              status: 'running',
+              phase: 'downloading',
+              downloaded_bytes: 524288000,
+              total_bytes: 1329434980,
+              percent: 39.4,
+              speed_bps: 10485760,
+              eta_seconds: 76,
+            }},
+          }};
+          await openCores();
+          const dockRunning = byId['core-status-dock'].className.includes('is-running');
+          const dockStatsText = byId['core-status-stats'].textContent;
+          const dockHasCancel = Boolean(byId['core-cancel-stage']);
+          const dockProgressPct = byId['core-progress-fill'].style.width;
+          const phasesCount = byId['core-phases'].children.length;
+          const stageBtnBusy = byId['core-stage'].attrs['aria-busy'] === 'true';
+          const viErrTitle = I18N.vi.core_status_err_title;
+          modalRoot.lastElementChild = null;
+          stageStatusResponse = {{ active: false, job: null }};
 
           // 2. Onboarding in openEditor(null): Camoufox missing -> warning + Open Browser cores + CLI command
           byId = {{}};
@@ -10167,6 +10203,15 @@ def test_core_manager_obra_nova_and_onboarding():
             mismatchHidden,
             pruneVisible,
             wideModal,
+            dockAboveBody,
+            dockHiddenInitially,
+            dockRunning,
+            dockStatsText,
+            dockHasCancel,
+            dockProgressPct,
+            phasesCount,
+            stageBtnBusy,
+            viErrTitle,
             camMissingAttr,
             camMissingHasOpenBtn,
             camMissingHasCopyBtn,
@@ -10186,6 +10231,17 @@ def test_core_manager_obra_nova_and_onboarding():
     assert result["headings"] == ["Browser cores"]
     assert result["wideModal"] is True
     assert result["pruneVisible"] is True
+    assert result["dockAboveBody"] is True
+    assert result["dockHiddenInitially"] is True
+    assert result["dockRunning"] is True
+    assert "500 MB / 1.2 GB" in result["dockStatsText"]
+    assert "10 MB/s" in result["dockStatsText"]
+    assert result["dockHasCancel"] is True
+    assert result["dockProgressPct"] == "39.4%"
+    assert result["phasesCount"] == 3
+    assert result["stageBtnBusy"] is True
+    assert result["viErrTitle"] == "Lỗi thao tác"
+    assert "{" not in result["viErrTitle"]
     assert result["hasFreeSpace"] == ["50 GB free"]
     assert all("Wave 3" not in o and "signoff" not in o for o in result["optTexts"])
     assert any("Active · Not staged" in o for o in result["optTexts"])
@@ -10212,6 +10268,775 @@ def test_core_manager_obra_nova_and_onboarding():
     assert result["failCamNoAttr"] is True
     assert result["failChromeHidden"] is True
     assert result["failChromeNoAttr"] is True
+
+
+def test_core_manager_async_races_cancel_prune_and_adoption():
+    cores_js = PANEL[
+        PANEL.index("let _openCoresOnClose = null;") : PANEL.index(
+            "function openExtensionSettingsModal"
+        )
+    ]
+    i18n_js = (
+        PANEL[PANEL.index("const I18N = {") : PANEL.index("let lang =")]
+        + "\n"
+        + PANEL[PANEL.index("Object.assign(I18N.en, {") : PANEL.index("const PAGE_SIZES =")]
+    )
+    result = run_js(
+        f"""
+        {i18n_js}
+        let lang = 'en';
+        const t = (k, vars = {{}}) => {{
+          let s = (I18N[lang] && I18N[lang][k]) ?? (I18N.en && I18N.en[k]) ?? k;
+          for (const [vk, vv] of Object.entries(vars)) s = s.replaceAll('{{' + vk + '}}', String(vv));
+          return s;
+        }};
+        function deferred() {{
+          let resolve, reject;
+          const promise = new Promise((res, rej) => {{ resolve = res; reject = rej; }});
+          return {{ promise, resolve, reject }};
+        }}
+        function makeEl(tag, attrs = {{}}, ...children) {{
+          const el = {{
+            tag,
+            className: attrs.class || '',
+            attrs: {{}},
+            dataset: {{}},
+            children: [],
+            isConnected: true,
+            disabled: Boolean(attrs.disabled),
+            checked: Boolean(attrs.checked),
+            value: attrs.value ?? '',
+            textContent: '',
+            options: [],
+            style: {{}},
+            addEventListener(ev, fn) {{ this['on' + ev] = fn; }},
+            setAttribute(k, v) {{ this.attrs[k] = String(v); }},
+            removeAttribute(k) {{ delete this.attrs[k]; }},
+            replaceChildren(...next) {{
+              this.children = [];
+              this.options = [];
+              for (const c of next.flat()) {{
+                if (c === null || c === undefined || c === false) continue;
+                if (typeof c === 'string' || typeof c === 'number') this.children.push({{ tag: '#text', textContent: String(c), children: [] }});
+                else {{
+                  this.children.push(c);
+                  if (c.tag === 'option') this.options.push(c);
+                }}
+              }}
+              this.textContent = this.children.map((c) => c.textContent || '').join('');
+              if (this.tag === 'select' && !this.options.some((o) => o.value === this.value) && this.options.length) {{
+                this.value = this.options[0].value;
+              }}
+            }},
+            focus() {{}},
+            querySelector() {{ return null; }},
+          }};
+          for (const [k, v] of Object.entries(attrs)) {{
+            if (k === 'class') el.className = v;
+            else if (k === 'onclick' || k === 'onchange' || k === 'oninput' || k === 'onsubmit') el[k] = v;
+            else if (k.startsWith('data-')) el.attrs[k] = String(v);
+            else if (k !== 'disabled' && k !== 'checked' && k !== 'value' && k !== 'selected') el.attrs[k] = String(v);
+          }}
+          if (attrs.id) byId[attrs.id] = el;
+          if (attrs.value !== undefined) el.value = String(attrs.value);
+          el.replaceChildren(...children);
+          return el;
+        }}
+        function findAll(root, pred, out = []) {{
+          if (!root || typeof root !== 'object') return out;
+          if (pred(root)) out.push(root);
+          for (const c of (root.children || [])) findAll(c, pred, out);
+          return out;
+        }}
+        let byId = {{}};
+        let modalRoot = {{ lastElementChild: null, children: [] }};
+        const $ = (id) => (id === 'modal-root' ? modalRoot : byId[id] || null);
+        const h = makeEl;
+        const icon = (name) => makeEl('svg', {{ 'data-icon': name }});
+        const modalHead = (title, sub) => makeEl('div', {{ class: 'modal-head' }}, makeEl('h2', {{}}, title), makeEl('p', {{}}, sub));
+        const toast = () => {{}};
+        const pendingModals = new Set();
+        let authEpoch = 1;
+        let hostOS = 'macos';
+        const document = {{ activeElement: null }};
+        let modalTree = null;
+        let lastClose = null;
+        const modal = (build, opts = {{}}) => {{
+          const close = () => {{
+            modalRoot.lastElementChild = null;
+            if (typeof opts.onClose === 'function') opts.onClose();
+          }};
+          lastClose = close;
+          modalTree = build(close);
+          modalRoot.lastElementChild = modalTree;
+        }};
+        let timerQueue = [];
+        const setTimeout = (fn) => {{
+          const id = timerQueue.length + 1;
+          timerQueue.push({{ id, fn, cleared: false }});
+          return id;
+        }};
+        const clearTimeout = (id) => {{
+          const row = timerQueue.find((r) => r.id === id);
+          if (row) row.cleared = true;
+        }};
+        const runNextTimer = () => {{
+          const row = timerQueue.find((r) => !r.cleared);
+          if (!row) throw new Error('No pending poll timer');
+          row.cleared = true;
+          return row.fn();
+        }};
+        const flush = async (n = 16) => {{ for (let i = 0; i < n; i++) await Promise.resolve(); }};
+
+        const baseCores = (overrides = {{}}) => ({{
+          cores: [
+            {{ engine: 'camoufox', selected_version: '159.0-beta.48', installed: true }},
+            {{ engine: 'chrome', selected_version: '158.0.8127.89', installed: true }},
+          ],
+          candidates: [
+            {{ engine: 'camoufox', version: '159.0-beta.48', size_bytes: 1329434980, staged: true, can_stage: true, can_activate: true, blocked_reason: null, activation_blocked_reason: null }},
+            {{ engine: 'chrome', version: '148.0.7778.215', size_bytes: 140187500, staged: true, can_stage: true, can_activate: true, blocked_reason: null, activation_blocked_reason: null }},
+            {{ engine: 'chrome', version: '158.0.8127.89', size_bytes: 109460412, staged: true, can_stage: true, can_activate: true, blocked_reason: null, activation_blocked_reason: null }},
+            {{ engine: 'chrome', version: '159.0.8154.59', size_bytes: 109902420, staged: false, can_stage: true, can_activate: false, blocked_reason: null, activation_blocked_reason: 'Wave 3 signoff pending' }},
+          ],
+          storage_home: '/tmp/ronc-core-staging',
+          free_bytes: 53687091200,
+          activation_allowed: true,
+          activation_blocked_reason: null,
+          ...overrides,
+        }});
+        let apiImpl = async () => ({{}});
+        const api = (method, path, body) => apiImpl(method, path, body);
+
+        {cores_js}
+
+        (async () => {{
+          const resetModal = () => {{
+            if (modalRoot.lastElementChild) modalRoot.lastElementChild = null;
+            byId = {{}};
+            timerQueue = [];
+          }};
+
+          // === P2 #2: Cancel retired synchronously when Job A completes; zero cancel POSTs; late failed cancel cannot re-enable Cancel for Job B ===
+          resetModal();
+          let cancelCalls = [];
+          let refreshHold = null;
+          let statusReplies = [];
+          apiImpl = async (method, path, body) => {{
+            if (path === '/cores') return refreshHold ? refreshHold.promise : baseCores();
+            if (path === '/profiles') return {{ profiles: [{{ name: 'shop-1', engine: 'camoufox', is_running: false }}] }};
+            if (path === '/cores/stage/status') return statusReplies.shift() || {{ active: false, job: null }};
+            if (path === '/cores/stage/cancel') {{
+              cancelCalls.push(body);
+              return {{ cancelling: true }};
+            }}
+            return {{}};
+          }};
+          statusReplies.push({{
+            active: true,
+            job: {{ job_id: 'job-A', engine: 'camoufox', version: '159.0-beta.48', status: 'running', phase: 'downloading', downloaded_bytes: 100, total_bytes: 1000, percent: 10 }},
+          }});
+          await openCores();
+          const dockActs = findAll(byId['core-status-dock'], (n) => n.className === 'core-status-acts')[0];
+          const cancelAttachedBeforeDone = dockActs.children.includes(byId['core-cancel-stage']);
+          refreshHold = deferred();
+          statusReplies.push({{
+            active: false,
+            job: {{ job_id: 'job-A', engine: 'camoufox', version: '159.0-beta.48', status: 'done', phase: 'done', downloaded_bytes: 1000, total_bytes: 1000, percent: 100 }},
+          }});
+          const pollDonePromise = runNextTimer();
+          await flush(8);
+          const cancelAttachedWhileRefreshing = dockActs.children.includes(byId['core-cancel-stage']);
+          const cancelDisabledWhileRefreshing = byId['core-cancel-stage'].disabled;
+          await byId['core-cancel-stage'].onclick();
+          const cancelCallsAfterDoneClick = cancelCalls.length;
+          refreshHold.resolve(baseCores());
+          await pollDonePromise;
+          await flush(8);
+          refreshHold = null;
+
+          // Late failed cancel for Job A must not re-enable Cancel after adopting Job B.
+          resetModal();
+          const cancelADef = deferred();
+          cancelCalls = [];
+          statusReplies = [
+            {{ active: true, job: {{ job_id: 'job-A', engine: 'camoufox', version: '159.0-beta.48', status: 'running', phase: 'downloading', downloaded_bytes: 100, total_bytes: 1000, percent: 10 }} }},
+            {{ active: true, job: {{ job_id: 'job-B', engine: 'chrome', version: '148.0.7778.215', status: 'running', phase: 'downloading', downloaded_bytes: 50, total_bytes: 500, percent: 10 }} }},
+          ];
+          apiImpl = async (method, path, body) => {{
+            if (path === '/cores') return baseCores();
+            if (path === '/profiles') return {{ profiles: [] }};
+            if (path === '/cores/stage/status') return statusReplies.shift() || {{ active: false, job: null }};
+            if (path === '/cores/stage/cancel') {{ cancelCalls.push(body); return cancelADef.promise; }}
+            return {{}};
+          }};
+          await openCores();
+          const buttonA = byId['core-cancel-stage'];
+          const clickA = buttonA.onclick();
+          await runNextTimer();
+          await flush(8);
+          const adoptedBSelected = byId['core-choice'].value;
+          const adoptedBCancelEnabled = !byId['core-cancel-stage'].disabled && byId['core-cancel-stage'] !== buttonA;
+          await buttonA.onclick(); // delayed click on the detached button must not target B
+          cancelADef.reject(new Error('late timeout'));
+          await clickA;
+          await flush(8);
+          const cancelCallsPayload = cancelCalls;
+          // === P2 #5: cross-engine (above), same-engine version change, and unlisted candidate clearing ===
+          statusReplies.push({{
+            active: true,
+            job: {{ job_id: 'job-C', engine: 'chrome', version: '159.0.8154.59', status: 'running', phase: 'downloading', downloaded_bytes: 10, total_bytes: 500, percent: 2 }},
+          }});
+          await runNextTimer();
+          await flush(8);
+          const adoptedCSelected = byId['core-choice'].value;
+          const adoptedCNoteVisible = !byId['core-candidate-note'].className.includes('hidden');
+          statusReplies.push({{
+            active: true,
+            job: {{ job_id: 'job-D', engine: 'chrome', version: '999.0.0.1', status: 'running', phase: 'downloading', downloaded_bytes: 10, total_bytes: 500, percent: 2 }},
+          }});
+          await runNextTimer();
+          await flush(8);
+          const adoptedDSelected = byId['core-choice'].value;
+          const adoptedDNoteHidden = byId['core-candidate-note'].className.includes('hidden');
+
+          // A finished, but the single status slot already belongs to a completed B.
+          const replaced = [];
+          for (const stale of [false, true]) {{
+            resetModal();
+            const initial = baseCores();
+            initial.candidates[0].staged = false;
+            const pending = deferred();
+            let reads = 0;
+            const a = {{ job_id: 'A', engine: 'camoufox', version: '159.0-beta.48', status: 'running' }};
+            const b = {{ job_id: 'B', engine: 'chrome', version: '148.0.7778.215', status: 'done' }};
+            statusReplies = [{{active:true, job:a}}, {{active:false, job:b}}];
+            apiImpl = async (method, path) => {{
+              if (path === '/cores') return ++reads === 1 ? initial : pending.promise;
+              if (path === '/profiles') return {{profiles: []}};
+              if (path === '/cores/stage/status') return statusReplies.shift();
+              throw new Error(path);
+            }};
+            await openCores();
+            const poll = runNextTimer();
+            await flush();
+            const locked = byId['core-refresh'].disabled && byId['core-cancel-stage'].disabled;
+            if (stale && reads === 2) pending.reject(new Error('offline'));
+            else pending.resolve(baseCores());
+            await poll;
+            const choice = byId['core-choice'];
+            replaced.push({{
+              reads, locked, selection: choice.value,
+              option: choice.options.find(o => o.value === choice.value).textContent,
+              tone: byId['core-status-dock'].className,
+              title: byId['core-status-title'].textContent,
+              message: byId['core-result'].textContent,
+              unlocked: !byId['core-refresh'].disabled && !choice.disabled,
+            }});
+          }}
+
+          // === P2 #3: Apply awaits refresh before unlock & stale GET cannot overwrite newer Prune ===
+          resetModal();
+          const applyRefresh = deferred();
+          let coresCalls = 0;
+          apiImpl = async (method, path) => {{
+            if (path === '/cores') {{
+              coresCalls += 1;
+              if (coresCalls === 1) return baseCores();
+              return applyRefresh.promise;
+            }}
+            if (path === '/profiles') return {{ profiles: [{{ name: 'shop-1', engine: 'camoufox', is_running: false }}] }};
+            if (path === '/cores/stage/status') return {{ active: false, job: null }};
+            if (path === '/cores/activate') return {{ applied: true, backup_path: '/tmp/bkp.zip' }};
+            return {{}};
+          }};
+          await openCores();
+          byId['core-choice'].value = 'camoufox:159.0-beta.48';
+          byId['core-profile'].value = 'shop-1';
+          byId['core-backup'].checked = true;
+          byId['core-apply-ack'].checked = true;
+          byId['core-backup'].onchange();
+          const applyPromise = byId['core-apply'].onclick();
+          await flush(8);
+          const refreshDisabledDuringApplyRefresh = byId['core-refresh'].disabled;
+          const pruneAckDisabledDuringApplyRefresh = byId['core-prune-ack'].disabled;
+          const staleAfterPrune = baseCores();
+          staleAfterPrune.candidates[1].staged = true;
+          applyRefresh.resolve(staleAfterPrune);
+          await applyPromise;
+          await flush(8);
+          const refreshEnabledAfterApplyRefresh = !byId['core-refresh'].disabled;
+
+          // Also verify refreshSeq drops a stale earlier refresh resolved after a newer refresh.
+          resetModal();
+          const firstRefresh = deferred();
+          const secondRefresh = deferred();
+          let rc = 0;
+          apiImpl = async (method, path) => {{
+            if (path === '/cores') {{
+              rc += 1;
+              if (rc === 1) return baseCores();
+              if (rc === 2) return firstRefresh.promise;
+              return secondRefresh.promise;
+            }}
+            if (path === '/profiles') return {{ profiles: [] }};
+            if (path === '/cores/stage/status') return {{ active: false, job: null }};
+            if (path === '/cores/prune') return {{ pruned: true, removed_cores: ['chrome:148.0.7778.215'], removed_backups: 0 }};
+            return {{}};
+          }};
+          await openCores();
+          const staleRefreshPromise = byId['core-refresh'].onclick();
+          await flush(4);
+          byId['core-prune-ack'].checked = true;
+          byId['core-prune'].disabled = false;
+          const pruneSeqPromise = byId['core-prune'].onclick();
+          await flush(4);
+          const freshAfterPrune = baseCores();
+          freshAfterPrune.candidates[1].staged = false;
+          secondRefresh.resolve(freshAfterPrune);
+          await pruneSeqPromise;
+          await flush(4);
+          const staleData = baseCores();
+          staleData.candidates[1].staged = true;
+          firstRefresh.resolve(staleData);
+          await staleRefreshPromise;
+          await flush(4);
+          const chr148OptAfterStaleResolve = byId['core-choice'].options.find((o) => o.value === 'chrome:148.0.7778.215').textContent;
+          resetModal();
+          let pruneCoresCount = 0;
+          const afterPruneNoCache = baseCores({{
+            cores: [
+              {{ engine: 'camoufox', selected_version: null, installed: false }},
+              {{ engine: 'chrome', selected_version: '158.0.8127.89', installed: true }},
+            ],
+            candidates: [
+              {{ engine: 'camoufox', version: '159.0-beta.48', size_bytes: 1329434980, staged: false, can_stage: true, can_activate: true, blocked_reason: null, activation_blocked_reason: null }},
+              {{ engine: 'chrome', version: '148.0.7778.215', size_bytes: 140187500, staged: false, can_stage: true, can_activate: true, blocked_reason: null, activation_blocked_reason: null }},
+            ],
+          }});
+          apiImpl = async (method, path) => {{
+            if (path === '/cores') {{
+              pruneCoresCount += 1;
+              return pruneCoresCount === 1 ? baseCores() : afterPruneNoCache;
+            }}
+            if (path === '/profiles') return {{ profiles: [] }};
+            if (path === '/cores/stage/status') return {{ active: false, job: null }};
+            if (path === '/cores/prune') return {{ pruned: true, removed_cores: ['camoufox:159.0-beta.48'], removed_backups: 0 }};
+            return {{}};
+          }};
+          await openCores();
+          byId['core-prune-ack'].checked = true;
+          byId['core-prune-ack'].onchange();
+          await byId['core-prune'].onclick();
+          await flush(8);
+          const camCardNoCache = findAll(modalTree, (n) => n.attrs && n.attrs['data-core'] === 'camoufox')[0].textContent;
+          const camOptNoCache = byId['core-choice'].options.find((o) => o.value === 'camoufox:159.0-beta.48').textContent;
+
+          // Prune with separate active cache stays Installed.
+          resetModal();
+          let p2Count = 0;
+          const afterPruneActiveCache = baseCores({{
+            cores: [
+              {{ engine: 'camoufox', selected_version: '159.0-beta.48', installed: true }},
+              {{ engine: 'chrome', selected_version: '158.0.8127.89', installed: true }},
+            ],
+            candidates: [
+              {{ engine: 'camoufox', version: '159.0-beta.48', size_bytes: 1329434980, staged: false, can_stage: true, can_activate: true, blocked_reason: null, activation_blocked_reason: null }},
+            ],
+          }});
+          apiImpl = async (method, path) => {{
+            if (path === '/cores') {{
+              p2Count += 1;
+              return p2Count === 1 ? baseCores() : afterPruneActiveCache;
+            }}
+            if (path === '/profiles') return {{ profiles: [] }};
+            if (path === '/cores/stage/status') return {{ active: false, job: null }};
+            if (path === '/cores/prune') return {{ pruned: true, removed_cores: ['camoufox:159.0-beta.48'], removed_backups: 0 }};
+            return {{}};
+          }};
+          await openCores();
+          byId['core-prune-ack'].checked = true;
+          byId['core-prune-ack'].onchange();
+          await byId['core-prune'].onclick();
+          await flush(8);
+          const camCardActiveCache = findAll(modalTree, (n) => n.attrs && n.attrs['data-core'] === 'camoufox')[0].textContent;
+          const camOptActiveCache = byId['core-choice'].options.find((o) => o.value === 'camoufox:159.0-beta.48').textContent;
+
+          // Prune succeeds but follow-up /cores refresh fails -> card marked missing/stale, NOT Installed or Active · Not staged.
+          resetModal();
+          let p3Count = 0;
+          apiImpl = async (method, path) => {{
+            if (path === '/cores') {{
+              p3Count += 1;
+              if (p3Count === 1) return baseCores();
+              throw new Error('refresh boom');
+            }}
+            if (path === '/profiles') return {{ profiles: [] }};
+            if (path === '/cores/stage/status') return {{ active: false, job: null }};
+            if (path === '/cores/prune') return {{ pruned: true, removed_cores: ['camoufox:159.0-beta.48'], removed_backups: 0 }};
+            return {{}};
+          }};
+          await openCores();
+          byId['core-prune-ack'].checked = true;
+          byId['core-prune-ack'].onchange();
+          await byId['core-prune'].onclick();
+          await flush(8);
+          const camCardStale = findAll(modalTree, (n) => n.attrs && n.attrs['data-core'] === 'camoufox')[0].textContent;
+          const camOptStale = byId['core-choice'].options.find((o) => o.value === 'camoufox:159.0-beta.48').textContent;
+          const staleDockMsg = byId['core-result'].textContent;
+
+          // === #2: Card errors suppress expected OS limits on healthy Win/Linux, preserve foreign-OS, dedup stack drift ===
+          const cardErrsFor = async (inv) => {{
+            resetModal();
+            apiImpl = async (method, path) => {{
+              if (path === '/cores') return inv;
+              if (path === '/profiles') return {{ profiles: [] }};
+              if (path === '/cores/stage/status') return {{ active: false, job: null }};
+              return {{}};
+            }};
+            await openCores();
+            const card = findAll(modalTree, (n) => n.attrs && n.attrs['data-core'] === 'chrome')[0];
+            return findAll(card, (n) => n.className === 'core-stat-err').map((n) => n.textContent);
+          }};
+          const winHealthyErrs = await cardErrsFor(baseCores({{
+            candidates: [
+              {{ engine: 'chrome', version: '148.0.7778.215', size_bytes: 1, staged: false, can_stage: true, can_activate: false, blocked_reason: null, activation_blocked_reason: null }},
+              {{ engine: 'chrome', version: '158.0.8127.89', size_bytes: null, staged: false, can_stage: false, can_activate: false, blocked_reason: 'fingerprint-chromium 158.0.8127.89 has no build for windows-x64; available: macos', activation_blocked_reason: null }},
+            ],
+          }}));
+          const intelMacAllBlockedErrs = await cardErrsFor(baseCores({{
+            candidates: [
+              {{ engine: 'chrome', version: '148.0.7778.215', size_bytes: null, staged: false, can_stage: false, can_activate: false, blocked_reason: 'Unsupported platform darwin/x86_64 has no build for darwin', activation_blocked_reason: null }},
+            ],
+          }}));
+          const foreignBuildErrs = await cardErrsFor(baseCores({{
+            candidates: [
+              {{ engine: 'chrome', version: '148.0.7778.215', size_bytes: 1, staged: false, can_stage: true, can_activate: true, blocked_reason: null, activation_blocked_reason: null }},
+              {{ engine: 'chrome', version: '999.0.0.1', size_bytes: 1, staged: false, can_stage: false, can_activate: false, blocked_reason: 'Staged chrome 999.0.0.1 belongs to another operating system; FOXPROFILE_CORE_HOME', activation_blocked_reason: null }},
+            ],
+          }}));
+          const stackDriftReason = 'Runtime libraries differ from the reviewed stack; re-review required';
+          const stackDriftErrs = await cardErrsFor(baseCores({{
+            candidates: [
+              {{ engine: 'chrome', version: '148.0.7778.215', size_bytes: 1, staged: false, can_stage: false, can_activate: false, blocked_reason: stackDriftReason, activation_blocked_reason: null }},
+              {{ engine: 'chrome', version: '158.0.8127.89', size_bytes: 1, staged: false, can_stage: false, can_activate: false, blocked_reason: stackDriftReason, activation_blocked_reason: null }},
+              {{ engine: 'chrome', version: '159.0.8154.59', size_bytes: 1, staged: false, can_stage: false, can_activate: false, blocked_reason: stackDriftReason, activation_blocked_reason: null }},
+            ],
+          }}));
+
+          // Missing ID or missing running status must not leave a busy dock or mark staged.
+          resetModal();
+          let startReply = {{ ok: true }};
+          apiImpl = async (method, path) => {{
+            if (path === '/cores') return baseCores({{
+              candidates: [
+                {{ engine: 'camoufox', version: '159.0-beta.48', size_bytes: 1329434980, staged: false, can_stage: true, can_activate: true, blocked_reason: null, activation_blocked_reason: null }},
+              ],
+            }});
+            if (path === '/profiles') return {{ profiles: [] }};
+            if (path === '/cores/stage/status') return {{ active: false, job: null }};
+            if (path === '/cores/stage/start') return startReply;
+            return {{}};
+          }};
+          await openCores();
+          byId['core-choice'].value = 'camoufox:159.0-beta.48';
+          byId['core-confirm'].checked = true;
+          byId['core-confirm'].onchange();
+          await byId['core-stage'].onclick();
+          await flush(8);
+          const noJobDockCls = byId['core-status-dock'].className;
+          const noJobResultMatches = byId['core-result'].textContent === I18N.en.core_stage_failed;
+          const noJobConfirmChecked = byId['core-confirm'].checked;
+          const noJobRefreshDisabled = byId['core-refresh'].disabled;
+          const noJobStageDisabled = byId['core-stage'].disabled;
+          const noJobStageBusy = Boolean(byId['core-stage'].attrs['aria-busy']);
+          const noJobOptText = byId['core-choice'].options.find((o) => o.value === 'camoufox:159.0-beta.48').textContent;
+          startReply = {{job_id:'id-only'}};
+          byId['core-confirm'].checked = true;
+          byId['core-confirm'].onchange();
+          await byId['core-stage'].onclick();
+          const idOnlyReset = byId['core-status-dock'].className.includes('is-err')
+            && byId['core-result'].textContent === I18N.en.core_stage_failed
+            && !byId['core-confirm'].checked && !byId['core-refresh'].disabled
+            && !byId['core-stage'].attrs['aria-busy'] && byId['core-stage'].disabled
+            && !timerQueue.length;
+
+          // Multi-tab Refresh: 409 -> Refresh reconnects to active background stage job, completes, idle Refresh clears dock.
+          resetModal();
+          let stagedB = false;
+          const chromeOption = () => byId['core-choice'].options.find(o => o.value === 'chrome:148.0.7778.215').textContent;
+          statusReplies = [
+            {{ active: false, job: null }},
+            {{ active: true, job: {{ job_id: 'job-tab-b', engine: 'chrome', version: '148.0.7778.215', status: 'running', phase: 'downloading', downloaded_bytes: 50, total_bytes: 500, percent: 10 }} }},
+            {{ active: false, job: {{ job_id: 'job-tab-b', engine: 'chrome', version: '148.0.7778.215', status: 'done', staged: true, phase: 'done', downloaded_bytes: 500, total_bytes: 500, percent: 100 }} }},
+            {{ active: false, job: null }},
+          ];
+          apiImpl = async (method, path) => {{
+            if (path === '/cores') return baseCores({{
+              candidates: [
+                {{ engine: 'camoufox', version: '159.0-beta.48', size_bytes: 1329434980, staged: false, can_stage: true, can_activate: true, blocked_reason: null, activation_blocked_reason: null }},
+                {{ engine: 'chrome', version: '148.0.7778.215', size_bytes: 140187500, staged: stagedB, can_stage: true, can_activate: true, blocked_reason: null, activation_blocked_reason: null }},
+              ],
+            }});
+            if (path === '/profiles') return {{ profiles: [] }};
+            if (path === '/cores/stage/status') return statusReplies.shift() || {{ active: false, job: null }};
+            if (path === '/cores/stage/start') throw new Error('Another core download is already running; refresh before retrying');
+            return {{}};
+          }};
+          await openCores();
+          byId['core-choice'].value = 'camoufox:159.0-beta.48';
+          byId['core-confirm'].checked = true;
+          byId['core-confirm'].onchange();
+          await byId['core-stage'].onclick();
+          await flush(8);
+          const refreshErrShown = byId['core-status-dock'].className.includes('is-err')
+            && byId['core-result'].textContent.includes('Another core download is already running')
+            && !byId['core-refresh'].disabled;
+          await byId['core-refresh'].onclick();
+          await flush(8);
+          const refreshAttachedRunning = byId['core-status-dock'].className.includes('is-running')
+            && !byId['core-status-dock'].className.includes('hidden')
+            && byId['core-choice'].value === 'chrome:148.0.7778.215'
+            && byId['core-refresh'].disabled === true
+            && byId['core-choice'].disabled === true
+            && !byId['core-cancel-stage'].disabled
+            && timerQueue.some((r) => !r.cleared);
+          stagedB = true;
+          await runNextTimer();
+          await flush(8);
+          const refreshAttachedDone = byId['core-status-dock'].className.includes('is-ok')
+            && byId['core-choice'].value === 'chrome:148.0.7778.215' && chromeOption().includes(I18N.en.core_staged)
+            && !byId['core-refresh'].disabled;
+          await byId['core-refresh'].onclick();
+          await flush(8);
+          const refreshIdleCleared = byId['core-status-dock'].className.includes('hidden')
+            && !byId['core-refresh'].disabled;
+
+          // Inventory is captured before B finishes. Read once more; a later Prune wins.
+          const reconciled = [];
+          for (const mode of ['open', 'refresh', 'pruned', 'offline']) {{
+            let reads = 0;
+            apiImpl = async (method, path) => {{
+              if (path === '/cores') {{
+                const snapshot = baseCores();
+                if (++reads === 2 && mode === 'offline') throw new Error('offline');
+                snapshot.candidates[1].staged = reads > 1 && mode !== 'pruned';
+                return snapshot;
+              }}
+              if (path === '/cores/stage/status') return {{active:false, job:{{
+                job_id:'B', status:'done', staged:true, engine:'chrome', version:'148.0.7778.215'
+              }}}};
+              return {{profiles:[]}};
+            }};
+            if (mode === 'open') {{ resetModal(); await openCores(); }}
+            else await byId['core-refresh'].onclick();
+            reconciled.push([reads, chromeOption().includes(I18N.en.core_staged),
+              byId['core-result'].textContent === I18N.en.core_status_refresh_stale,
+              byId['core-refresh'].disabled]);
+          }}
+
+          // Unseen background stage error shows once on reopen, suppresses after dismiss/close, resets on new job or authEpoch.
+          const bgErrInv = (jobId) => async (method, path) => {{
+            if (path === '/cores') return baseCores();
+            if (path === '/profiles') return {{ profiles: [] }};
+            if (path === '/cores/stage/status') return {{
+              active: false,
+              job: {{ job_id: jobId, engine: 'camoufox', version: '159.0-beta.48', status: 'error', phase: 'error', error: 'Connection reset' }},
+            }};
+            return {{}};
+          }};
+          resetModal();
+          apiImpl = bgErrInv('bg-err-1');
+          await openCores();
+          const bgErr1Visible = byId['core-status-dock'].className.includes('is-err')
+            && byId['core-result'].textContent === 'Connection reset';
+          byId['core-dismiss-status'].onclick();
+          const bgErr1Cleared = byId['core-status-dock'].className.includes('hidden');
+          resetModal();
+          apiImpl = bgErrInv('bg-err-1');
+          await openCores();
+          const bgErr1Suppressed = byId['core-status-dock'].className.includes('hidden');
+          resetModal();
+          apiImpl = bgErrInv('bg-err-2');
+          await openCores();
+          const bgErr2Visible = byId['core-status-dock'].className.includes('is-err')
+            && byId['core-result'].textContent === 'Connection reset';
+          lastClose();
+          resetModal();
+          apiImpl = bgErrInv('bg-err-2');
+          await openCores();
+          const bgErr2SuppressedAfterClose = byId['core-status-dock'].className.includes('hidden');
+          authEpoch += 1;
+          resetModal();
+          apiImpl = bgErrInv('bg-err-2');
+          await openCores();
+          const bgErr2ShownAfterRelogin = byId['core-status-dock'].className.includes('is-err');
+
+          // Follow-up /cores failure after Apply or backup-only Prune shows stale hint.
+          resetModal();
+          let applyReads = 0;
+          apiImpl = async (method, path) => {{
+            if (path === '/cores') {{
+              applyReads += 1;
+              if (applyReads === 1) return baseCores();
+              throw new Error('cores offline');
+            }}
+            if (path === '/profiles') return {{ profiles: [{{ name: 'p1', engine: 'camoufox', is_running: false }}] }};
+            if (path === '/cores/stage/status') return {{ active: false, job: null }};
+            if (path === '/cores/activate') return {{ applied: true, backup_path: '/tmp/bkp-1.zip' }};
+            return {{}};
+          }};
+          await openCores();
+          byId['core-choice'].value = 'camoufox:159.0-beta.48';
+          byId['core-profile'].value = 'p1';
+          byId['core-backup'].checked = true;
+          byId['core-apply-ack'].checked = true;
+          byId['core-apply-ack'].onchange();
+          await byId['core-apply'].onclick();
+          await flush(8);
+          const applyStaleHintOk = byId['core-status-dock'].className.includes('is-ok')
+            && byId['core-result'].textContent.includes('/tmp/bkp-1.zip')
+            && byId['core-status-hint'].className === 'core-status-hint'
+            && byId['core-status-hint'].textContent === I18N.en.core_status_refresh_stale;
+
+          resetModal();
+          let pruneBkpReads = 0;
+          apiImpl = async (method, path) => {{
+            if (path === '/cores') {{
+              pruneBkpReads += 1;
+              if (pruneBkpReads === 1) return baseCores();
+              throw new Error('cores offline');
+            }}
+            if (path === '/profiles') return {{ profiles: [] }};
+            if (path === '/cores/stage/status') return {{ active: false, job: null }};
+            if (path === '/cores/prune') return {{ pruned: true, removed_cores: [], removed_backups: 1 }};
+            return {{}};
+          }};
+          await openCores();
+          byId['core-prune-ack'].checked = true;
+          byId['core-prune-ack'].onchange();
+          await byId['core-prune'].onclick();
+          await flush(8);
+          const pruneBackupOnlyStaleHintOk = byId['core-status-dock'].className.includes('is-ok')
+            && byId['core-result'].textContent.includes('1 old backup(s)')
+            && byId['core-status-hint'].className === 'core-status-hint'
+            && byId['core-status-hint'].textContent === I18N.en.core_status_refresh_stale;
+
+          console.log(JSON.stringify({{
+            replaced, idOnlyReset, reconciled,
+            bgErr1Visible, bgErr1Cleared, bgErr1Suppressed, bgErr2Visible, bgErr2SuppressedAfterClose, bgErr2ShownAfterRelogin,
+            applyStaleHintOk, pruneBackupOnlyStaleHintOk,
+            refreshErrShown,
+            refreshAttachedRunning,
+            refreshAttachedDone,
+            refreshIdleCleared,
+            cancelAttachedBeforeDone,
+            cancelAttachedWhileRefreshing,
+            cancelDisabledWhileRefreshing,
+            cancelCallsAfterDoneClick,
+            adoptedBSelected,
+            adoptedBCancelEnabled,
+            cancelCallsPayload,
+            adoptedCSelected,
+            adoptedCNoteVisible,
+            adoptedDSelected,
+            adoptedDNoteHidden,
+            refreshDisabledDuringApplyRefresh,
+            pruneAckDisabledDuringApplyRefresh,
+            refreshEnabledAfterApplyRefresh,
+            chr148OptAfterStaleResolve,
+            camCardNoCache,
+            camOptNoCache,
+            camCardActiveCache,
+            camOptActiveCache,
+            camCardStale,
+            camOptStale,
+            staleDockMsg,
+            winHealthyErrs,
+            intelMacAllBlockedErrs,
+            foreignBuildErrs,
+            stackDriftErrs,
+            noJobDockCls,
+            noJobResultMatches,
+            noJobConfirmChecked,
+            noJobRefreshDisabled,
+            noJobStageDisabled,
+            noJobStageBusy,
+            noJobOptText,
+          }}));
+        }})();
+        """
+    )
+    assert result["refreshErrShown"] is True
+    assert result["refreshAttachedRunning"] is True
+    assert result["refreshAttachedDone"] is True
+    assert result["refreshIdleCleared"] is True
+    assert result["reconciled"] == [
+        [2, True, False, False],
+        [2, True, False, False],
+        [2, False, False, False],
+        [2, False, True, False],
+    ]
+    assert result["cancelAttachedBeforeDone"] is True
+    assert result["cancelAttachedWhileRefreshing"] is False
+    assert result["cancelDisabledWhileRefreshing"] is True
+    assert result["cancelCallsAfterDoneClick"] == 0
+    assert result["cancelCallsPayload"] == [{"job_id": "job-A"}]
+    assert result["adoptedBSelected"] == "chrome:148.0.7778.215"
+    assert result["adoptedBCancelEnabled"] is True
+    assert result["adoptedCSelected"] == "chrome:159.0.8154.59"
+    assert result["adoptedCNoteVisible"] is True
+    assert result["adoptedDSelected"] == ""
+    assert result["adoptedDNoteHidden"] is True
+    refreshed, stale = result["replaced"]
+    for state in (refreshed, stale):
+        assert state["reads"] == 2 and state["locked"] and state["unlocked"]
+        assert state["selection"] == "camoufox:159.0-beta.48"
+        assert "is-warn" in state["tone"]
+        assert state["title"] == "Download result unavailable"
+    assert "Staged" in refreshed["option"]
+    assert "Inventory refreshed" in refreshed["message"]
+    assert "Not staged" in stale["option"]
+    assert "Refresh to verify" in stale["message"]
+    assert result["idOnlyReset"] is True
+    assert result["refreshDisabledDuringApplyRefresh"] is True
+    assert result["pruneAckDisabledDuringApplyRefresh"] is True
+    assert result["refreshEnabledAfterApplyRefresh"] is True
+    assert "Not staged" in result["chr148OptAfterStaleResolve"]
+    assert "Staged" not in result["chr148OptAfterStaleResolve"]
+    assert "Not installed" in result["camCardNoCache"]
+    assert "Not staged" in result["camOptNoCache"]
+    assert "Installed" in result["camCardActiveCache"]
+    assert "Active · Not staged" in result["camOptActiveCache"]
+    assert "Not installed" in result["camCardStale"]
+    assert "Refresh to verify" in result["camCardStale"]
+    assert "Active · Not staged" not in result["camOptStale"]
+    assert "Not staged" in result["camOptStale"]
+    assert "Pruned 1 unused core(s)" in result["staleDockMsg"]
+    assert result["winHealthyErrs"] == []
+    assert len(result["intelMacAllBlockedErrs"]) == 1
+    assert "Unsupported platform" in result["intelMacAllBlockedErrs"][0]
+    assert result["foreignBuildErrs"] == [
+        "999.0.0.1: Staged chrome 999.0.0.1 belongs to another operating system; FOXPROFILE_CORE_HOME"
+    ]
+    assert result["stackDriftErrs"] == [
+        "Runtime libraries differ from the reviewed stack; re-review required"
+    ]
+    assert "is-err" in result["noJobDockCls"]
+    assert result["noJobResultMatches"] is True
+    assert result["noJobConfirmChecked"] is False
+    assert result["noJobRefreshDisabled"] is False
+    assert result["noJobStageDisabled"] is True
+    assert result["noJobStageBusy"] is False
+    assert "Not staged" in result["noJobOptText"]
+    assert result["bgErr1Visible"] is True
+    assert result["bgErr1Cleared"] is True
+    assert result["bgErr1Suppressed"] is True
+    assert result["bgErr2Visible"] is True
+    assert result["bgErr2SuppressedAfterClose"] is True
+    assert result["bgErr2ShownAfterRelogin"] is True
+    assert result["applyStaleHintOk"] is True
+    assert result["pruneBackupOnlyStaleHintOk"] is True
 
 
 def test_vault_recovery_key_and_reset_ui():
