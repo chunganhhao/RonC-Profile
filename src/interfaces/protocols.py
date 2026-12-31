@@ -17,6 +17,7 @@ class IProfileManager(Protocol):
         locale: str | None = None,
         engine: str = "camoufox",
         *,
+        tunnel_id: str | None = None,
         group: str | None = None,
         tags: list[str] | None = None,
         extension_ids: list[str] | None = None,
@@ -42,6 +43,7 @@ class IProfileManager(Protocol):
         new_timezone: str | None = None,
         new_locale: str | None = None,
         *,
+        tunnel_id: Any = ...,
         group: str | None = None,
         tags: list[str] | None = None,
         extension_ids: list[str] | None = None,
@@ -79,6 +81,8 @@ class IProfileManager(Protocol):
         self,
         zip_path: str,
         overwrite: bool = False,
+        *,
+        target_guard: Callable[[str], AbstractContextManager[Any]] | None = None,
     ) -> tuple[bool, str]: ...
 
 

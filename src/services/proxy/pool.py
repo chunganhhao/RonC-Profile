@@ -349,20 +349,25 @@ class ProxyPoolService:
         if callable(save_fn):
             pm_lock = getattr(pm, "_lock", None) or contextlib.nullcontext()
             with pm_lock:
-                previous = [(prof, prof.proxy) for prof in pm.profiles.values()]
+                previous = [
+                    (prof, prof.proxy, getattr(prof, "tunnel_id", None))
+                    for prof in pm.profiles.values()
+                ]
                 for idx, name in enumerate(profile_names):
                     prof = pm.profiles.get(name)
                     if not prof:
                         continue
                     prof.proxy = pool[idx % len(pool)].proxy or None
+                    prof.tunnel_id = None
                     updated += 1
                 if updated > 0:
                     try:
                         save_fn(strict=True)
                     except Exception as exc:
                         if not isinstance(exc, ProfileStoreChangedError):
-                            for prof, proxy in previous:
+                            for prof, proxy, tid in previous:
                                 prof.proxy = proxy
+                                prof.tunnel_id = tid
                         raise
             return updated
 
@@ -378,6 +383,7 @@ class ProxyPoolService:
                 prof.os_type,
                 prof.timezone,
                 prof.locale,
+                tunnel_id=None,
             )
             if ok:
                 updated += 1

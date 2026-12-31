@@ -99,7 +99,10 @@ def export_to_zip(
                 os.fdopen(fd, "w+b") as staging,
                 zipfile.ZipFile(staging, "w", zipfile.ZIP_DEFLATED) as zipf,
             ):
-                zipf.writestr("profile.json", json.dumps(profile.to_dict(), indent=2))
+                export_dict = profile.to_dict()
+                # Private WireGuard bindings never travel inside exported ZIPs.
+                export_dict["tunnel_id"] = None
+                zipf.writestr("profile.json", json.dumps(export_dict, indent=2))
 
                 if include_data and source_existed:
                     archive_stat = os.fstat(staging.fileno())
@@ -266,6 +269,7 @@ def import_from_zip(
                 if isinstance(profile_data.get("core_version"), str)
                 else None,
                 proxy=proxy,
+                tunnel_id=None,
                 os_type=os_type if os_type is not None else "windows",
                 timezone=valid_or_none(profile_data.get("timezone"), validate_timezone),
                 locale=valid_or_none(profile_data.get("locale"), validate_locale),

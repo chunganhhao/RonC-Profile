@@ -24,3 +24,12 @@ def isolate_vault_files(monkeypatch, tmp_path):
 
     monkeypatch.setattr(config, "SECRETS_VAULT_FILE", str(tmp_path / "secrets_vault.json"))
     monkeypatch.setattr(config, "TOTP_VAULT_FILE", str(tmp_path / "totp_vault.json"))
+
+
+@pytest.fixture(autouse=True)
+def isolate_tunnel_home(monkeypatch, tmp_path):
+    # Tunnel configs, binaries, and runtime files must never touch host state.
+    from src.core import config
+
+    monkeypatch.delenv("FOXPROFILE_TUNNEL_HOME", raising=False)
+    monkeypatch.setattr(config, "TUNNEL_HOME", str(tmp_path / "tunnels_data"))

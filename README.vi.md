@@ -221,6 +221,15 @@ Giới hạn đã biết:
 - **Ghim chậm hơn Chrome mới nhất.** `fingerprint-chromium` 148 được ghim vì bản 150 bị crash khi vẽ emoji lên canvas.
 - **WebRTC sau proxy chặn hoàn toàn UDP.** Chống lộ địa chỉ IP; cuộc gọi WebRTC chỉ chạy qua TURN server TCP.
 
+## VPN Tunnels tích hợp (`usque` + `wireproxy`)
+
+Mở **VPN Tunnels** ở thanh bên để chạy tunnel userspace (không cần root/TUN) cho các profile chưa có proxy riêng:
+
+- **VPN Free nhanh (Cloudflare WARP · `usque` v5.0.0, MIT):** Miễn phí, không cần tài khoản. Đi qua Cloudflare Anycast gần nhất (không chọn được quốc gia; IP datacenter dùng chung). Lần đăng ký đầu yêu cầu xác nhận điều khoản (ToS). Chỉ khuyến nghị trên máy 1 user hoặc container cô lập: upstream `usque` v5.0.0 chỉ nhận xác thực proxy loopback qua cờ CLI `-u`/`-w` (WireGuard `wireproxy` đọc xác thực hoàn toàn từ file cấu hình `0600`).
+- **WireGuard `.conf` riêng từng profile (`wireproxy` v1.1.3, ISC):** Nhập file `.conf` từ Proton VPN Free (1 kết nối đồng thời/tài khoản free), Mullvad / Proton Plus / Surfshark / IVPN, hoặc VPS tự host (VD: `wg-easy` / Golden VPN). Mỗi profile mở 1 cổng proxy loopback `127.0.0.1:<port>` có xác thực riêng.
+
+Binary chỉ tải khi **người dùng bấm xác nhận**, kiểm tra SHA-256 ghim cứng (`FOXPROFILE_TUNNEL_HOME`, mặc định `/data/tunnels` trong Docker; giữ thư mục tùy chỉnh ngoài repo git). Trình đọc `.conf` từ chối shell hook (`PreUp`/`PostUp`/`PreDown`/`PostDown`), biến môi trường `$ENV`, và các section ngoài `[Interface]`/`[Peer]`. `PrivateKey` lưu cục bộ (`0600` trên POSIX), API không bao giờ trả lại và luôn bị loại khỏi ZIP export.
+
 ## Quản lý core an toàn
 
 Mở **Quản lý core** ở thanh bên. Danh sách kiểm kê chỉ đọc. Tải staging chỉ dùng các bản nằm trong allowlist đã duyệt, kiểm SHA-256 và lưu tách biệt — không tự kích hoạt hay nhận URL/`latest` tùy ý.
@@ -316,6 +325,9 @@ curl "http://127.0.0.1:8000/api/v1/profiles/tiktok-us-02/cookies?format=netscape
 | | `GET` / `POST /browser/{name}/page/tabs`, `POST .../tabs/{index}/select`, `DELETE .../tabs/{index}` | Quản lý tab |
 | **Kho Proxy** | `POST /proxy/check`, `POST /proxy/geo-check` | Kiểm tra proxy lẻ và Geo/IP chưa lưu |
 | | `GET /proxy/pool`, `POST /proxy/pool/{bulk,assign,check-all}`, `POST /proxy/pool/{id}/check`, `DELETE /proxy/pool/{dead,{id}}` | CRUD kho proxy, nhập hàng loạt, gán, kiểm tra |
+| **VPN Tunnels** | `GET /tunnels`, `POST /tunnels/binaries/install` | Trạng thái tunnel &amp; cài binary có kiểm SHA-256 |
+| | `POST /tunnels/warp/{start,stop,test}` | Vòng đời &amp; kiểm tra IP Cloudflare WARP (`usque`) |
+| | `POST /tunnels/wireguard`, `DELETE /tunnels/wireguard/{id}`, `POST /tunnels/wireguard/{id}/test` | Nhập, xóa &amp; kiểm tra `.conf` WireGuard từng profile |
 | **Kho Mật khẩu** | `GET /vault/status`, `POST /vault/{setup,unlock,lock,touch,password,resync-totp}`, `PATCH /vault/settings` | Vòng đời kho ghép đôi &amp; tự khóa |
 | | `GET` / `POST /vault/items`, `GET` / `PATCH` / `DELETE /vault/items/{id}`, `POST .../restore`, `POST /vault/trash/empty` | Mục lưu trữ &amp; thùng rác |
 | | `GET` / `POST /vault/vaults`, `PATCH` / `DELETE /vault/vaults/{id}` | Thư mục kho |

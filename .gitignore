@@ -179,6 +179,7 @@ pyrightconfig.json
 
 # Local runtime data (cookies, fingerprints, profiles, logs)
 camoufox_data/
+/tunnels_data/
 profiles.json
 proxies.json
 warming_tasks.json

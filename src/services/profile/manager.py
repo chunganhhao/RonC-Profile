@@ -11,6 +11,7 @@ import threading
 import time
 import unicodedata
 import uuid
+from collections.abc import Callable
 from copy import deepcopy
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
@@ -55,6 +56,7 @@ from ...utils.validation import (
     validate_timezone,
 )
 from ..browser import fingerprint as fp_service
+from ..browser.launcher import ProfileBusyError
 from ..browser.lease import (
     StoreLeaseTimeout,
     native_profile_guard,
@@ -289,6 +291,11 @@ class ProfileManager:
                         clean_data = {
                             "name": p_data.get("name"),
                             "proxy": p_data.get("proxy"),
+                            "tunnel_id": (
+                                p_data.get("tunnel_id").strip() or None
+                                if isinstance(p_data.get("tunnel_id"), str)
+                                else None
+                            ),
                             "os_type": p_data.get(
                                 "os_type",
                                 p_data.get("config", {}).get("os", "windows"),
@@ -416,6 +423,7 @@ class ProfileManager:
         locale: str | None = None,
         engine: str = "camoufox",
         *,
+        tunnel_id: str | None = None,
         group: str | None = None,
         tags: list[str] | None = None,
         extension_ids: list[str] | None = None,
@@ -504,6 +512,7 @@ class ProfileManager:
                     self.profiles[name] = Profile(
                         name=name,
                         proxy=proxy or None,
+                        tunnel_id=(tunnel_id or "").strip() or None,
                         os_type=os_type,
                         timezone=timezone or None,
                         locale=locale or None,
@@ -953,6 +962,7 @@ class ProfileManager:
         new_timezone: str | None = None,
         new_locale: str | None = None,
         *,
+        tunnel_id: Any = ...,
         group: str | None = None,
         tags: list[str] | None = None,
         extension_ids: list[str] | None = None,
@@ -1140,6 +1150,10 @@ class ProfileManager:
                 old_os = profile.os_type
                 profile.name = new_name
                 profile.proxy = new_proxy or None
+                if tunnel_id is not ...:
+                    profile.tunnel_id = (
+                        tunnel_id.strip() or None if isinstance(tunnel_id, str) else None
+                    )
                 profile.os_type = new_os
                 profile.timezone = new_timezone or None
                 profile.locale = new_locale or None
@@ -1553,6 +1567,8 @@ class ProfileManager:
         self,
         zip_path: str,
         overwrite: bool = False,
+        *,
+        target_guard: Callable[[str], contextlib.AbstractContextManager[Any]] | None = None,
     ) -> tuple[bool, str]:
         # Decide before extracting: an archive must not write into an existing
         # profile's data unless overwriting, and an overwrite that changes the
@@ -1576,7 +1592,23 @@ class ProfileManager:
             store_lease(PROFILES_FILE),
             contextlib.ExitStack() as lease,
         ):
+            guarded_targets: set[str] = set()
+
+            def _enter_target_guard(profile_name: str) -> bool:
+                if target_guard is None or profile_name in guarded_targets:
+                    return True
+                try:
+                    lease.enter_context(target_guard(profile_name))
+                except ProfileBusyError:
+                    return False
+                guarded_targets.add(profile_name)
+                return True
+
             target = self._find_name_conflict(name) or name
+            if not _enter_target_guard(target):
+                return False, ProfileImportBusy(target)
+            if name != target and not _enter_target_guard(name):
+                return False, ProfileImportBusy(name)
             try:
                 lease.enter_context(profile_lease(self._data_path(target)))
             except OSError as exc:
@@ -1587,6 +1619,8 @@ class ProfileManager:
                 raise
             self._check_store_current()
             existing_key = self._find_name_conflict(name)
+            if existing_key is not None and not _enter_target_guard(existing_key):
+                return False, ProfileImportBusy(existing_key)
             if existing_key is not None:
                 if (
                     not overwrite

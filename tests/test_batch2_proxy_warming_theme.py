@@ -1295,6 +1295,22 @@ def test_warming_script_api_and_ui_flow(tmp_path, monkeypatch):
         "is_running",
         lambda name: name == "script-prof",
     )
+    from src.services.browser.launcher import LaunchRouteMetadata
+
+    monkeypatch.setattr(
+        container.browser_launcher,
+        "active_session_id",
+        lambda name: 1 if name == "script-prof" else None,
+    )
+    monkeypatch.setattr(
+        container.browser_launcher,
+        "active_session_route",
+        lambda name, expected_session_id=None: (
+            LaunchRouteMetadata.from_profile(container.profile_manager.profiles["script-prof"])
+            if name == "script-prof" and expected_session_id in (None, 1)
+            else None
+        ),
+    )
     api_calls = []
     monkeypatch.setattr(
         container.browser_launcher,
@@ -1541,8 +1557,14 @@ def test_codex_f2_f3_loopback_timeout_and_error_log_redaction(tmp_path, monkeypa
     srv.start()
     assert ready.wait(3)
 
+    from src.services.browser.launcher import LaunchRouteMetadata
+
     bl = BrowserLauncher()
     bl._active_sessions["loop-prof"] = SimpleNamespace(poll=lambda: None)
+    bl._session_routes["loop-prof"] = (
+        bl.active_session_id("loop-prof"),
+        LaunchRouteMetadata.from_profile(pm.profiles["loop-prof"]),
+    )
     bl._controls["loop-prof"] = (info["port"], info["token"])
     stopped_called = []
     monkeypatch.setattr(bl, "stop_profile", lambda name, **_: stopped_called.append(name) or True)
@@ -1748,8 +1770,14 @@ def test_codex_s7_1_partial_timeout_and_readonly_wait_for(tmp_path, monkeypatch)
     srv.start()
     assert ready.wait(3)
 
+    from src.services.browser.launcher import LaunchRouteMetadata
+
     bl = BrowserLauncher()
     bl._active_sessions["s7-prof"] = SimpleNamespace(poll=lambda: None)
+    bl._session_routes["s7-prof"] = (
+        bl.active_session_id("s7-prof"),
+        LaunchRouteMetadata.from_profile(pm.profiles["s7-prof"]),
+    )
     bl._controls["s7-prof"] = (info["port"], info["token"])
     try:
         # Case A: optional type(submit=True) fills then times out on Enter -> aborts Interrupted
@@ -1995,8 +2023,14 @@ def test_codex_s9_1_optional_click_closing_popup_aborts_without_typing_into_base
     srv.start()
     assert ready.wait(3)
 
+    from src.services.browser.launcher import LaunchRouteMetadata
+
     bl = BrowserLauncher()
     bl._active_sessions["s9-prof"] = SimpleNamespace(poll=lambda: None)
+    bl._session_routes["s9-prof"] = (
+        bl.active_session_id("s9-prof"),
+        LaunchRouteMetadata.from_profile(pm.profiles["s9-prof"]),
+    )
     bl._controls["s9-prof"] = (info["port"], info["token"])
     try:
         # Case A: optional click closes popup then title() raises TargetClosedError -> abort Interrupted
@@ -2312,8 +2346,14 @@ def test_codex_s11_1_tab_select_and_between_step_popup_close_never_types_into_ba
     srv.start()
     assert ready.wait(3)
 
+    from src.services.browser.launcher import LaunchRouteMetadata
+
     bl = BrowserLauncher()
     bl._active_sessions["s11-prof"] = SimpleNamespace(poll=lambda: None)
+    bl._session_routes["s11-prof"] = (
+        bl.active_session_id("s11-prof"),
+        LaunchRouteMetadata.from_profile(pm.profiles["s11-prof"]),
+    )
     bl._controls["s11-prof"] = (info["port"], info["token"])
     try:
         # Case (a): tab_select silently closes popup -> aborts Interrupted, base untouched
@@ -2503,8 +2543,14 @@ def test_codex_s13_1_popup_close_between_request_and_dispatch_never_types_into_b
     srv.start()
     assert ready.wait(3)
 
+    from src.services.browser.launcher import LaunchRouteMetadata
+
     bl = BrowserLauncher()
     bl._active_sessions["s13-prof"] = SimpleNamespace(poll=lambda: None)
+    bl._session_routes["s13-prof"] = (
+        bl.active_session_id("s13-prof"),
+        LaunchRouteMetadata.from_profile(pm.profiles["s13-prof"]),
+    )
     bl._controls["s13-prof"] = (info["port"], info["token"])
     try:
         task = ws.add_task(
@@ -2701,8 +2747,14 @@ def test_codex_r2_1_url_mode_pins_tab_on_close_and_drops_press(tmp_path, monkeyp
     srv.start()
     assert ready.wait(3)
 
+    from src.services.browser.launcher import LaunchRouteMetadata
+
     bl = BrowserLauncher()
     bl._active_sessions["url-tab-prof"] = SimpleNamespace(poll=lambda: None)
+    bl._session_routes["url-tab-prof"] = (
+        bl.active_session_id("url-tab-prof"),
+        LaunchRouteMetadata.from_profile(pm.profiles["url-tab-prof"]),
+    )
     bl._controls["url-tab-prof"] = (info["port"], info["token"])
     scrolls_seen = 0
     orig_control = bl.control
@@ -2945,8 +2997,14 @@ def test_codex_s9_1_url_mode_aborts_when_active_tab_switched_while_both_open(tmp
     srv.start()
     assert ready.wait(3)
 
+    from src.services.browser.launcher import LaunchRouteMetadata
+
     bl = BrowserLauncher()
     bl._active_sessions["switch-prof"] = SimpleNamespace(poll=lambda: None)
+    bl._session_routes["switch-prof"] = (
+        bl.active_session_id("switch-prof"),
+        LaunchRouteMetadata.from_profile(pm.profiles["switch-prof"]),
+    )
     bl._controls["switch-prof"] = (info["port"], info["token"])
     orig_control = bl.control
     scrolls_seen = 0
@@ -3169,8 +3227,14 @@ def test_codex_s11_1_failed_first_navigate_cannot_redirect_url2_after_tab_switch
     srv.start()
     assert ready.wait(3)
 
+    from src.services.browser.launcher import LaunchRouteMetadata
+
     bl = BrowserLauncher()
     bl._active_sessions["fail-nav-prof"] = SimpleNamespace(poll=lambda: None)
+    bl._session_routes["fail-nav-prof"] = (
+        bl.active_session_id("fail-nav-prof"),
+        LaunchRouteMetadata.from_profile(pm.profiles["fail-nav-prof"]),
+    )
     bl._controls["fail-nav-prof"] = (info["port"], info["token"])
     orig_control = bl.control
     switched = [False]
@@ -3729,6 +3793,10 @@ def test_warming_interactive_social_gmail_texts_headless_and_pre_action_timeout(
     assert ready.wait(3)
     ctrl_bl = launcher_mod.BrowserLauncher()
     ctrl_bl._active_sessions["warm-p"] = SimpleNamespace(poll=lambda: None)
+    ctrl_bl._session_routes["warm-p"] = (
+        ctrl_bl.active_session_id("warm-p"),
+        launcher_mod.LaunchRouteMetadata.from_profile(container.profile_manager.profiles["warm-p"]),
+    )
     ctrl_bl._controls["warm-p"] = (info["port"], info["token"])
     try:
         opt_ok = ws.add_task(
@@ -4634,6 +4702,10 @@ def test_warming_interactive_social_gmail_texts_headless_and_pre_action_timeout(
     # Real BrowserLauncher.control mapping immediate URLError(ConnectionRefusedError) -> 504 transport_timeout with budget remaining
     refused_bl = launcher_mod.BrowserLauncher()
     refused_bl._active_sessions["warm-p"] = SimpleNamespace(poll=lambda: None)
+    refused_bl._session_routes["warm-p"] = (
+        refused_bl.active_session_id("warm-p"),
+        launcher_mod.LaunchRouteMetadata.from_profile(container.profile_manager.profiles["warm-p"]),
+    )
     refused_bl._controls["warm-p"] = (1, "tok")
     req_calls = [0]
 
@@ -4746,6 +4818,12 @@ def test_warming_interactive_social_gmail_texts_headless_and_pre_action_timeout(
         monkeypatch.setattr(env_bl, "stop_profile", lambda _n, timeout=2: True)
         if already_open:
             env_bl._active_sessions["warm-p"] = SimpleNamespace(poll=lambda: None)
+            env_bl._session_routes["warm-p"] = (
+                env_bl.active_session_id("warm-p"),
+                launcher_mod.LaunchRouteMetadata.from_profile(
+                    container.profile_manager.profiles["warm-p"]
+                ),
+            )
         case_logs: list[str] = []
         try:
             ws.execute_task_sync(

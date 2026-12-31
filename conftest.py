@@ -15,5 +15,6 @@ for _var in (
     "FOXPROFILE_LOG_DIR",
     "FOXPROFILE_CORE_HOME",
     "FOXPROFILE_CORE_BACKUP_HOME",
+    "FOXPROFILE_TUNNEL_HOME",
 ):
     os.environ.pop(_var, None)

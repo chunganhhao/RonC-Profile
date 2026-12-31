@@ -196,6 +196,7 @@ class Api:
         self.ids["entry_id"] = totp_entries[0]["id"]
         self.ids.setdefault("item_id", "seed-item")
         self.ids.setdefault("vault_id", "seed-vault")
+        self.ids.setdefault("tunnel_id", "wg_0123456789")
 
     def url(self, path: str, **overrides: str) -> str:
         values = {"name": "seed", "index": "0", **self.ids, **overrides}
@@ -303,7 +304,12 @@ def make_api(tmp_path, monkeypatch):
 
 def _is_unexpected_5xx(path: str, status_code: int) -> bool:
     # 501 is the intentional capability response when no local QR decoder is installed on CI.
-    return status_code >= 500 and not (status_code == 501 and path == "/api/v1/totp/decode-qr")
+    # 502 on tunnel binary install is expected because fuzz tests block outbound network calls.
+    if status_code == 501 and path == "/api/v1/totp/decode-qr":
+        return False
+    if status_code == 502 and path == "/api/v1/tunnels/binaries/install":
+        return False
+    return status_code >= 500
 
 
 def _report(failures: list[str]) -> str:
@@ -321,6 +327,7 @@ def test_every_router_is_fuzzed(make_api):
         "profiles",
         "browser",
         "proxy",
+        "tunnels",
         "extensions",
         "warming",
         "cores",

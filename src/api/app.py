@@ -49,6 +49,7 @@ from .routes import (
     profiles_router,
     proxy_router,
     totp_router,
+    tunnels_router,
     vault_router,
     warming_router,
 )
@@ -59,6 +60,7 @@ if TYPE_CHECKING:
     from ..core.container import Container
 
 logger = get_logger("api")
+_WG_422_ALLOWED_FIELDS = frozenset({"body", "name", "config_text"})
 
 API_PREFIX = "/api/v1"
 VERSION = APP_VERSION
@@ -103,7 +105,30 @@ def create_app(
             async with mcp_lifespan:
                 yield
         finally:
-            container.warming_scheduler.stop_daemon()
+            ws = getattr(container, "warming_scheduler", None)
+            bl = getattr(container, "browser_launcher", None)
+            tm = getattr(container, "tunnel_manager", None)
+            try:
+                if ws is not None:
+                    ws.stop_daemon()
+            finally:
+                retain_profiles: set[str] = set()
+                try:
+                    if bl is not None:
+                        begin_shutdown = getattr(bl, "begin_shutdown", None)
+                        if callable(begin_shutdown):
+                            begin_shutdown()
+                        drained = bl.shutdown_all()
+                        if drained is False:
+                            pending_fn = getattr(bl, "pending_tunnel_profiles", None)
+                            if callable(pending_fn):
+                                retain_profiles = set(pending_fn())
+                finally:
+                    if tm is not None:
+                        if retain_profiles:
+                            tm.shutdown_all(retain_profiles=retain_profiles)
+                        else:
+                            tm.shutdown_all()
 
     app = FastAPI(
         lifespan=lifespan,
@@ -125,6 +150,21 @@ def create_app(
                 status_code=422,
                 content={"detail": redact_validation_errors(errors)},
             )
+        if request.url.path == "/api/v1/tunnels/wireguard":
+            # Fixed allowlisted field names only; never echo rejected keys or private keys.
+            detail = [
+                {
+                    "type": error["type"],
+                    "loc": [
+                        part if part in _WG_422_ALLOWED_FIELDS else "field"
+                        for part in error["loc"]
+                        if isinstance(part, str)
+                    ]
+                    or ["body"],
+                }
+                for error in errors
+            ]
+            return JSONResponse(status_code=422, content={"detail": detail})
         if request.url.path == "/api/v1/profiles/parse-account":
             # Never echo rejected secrets, passphrases, or request bodies in 422 responses.
             detail = [
@@ -195,6 +235,7 @@ def create_app(
     app.include_router(browser_router, prefix=API_PREFIX, dependencies=protected)
     app.include_router(page_router, prefix=API_PREFIX, dependencies=protected)
     app.include_router(proxy_router, prefix=API_PREFIX, dependencies=protected)
+    app.include_router(tunnels_router, prefix=API_PREFIX, dependencies=protected)
     app.include_router(extensions_router, prefix=API_PREFIX, dependencies=protected)
     app.include_router(totp_router, prefix=API_PREFIX, dependencies=protected)
     app.include_router(vault_router, prefix=API_PREFIX, dependencies=protected)

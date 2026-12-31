@@ -39,7 +39,13 @@ class Container:
     def browser_launcher(self) -> IBrowserLauncher:
         from ..services.browser.launcher import BrowserLauncher
 
-        return self._get("bl", BrowserLauncher)
+        return self._get("bl", lambda: BrowserLauncher(tunnel_manager=self.tunnel_manager))
+
+    @property
+    def tunnel_manager(self):
+        from ..services.tunnels.manager import TunnelManager
+
+        return self._get("tm", TunnelManager)
 
     @property
     def proxy_service(self) -> IProxyService:

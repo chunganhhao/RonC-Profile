@@ -10,7 +10,12 @@ from chrome_engine.release import RELEASES, UnsupportedPlatformError, host_platf
 from ...core import config
 from ...core.config import LAUNCH_WAIT_TIMEOUT
 from ...core.logging import get_logger
-from ...services.browser.launcher import ProfileBusyError, create_session_timestamp_hooks
+from ...services.browser.launcher import (
+    ProfileBusyError,
+    StaleLaunchProfileError,
+    create_session_timestamp_hooks,
+    snapshot_launch_profile,
+)
 from ..dependencies import get_browser_launcher, get_event_bus, get_profile_manager
 from ..helpers import effective_chrome_core_version, require_profile
 from ..schemas.browser import (
@@ -127,7 +132,10 @@ def launch_browser(
     bl: IBrowserLauncher = Depends(get_browser_launcher),
     bus: EventBus = Depends(get_event_bus),
 ) -> LaunchResponse:
-    profile = require_profile(name, pm)
+    launch_snap = snapshot_launch_profile(pm, name)
+    if launch_snap is None:
+        raise HTTPException(status_code=404, detail=f"Profile '{name}' not found")
+    profile, _verify_launch_snapshot = launch_snap
     if not control:
         _require_no_cdp_launch_supported(profile)
     if bl.is_running(name):
@@ -148,12 +156,15 @@ def launch_browser(
         started = bl.start_thread(
             profile,
             _api_log,
+            on_start=_verify_launch_snapshot,
             on_ready=_on_ready,
             on_stop=_on_stop,
             on_session_ready=on_session_ready,
             on_session_stop=record_session_stop,
             **({} if control else {"control": False}),
         )
+    except StaleLaunchProfileError as e:
+        raise HTTPException(status_code=409, detail=str(e)) from e
     except ProfileBusyError as e:
         raise HTTPException(status_code=409, detail="Profile is busy") from e
     if not started:
@@ -190,10 +201,19 @@ def stop_browser(
     bus: EventBus = Depends(get_event_bus),
 ) -> SuccessResponse:
     require_profile(name, pm)
-    if not bl.is_running(name):
+    has_terminating = getattr(bl, "has_live_terminating", None)
+    stopping_live = bool(callable(has_terminating) and has_terminating(name))
+    if not bl.is_running(name) and not stopping_live:
         raise HTTPException(status_code=409, detail="Browser is not running")
 
-    bl.stop_profile(name)
-    logger.info("API stopped browser for: %s", name)
+    stopped = bl.stop_profile(name)
     bus.emit()
+    if stopped is False:
+        if callable(has_terminating) and has_terminating(name):
+            raise HTTPException(
+                status_code=409,
+                detail=f"Browser for '{name}' is still terminating; retry stop",
+            )
+        raise HTTPException(status_code=409, detail="Browser is not running")
+    logger.info("API stopped browser for: %s", name)
     return SuccessResponse(message=f"Browser stopped for '{name}'")

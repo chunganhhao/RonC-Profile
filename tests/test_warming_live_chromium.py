@@ -12,7 +12,7 @@ from urllib.parse import parse_qs, urlparse
 import pytest
 
 from src.services.browser import control
-from src.services.browser.launcher import BrowserControlError, BrowserLauncher
+from src.services.browser.launcher import BrowserControlError, BrowserLauncher, LaunchRouteMetadata
 from src.services.profile import manager as pm_mod
 from src.services.warming.scheduler import WarmingSchedulerService
 
@@ -399,6 +399,10 @@ def test_warming_script_real_chromium_human_interactions(tmp_path, monkeypatch):
 
     bl = BrowserLauncher()
     bl._active_sessions["real-chrome-warm"] = SimpleNamespace(poll=lambda: None)
+    bl._session_routes["real-chrome-warm"] = (
+        bl.active_session_id("real-chrome-warm"),
+        LaunchRouteMetadata.from_profile(pm.profiles["real-chrome-warm"]),
+    )
     bl._controls["real-chrome-warm"] = (int(bridge["port"]), str(bridge["token"]))
 
     try:
@@ -535,6 +539,10 @@ def test_codex_s7_1_gmail_signed_out_and_empty_inbox_never_back_into_prior_histo
 
     bl = BrowserLauncher()
     bl._active_sessions["gmail-hist-prof"] = SimpleNamespace(poll=lambda: None)
+    bl._session_routes["gmail-hist-prof"] = (
+        bl.active_session_id("gmail-hist-prof"),
+        LaunchRouteMetadata.from_profile(pm.profiles["gmail-hist-prof"]),
+    )
     bl._controls["gmail-hist-prof"] = (int(bridge["port"]), str(bridge["token"]))
 
     def _short_gmail_playbook(entry_url: str) -> list[dict[str, object]]:
@@ -975,6 +983,10 @@ def test_codex_s8_gmail_multipass_cutoff_and_wait_drift_real_chromium(tmp_path, 
 
     bl = BrowserLauncher()
     bl._active_sessions["gmail-s8-prof"] = SimpleNamespace(poll=lambda: None)
+    bl._session_routes["gmail-s8-prof"] = (
+        bl.active_session_id("gmail-s8-prof"),
+        LaunchRouteMetadata.from_profile(pm.profiles["gmail-s8-prof"]),
+    )
     bl._controls["gmail-s8-prof"] = (int(bridge["port"]), str(bridge["token"]))
 
     def _scaled_gmail_steps(
@@ -1280,6 +1292,10 @@ def test_gmail_trust_humanized_bezier_scroll_random_rows_and_spa_back_real_chrom
 
     bl = BrowserLauncher()
     bl._active_sessions["gmail-stealth-prof"] = SimpleNamespace(poll=lambda: None)
+    bl._session_routes["gmail-stealth-prof"] = (
+        bl.active_session_id("gmail-stealth-prof"),
+        LaunchRouteMetadata.from_profile(pm.profiles["gmail-stealth-prof"]),
+    )
     bl._controls["gmail-stealth-prof"] = (int(bridge["port"]), str(bridge["token"]))
 
     def _fast_humanized_gmail(entry_url: str) -> list[dict[str, object]]:

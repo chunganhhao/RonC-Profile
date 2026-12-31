@@ -23,7 +23,8 @@ ENV DEBIAN_FRONTEND=noninteractive \
     FOXPROFILE_LOG_DIR=/data/logs \
     FOXPROFILE_CHROME_HOME=/data/.cache/foxprofile/chrome \
     FOXPROFILE_CORE_HOME=/data/core-staging \
-    FOXPROFILE_CORE_BACKUP_HOME=/data/core-backups
+    FOXPROFILE_CORE_BACKUP_HOME=/data/core-backups \
+    FOXPROFILE_TUNNEL_HOME=/data/tunnels
 
 # Runtime libraries for Camoucat/Firefox, fingerprint-chromium/Fury, Xvfb
 # (used by FOXPROFILE_HEADLESS=virtual), and software Mesa GL.

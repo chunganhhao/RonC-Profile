@@ -20,6 +20,7 @@
 !src/services/browser/*.py
 !src/services/profile/*.py
 !src/services/proxy/*.py
+!src/services/tunnels/*.py
 !src/services/totp/*.py
 !src/services/vault/*.py
 !src/services/warming/*.py

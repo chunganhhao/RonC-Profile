@@ -6,7 +6,7 @@ from urllib.parse import unquote, urlparse
 
 from ..core.config import is_reserved_profile_name
 from ..core.strings import get_string
-from .proxy_parser import normalize_proxy
+from .proxy_parser import encode_proxy_ipc_payload, normalize_proxy
 
 _INVALID_CHARS = '<>:"/\\|?*'
 _RESERVED_NAMES = {
@@ -62,7 +62,8 @@ def validate_proxy_format(proxy_str: str) -> tuple[bool, str]:
     if not proxy_str:
         return True, ""
 
-    match = _PROXY_PATTERN.match(normalize_proxy(proxy_str))
+    normalized = normalize_proxy(proxy_str)
+    match = _PROXY_PATTERN.match(normalized)
     if not match:
         return False, get_string("validation_invalid_proxy")
 
@@ -75,6 +76,13 @@ def validate_proxy_format(proxy_str: str) -> tuple[bool, str]:
     host = match.group("host").strip("[]")
     if len(host) > 253:
         return False, get_string("validation_invalid_proxy")
+
+    try:
+        encode_proxy_ipc_payload(proxy_str)
+        if normalized != proxy_str:
+            encode_proxy_ipc_payload(normalized)
+    except ValueError as exc:
+        return False, str(exc)
 
     return True, ""
 

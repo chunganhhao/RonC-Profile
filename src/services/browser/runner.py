@@ -50,6 +50,7 @@ from src.services.browser.lease import profile_lease, publish_ready_lease_owner
 from src.services.browser.process import (
     DOWNLOAD_DRAIN_SECONDS,
     raise_open_file_limit,
+    read_runner_proxy_arg,
     watch_launcher,
 )
 from src.services.browser.search import ensure_google_search
@@ -1111,13 +1112,18 @@ async def run_browser(
 async def _async_main() -> int:
     loop = asyncio.get_running_loop()
     _setup_signals(loop)
+    args = sys.argv[1:6]
+    args += [""] * (5 - len(args))
+    try:
+        args[1] = read_runner_proxy_arg(args[1])
+    except ValueError as exc:
+        _safe_print(f"LAUNCH_FAILED: {_compact_error(exc, 220)}")
+        return 1
     managed = watch_launcher(_shutdown)
     from src.services.browser.cores import ProfileStoreBusyError, launch_binding
     from src.services.browser.gpu_probe import install_headless_gpu_probe
 
     with profile_lease(os.path.join(os.getcwd(), DATA_DIR, sys.argv[1]), session_owner=""):
-        args = sys.argv[1:6]
-        args += [""] * (5 - len(args))
         try:
             with launch_stage("launch_binding"):
                 version = launch_binding(

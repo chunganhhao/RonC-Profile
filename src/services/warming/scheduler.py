@@ -21,14 +21,22 @@ from urllib.parse import urlparse
 from ...core import config as app_config
 from ...core.logging import get_logger
 from ..browser.control import ControlError, PartialActionError, _check_url
-from ..browser.launcher import BrowserControlError, ProfileBusyError
+from ..browser.launcher import (
+    BrowserControlError,
+    BrowserLauncher,
+    LaunchRouteMetadata,
+    ProfileBusyError,
+    StaleLaunchProfileError,
+    snapshot_launch_profile,
+)
 from ..browser.lease import discard_lease, profile_lease, replace_file, waiting_lease
-from ..browser.process import host_supports_headed
+from ..browser.process import STOP_TIMEOUT_SECONDS, host_supports_headed
 
 if TYPE_CHECKING:
     from ...interfaces.protocols import IBrowserLauncher, IProfileManager
 
 logger = get_logger("warming.scheduler")
+_current_thread = threading.current_thread
 
 WARMING_PRESETS: dict[str, list[str]] = {
     "youtube_trust": [
@@ -1154,6 +1162,9 @@ class _GmailVerifier:
         return None
 
 
+_NO_OWNED_SESSION = object()
+
+
 class WarmingSchedulerService:
     """Manages account warming presets, scheduled tasks, and automated browsing journeys.
 
@@ -1171,12 +1182,15 @@ class WarmingSchedulerService:
         self._saved_tasks: dict[str, dict] = {}
         self._manual_peer_tasks: set[str] = set()
         self._cancel_flags: dict[str, threading.Event] = {}
+        self._worker_cancel_flags: set[threading.Event] = set()
         self._live_progress: dict[str, str] = {}
         self._profile_active_users: dict[str, int] = {}
-        self._profile_launched_by_warming: set[str] = set()
+        self._profile_launched_by_warming: dict[str, int | None] = {}
         self._profile_script_owners: dict[str, threading.Event] = {}
         self._daemon_stop = threading.Event()
         self._daemon_thread: threading.Thread | None = None
+        self._worker_threads: set[threading.Thread] = set()
+        self._shutting_down = False
         self._daemon_log_fn: Callable[[str], None] | None = None
         self._daemon_on_update: Callable[[], None] | None = None
         self.reload()
@@ -1603,6 +1617,23 @@ class WarmingSchedulerService:
             p.kind == inspect.Parameter.VAR_KEYWORD for p in start_params.values()
         )
 
+    @staticmethod
+    def _supports_on_start_launch(bl: IBrowserLauncher) -> bool:
+        start_fn = getattr(bl, "start_thread", None)
+        if not callable(start_fn):
+            return False
+        start_params = inspect.signature(start_fn).parameters
+        return "on_start" in start_params or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in start_params.values()
+        )
+
+    @staticmethod
+    def _supports_kwarg(fn: Any, kw: str) -> bool:
+        if not callable(fn):
+            return False
+        params = inspect.signature(fn).parameters
+        return kw in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+
     def _run_script_steps(
         self,
         prof_name: str,
@@ -1615,6 +1646,7 @@ class WarmingSchedulerService:
         *,
         repeat_until_budget: bool = False,
         require_opened_click: bool = False,
+        expected_session_id: int | None = None,
     ) -> str:
         single_pass = step_dwell_seconds is not None
         deadline = time.monotonic() + total_budget_seconds if not single_pass else None
@@ -1625,6 +1657,12 @@ class WarmingSchedulerService:
         pinned_page_id: str | None = None
         supports_pin = self._supports_require_current(bl)
         supports_page_pin = self._supports_page_pin(bl)
+        session_kw: dict[str, Any] = (
+            {"expected_session_id": expected_session_id}
+            if expected_session_id is not None
+            and self._supports_kwarg(bl.control, "expected_session_id")
+            else {}
+        )
         last_seen_url: str | None = None
         verifier = _GmailVerifier(require_opened_click)
         pass_idx = 0
@@ -1646,6 +1684,7 @@ class WarmingSchedulerService:
                         act_params,
                         timeout=timeout_s,
                         return_page_id=True,
+                        **session_kw,
                     )
                     pid = res[1] if isinstance(res, tuple) and len(res) == 2 else None
                     if not isinstance(pid, str) or not pid:
@@ -1659,12 +1698,18 @@ class WarmingSchedulerService:
                     timeout=timeout_s,
                     require_current=True,
                     target_page_id=pinned_page_id,
+                    **session_kw,
                 )
             if pin_target and supports_pin:
                 return True, bl.control(
-                    prof_name, act, act_params, timeout=timeout_s, require_current=True
+                    prof_name,
+                    act,
+                    act_params,
+                    timeout=timeout_s,
+                    require_current=True,
+                    **session_kw,
                 )
-            return True, bl.control(prof_name, act, act_params, timeout=timeout_s)
+            return True, bl.control(prof_name, act, act_params, timeout=timeout_s, **session_kw)
 
         def _run_gmail_probe(selector: str, timeout_ms: int) -> tuple[str, str | None]:
             if cancel_ev.is_set():
@@ -2206,16 +2251,41 @@ class WarmingSchedulerService:
                 if on_update:
                     with contextlib.suppress(Exception):
                         on_update()
-                prof = pm.get_profile(prof_name)
-                if not prof:
+                launch_snap = snapshot_launch_profile(pm, prof_name)
+                if launch_snap is None:
                     log(f"[Warming] Skipped missing profile '{prof_name}'")
                     continue
+                prof, verify_launch_snapshot = launch_snap
 
                 acquired_lease = False
                 acquired_script_lock = False
                 ran_profile = False
+                active_session_fn = getattr(bl, "active_session_id", None)
+                supports_session_id = callable(active_session_fn)
+                has_route_api = isinstance(bl, BrowserLauncher) or callable(
+                    getattr(type(bl), "active_session_route", None)
+                )
+
+                def _verify_reusable_route(
+                    sid: int | None,
+                    _has_api: bool = has_route_api,
+                    _name: str = prof_name,
+                    _prof: Any = prof,
+                ) -> None:
+                    if not _has_api:
+                        return
+                    active_route = bl.active_session_route(_name, expected_session_id=sid)
+                    expected_route = LaunchRouteMetadata.from_profile(_prof)
+                    if active_route is None or active_route != expected_route:
+                        raise StaleLaunchProfileError(
+                            "Running browser route differs from configured profile route"
+                        )
+
+                bound_session_id: int | None = None
                 try:
                     with self._lease_lock:
+                        if cancel_ev.is_set():
+                            continue
                         active = self._profile_active_users.get(prof_name, 0)
                         script_busy = prof_name in self._profile_script_owners
                         if (is_playbook and (active > 0 or script_busy)) or (
@@ -2231,10 +2301,15 @@ class WarmingSchedulerService:
                             acquired_script_lock = True
                         self._profile_active_users[prof_name] = active + 1
                         acquired_lease = True
-                        need_launch = not bl.is_running(prof_name)
+                        if supports_session_id:
+                            bound_session_id = active_session_fn(prof_name)
+                            need_launch = bound_session_id is None
+                        else:
+                            need_launch = not bl.is_running(prof_name)
                         started = False
                         launch_exc: Exception | None = None
                         launch_busy = False
+                        launch_stale = False
                         if need_launch:
                             effective_headless = requested_headless
                             if effective_headless is False and not host_supports_headed():
@@ -2248,27 +2323,55 @@ class WarmingSchedulerService:
                                     f"[Warming] [{prof_name}] Host has no display; launching hidden browser"
                                 )
                             try:
+                                launch_kwargs: dict[str, Any] = {}
                                 if (
                                     effective_headless is not None
                                     and self._supports_headless_launch(bl)
                                 ):
-                                    started = bl.start_thread(
-                                        prof, log, headless=effective_headless
-                                    )
+                                    launch_kwargs["headless"] = effective_headless
+                                if self._supports_on_start_launch(bl):
+                                    launch_kwargs["on_start"] = verify_launch_snapshot
                                 else:
-                                    started = bl.start_thread(prof, log)
+                                    verify_launch_snapshot()
+                                if self._supports_kwarg(
+                                    getattr(bl, "start_thread", None), "on_session_assigned"
+                                ):
+
+                                    def _on_session_assigned(sid: int) -> None:
+                                        nonlocal bound_session_id
+                                        bound_session_id = sid
+
+                                    launch_kwargs["on_session_assigned"] = _on_session_assigned
+                                started = bl.start_thread(prof, log, **launch_kwargs)
+                                if not started:
+                                    # Capture session identity before checking the snapshot so reuse stays pinned.
+                                    if supports_session_id:
+                                        bound_session_id = active_session_fn(prof_name)
+                                    verify_launch_snapshot()
+                                    _verify_reusable_route(bound_session_id)
+                            except StaleLaunchProfileError:
+                                launch_stale = True
                             except ProfileBusyError:
                                 launch_busy = True
                             except Exception as exc:
                                 launch_exc = exc
                             if started:
-                                self._profile_launched_by_warming.add(prof_name)
+                                self._profile_launched_by_warming[prof_name] = bound_session_id
                         else:
-                            if requested_headless is not None:
-                                log(
-                                    f"[Warming] [{prof_name}] Profile is already running; reusing existing browser window (visibility applies only to new launches)"
-                                )
+                            try:
+                                verify_launch_snapshot()
+                                _verify_reusable_route(bound_session_id)
+                            except StaleLaunchProfileError:
+                                launch_stale = True
+                            else:
+                                if requested_headless is not None:
+                                    log(
+                                        f"[Warming] [{prof_name}] Profile is already running; reusing existing browser window (visibility applies only to new launches)"
+                                    )
 
+                    if launch_stale:
+                        log(f"[Warming] Skipped changed profile '{prof_name}'")
+                        continue
                     if launch_busy:
                         busy_count += 1
                         log(f"[Warming] [{prof_name}] Busy: profile is starting or locked")
@@ -2279,13 +2382,26 @@ class WarmingSchedulerService:
                             f"[Warming] '{prof_name}' launch failed: {self._safe_step_error(launch_exc)}"
                         )
                         continue
-                    if need_launch and not started and not bl.is_running(prof_name):
+                    if (
+                        need_launch
+                        and not started
+                        and (
+                            bound_session_id is None
+                            if supports_session_id
+                            else not bl.is_running(prof_name)
+                        )
+                    ):
                         launch_failed_count += 1
                         log(f"[Warming] '{prof_name}' launch failed")
                         continue
 
                     if need_launch and started:
-                        ok, err = bl.wait_for_launch(prof_name, timeout=45.0)
+                        wait_kw: dict[str, Any] = {}
+                        if bound_session_id is not None and self._supports_kwarg(
+                            getattr(bl, "wait_for_launch", None), "expected_session_id"
+                        ):
+                            wait_kw["expected_session_id"] = bound_session_id
+                        ok, err = bl.wait_for_launch(prof_name, timeout=45.0, **wait_kw)
                         if not ok:
                             launch_failed_count += 1
                             log(f"[Warming] '{prof_name}' launch failed: {err}")
@@ -2306,6 +2422,7 @@ class WarmingSchedulerService:
                             require_opened_click=(
                                 task.preset == "gmail_trust" and not task.custom_urls
                             ),
+                            expected_session_id=bound_session_id,
                         )
                         if outcome == "ok":
                             succeeded += 1
@@ -2323,6 +2440,12 @@ class WarmingSchedulerService:
                     url_interrupted = False
                     supports_pin = self._supports_require_current(bl)
                     supports_page_pin = self._supports_page_pin(bl)
+                    session_kw: dict[str, Any] = (
+                        {"expected_session_id": bound_session_id}
+                        if bound_session_id is not None
+                        and self._supports_kwarg(bl.control, "expected_session_id")
+                        else {}
+                    )
                     single_pass = step_dwell_seconds is not None
                     remaining_dwell = total_budget_seconds
                     while not cancel_ev.is_set() and not url_interrupted:
@@ -2341,6 +2464,7 @@ class WarmingSchedulerService:
                                             nav_params,
                                             timeout=25.0,
                                             return_page_id=True,
+                                            **session_kw,
                                         )
                                         pid = (
                                             res[1]
@@ -2362,6 +2486,7 @@ class WarmingSchedulerService:
                                             timeout=25.0,
                                             require_current=True,
                                             target_page_id=pinned_page_id,
+                                            **session_kw,
                                         )
                                 elif has_target and supports_pin:
                                     bl.control(
@@ -2370,9 +2495,16 @@ class WarmingSchedulerService:
                                         nav_params,
                                         timeout=25.0,
                                         require_current=True,
+                                        **session_kw,
                                     )
                                 else:
-                                    bl.control(prof_name, "navigate", nav_params, timeout=25.0)
+                                    bl.control(
+                                        prof_name,
+                                        "navigate",
+                                        nav_params,
+                                        timeout=25.0,
+                                        **session_kw,
+                                    )
                                 visited_any = True
                                 visited_in_pass = True
                                 has_target = True
@@ -2463,6 +2595,7 @@ class WarmingSchedulerService:
                                                 timeout=8.0,
                                                 require_current=True,
                                                 target_page_id=pinned_page_id,
+                                                **session_kw,
                                             )
                                         elif supports_pin:
                                             bl.control(
@@ -2471,10 +2604,15 @@ class WarmingSchedulerService:
                                                 scroll_params,
                                                 timeout=8.0,
                                                 require_current=True,
+                                                **session_kw,
                                             )
                                         else:
                                             bl.control(
-                                                prof_name, "scroll", scroll_params, timeout=8.0
+                                                prof_name,
+                                                "scroll",
+                                                scroll_params,
+                                                timeout=8.0,
+                                                **session_kw,
                                             )
                                     except Exception as scroll_err:
                                         if cancel_ev.is_set():
@@ -2517,21 +2655,43 @@ class WarmingSchedulerService:
                             rem = self._profile_active_users.get(prof_name, 1) - 1
                             if rem > 0:
                                 self._profile_active_users[prof_name] = rem
-                                candidate_stop = False
+                                owned_candidate: Any = _NO_OWNED_SESSION
                             else:
                                 self._profile_active_users.pop(prof_name, None)
-                                candidate_stop = prof_name in self._profile_launched_by_warming
-                        if candidate_stop:
+                                owned_candidate = self._profile_launched_by_warming.get(
+                                    prof_name, _NO_OWNED_SESSION
+                                )
+                        if owned_candidate is not _NO_OWNED_SESSION:
                             is_live = False
                             try:
                                 is_live = bl.is_running(prof_name)
                             finally:
                                 with self._lease_lock:
-                                    if self._profile_active_users.get(prof_name, 0) == 0:
-                                        self._profile_launched_by_warming.discard(prof_name)
-                                        if is_live:
+                                    if (
+                                        self._profile_active_users.get(prof_name, 0) == 0
+                                        and self._profile_launched_by_warming.get(
+                                            prof_name, _NO_OWNED_SESSION
+                                        )
+                                        == owned_candidate
+                                    ):
+                                        owned_session = self._profile_launched_by_warming.pop(
+                                            prof_name, _NO_OWNED_SESSION
+                                        )
+                                        if owned_session is not _NO_OWNED_SESSION and is_live:
                                             with contextlib.suppress(Exception):
-                                                bl.stop_profile(prof_name)
+                                                if (
+                                                    owned_session is not None
+                                                    and self._supports_kwarg(
+                                                        getattr(bl, "stop_profile", None),
+                                                        "expected_session_id",
+                                                    )
+                                                ):
+                                                    bl.stop_profile(
+                                                        prof_name,
+                                                        expected_session_id=owned_session,
+                                                    )
+                                                else:
+                                                    bl.stop_profile(prof_name)
                     if (
                         step_dwell_seconds is None
                         and ran_profile
@@ -2646,20 +2806,49 @@ class WarmingSchedulerService:
         require_exists: bool = False,
         scheduled_slot: str | None = None,
     ) -> bool:
+        with self._lock:
+            if self._shutting_down:
+                return False
         with self._store_lease():
+            with self._lock:
+                if self._shutting_down:
+                    return False
             started = self._begin_task(
                 task_id, require_exists=require_exists, scheduled_slot=scheduled_slot
             )
             if started is None:
                 return False
             task, cancel_ev, previous_state, run_lease = started
+
+            def _worker() -> None:
+                cur = _current_thread()
+                try:
+                    self._own_run(run_lease, task, cancel_ev, pm, bl, log_fn, None, on_update)
+                finally:
+                    with self._lock:
+                        self._worker_threads.discard(cur)
+                        self._worker_cancel_flags.discard(cancel_ev)
+
+            worker = threading.Thread(target=_worker, daemon=True)
+            with self._lock:
+                if self._shutting_down:
+                    current = self._tasks[task_id]
+                    current.status, current.last_triggered_slot = previous_state
+                    self._cancel_flags.pop(task_id, None)
+                    try:
+                        self._save()
+                    finally:
+                        self._forget_manual_peer_task(task_id)
+                        run_lease.close()
+                    return False
+                self._worker_threads.add(worker)
+                self._worker_cancel_flags.add(cancel_ev)
             try:
-                threading.Thread(
-                    target=self._own_run,
-                    args=(run_lease, task, cancel_ev, pm, bl, log_fn, None, on_update),
-                    daemon=True,
-                ).start()
+                worker.start()
             except RuntimeError:
+                with self._lock:
+                    self._worker_threads.discard(worker)
+                    self._worker_cancel_flags.discard(cancel_ev)
                 current = self._tasks[task_id]
                 current.status, current.last_triggered_slot = previous_state
                 self._cancel_flags.pop(task_id, None)
@@ -2713,6 +2902,7 @@ class WarmingSchedulerService:
         on_update: Callable[[], None] | None = None,
     ) -> None:
         with self._lock:
+            self._shutting_down = False
             if log_fn is not None:
                 self._daemon_log_fn = log_fn
             if on_update is not None:
@@ -2740,6 +2930,24 @@ class WarmingSchedulerService:
             self._daemon_thread = threading.Thread(target=_loop, daemon=True)
             self._daemon_thread.start()
 
-    def stop_daemon(self) -> None:
+    def stop_daemon(self, timeout: float = STOP_TIMEOUT_SECONDS + 4.0) -> None:
+        deadline = time.monotonic() + max(0.0, timeout)
+        current = _current_thread()
         with self._lock:
+            self._shutting_down = True
             self._daemon_stop.set()
+            for cancel_ev in list(self._worker_cancel_flags):
+                cancel_ev.set()
+            daemon = self._daemon_thread
+            workers = list(self._worker_threads)
+        if daemon is not None and daemon is not current:
+            remaining = deadline - time.monotonic()
+            if remaining > 0:
+                daemon.join(timeout=remaining)
+        for worker in workers:
+            if worker is current:
+                continue
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            worker.join(timeout=remaining)
