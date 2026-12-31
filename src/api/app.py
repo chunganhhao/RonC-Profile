@@ -105,15 +105,30 @@ def create_app(
             async with mcp_lifespan:
                 yield
         finally:
-            container.warming_scheduler.stop_daemon()
+            ws = getattr(container, "warming_scheduler", None)
             bl = getattr(container, "browser_launcher", None)
             tm = getattr(container, "tunnel_manager", None)
             try:
-                if bl is not None:
-                    bl.shutdown_all()
+                if ws is not None:
+                    ws.stop_daemon()
             finally:
-                if tm is not None:
-                    tm.shutdown_all()
+                retain_profiles: set[str] = set()
+                try:
+                    if bl is not None:
+                        begin_shutdown = getattr(bl, "begin_shutdown", None)
+                        if callable(begin_shutdown):
+                            begin_shutdown()
+                        drained = bl.shutdown_all()
+                        if drained is False:
+                            pending_fn = getattr(bl, "pending_tunnel_profiles", None)
+                            if callable(pending_fn):
+                                retain_profiles = set(pending_fn())
+                finally:
+                    if tm is not None:
+                        if retain_profiles:
+                            tm.shutdown_all(retain_profiles=retain_profiles)
+                        else:
+                            tm.shutdown_all()
 
     app = FastAPI(
         lifespan=lifespan,

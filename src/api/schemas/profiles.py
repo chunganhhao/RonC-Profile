@@ -48,6 +48,7 @@ class ProfileUpdate(BaseModel):
     name: str | None = None
     proxy: str | None = None
     tunnel_id: str | None = None
+    expected_tunnel_id: str | None = None
     os_type: str | None = None
     timezone: str | None = Field(None, description='"" switches back to automatic')
     locale: str | None = Field(None, description='"" switches back to automatic')

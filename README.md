@@ -225,7 +225,7 @@ Known limitations:
 
 Open **VPN Tunnels** in the sidebar to run userspace tunnels (no root/TUN required) for profiles without a dedicated proxy:
 
-- **Quick Free VPN (Cloudflare WARP · `usque` v5.0.0, MIT):** Free, no account required. Uses Cloudflare Anycast nearest PoP (cannot pick a country; shared datacenter IP). First enrollment requires explicit ToS acceptance.
+- **Quick Free VPN (Cloudflare WARP · `usque` v5.0.0, MIT):** Free, no account required. Uses Cloudflare Anycast nearest PoP (cannot pick a country; shared datacenter IP). First enrollment requires explicit ToS acceptance. Intended for single-user hosts or isolated containers: upstream `usque` v5.0.0 accepts loopback proxy auth strictly via `-u`/`-w` CLI flags (WireGuard `wireproxy` reads auth solely from `0600` config files).
 - **Per-Profile WireGuard `.conf` (`wireproxy` v1.1.3, ISC):** Import `.conf` files from Proton VPN Free (1 active connection per free account), Mullvad / Proton Plus / Surfshark / IVPN, or a self-hosted VPS (e.g. `wg-easy` / Golden VPN). Each profile runs its own isolated authenticated `127.0.0.1:<port>` loopback proxy.
 
 Binaries are downloaded **only on explicit confirmation**, strictly pinned by SHA-256 (`FOXPROFILE_TUNNEL_HOME`, defaulting to `/data/tunnels` in Docker; keep custom homes outside source control). WireGuard configs reject shell hooks (`PreUp`/`PostUp`/`PreDown`/`PostDown`), `$ENV` expansion, and non-WireGuard sections. Private keys are stored locally (`0600` on POSIX), never echoed by the API, and stripped from profile ZIP exports.

@@ -46,7 +46,11 @@ from src.core.logging import get_logger, setup_logging
 from src.core.strings import LAUNCH_STORE_BUSY_CODE
 from src.services.browser import control, session
 from src.services.browser.lease import profile_lease, publish_ready_lease_owner
-from src.services.browser.process import raise_open_file_limit, watch_launcher
+from src.services.browser.process import (
+    raise_open_file_limit,
+    read_runner_proxy_arg,
+    watch_launcher,
+)
 from src.services.browser.runner import _read_profile_extra, restore_tabs, snapshot_tabs
 from src.services.browser.runner import _safe_print as _say
 from src.services.browser.timing import launch_stage, report_timing
@@ -409,12 +413,17 @@ async def _async_main(argv: list[str]) -> int:
             loop.add_signal_handler(sig, _shutdown.set)
     except NotImplementedError:
         pass
+    args = argv[:5]
+    args += [""] * (5 - len(args))
+    try:
+        args[1] = read_runner_proxy_arg(args[1])
+    except ValueError as exc:
+        _say(f"LAUNCH_FAILED: {_compact(exc, 220)}")
+        return 1
     managed = watch_launcher(_shutdown)
     from src.services.browser.cores import ProfileStoreBusyError, launch_binding
 
     with profile_lease(os.path.join(os.getcwd(), DATA_DIR, argv[0]), session_owner=""):
-        args = argv[:5]
-        args += [""] * (5 - len(args))
         try:
             with launch_stage("launch_binding"):
                 version = launch_binding(

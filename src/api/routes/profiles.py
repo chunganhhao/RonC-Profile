@@ -30,6 +30,7 @@ from ...models.profile import (
 )
 from ...services.browser import chrome_prefetch, cookies, fingerprint
 from ...services.browser.launcher import ProfileBusyError
+from ...services.browser.lease import StoreLeaseTimeout, multi_store_lease, store_lease
 from ...services.profile.manager import ProfileImportBusy
 from ...services.proxy.geo_check import check_geo
 from ...services.warming.scheduler import WarmingTargetSaveError
@@ -150,6 +151,32 @@ def _require_tunnel_id(value: str | None, tm: object) -> str | None:
     return cleaned
 
 
+@contextlib.contextmanager
+def _tunnel_profile_tx_lock(pm: object, tm: object, *, needs_tunnel_store: bool):
+    """Acquire pm._lock -> tm._lock -> sorted multi_store_lease for atomic tunnel binding."""
+    pm_lock = getattr(pm, "_lock", None) or contextlib.nullcontext()
+    raw_store = getattr(tm, "store_file", None) if (needs_tunnel_store and tm is not None) else None
+    store_file = os.fspath(raw_store) if isinstance(raw_store, (str, os.PathLike)) else None
+    tm_lock = (
+        getattr(tm, "_lock", None) or contextlib.nullcontext()
+        if (needs_tunnel_store and tm is not None)
+        else contextlib.nullcontext()
+    )
+    raw_profiles = getattr(pm, "profiles_file", None)
+    profiles_file = (
+        os.fspath(raw_profiles) if isinstance(raw_profiles, (str, os.PathLike)) else None
+    )
+    with pm_lock, tm_lock:
+        if store_file is not None and profiles_file is not None:
+            with multi_store_lease([profiles_file, store_file], timeout=2.0):
+                yield
+        elif store_file is not None:
+            with store_lease(store_file, timeout=2.0):
+                yield
+        else:
+            yield
+
+
 @router.get("", response_model=PanelProfileListResponse | ProfileListResponse)
 def list_profiles(
     pm: IProfileManager = Depends(get_profile_manager),
@@ -265,10 +292,9 @@ def create_profile(
             status_code=400, detail=f"canvas_mode must be one of: {', '.join(CANVAS_MODES)}"
         )
 
-    # Strict lock order: pm._lock (outer) -> tm._lock (inner), matching delete_wireguard.
-    pm_lock = getattr(pm, "_lock", None) or contextlib.nullcontext()
+    # Strict lock order: pm._lock -> tm._lock -> sorted multi_store_lease.
     try:
-        with pm_lock:
+        with _tunnel_profile_tx_lock(pm, tm, needs_tunnel_store=bool(clean_tunnel)):
             resolved_tunnel = _require_tunnel_id(clean_tunnel, tm)
             created = pm.add_profile(
                 body.name,
@@ -293,6 +319,11 @@ def create_profile(
                 canvas_mode=body.canvas_mode,
                 initial_fingerprint=body.initial_fingerprint,
             )
+    except (BlockingIOError, StoreLeaseTimeout) as exc:
+        raise HTTPException(
+            status_code=409,
+            detail="Profile/store is busy; retry after the current operation finishes",
+        ) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     if not created:
@@ -428,7 +459,11 @@ def get_profile_two_fa_secret(
 @router.patch(
     "/{name}",
     response_model=ProfileResponse,
-    responses={400: {"model": ErrorResponse}, 404: {"model": ErrorResponse}},
+    responses={
+        400: {"model": ErrorResponse},
+        404: {"model": ErrorResponse},
+        409: {"model": ErrorResponse},
+    },
 )
 def update_profile(
     name: str,
@@ -533,9 +568,22 @@ def update_profile(
         if (new_name != name and callable(exclusive_fn))
         else contextlib.nullcontext()
     )
-    pm_lock = getattr(pm, "_lock", None) or contextlib.nullcontext()
+    has_expected_tunnel = "expected_tunnel_id" in supplied
+    expected_tunnel_val = (
+        (supplied.get("expected_tunnel_id") or "").strip() if has_expected_tunnel else None
+    )
+    needs_tunnel_store = bool(
+        ("tunnel_id" in changes and changes.get("tunnel_id")) or has_expected_tunnel
+    )
     try:
-        with rename_guard, pm_lock:
+        with rename_guard, _tunnel_profile_tx_lock(pm, tm, needs_tunnel_store=needs_tunnel_store):
+            if has_expected_tunnel:
+                fresh_profile = require_profile(name, pm)
+                if (fresh_profile.tunnel_id or "").strip() != expected_tunnel_val:
+                    raise HTTPException(
+                        status_code=409,
+                        detail="Profile connection route changed; refresh and retry",
+                    )
             if "tunnel_id" in changes:
                 changes["tunnel_id"] = _require_tunnel_id(changes.get("tunnel_id"), tm)
             if changes.get("tunnel_id") and "proxy" not in changes:
@@ -543,6 +591,11 @@ def update_profile(
             elif (changes.get("proxy") or "").strip() and "tunnel_id" not in changes:
                 changes["tunnel_id"] = None
             updated = pm.patch_profile(name, **changes)
+    except (BlockingIOError, StoreLeaseTimeout) as exc:
+        raise HTTPException(
+            status_code=409,
+            detail="Profile/store is busy; retry after the current operation finishes",
+        ) from exc
     except ProfileBusyError as exc:
         raise HTTPException(status_code=409, detail="Stop the browser before renaming") from exc
     except WarmingTargetSaveError as exc:
@@ -848,10 +901,11 @@ def reset_fingerprint(
 @router.get(
     "/{name}/ip-check",
     response_model=GeoCheckResponse,
-    responses={404: {"model": ErrorResponse}},
+    responses={404: {"model": ErrorResponse}, 409: {"model": ErrorResponse}},
 )
 def check_profile_ip(
     name: str,
+    expected_tunnel_id: str | None = Query(default=None),
     pm: IProfileManager = Depends(get_profile_manager),
     tm: object = Depends(get_tunnel_manager),
 ) -> GeoCheckResponse:
@@ -873,6 +927,14 @@ def check_profile_ip(
         snap_tunnel_id = profile.tunnel_id
         snap_tz = profile.timezone
         snap_locale = profile.locale
+        if (
+            expected_tunnel_id is not None
+            and (snap_tunnel_id or "").strip() != expected_tunnel_id.strip()
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail="Profile connection route changed; refresh and retry IP check",
+            )
     data_dir = os.path.join(os.getcwd(), DATA_DIR, snap_name)
     if snap_tunnel_id:
         if tm is None:
@@ -880,12 +942,12 @@ def check_profile_ip(
         active_proxy = tm.active_proxy_for_profile(snap_name, expected_tunnel_id=snap_tunnel_id)
         if active_proxy:
             return GeoCheckResponse.from_result(
-                check_geo(active_proxy, snap_tz, snap_locale, data_dir)
+                check_geo(active_proxy, snap_tz, snap_locale, data_dir, https_only=True)
             )
         try:
             with tm.ephemeral_proxy(snap_tunnel_id) as proxy_url:
                 return GeoCheckResponse.from_result(
-                    check_geo(proxy_url, snap_tz, snap_locale, data_dir)
+                    check_geo(proxy_url, snap_tz, snap_locale, data_dir, https_only=True)
                 )
         except TunnelNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc

@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Literal
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, ConfigDict, Field, StrictBool
 
+from ...services.browser.lease import StoreLeaseTimeout
 from ...services.proxy.geo_check import (
     extract_ip_from_proxy_message,
     format_proxy_geo_hint,
@@ -63,7 +64,7 @@ def _probe_proxy(ps: IProxyService, proxy_url: str, timeout: int = 12) -> dict:
     if not ok:
         return {"success": False, "message": message}
     try:
-        geo = lookup_proxy_geo_hint(message, allow_remote=True)
+        geo = lookup_proxy_geo_hint(message, allow_remote=True, proxy=proxy_url, https_only=True)
     except Exception:
         geo = None
     if geo is not None:
@@ -133,8 +134,8 @@ def start_warp(
         status = manager.start_warp(accept_tos=accept_tos)
     except TunnelBinaryNotInstalledError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
-    except TunnelConflictError as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except (TunnelConflictError, StoreLeaseTimeout, BlockingIOError) as exc:
+        raise HTTPException(status_code=409, detail=str(exc) or "Tunnel store is busy") from exc
     except TunnelError as exc:
         msg = str(exc)
         code = 400 if ("Terms of Service" in msg or "not supported on platform" in msg) else 502
@@ -153,8 +154,8 @@ def stop_warp(
     force = body.force if body is not None else False
     try:
         status = manager.stop_warp(force=force)
-    except TunnelConflictError as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except (TunnelConflictError, StoreLeaseTimeout, BlockingIOError) as exc:
+        raise HTTPException(status_code=409, detail=str(exc) or "Tunnel store is busy") from exc
     eb.emit()
     return status
 
@@ -202,8 +203,8 @@ def delete_wireguard(
         result = manager.delete_wireguard(tunnel_id, pm=pm)
     except TunnelNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
-    except TunnelConflictError as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except (TunnelConflictError, StoreLeaseTimeout, BlockingIOError) as exc:
+        raise HTTPException(status_code=409, detail=str(exc) or "Tunnel store is busy") from exc
     except TunnelError as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
     eb.emit()
@@ -224,7 +225,7 @@ def test_wireguard(
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except TunnelBinaryNotInstalledError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
-    except TunnelConflictError as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except (TunnelConflictError, StoreLeaseTimeout, BlockingIOError) as exc:
+        raise HTTPException(status_code=409, detail=str(exc) or "Tunnel store is busy") from exc
     except TunnelError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc

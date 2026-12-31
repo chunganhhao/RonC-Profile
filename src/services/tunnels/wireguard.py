@@ -20,7 +20,12 @@ MAX_WG_PEERS = 8
 
 _ALLOWED_SECTIONS = frozenset({"interface", "peer"})
 _HOOK_KEYS = frozenset({"preup", "postup", "predown", "postdown"})
-_IGNORED_META_KEYS = frozenset({"table", "saveconfig", "fwmark", "listenport"})
+_IGNORED_META_KEYS = {
+    "table": "Table",
+    "saveconfig": "SaveConfig",
+    "fwmark": "FwMark",
+    "listenport": "ListenPort",
+}
 _INTERFACE_KEYS = frozenset({"privatekey", "address", "dns", "mtu"})
 _PEER_KEYS = frozenset(
     {"publickey", "presharedkey", "endpoint", "allowedips", "persistentkeepalive"}
@@ -31,6 +36,7 @@ _HOSTNAME_RE = re.compile(
     r"^(?=.{1,253}$)[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
     r"(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$"
 )
+_ASCII_UINT_RE = re.compile(r"^[0-9]{1,10}$")
 _ALNUM_CRED_RE = re.compile(r"^[A-Za-z0-9]+$")
 
 
@@ -53,88 +59,133 @@ class WireGuardConfig:
     warnings: tuple[str, ...] = ()
 
 
-def _validate_wg_key(raw: str, field_name: str) -> str:
+def _line_suffix(lineno: int | None) -> str:
+    return f" on line {lineno}" if lineno is not None else ""
+
+
+def _parse_bounded_ascii_uint(
+    raw: str,
+    *,
+    field: str,
+    min_val: int,
+    max_val: int,
+    lineno: int | None = None,
+) -> int:
+    token = raw.strip()
+    if not _ASCII_UINT_RE.fullmatch(token):
+        raise WireGuardConfigError(f"Invalid {field} value{_line_suffix(lineno)}")
+    try:
+        value = int(token, 10)
+    except ValueError as exc:
+        raise WireGuardConfigError(f"Invalid {field} value{_line_suffix(lineno)}") from exc
+    if not min_val <= value <= max_val:
+        raise WireGuardConfigError(
+            f"{field} out of range ({min_val}-{max_val}){_line_suffix(lineno)}"
+        )
+    return value
+
+
+def _validate_wg_key(raw: str, field_name: str, *, lineno: int | None = None) -> str:
     value = raw.strip()
+    suffix = _line_suffix(lineno)
     if "$" in value:
-        raise WireGuardConfigError(f"{field_name} cannot reference environment variables")
+        raise WireGuardConfigError(f"{field_name} cannot reference environment variables{suffix}")
     try:
         decoded = base64.b64decode(value, validate=True)
     except (binascii.Error, ValueError) as exc:
-        raise WireGuardConfigError(f"{field_name} is not valid base64") from exc
+        raise WireGuardConfigError(f"{field_name} is not valid base64{suffix}") from exc
     if len(decoded) != 32:
-        raise WireGuardConfigError(f"{field_name} must decode to exactly 32 bytes")
+        raise WireGuardConfigError(f"{field_name} must decode to exactly 32 bytes{suffix}")
     return base64.b64encode(decoded).decode("ascii")
 
 
-def _validate_endpoint(raw: str) -> str:
+def _validate_endpoint(raw: str, *, lineno: int | None = None) -> str:
     value = raw.strip()
+    suffix = _line_suffix(lineno)
     if not value or any(ch.isspace() for ch in value) or "$" in value:
-        raise WireGuardConfigError(f"Invalid peer Endpoint: {raw!r}")
+        raise WireGuardConfigError(f"Invalid peer Endpoint{suffix}")
     if value.startswith("["):
         host, sep, port_str = value[1:].partition("]:")
         if not sep:
-            raise WireGuardConfigError(f"Invalid IPv6 Endpoint: {raw!r}")
+            raise WireGuardConfigError(f"Invalid IPv6 Endpoint{suffix}")
+        if "%" in host:
+            raise WireGuardConfigError(f"Invalid IPv6 address in Endpoint{suffix}")
         try:
-            ipaddress.IPv6Address(host)
+            addr = ipaddress.IPv6Address(host)
         except ValueError as exc:
-            raise WireGuardConfigError(f"Invalid IPv6 address in Endpoint: {raw!r}") from exc
-        norm_host = f"[{host}]"
+            raise WireGuardConfigError(f"Invalid IPv6 address in Endpoint{suffix}") from exc
+        if getattr(addr, "scope_id", None) is not None:
+            raise WireGuardConfigError(f"Invalid IPv6 address in Endpoint{suffix}")
+        norm_host = f"[{addr}]"
     else:
         host, sep, port_str = value.rpartition(":")
         if not sep or not host or ":" in host:
-            raise WireGuardConfigError(f"Invalid Endpoint (expected host:port): {raw!r}")
+            raise WireGuardConfigError(f"Invalid Endpoint (expected host:port){suffix}")
         try:
             ipaddress.IPv4Address(host)
         except ValueError:
             if not _HOSTNAME_RE.match(host):
-                raise WireGuardConfigError(f"Invalid hostname in Endpoint: {raw!r}") from None
+                raise WireGuardConfigError(f"Invalid hostname in Endpoint{suffix}") from None
         norm_host = host
-    if not port_str.isdigit():
-        raise WireGuardConfigError(f"Invalid Endpoint port: {raw!r}")
-    port = int(port_str)
-    if not 1 <= port <= 65535:
-        raise WireGuardConfigError(f"Endpoint port out of range (1-65535): {port}")
+    port = _parse_bounded_ascii_uint(
+        port_str, field="Endpoint port", min_val=1, max_val=65535, lineno=lineno
+    )
     return f"{norm_host}:{port}"
 
 
-def _parse_addresses(raw: str) -> list[str]:
+def _parse_addresses(raw: str, *, lineno: int | None = None) -> list[str]:
     result: list[str] = []
+    suffix = _line_suffix(lineno)
     for part in raw.split(","):
         token = part.strip()
         if not token:
             continue
+        if "%" in token:
+            raise WireGuardConfigError(f"Invalid Address entry{suffix}")
         try:
             iface = ipaddress.ip_interface(token)
         except ValueError as exc:
-            raise WireGuardConfigError(f"Invalid Address entry: {token!r}") from exc
+            raise WireGuardConfigError(f"Invalid Address entry{suffix}") from exc
+        if getattr(iface.ip, "scope_id", None) is not None:
+            raise WireGuardConfigError(f"Invalid Address entry{suffix}")
         result.append(str(iface))
     return result
 
 
-def _parse_dns(raw: str) -> list[str]:
+def _parse_dns(raw: str, *, lineno: int | None = None) -> list[str]:
     result: list[str] = []
+    suffix = _line_suffix(lineno)
     for part in raw.split(","):
         token = part.strip()
         if not token:
             continue
+        if "%" in token:
+            raise WireGuardConfigError(f"Invalid DNS entry{suffix}")
         try:
             addr = ipaddress.ip_address(token)
         except ValueError as exc:
-            raise WireGuardConfigError(f"Invalid DNS entry: {token!r}") from exc
+            raise WireGuardConfigError(f"Invalid DNS entry{suffix}") from exc
+        if getattr(addr, "scope_id", None) is not None:
+            raise WireGuardConfigError(f"Invalid DNS entry{suffix}")
         result.append(str(addr))
     return result
 
 
-def _parse_allowed_ips(raw: str) -> list[str]:
+def _parse_allowed_ips(raw: str, *, lineno: int | None = None) -> list[str]:
     result: list[str] = []
+    suffix = _line_suffix(lineno)
     for part in raw.split(","):
         token = part.strip()
         if not token:
             continue
+        if "%" in token:
+            raise WireGuardConfigError(f"Invalid AllowedIPs entry{suffix}")
         try:
             net = ipaddress.ip_network(token, strict=False)
         except ValueError as exc:
-            raise WireGuardConfigError(f"Invalid AllowedIPs entry: {token!r}") from exc
+            raise WireGuardConfigError(f"Invalid AllowedIPs entry{suffix}") from exc
+        if getattr(net.network_address, "scope_id", None) is not None:
+            raise WireGuardConfigError(f"Invalid AllowedIPs entry{suffix}")
         result.append(str(net))
     return result
 
@@ -157,8 +208,8 @@ def parse_wireguard_conf(raw_text: str) -> WireGuardConfig:
             raise WireGuardConfigError("WireGuard config contains invalid control characters")
 
     current_section: str | None = None
-    interface_blocks: list[dict[str, list[str]]] = []
-    peer_blocks: list[dict[str, list[str]]] = []
+    interface_blocks: list[dict[str, list[tuple[int, str]]]] = []
+    peer_blocks: list[dict[str, list[tuple[int, str]]]] = []
     warnings: list[str] = []
 
     for lineno, raw_line in enumerate(raw_text.splitlines(), start=1):
@@ -170,9 +221,7 @@ def parse_wireguard_conf(raw_text: str) -> WireGuardConfig:
         if sec_match:
             sec_name = sec_match.group(1).strip().lower()
             if sec_name not in _ALLOWED_SECTIONS:
-                raise WireGuardConfigError(
-                    f"Disallowed section [{sec_match.group(1).strip()}] on line {lineno}"
-                )
+                raise WireGuardConfigError(f"Disallowed section on line {lineno}")
             current_section = sec_name
             if sec_name == "interface":
                 interface_blocks.append({})
@@ -201,17 +250,18 @@ def parse_wireguard_conf(raw_text: str) -> WireGuardConfig:
             raise WireGuardConfigError(
                 "Shell hooks (PreUp/PostUp/PreDown/PostDown) are not allowed"
             )
-        if key_lower in _IGNORED_META_KEYS:
-            warnings.append(f"Ignored wg-quick setting '{key_clean}'")
+        canonical_meta = _IGNORED_META_KEYS.get(key_lower)
+        if canonical_meta is not None:
+            warnings.append(f"Ignored wg-quick setting '{canonical_meta}'")
             continue
 
         allowed_keys = _INTERFACE_KEYS if current_section == "interface" else _PEER_KEYS
         if key_lower not in allowed_keys:
             raise WireGuardConfigError(
-                f"Unsupported key '{key_clean}' in [{current_section.title()}] (line {lineno})"
+                f"Unsupported key in [{current_section.title()}] on line {lineno}"
             )
         target_block = interface_blocks[-1] if current_section == "interface" else peer_blocks[-1]
-        target_block.setdefault(key_lower, []).append(val_clean)
+        target_block.setdefault(key_lower, []).append((lineno, val_clean))
 
     if len(interface_blocks) != 1:
         raise WireGuardConfigError("Exactly one [Interface] section is required")
@@ -222,17 +272,18 @@ def parse_wireguard_conf(raw_text: str) -> WireGuardConfig:
     priv_vals = iface.get("privatekey") or []
     if len(priv_vals) != 1:
         raise WireGuardConfigError("[Interface] must contain exactly one PrivateKey")
-    private_key = _validate_wg_key(priv_vals[0], "PrivateKey")
+    priv_line, priv_raw = priv_vals[0]
+    private_key = _validate_wg_key(priv_raw, "PrivateKey", lineno=priv_line)
 
     addresses: list[str] = []
-    for raw_addr in iface.get("address", []):
-        addresses.extend(_parse_addresses(raw_addr))
+    for addr_line, raw_addr in iface.get("address", []):
+        addresses.extend(_parse_addresses(raw_addr, lineno=addr_line))
     if not addresses:
         raise WireGuardConfigError("[Interface] must contain at least one valid Address")
 
     dns_list: list[str] = []
-    for raw_dns in iface.get("dns", []):
-        dns_list.extend(_parse_dns(raw_dns))
+    for dns_line, raw_dns in iface.get("dns", []):
+        dns_list.extend(_parse_dns(raw_dns, lineno=dns_line))
     dns = tuple(dns_list) if dns_list else ("1.1.1.1",)
 
     mtu: int | None = None
@@ -240,32 +291,40 @@ def parse_wireguard_conf(raw_text: str) -> WireGuardConfig:
     if len(mtu_vals) > 1:
         raise WireGuardConfigError("[Interface] must contain at most one MTU")
     if mtu_vals:
-        if not mtu_vals[0].isdigit():
-            raise WireGuardConfigError(f"Invalid MTU value: {mtu_vals[0]!r}")
-        mtu = int(mtu_vals[0])
-        if not 576 <= mtu <= 65535:
-            raise WireGuardConfigError(f"MTU out of range (576-65535): {mtu}")
+        mtu_line, mtu_raw = mtu_vals[0]
+        mtu = _parse_bounded_ascii_uint(
+            mtu_raw, field="MTU", min_val=576, max_val=65535, lineno=mtu_line
+        )
 
     peers: list[WireGuardPeer] = []
     for idx, pblock in enumerate(peer_blocks, start=1):
         pub_vals = pblock.get("publickey") or []
         if len(pub_vals) != 1:
             raise WireGuardConfigError(f"[Peer #{idx}] must contain exactly one PublicKey")
-        public_key = _validate_wg_key(pub_vals[0], "PublicKey")
+        pub_line, pub_raw = pub_vals[0]
+        public_key = _validate_wg_key(pub_raw, "PublicKey", lineno=pub_line)
 
         psk_vals = pblock.get("presharedkey") or []
         if len(psk_vals) > 1:
             raise WireGuardConfigError(f"[Peer #{idx}] must contain at most one PresharedKey")
-        preshared_key = _validate_wg_key(psk_vals[0], "PresharedKey") if psk_vals else ""
+        if psk_vals:
+            psk_line, psk_raw = psk_vals[0]
+            preshared_key = _validate_wg_key(psk_raw, "PresharedKey", lineno=psk_line)
+        else:
+            preshared_key = ""
 
         ep_vals = pblock.get("endpoint") or []
         if len(ep_vals) > 1:
             raise WireGuardConfigError(f"[Peer #{idx}] must contain at most one Endpoint")
-        endpoint = _validate_endpoint(ep_vals[0]) if ep_vals else ""
+        if ep_vals:
+            ep_line, ep_raw = ep_vals[0]
+            endpoint = _validate_endpoint(ep_raw, lineno=ep_line)
+        else:
+            endpoint = ""
 
         allowed_list: list[str] = []
-        for raw_allowed in pblock.get("allowedips", []):
-            allowed_list.extend(_parse_allowed_ips(raw_allowed))
+        for allowed_line, raw_allowed in pblock.get("allowedips", []):
+            allowed_list.extend(_parse_allowed_ips(raw_allowed, lineno=allowed_line))
         allowed_ips = tuple(allowed_list) if allowed_list else ("0.0.0.0/0", "::/0")
 
         ka_vals = pblock.get("persistentkeepalive") or []
@@ -275,13 +334,11 @@ def parse_wireguard_conf(raw_text: str) -> WireGuardConfig:
             )
         keepalive: int | None = None
         if ka_vals:
-            raw_ka = ka_vals[0].lower()
-            if raw_ka != "off":
-                if not raw_ka.isdigit():
-                    raise WireGuardConfigError(f"Invalid PersistentKeepalive: {ka_vals[0]!r}")
-                parsed_ka = int(raw_ka)
-                if not 0 <= parsed_ka <= 65535:
-                    raise WireGuardConfigError(f"PersistentKeepalive out of range: {parsed_ka}")
+            ka_line, ka_raw = ka_vals[0]
+            if ka_raw.lower() != "off":
+                parsed_ka = _parse_bounded_ascii_uint(
+                    ka_raw, field="PersistentKeepalive", min_val=0, max_val=65535, lineno=ka_line
+                )
                 keepalive = parsed_ka if parsed_ka > 0 else None
 
         peers.append(

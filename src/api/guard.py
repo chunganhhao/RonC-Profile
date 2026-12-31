@@ -121,12 +121,15 @@ _SECURITY_HEADER_NAMES: frozenset[bytes] = frozenset(k for k, _ in _SECURITY_HEA
 _MUTATING_METHODS: frozenset[str] = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 
 _BODY_LIMIT_DEFAULT = 256 * 1024  # 256 KiB
+_TUNNEL_BODY_LIMIT_DEFAULT = 16 * 1024  # 16 KiB
 _BODY_LIMIT_ROUTES: dict[tuple[str, str], int] = {
     ("POST", "/api/v1/totp/import"): 1 * 1024 * 1024,  # 1 MiB
     ("POST", "/api/v1/totp/backup/import"): 12 * 1024 * 1024,  # 12 MiB (§14.5)
     ("POST", "/api/v1/totp/decode-qr"): 16 * 1024 * 1024,  # 16 MiB
     ("POST", "/api/v1/vault/import"): 8 * 1024 * 1024,  # 8 MiB
     ("POST", "/api/v1/vault/backup/import"): 24 * 1024 * 1024,  # 24 MiB
+    # 32 KiB WireGuard config limit plus JSON envelope/escaping allowance.
+    ("POST", "/api/v1/tunnels/wireguard"): 64 * 1024,  # 64 KiB
 }
 
 
@@ -148,7 +151,8 @@ def _is_tunnels_path(path: str) -> bool:
 
 
 def _sensitive_body_limit(method: str, path: str) -> int:
-    return _BODY_LIMIT_ROUTES.get((method.upper(), path), _BODY_LIMIT_DEFAULT)
+    default = _TUNNEL_BODY_LIMIT_DEFAULT if _is_tunnels_path(path) else _BODY_LIMIT_DEFAULT
+    return _BODY_LIMIT_ROUTES.get((method.upper(), path), default)
 
 
 def is_loopback_peer(host: str | None) -> bool:
@@ -253,22 +257,100 @@ class VaultSecurityMiddleware:
             # Fail closed on unexpected state error when deciding loopback restriction.
             return True
 
+    async def _enforce_body_limit(
+        self,
+        scope: Scope,
+        receive: Receive,
+        send_with_headers: Send,
+        header_map: dict[str, list[str]],
+        limit: int,
+    ) -> Receive | None:
+        cl_values = header_map.get("content-length", [])
+        te_values = header_map.get("transfer-encoding", [])
+        if cl_values and te_values:
+            await JSONResponse(
+                {"detail": [{"code": "conflicting_framing_headers", "field": "body"}]},
+                status_code=400,
+            )(scope, receive, send_with_headers)
+            return None
+        if cl_values:
+            parsed_lengths: list[int] = []
+            for cl_raw in cl_values:
+                try:
+                    cl_val = int(cl_raw.strip())
+                except ValueError:
+                    await JSONResponse(
+                        {"detail": [{"code": "invalid_content_length", "field": "body"}]},
+                        status_code=400,
+                    )(scope, receive, send_with_headers)
+                    return None
+                if cl_val < 0:
+                    await JSONResponse(
+                        {"detail": [{"code": "invalid_content_length", "field": "body"}]},
+                        status_code=400,
+                    )(scope, receive, send_with_headers)
+                    return None
+                parsed_lengths.append(cl_val)
+            if len(set(parsed_lengths)) > 1:
+                await JSONResponse(
+                    {"detail": [{"code": "invalid_content_length", "field": "body"}]},
+                    status_code=400,
+                )(scope, receive, send_with_headers)
+                return None
+            if parsed_lengths[0] > limit:
+                await JSONResponse(
+                    {"detail": [{"code": "payload_too_large", "field": "body"}]},
+                    status_code=413,
+                )(scope, receive, send_with_headers)
+                return None
+
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            msg = await receive()
+            msg_type = msg.get("type")
+            if msg_type == "http.disconnect":
+                return None
+            body_part = msg.get("body", b"")
+            if body_part:
+                total += len(body_part)
+                if total > limit:
+                    await JSONResponse(
+                        {"detail": [{"code": "payload_too_large", "field": "body"}]},
+                        status_code=413,
+                    )(scope, receive, send_with_headers)
+                    return None
+                chunks.append(body_part)
+            if not msg.get("more_body", False):
+                break
+
+        idx = 0
+
+        async def _replay() -> Message:
+            nonlocal idx
+            if idx < len(chunks):
+                part = chunks[idx]
+                idx += 1
+                return {
+                    "type": "http.request",
+                    "body": part,
+                    "more_body": idx < len(chunks),
+                }
+            if idx == len(chunks):
+                idx += 1
+                if not chunks:
+                    return {"type": "http.request", "body": b"", "more_body": False}
+            return await receive()
+
+        return _replay
+
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
         path = scope.get("path", "")
-        if _is_tunnels_path(path):
-
-            async def send_tunnels_headers(message: Message) -> None:
-                if message["type"] == "http.response.start":
-                    raw_headers = list(message.get("headers") or ())
-                    message = {**message, "headers": _with_security_headers(raw_headers)}
-                await send(message)
-
-            await self.app(scope, receive, send_tunnels_headers)
-            return
-        if not is_sensitive_vault_path(path):
+        is_tunnels = _is_tunnels_path(path)
+        if not is_tunnels and not is_sensitive_vault_path(path):
             await self.app(scope, receive, send)
             return
 
@@ -290,7 +372,7 @@ class VaultSecurityMiddleware:
             method = scope.get("method", "GET").upper()
 
             # Loopback-only: always for /api/v1/vault*, and for /api/v1/totp* when paired (§12.2 #3).
-            if _is_vault_path(path) or self._is_paired_request(scope):
+            if not is_tunnels and (_is_vault_path(path) or self._is_paired_request(scope)):
                 client = scope.get("client")
                 client_host = client[0] if isinstance(client, (tuple, list)) and client else None
                 hosts = header_map.get("host", [])
@@ -309,7 +391,7 @@ class VaultSecurityMiddleware:
                     return
 
             # Reserve before reading the body or dispatching any sync FastAPI dependency.
-            if method == "PATCH" and path == "/api/v1/vault/settings":
+            if not is_tunnels and method == "PATCH" and path == "/api/v1/vault/settings":
                 scope.setdefault("state", {})["vault_settings_order"] = (
                     VaultCoordinator.reserve_settings_order()
                 )
@@ -318,84 +400,12 @@ class VaultSecurityMiddleware:
             replay_receive = receive
             if method in _MUTATING_METHODS:
                 limit = _sensitive_body_limit(method, path)
-                cl_values = header_map.get("content-length", [])
-                te_values = header_map.get("transfer-encoding", [])
-                if cl_values and te_values:
-                    await JSONResponse(
-                        {"detail": [{"code": "conflicting_framing_headers", "field": "body"}]},
-                        status_code=400,
-                    )(scope, receive, send_with_headers)
+                enforced = await self._enforce_body_limit(
+                    scope, receive, send_with_headers, header_map, limit
+                )
+                if enforced is None:
                     return
-                if cl_values:
-                    parsed_lengths: list[int] = []
-                    for cl_raw in cl_values:
-                        try:
-                            cl_val = int(cl_raw.strip())
-                        except ValueError:
-                            await JSONResponse(
-                                {"detail": [{"code": "invalid_content_length", "field": "body"}]},
-                                status_code=400,
-                            )(scope, receive, send_with_headers)
-                            return
-                        if cl_val < 0:
-                            await JSONResponse(
-                                {"detail": [{"code": "invalid_content_length", "field": "body"}]},
-                                status_code=400,
-                            )(scope, receive, send_with_headers)
-                            return
-                        parsed_lengths.append(cl_val)
-                    if len(set(parsed_lengths)) > 1:
-                        await JSONResponse(
-                            {"detail": [{"code": "invalid_content_length", "field": "body"}]},
-                            status_code=400,
-                        )(scope, receive, send_with_headers)
-                        return
-                    if parsed_lengths[0] > limit:
-                        await JSONResponse(
-                            {"detail": [{"code": "payload_too_large", "field": "body"}]},
-                            status_code=413,
-                        )(scope, receive, send_with_headers)
-                        return
-
-                chunks: list[bytes] = []
-                total = 0
-                while True:
-                    msg = await receive()
-                    msg_type = msg.get("type")
-                    if msg_type == "http.disconnect":
-                        return
-                    body_part = msg.get("body", b"")
-                    if body_part:
-                        total += len(body_part)
-                        if total > limit:
-                            await JSONResponse(
-                                {"detail": [{"code": "payload_too_large", "field": "body"}]},
-                                status_code=413,
-                            )(scope, receive, send_with_headers)
-                            return
-                        chunks.append(body_part)
-                    if not msg.get("more_body", False):
-                        break
-
-                idx = 0
-
-                async def _replay() -> Message:
-                    nonlocal idx
-                    if idx < len(chunks):
-                        part = chunks[idx]
-                        idx += 1
-                        return {
-                            "type": "http.request",
-                            "body": part,
-                            "more_body": idx < len(chunks),
-                        }
-                    if idx == len(chunks):
-                        idx += 1
-                        if not chunks:
-                            return {"type": "http.request", "body": b"", "more_body": False}
-                    return await receive()
-
-                replay_receive = _replay
+                replay_receive = enforced
 
             await self.app(scope, replay_receive, send_with_headers)
         except Exception as exc:

@@ -1492,7 +1492,7 @@ Object.assign(I18N.en, {
   tunnel_manage_btn: "Manage VPN Tunnels",
   tunnel_profile_note: "VPN tunnels route only this profile through an isolated loopback proxy. Shared/datacenter IPs may trigger extra verification on strict sites.",
   warp_title: "Quick Free VPN · Cloudflare WARP (usque · MIT)",
-  warp_note: "Free, no account needed. Routes via Cloudflare Anycast nearest location (country cannot be chosen; shared datacenter IP).",
+  warp_note: "Free, no account needed. Routes via Cloudflare Anycast nearest location (country cannot be chosen; shared datacenter IP). Single-user hosts only: upstream usque v5.0.0 accepts loopback proxy auth via CLI flags.",
   warp_tos_label: "I accept Cloudflare WARP Terms of Service (required once for registration)",
   warp_start_btn: "Start WARP",
   warp_stop_btn: "Stop WARP",
@@ -1504,6 +1504,8 @@ Object.assign(I18N.en, {
   tunnel_install_btn: "Install {tool} v{ver} (SHA-256)",
   tunnel_installing: "Downloading & verifying SHA-256…",
   tunnel_installed: "Installed ({plat})",
+  tunnel_unmanaged: "Unmanaged (unverified)",
+  tunnel_verify_failed: "Verification failed — reinstall",
   tunnel_not_installed: "Not installed",
   tunnel_unsupported: "Unsupported platform ({plat})",
   wg_title: "Per-Profile WireGuard (.conf · wireproxy · ISC)",
@@ -1527,6 +1529,9 @@ Object.assign(I18N.en, {
   vpn_badge_wg: "VPN · {name}",
   vpn_sub_warp: "Cloudflare Anycast",
   vpn_sub_wg: "WireGuard",
+  vpn_quick_hint: "Profile uses a VPN tunnel. IP check routes through the assigned tunnel; use Edit Profile to switch connection mode.",
+  check_vpn_ip_btn: "Check VPN & IP",
+  edit_vpn_settings_btn: "Change VPN / Mode",
   upd_title: "Software Updates",
   upd_sub: "Read-only check against GitHub Releases. RonC Profile never auto-modifies your code or browser profiles.",
   upd_current: "Current version",
@@ -2036,7 +2041,7 @@ Object.assign(I18N.vi, {
   tunnel_manage_btn: "Quản lý VPN Tunnels",
   tunnel_profile_note: "VPN tunnel chỉ định tuyến riêng profile này qua proxy loopback cô lập. IP dùng chung / datacenter có thể dễ gặp CAPTCHA hơn proxy dân cư.",
   warp_title: "VPN Free nhanh · Cloudflare WARP (usque · MIT)",
-  warp_note: "Miễn phí, không cần tài khoản. Đi qua Cloudflare Anycast gần nhất (không chọn được quốc gia; IP datacenter dùng chung).",
+  warp_note: "Miễn phí, không cần tài khoản. Đi qua Cloudflare Anycast gần nhất (không chọn được quốc gia; IP datacenter dùng chung). Chỉ dùng trên máy cá nhân 1 user: upstream usque v5.0.0 chỉ nhận auth proxy loopback qua tham số CLI.",
   warp_tos_label: "Tôi đồng ý Điều khoản sử dụng Cloudflare WARP (chỉ cần 1 lần khi đăng ký)",
   warp_start_btn: "Bật WARP",
   warp_stop_btn: "Tắt WARP",
@@ -2048,6 +2053,8 @@ Object.assign(I18N.vi, {
   tunnel_install_btn: "Cài {tool} v{ver} (SHA-256)",
   tunnel_installing: "Đang tải & kiểm SHA-256…",
   tunnel_installed: "Đã cài ({plat})",
+  tunnel_unmanaged: "Tự đặt (chưa xác thực)",
+  tunnel_verify_failed: "Lỗi xác thực — cài lại",
   tunnel_not_installed: "Chưa cài",
   tunnel_unsupported: "Không hỗ trợ nền tảng ({plat})",
   wg_title: "WireGuard riêng từng profile (.conf · wireproxy · ISC)",
@@ -2071,6 +2078,9 @@ Object.assign(I18N.vi, {
   vpn_badge_wg: "VPN · {name}",
   vpn_sub_warp: "Cloudflare Anycast",
   vpn_sub_wg: "WireGuard",
+  vpn_quick_hint: "Profile đang dùng VPN tunnel. Kiểm tra IP sẽ đi qua tunnel đã gán; mở Sửa Profile để đổi chế độ kết nối.",
+  check_vpn_ip_btn: "Kiểm tra VPN & IP",
+  edit_vpn_settings_btn: "Đổi VPN / Chế độ",
   upd_title: "Cập nhật phiên bản",
   upd_sub: "Chỉ kiểm tra read-only từ GitHub Releases. RonC Profile không bao giờ tự động sửa code hoặc đụng vào profile.",
   upd_current: "Phiên bản hiện tại",
@@ -3349,6 +3359,7 @@ function openFieldEditor(p, key) {
     const isTextarea = key === "notes" || key === "backup_codes";
     const isBackup = key === "backup_codes";
     const isProxy = key === "proxy";
+    const isVpnProxy = isProxy && Boolean(p.tunnel_id);
     const input = h(isTextarea ? "textarea" : "input", {id:"field-value",
       class:(isBackup ? "data backup-sheet" : (isProxy ? "data" : undefined)),
       placeholder:isBackup ? t("backup_codes_placeholder") : (isProxy ? t("proxy_quick_placeholder") : undefined),
@@ -3359,8 +3370,108 @@ function openFieldEditor(p, key) {
     if (isTextarea) input.value = isBackup ? "" : (p[key] || "");
 
     // Quick Edit Proxy: Proxy Pool dropdown, Check Proxy & IP, Pick from Pool, Timezone & Locale
-    let proxyPoolSelect = null, tzInput = null, locInput = null, proxyModalBody = null, proxyCheckGen = 0;
-    if (isProxy) {
+    // For VPN profiles, route IP check strictly through /profiles/{name}/ip-check and preserve tunnel_id.
+    let proxyPoolSelect = null, tzInput = null, locInput = null, proxyModalBody = null, proxyCheckGen = 0, routeConflict = false, vpnCheckPending = false, saveBtn = null, checkBtnRef = null, pickPoolBtnRef = null, editVpnBtnRef = null, conflictFreshProfile = null;
+    const lockRouteConflict = () => {
+      routeConflict = true;
+      conflictFreshProfile = null;
+      const gen = ++proxyCheckGen;
+      if (input) input.disabled = true;
+      if (proxyPoolSelect) proxyPoolSelect.disabled = true;
+      if (tzInput) tzInput.disabled = true;
+      if (locInput) locInput.disabled = true;
+      if (checkBtnRef) checkBtnRef.disabled = true;
+      if (pickPoolBtnRef) pickPoolBtnRef.disabled = true;
+      if (editVpnBtnRef) editVpnBtnRef.disabled = true;
+      if (saveBtn) saveBtn.disabled = true;
+      if (!editVpnBtnRef) {
+        refresh();
+        return;
+      }
+      const reqEpoch = authEpoch;
+      Promise.allSettled([
+        api("GET", `/profiles/${enc(p.name)}`),
+        refresh(),
+      ]).then(([profRes]) => {
+        if (gen !== proxyCheckGen || reqEpoch !== authEpoch) return;
+        if (profRes.status === "fulfilled" && profRes.value && profRes.value.name) {
+          conflictFreshProfile = profRes.value;
+          if (editVpnBtnRef && editVpnBtnRef.isConnected) editVpnBtnRef.disabled = false;
+        } else {
+          conflictFreshProfile = null;
+          if (editVpnBtnRef && editVpnBtnRef.isConnected) editVpnBtnRef.disabled = true;
+        }
+      });
+    };
+    if (isVpnProxy) {
+      const proxyStatus = h("div", { class: "msg", role: "status" });
+      const geoBox = h("div");
+      tzInput = h("input", { id: "field-tz", value: p.timezone || "", placeholder: t("tz_hint"), autocomplete: "off", class: "data" });
+      locInput = h("input", { id: "field-locale", value: p.locale || "", placeholder: t("locale_hint"), autocomplete: "off", class: "data" });
+      const isWarp = p.tunnel_id === "warp";
+      const wgItem = !isWarp && tunnelsSnapshot?.wireguard ? tunnelsSnapshot.wireguard.find((x) => x.id === p.tunnel_id) : null;
+      const badgeText = isWarp ? t("vpn_badge_warp") : t("vpn_badge_wg", { name: wgItem ? wgItem.name : p.tunnel_id });
+      const tip = isWarp ? t("warp_note") : (wgItem?.endpoint ? `${wgItem.name} (${wgItem.endpoint})` : badgeText);
+      let lastGeo = null;
+      const rerenderFieldGeo = () => {
+        if (!lastGeo) return;
+        const curTz = tzInput.value.trim(), curLoc = locInput.value.trim();
+        const updated = { ...lastGeo, timezone: curTz || lastGeo.auto_timezone || lastGeo.timezone, timezone_pinned: Boolean(curTz), locale: curLoc || lastGeo.locale, locale_pinned: Boolean(curLoc) };
+        geoBox.replaceChildren(geoLines(updated, (v) => { locInput.value = v; rerenderFieldGeo(); }, (v) => { tzInput.value = v; rerenderFieldGeo(); }, (tv, lv) => { tzInput.value = tv; locInput.value = lv; rerenderFieldGeo(); }, curTz, curLoc));
+      };
+      const checkVpnIpBtn = h("button", { type: "button", class: "btn btn-line", id: "field-check-proxy-ip", onclick: async () => {
+        const gen = ++proxyCheckGen;
+        const reqEpoch = authEpoch;
+        vpnCheckPending = true;
+        checkVpnIpBtn.disabled = true;
+        if (saveBtn) saveBtn.disabled = true;
+        proxyStatus.className = "msg info";
+        proxyStatus.textContent = t("checking");
+        geoBox.replaceChildren();
+        try {
+          const g = await api("GET", `/profiles/${enc(p.name)}/ip-check?expected_tunnel_id=${enc(p.tunnel_id)}`);
+          if (gen !== proxyCheckGen || reqEpoch !== authEpoch || !tzInput.isConnected) return;
+          proxyStatus.className = "msg";
+          proxyStatus.textContent = "";
+          lastGeo = g;
+          rerenderFieldGeo();
+        } catch (ex) {
+          if (gen !== proxyCheckGen || reqEpoch !== authEpoch || !tzInput.isConnected) return;
+          proxyStatus.className = "msg err";
+          proxyStatus.textContent = ex.message;
+          if (ex.status === 409) {
+            lockRouteConflict();
+          }
+        } finally {
+          vpnCheckPending = false;
+          if (checkVpnIpBtn.isConnected && !routeConflict) checkVpnIpBtn.disabled = false;
+          if (saveBtn && saveBtn.isConnected && backupReady && !routeConflict) saveBtn.disabled = false;
+        }
+      } }, icon("globe", true), t("check_vpn_ip_btn"));
+      checkBtnRef = checkVpnIpBtn;
+      const editVpnBtn = h("button", { type: "button", class: "btn btn-line", id: "field-open-full-editor", onclick: () => {
+        if (routeConflict) {
+          if (!conflictFreshProfile) return;
+          const fresh = conflictFreshProfile;
+          close();
+          openEditor(fresh);
+          return;
+        }
+        const latest = profiles.find((x) => x.name === p.name) || p;
+        close();
+        openEditor(latest);
+      } }, icon("tunnel", true), t("edit_vpn_settings_btn"));
+      editVpnBtnRef = editVpnBtn;
+      proxyModalBody = [
+        h("div", { class: "field" },
+          h("span", { class: "vpn-badge" + (isWarp ? " warp" : ""), title: tip }, icon("tunnel", true), h("span", {}, badgeText))),
+        h("div", { class: "inline-btns" }, checkVpnIpBtn, editVpnBtn),
+        proxyStatus,
+        h("div", { class: "field-row" }, field(t("timezone"), tzInput), field(t("locale"), locInput)),
+        geoBox,
+        h("p", { class: "hint" }, t("vpn_quick_hint")),
+      ];
+    } else if (isProxy) {
       const proxyStatus = h("div", { class: "msg", role: "status" });
       const geoBox = h("div");
       proxyPoolSelect = h("select", { id: "field-proxy-pool", "aria-label": t("nav_proxy_pool") },
@@ -3416,6 +3527,7 @@ function openFieldEditor(p, key) {
         geoBox.replaceChildren(geoLines(updated, (v) => { locInput.value = v; rerenderFieldGeo(); }, (v) => { tzInput.value = v; rerenderFieldGeo(); }, (tv, lv) => { tzInput.value = tv; locInput.value = lv; rerenderFieldGeo(); }, curTz, curLoc));
       };
       const checkProxyIpBtn = h("button", { type: "button", class: "btn btn-line", id: "field-check-proxy-ip", onclick: async () => {
+        if (routeConflict) return;
         const gen = ++proxyCheckGen;
         const reqEpoch = authEpoch;
         const pv = input.value.trim();
@@ -3426,7 +3538,7 @@ function openFieldEditor(p, key) {
         try {
           if (pv) {
             const chk = await api("POST", "/proxy/check", { proxy: pv });
-            if (gen !== proxyCheckGen || reqEpoch !== authEpoch || !input.isConnected) return;
+            if (gen !== proxyCheckGen || reqEpoch !== authEpoch || routeConflict || !input.isConnected) return;
             proxyStatus.className = chk.success ? "msg ok" : "msg err";
             proxyStatus.textContent = chk.message;
           } else {
@@ -3434,20 +3546,23 @@ function openFieldEditor(p, key) {
             proxyStatus.textContent = "";
           }
           const g = await api("POST", "/proxy/geo-check", { proxy: pv || null, timezone: tzInput.value.trim() || null, locale: locInput.value.trim() || null });
-          if (gen !== proxyCheckGen || reqEpoch !== authEpoch || !input.isConnected) return;
+          if (gen !== proxyCheckGen || reqEpoch !== authEpoch || routeConflict || !input.isConnected) return;
           lastGeo = g;
           rerenderFieldGeo();
         } catch (ex) {
-          if (gen !== proxyCheckGen || reqEpoch !== authEpoch || !input.isConnected) return;
+          if (gen !== proxyCheckGen || reqEpoch !== authEpoch || routeConflict || !input.isConnected) return;
           proxyStatus.className = "msg err";
           proxyStatus.textContent = ex.message;
         } finally {
-          if (checkProxyIpBtn.isConnected) checkProxyIpBtn.disabled = false;
+          if (checkProxyIpBtn.isConnected && !routeConflict) checkProxyIpBtn.disabled = false;
         }
       } }, icon("wifi", true), t("check_proxy_ip_btn"));
       const pickPoolBtn = h("button", { type: "button", class: "btn btn-line", id: "field-pick-pool", onclick: () => {
+        if (routeConflict) return;
         openProxyPoolModal({ onPick: (proxyStr) => { clearProxyCheck(); input.value = proxyStr; loadFieldPool(); } });
       } }, icon("globe", true), t("pool_pick_btn"));
+      checkBtnRef = checkProxyIpBtn;
+      pickPoolBtnRef = pickPoolBtn;
       proxyModalBody = [
         field(t("proxy_label"), input),
         h("div", { class: "field", style: "margin-top:8px" }, proxyPoolSelect),
@@ -3497,7 +3612,7 @@ function openFieldEditor(p, key) {
       }
       bkpChips.replaceChildren(...items);
     };
-    const saveBtn = h("button", {class:"btn btn-act"}, t("save"));
+    saveBtn = h("button", {class:"btn btn-act"}, t("save"));
     let backupReady = !isBackup, initialBackupCodes = "";
     const loadBackupSheet = async () => {
       const reqEpoch = authEpoch;
@@ -3537,14 +3652,16 @@ function openFieldEditor(p, key) {
       h("datalist", {id:"known-tags"}, [...new Set(profiles.flatMap(profileTags))].map((tag) => h("option", {value:tag}))));
     return h("form", {onsubmit:async (e) => {
       e.preventDefault(); msg.className = "msg err"; msg.textContent="";
-      if (!backupReady) return;
+      if (!backupReady || routeConflict || vpnCheckPending) return;
       if (isBackup && normalizeBackupText(input.value) === initialBackupCodes) { close(); return; }
       if (key === "display_order" && (!/^\d+$/.test(input.value) || Number(input.value) < 1 || !Number.isSafeInteger(Number(input.value)))) {msg.textContent=t("invalid_order"); return;}
       if (key === "tags" && tagInput.value.trim()) {add(); if (tagInput.value.trim()) return;}
-      const body = isProxy
-        ? { proxy: input.value.trim(), timezone: tzInput.value.trim(), locale: locInput.value.trim() }
-        : { [key]: key === "tags" ? tags : key === "display_order" ? Number(input.value) : isBackup ? normalizeBackupText(input.value) : input.value.trim() };
-      const proxyChanged = isProxy && input.value.trim() !== (p.proxy || "").trim();
+      const body = isVpnProxy
+        ? { timezone: tzInput.value.trim(), locale: locInput.value.trim(), expected_tunnel_id: p.tunnel_id }
+        : isProxy
+          ? { proxy: input.value.trim(), timezone: tzInput.value.trim(), locale: locInput.value.trim(), expected_tunnel_id: null }
+          : { [key]: key === "tags" ? tags : key === "display_order" ? Number(input.value) : isBackup ? normalizeBackupText(input.value) : input.value.trim() };
+      const proxyChanged = isProxy && !isVpnProxy && input.value.trim() !== (p.proxy || "").trim();
       saveBtn.disabled=true;
       try {
         const updated = await api("PATCH", `/profiles/${enc(p.name)}`, body);
@@ -3558,8 +3675,13 @@ function openFieldEditor(p, key) {
         await refresh();
         if (renamed) close({ rowProfile: nextName });
       }
-      catch (ex) {msg.textContent=ex.message;}
-      finally {if (backupReady) saveBtn.disabled=false;}
+      catch (ex) {
+        msg.textContent = ex.message;
+        if (ex.status === 409 && isProxy) {
+          lockRouteConflict();
+        }
+      }
+      finally {if (backupReady && !routeConflict && !vpnCheckPending) saveBtn.disabled=false;}
     }}, modalHead(t("edit_field", {field:fieldLabel(key)}), key === "name" ? p.account_uid : p.name, close),
       h("div", {class:"modal-body"}, key === "tags" ? tagPicker : (isProxy ? proxyModalBody : field(fieldLabel(key), input)), isBackup ? bkpChips : null, isBackup ? retryBtn : null, (!isProxy && hint) ? h("p", {class:"hint"}, hint) : null, msg),
       h("div", {class:"modal-foot"}, h("button", {type:"button", class:"btn btn-line", onclick:close}, t("cancel")), saveBtn));
@@ -4566,6 +4688,15 @@ function openEditor(p) {
           if (key === "os_type" && body.initial_fingerprint !== undefined) continue;
           if (body[key] === value) delete body[key];
         }
+        if (
+          "proxy" in body
+          || "tunnel_id" in body
+          || "timezone" in body
+          || "locale" in body
+          || "webrtc_mode" in body
+        ) {
+          body.expected_tunnel_id = initial.tunnel_id;
+        }
       } else {
         body.engine = engine.value;
         body.extension_ids = [...selectedExts];
@@ -4591,7 +4722,10 @@ function openEditor(p) {
         }
         else { await api("POST", "/profiles", body); toast(t("created", { name: body.name })); }
         close(); refresh();
-      } catch (ex) { say("err", ex.message); }
+      } catch (ex) {
+        say("err", ex.message);
+        if (ex.status === 409) refresh();
+      }
       finally { if (submitBtn) submitBtn.disabled = false; }
     } },
       modalHead(p ? t("edit_title") : t("create"), p ? t("edit_sub", { name: p.name }) : t("create_sub"), close),
@@ -5962,6 +6096,9 @@ async function openTunnelsModal({ onSelect = null } = {}) {
       if (!info.supported) {
         return h("span", { class: "pool-pill dead" }, t("tunnel_unsupported", { plat: info.platform }));
       }
+      if (info.installed && info.unmanaged) {
+        return h("span", { class: "pool-pill dead", title: info.verification_error || "" }, t("tunnel_unmanaged"));
+      }
       if (info.installed) {
         return h("span", { class: "pool-pill working" }, t("tunnel_installed", { plat: info.platform }));
       }
@@ -5977,6 +6114,11 @@ async function openTunnelsModal({ onSelect = null } = {}) {
           btn.disabled = false;
         }
       } }, icon("download", true), t("tunnel_install_btn", { tool: info.tool, ver: info.version }));
+      if (info.verification_error) {
+        return h("span", { style: "display:inline-flex;gap:6px;align-items:center;flex-wrap:wrap" },
+          h("span", { class: "pool-pill dead", title: info.verification_error }, t("tunnel_verify_failed")),
+          btn);
+      }
       return btn;
     };
 

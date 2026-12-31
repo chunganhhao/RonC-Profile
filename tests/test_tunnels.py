@@ -140,7 +140,9 @@ def test_install_binary_zip_and_targz_verify_sha_and_permissions(tmp_path):
     usque_status = binary_status("usque", home=tmp_path)
     assert usque_status["supported"] and not usque_status["installed"]
     usque_name = "usque.exe" if os.name == "nt" else "usque"
-    zip_data = _make_zip_bytes({usque_name: (b"#!/bin/sh\necho ok\n", stat.S_IFREG | 0o755)})
+    usque_bytes = b"#!/bin/sh\necho ok\n"
+    usque_bin_sha = hashlib.sha256(usque_bytes).hexdigest()
+    zip_data = _make_zip_bytes({usque_name: (usque_bytes, stat.S_IFREG | 0o755)})
     zip_sha = hashlib.sha256(zip_data).hexdigest()
 
     from src.services.tunnels import binaries as bin_mod
@@ -149,7 +151,9 @@ def test_install_binary_zip_and_targz_verify_sha_and_permissions(tmp_path):
     plat_key = usque_status["platform"]
     orig_u = release_u.assets[plat_key]
     orig_map_u = dict(release_u.assets)
-    release_u.assets[plat_key] = bin_mod.BinaryAsset(orig_u.url, zip_sha, orig_u.binary)
+    release_u.assets[plat_key] = bin_mod.BinaryAsset(
+        orig_u.url, zip_sha, orig_u.binary, usque_bin_sha
+    )
     try:
 
         def _fake_dl_bad(_url: str, dest: Path) -> str:
@@ -178,15 +182,15 @@ def test_install_binary_zip_and_targz_verify_sha_and_permissions(tmp_path):
     # wireproxy (tar.gz)
     wp_status = binary_status("wireproxy", home=tmp_path)
     wp_name = "wireproxy.exe" if os.name == "nt" else "wireproxy"
-    tgz_data = _make_targz_bytes(
-        [(f"wireproxy_dir/{wp_name}", b"#!/bin/sh\necho wp\n", 0o755, "file")]
-    )
+    wp_bytes = b"#!/bin/sh\necho wp\n"
+    wp_bin_sha = hashlib.sha256(wp_bytes).hexdigest()
+    tgz_data = _make_targz_bytes([(f"wireproxy_dir/{wp_name}", wp_bytes, 0o755, "file")])
     tgz_sha = hashlib.sha256(tgz_data).hexdigest()
     release_w = TUNNEL_BINARIES["wireproxy"]
     orig_w = release_w.assets[wp_status["platform"]]
     orig_map_w = dict(release_w.assets)
     release_w.assets[wp_status["platform"]] = bin_mod.BinaryAsset(
-        orig_w.url, tgz_sha, orig_w.binary
+        orig_w.url, tgz_sha, orig_w.binary, wp_bin_sha
     )
     try:
 
@@ -276,7 +280,8 @@ def test_wireguard_parser_rejects_dangerous_or_invalid_configs(bad_conf, match):
 
 
 @pytest.mark.skipif(os.name == "nt", reason="Uses POSIX #!/bin/sh stub binaries")
-def test_tunnel_manager_lifecycle_with_stub_binaries(tmp_path):
+def test_tunnel_manager_lifecycle_with_stub_binaries(tmp_path, monkeypatch):
+    monkeypatch.setenv("FOXPROFILE_ALLOW_UNMANAGED_TUNNEL_BINARIES", "1")
     tm = TunnelManager(home=tmp_path)
     wp_status = binary_status("wireproxy", home=tmp_path)
     usque_status = binary_status("usque", home=tmp_path)
@@ -408,17 +413,28 @@ def test_tunnel_manager_lifecycle_mocked_cross_platform(tmp_path, monkeypatch):
     monkeypatch.setattr(tm, "_require_binary", lambda tool: tmp_path / f"{tool}.bin")
     monkeypatch.setattr(mgr_mod, "_wait_for_tcp", lambda *_a, **_kw: (True, ""))
 
+    killpg_calls: list[tuple[int, int]] = []
+
+    def _stub_killpg(pid: int, sig: int) -> None:
+        killpg_calls.append((pid, sig))
+        raise ProcessLookupError("stubbed")
+
+    monkeypatch.setattr(mgr_mod.os, "killpg", _stub_killpg, raising=False)
+    created_procs: list[_FakeProc] = []
+
     class _FakeProc:
         def __init__(self, args):
             self.args = args
             self.pid = 12345
             self.stdout = None
             self._alive = True
+            self.terminated = False
 
         def poll(self):
             return None if self._alive else 0
 
         def terminate(self):
+            self.terminated = True
             self._alive = False
 
         def wait(self, timeout=None):
@@ -428,14 +444,21 @@ def test_tunnel_manager_lifecycle_mocked_cross_platform(tmp_path, monkeypatch):
         def kill(self):
             self._alive = False
 
+    def _fake_popen(cmd, **_kw):
+        proc = _FakeProc(cmd)
+        created_procs.append(proc)
+        return proc
+
     def _fake_run(cmd, **_kw):
         cfg_path = Path(cmd[cmd.index("-c") + 1])
         cfg_path.write_text('{"enrolled": true}', encoding="utf-8")
         return MagicMock(returncode=0, stdout="", stderr="")
 
     monkeypatch.setattr(mgr_mod.subprocess, "run", _fake_run)
-    monkeypatch.setattr(mgr_mod.subprocess, "Popen", lambda cmd, **_kw: _FakeProc(cmd))
+    monkeypatch.setattr(mgr_mod.subprocess, "Popen", _fake_popen)
+    monkeypatch.setattr(mgr_mod, "_ensure_win32_job_object", lambda: 777)
     monkeypatch.setattr(mgr_mod, "_assign_win32_job", lambda _proc: None)
+    monkeypatch.setattr(mgr_mod, "_resume_win32_process", lambda _proc: None)
 
     rec = tm.import_wireguard("CrossOS-WG", VALID_WG_CONF)
     tid = rec["id"]
@@ -446,6 +469,9 @@ def test_tunnel_manager_lifecycle_mocked_cross_platform(tmp_path, monkeypatch):
     tm.release_for_profile("alice")
     assert tm.active_proxy_for_profile("alice") is None
     assert list(tm.runtime_dir.glob("wp_*.conf")) == []
+    assert created_procs[0].terminated is True
+    if os.name != "nt":
+        assert killpg_calls and killpg_calls[0][0] == 12345
 
     fake_pm = MagicMock()
     fake_pm.list_profiles.return_value = [Profile(name="stopped-prof", tunnel_id=tid)]
@@ -465,7 +491,11 @@ def test_tunnel_manager_lifecycle_mocked_cross_platform(tmp_path, monkeypatch):
     assert "@127.0.0.1:" in tm.acquire_for_profile("bob", "warp")
     with pytest.raises(TunnelConflictError):
         tm.stop_warp(force=False)
+    killpg_calls.clear()
     assert tm.stop_warp(force=True)["running"] is False
+    assert created_procs[1].terminated is True
+    if os.name != "nt":
+        assert killpg_calls and killpg_calls[0][0] == 12345
     tm.shutdown_all()
 
 
@@ -1258,16 +1288,13 @@ def test_codex_r2_win32_job_supervision_fails_closed(tmp_path, monkeypatch):
         proc.stdout = MagicMock()
         return proc
 
-    # (a) Missing job object
-    proc_a = _make_fake_proc(handle=1234)
-    monkeypatch.setattr(mgr_mod.subprocess, "Popen", lambda *_a, **_kw: proc_a)
+    # (a) Missing job object fails before Popen is even called
+    popen_a = MagicMock()
+    monkeypatch.setattr(mgr_mod.subprocess, "Popen", popen_a)
     monkeypatch.setattr(mgr_mod, "_ensure_win32_job_object", lambda: None)
     with pytest.raises(TunnelError, match="Windows Job Object"):
         mgr_mod._spawn_supervised(["dummy.exe"], cwd=tmp_path, env={})
-    proc_a.terminate.assert_called_once()
-    proc_a.wait.assert_called_once()
-    proc_a.stdin.close.assert_called_once()
-    proc_a.stdout.close.assert_called_once()
+    popen_a.assert_not_called()
 
     # (b) Missing _handle
     proc_b = _make_fake_proc(handle=None)
@@ -2955,3 +2982,3337 @@ def test_app_lifespan_shuts_down_browsers_before_tunnels(tmp_path, monkeypatch):
     with TestClient(create_app(container), base_url="http://127.0.0.1"):
         pass
     assert order == ["browser", "tunnel"]
+
+
+# ---------------------------------------------------------------------------
+# Codex PR #115 Round 1 fixes (8 P1 + 7 P2) — TDD regression tests
+# ---------------------------------------------------------------------------
+
+
+def test_p1_3_malformed_wireguard_import_redacts_secrets_in_http_400(tmp_path, monkeypatch):
+    """P1-3: Malformed WireGuard imports never echo private keys or rejected tokens in HTTP 400."""
+    _container, client = _setup_r4_isolated_app(tmp_path, monkeypatch)
+    secret_priv = base64.b64encode(b"\xab" * 32).decode("ascii")
+    secret_psk = base64.b64encode(b"\xcd" * 32).decode("ascii")
+    secret_tok = "SecretTokenValue987654321"
+    bad_payloads = [
+        # Missing PrivateKey label (base64 key with '=' parsed as directive name)
+        (
+            f"[Interface]\n{secret_priv}\nAddress = 10.2.0.2/32\n\n"
+            f"[Peer]\nPublicKey = {_PUB_KEY}\nEndpoint = vpn.example.com:51820\n"
+        ),
+        # Missing newline before PrivateKey across fields
+        (
+            f"[Interface]\nAddress = 10.2.0.2/32PrivateKey = {secret_priv}\n\n"
+            f"[Peer]\nPublicKey = {_PUB_KEY}\nEndpoint = vpn.example.com:51820\n"
+        ),
+        (
+            f"[Interface]\nPrivateKey = {secret_priv}\nAddress = 10.2.0.2/32\n"
+            f"DNS = 1.1.1.1PrivateKey = {secret_priv}\n\n"
+            f"[Peer]\nPublicKey = {_PUB_KEY}\nEndpoint = vpn.example.com:51820\n"
+        ),
+        (
+            f"[Interface]\nPrivateKey = {secret_priv}\nAddress = 10.2.0.2/32\n"
+            f"MTU = 1280PrivateKey = {secret_priv}\n\n"
+            f"[Peer]\nPublicKey = {_PUB_KEY}\nEndpoint = vpn.example.com:51820\n"
+        ),
+        (
+            f"[Interface]\nPrivateKey = {secret_priv}\nAddress = 10.2.0.2/32\n\n"
+            f"[Peer]\nPublicKey = {_PUB_KEY}\n"
+            f"Endpoint = vpn.example.com:51820PrivateKey = {secret_priv}\n"
+        ),
+        (
+            f"[Interface]\nPrivateKey = {secret_priv}\nAddress = 10.2.0.2/32\n\n"
+            f"[Peer]\nPublicKey = {_PUB_KEY}\nEndpoint = vpn.example.com:51820\n"
+            f"AllowedIPs = 0.0.0.0/0PrivateKey = {secret_priv}\n"
+        ),
+        (
+            f"[Interface]\nPrivateKey = {secret_priv}\nAddress = 10.2.0.2/32\n\n"
+            f"[Peer]\nPublicKey = {_PUB_KEY}\nEndpoint = vpn.example.com:51820\n"
+            f"PersistentKeepalive = 25PrivateKey = {secret_priv}\n"
+        ),
+        # Disallowed section name containing a secret token
+        (
+            f"[{secret_tok}]\nPrivateKey = {secret_priv}\nAddress = 10.2.0.2/32\n\n"
+            f"[Peer]\nPublicKey = {_PUB_KEY}\nEndpoint = vpn.example.com:51820\n"
+        ),
+        # Unsupported key name containing a secret token
+        (
+            f"[Interface]\nPrivateKey = {secret_priv}\n{secret_tok} = {secret_psk}\n"
+            f"Address = 10.2.0.2/32\n\n"
+            f"[Peer]\nPublicKey = {_PUB_KEY}\nEndpoint = vpn.example.com:51820\n"
+        ),
+        # Invalid Endpoint hostname containing secret token
+        (
+            f"[Interface]\nPrivateKey = {secret_priv}\nAddress = 10.2.0.2/32\n\n"
+            f"[Peer]\nPublicKey = {_PUB_KEY}\nEndpoint = bad host {secret_psk}:51820\n"
+        ),
+    ]
+    for bad_conf in bad_payloads:
+        resp = client.post(
+            "/api/v1/tunnels/wireguard",
+            json={"name": "RedactionTest", "config_text": bad_conf},
+        )
+        assert resp.status_code == 400, (resp.status_code, resp.text)
+        body = resp.text
+        assert secret_priv not in body
+        assert secret_priv[:16] not in body
+        assert secret_psk not in body
+        assert secret_psk[:16] not in body
+        assert secret_tok not in body
+
+
+@pytest.mark.parametrize("bad_num", ["²", "²²", "١٢٣٤", "9" * 5000, "+25", "1_000"])
+@pytest.mark.parametrize("field", ["endpoint_port", "mtu", "keepalive"])
+def test_p2_7_wireguard_numeric_settings_reject_unicode_and_huge_digits(
+    tmp_path, monkeypatch, field, bad_num
+):
+    """P2-7: Unicode digits and oversized digit strings raise WireGuardConfigError (HTTP 400), never ValueError/500."""
+    _container, client = _setup_r4_isolated_app(tmp_path, monkeypatch)
+    if field == "endpoint_port":
+        conf = VALID_WG_CONF.replace(
+            "us-free-01.example.com:51820", f"us-free-01.example.com:{bad_num}"
+        )
+    elif field == "mtu":
+        conf = VALID_WG_CONF.replace("MTU = 1280", f"MTU = {bad_num}")
+    else:
+        conf = VALID_WG_CONF.replace("PersistentKeepalive = 25", f"PersistentKeepalive = {bad_num}")
+
+    with pytest.raises(WireGuardConfigError) as exc_info:
+        parse_wireguard_conf(conf)
+    assert bad_num[:20] not in str(exc_info.value)
+
+    resp = client.post(
+        "/api/v1/tunnels/wireguard",
+        json={"name": "NumericTest", "config_text": conf},
+    )
+    assert resp.status_code == 400, (resp.status_code, resp.text)
+    assert bad_num[:20] not in resp.text
+
+
+def test_p2_6_tunnel_mutations_enforce_streaming_body_limits(tmp_path, monkeypatch):
+    """P2-6: /api/v1/tunnels/* mutations enforce pre-parse Content-Length and chunked body limits."""
+    import asyncio
+    import json as _json
+
+    container, client = _setup_r4_isolated_app(tmp_path, monkeypatch)
+    app = create_app(container)
+
+    # 1. Oversized Content-Length on POST /tunnels/wireguard -> 413 with security headers
+    huge_payload = _json.dumps({"name": "Big", "config_text": "A" * (70 * 1024)}).encode("utf-8")
+    r_cl = client.post(
+        "/api/v1/tunnels/wireguard",
+        content=huge_payload,
+        headers={"Content-Type": "application/json"},
+    )
+    assert r_cl.status_code == 413, r_cl.text
+    assert r_cl.headers.get("cache-control") == "no-store"
+    assert r_cl.headers.get("pragma") == "no-cache"
+    assert r_cl.headers.get("referrer-policy") == "no-referrer"
+    assert r_cl.json() == {"detail": [{"code": "payload_too_large", "field": "body"}]}
+
+    # 2. Chunked streaming body (no Content-Length) exceeding 64 KiB -> 413 pre-parse
+    sent: list[dict] = []
+    chunks = [b'{"name":"Big","config_text":"'] + [b"A" * 16384 for _ in range(5)] + [b'"}']
+    chunk_idx = 0
+
+    async def _receive():
+        nonlocal chunk_idx
+        if chunk_idx < len(chunks):
+            part = chunks[chunk_idx]
+            chunk_idx += 1
+            return {"type": "http.request", "body": part, "more_body": chunk_idx < len(chunks)}
+        return {"type": "http.disconnect"}
+
+    async def _send(msg):
+        sent.append(msg)
+
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": "/api/v1/tunnels/wireguard",
+        "raw_path": b"/api/v1/tunnels/wireguard",
+        "query_string": b"",
+        "headers": [
+            (b"host", b"127.0.0.1"),
+            (b"content-type", b"application/json"),
+            (b"transfer-encoding", b"chunked"),
+        ],
+        "client": ("127.0.0.1", 12345),
+        "app": app,
+    }
+    asyncio.run(app(scope, _receive, _send))
+    start = next(m for m in sent if m["type"] == "http.response.start")
+    headers = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in start["headers"]}
+    assert start["status"] == 413
+    assert headers.get("cache-control") == "no-store"
+    assert chunk_idx < len(chunks), "Middleware buffered entire stream before rejecting!"
+
+    # 3. Conflicting Content-Length + Transfer-Encoding -> 400
+    sent_conflict: list[dict] = []
+
+    async def _send_conflict(msg):
+        sent_conflict.append(msg)
+
+    scope_conflict = {
+        **scope,
+        "headers": [
+            (b"host", b"127.0.0.1"),
+            (b"content-type", b"application/json"),
+            (b"content-length", b"10"),
+            (b"transfer-encoding", b"chunked"),
+        ],
+    }
+    asyncio.run(app(scope_conflict, _receive, _send_conflict))
+    start_conflict = next(m for m in sent_conflict if m["type"] == "http.response.start")
+    assert start_conflict["status"] == 400
+
+    # 4. Valid ~30 KiB WireGuard config still succeeds with 201
+    padding = "# " + ("x" * 98) + "\n"
+    big_valid = VALID_WG_CONF + "\n" + (padding * 290)
+    assert len(big_valid.encode("utf-8")) < 32_768
+    r_ok = client.post(
+        "/api/v1/tunnels/wireguard",
+        json={"name": "LargeValid", "config_text": big_valid},
+    )
+    assert r_ok.status_code == 201, r_ok.text
+
+    # 5. Other tunnel mutations enforce 16 KiB limit
+    r_warp_big = client.post(
+        "/api/v1/tunnels/warp/start",
+        content=_json.dumps({"accept_tos": False, "pad": "x" * (20 * 1024)}).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+    )
+    assert r_warp_big.status_code == 413, r_warp_big.text
+    assert r_warp_big.headers.get("cache-control") == "no-store"
+
+
+def test_p1_8_tunnel_ip_test_uses_https_proxy_and_no_direct_fallback(tmp_path, monkeypatch):
+    """P1-8: Tunnel IP probes route remote GeoIP strictly via HTTPS through the tested proxy."""
+    import requests as requests_mod
+
+    from src.services.proxy import geo_check as geo_mod
+
+    container, client = _setup_r4_isolated_app(tmp_path, monkeypatch)
+    tm = container.tunnel_manager
+    tid = tm.import_wireguard("GeoWG", VALID_WG_CONF)["id"]
+    warp_url = "http://wu:wp@127.0.0.1:41001"
+    wg_url = "http://gu:gp@127.0.0.1:41002"
+
+    monkeypatch.setattr(tm, "get_warp_proxy_url", lambda: warp_url)
+
+    @contextlib.contextmanager
+    def _fake_ephemeral(_tid):
+        yield wg_url
+
+    monkeypatch.setattr(tm, "ephemeral_proxy", _fake_ephemeral)
+    monkeypatch.setattr(
+        container.proxy_service,
+        "check_proxy_sync",
+        lambda _url, _timeout=12: (True, "Proxy working. IP: 8.8.8.8"),
+    )
+    monkeypatch.setattr(geo_mod, "_camoufox_geo_cached", lambda _ip: None)
+    monkeypatch.setattr(geo_mod, "_locale_for_country", lambda c, fb="": f"en-{c}" if c else fb)
+    geo_mod._REMOTE_GEO_CACHE.clear()
+
+    seen_calls: list[tuple[str, dict | None]] = []
+
+    def _fake_get(url, proxies=None, timeout=None):
+        seen_calls.append((url, proxies))
+        resp = MagicMock(ok=True)
+        resp.json.return_value = {"country": "DE", "city": "Frankfurt", "timezone": "Europe/Berlin"}
+        return resp
+
+    monkeypatch.setattr(geo_mod, "_camoufox_geo_cached", lambda _ip: None)
+    monkeypatch.setattr(geo_mod, "_locale_for_country", lambda c, fb="": f"en-{c}" if c else fb)
+    monkeypatch.setattr(requests_mod, "get", _fake_get)
+
+    r_warp = client.post("/api/v1/tunnels/warp/test")
+    assert r_warp.status_code == 200, r_warp.text
+    assert r_warp.json()["success"] is True
+    assert r_warp.json()["country"] == "DE"
+    assert seen_calls, "Expected HTTPS GeoIP lookup through WARP proxy"
+    for url, proxies in seen_calls:
+        assert url.startswith("https://"), f"Non-HTTPS GeoIP request: {url}"
+        assert "ip-api.com" not in url
+        assert proxies == {"http": warp_url, "https": warp_url}
+
+    # Clear cache and verify WireGuard probe routes through its own isolated proxy URL
+    geo_mod._REMOTE_GEO_CACHE.clear()
+    geo_mod._REMOTE_GEO_HTTPS_CACHE.clear()
+    seen_calls.clear()
+    r_wg = client.post(f"/api/v1/tunnels/wireguard/{tid}/test")
+    assert r_wg.status_code == 200, r_wg.text
+    assert r_wg.json()["success"] is True
+    assert seen_calls, "Expected HTTPS GeoIP lookup through WireGuard proxy"
+    for url, proxies in seen_calls:
+        assert url.startswith("https://"), f"Non-HTTPS GeoIP request: {url}"
+        assert "ip-api.com" not in url
+        assert proxies == {"http": wg_url, "https": wg_url}
+
+    # Invalid/unparseable proxy fails closed with zero direct HTTP requests
+    geo_mod._REMOTE_GEO_CACHE.clear()
+    geo_mod._REMOTE_GEO_HTTPS_CACHE.clear()
+    seen_calls.clear()
+    assert (
+        geo_mod.lookup_proxy_geo_hint(
+            "Proxy working. IP: 198.51.100.43",
+            allow_remote=True,
+            proxy="not a valid proxy",
+            https_only=True,
+        )
+        is None
+    )
+    assert seen_calls == []
+    # Empty string proxy with https_only / explicit proxy arg must never fall back to direct
+    assert (
+        geo_mod.lookup_proxy_geo_hint(
+            "Proxy working. IP: 198.51.100.44",
+            allow_remote=True,
+            proxy="",
+            https_only=True,
+        )
+        is None
+    )
+    assert seen_calls == []
+    tm.shutdown_all()
+
+
+def test_p1_4_binary_verification_pins_executable_sha256_and_unmanaged_opt_in(
+    tmp_path, monkeypatch
+):
+    """P1-4: Missing receipt, tampered binary, or mismatched extracted exe digest fail closed unless explicitly opted in."""
+    from src.services.tunnels import binaries as bin_mod
+
+    monkeypatch.delenv("FOXPROFILE_ALLOW_UNMANAGED_TUNNEL_BINARIES", raising=False)
+
+    # 1. Catalog integrity: every asset pins a valid 64-hex binary_sha256
+    for tool, rel in TUNNEL_BINARIES.items():
+        for plat, asset in rel.assets.items():
+            assert re.fullmatch(r"[0-9a-f]{64}", asset.binary_sha256), (tool, plat)
+
+    release_u = TUNNEL_BINARIES["usque"]
+    plat_key = binary_status("usque", home=tmp_path)["platform"]
+    orig_u = release_u.assets[plat_key]
+    orig_map_u = dict(release_u.assets)
+
+    good_bin = b"#!/bin/sh\necho verified\n"
+    good_bin_sha = hashlib.sha256(good_bin).hexdigest()
+    good_zip = _make_zip_bytes({orig_u.binary: (good_bin, stat.S_IFREG | 0o755)})
+    good_zip_sha = hashlib.sha256(good_zip).hexdigest()
+
+    bad_bin = b"#!/bin/sh\necho evil\n"
+    bad_zip = _make_zip_bytes({orig_u.binary: (bad_bin, stat.S_IFREG | 0o755)})
+    bad_zip_sha = hashlib.sha256(bad_zip).hexdigest()
+
+    tm = TunnelManager(home=tmp_path)
+    exe_path = tmp_path / "bin" / "usque" / release_u.version / orig_u.binary
+    exe_path.parent.mkdir(parents=True, exist_ok=True)
+    receipt = exe_path.parent / ".archive.sha256"
+
+    try:
+        release_u.assets[plat_key] = bin_mod.BinaryAsset(
+            orig_u.url, good_zip_sha, orig_u.binary, good_bin_sha
+        )
+
+        # 2. Pre-staged binary without receipt is rejected by default
+        exe_path.write_bytes(bad_bin)
+        if os.name != "nt":
+            exe_path.chmod(0o755)
+        st = binary_status("usque", home=tmp_path)
+        assert st["installed"] is False
+        assert st["verified_receipt"] is False
+        assert st["unmanaged"] is False
+        assert st["path"] is None
+        assert st["verification_error"]
+        with pytest.raises(TunnelBinaryNotInstalledError):
+            tm._require_binary("usque")
+
+        # 3. install_binary MUST NOT return early on unverified binary; it replaces it
+        def _dl_good(_url: str, dest: Path) -> str:
+            dest.write_bytes(good_zip)
+            return good_zip_sha
+
+        installed = install_binary(
+            "usque", confirm_download=True, home=tmp_path, downloader=_dl_good
+        )
+        assert installed["installed"] is True
+        assert installed["verified_receipt"] is True
+        assert installed["unmanaged"] is False
+        assert exe_path.read_bytes() == good_bin
+        assert tm._require_binary("usque") == exe_path
+
+        # 4. Replaced/tampered binary with valid archive receipt is rejected
+        exe_path.write_bytes(bad_bin)
+        if os.name != "nt":
+            exe_path.chmod(0o755)
+        st_tampered = binary_status("usque", home=tmp_path)
+        assert st_tampered["installed"] is False
+        assert st_tampered["verified_receipt"] is False
+        assert st_tampered["verification_error"]
+        with pytest.raises(TunnelBinaryNotInstalledError):
+            tm._require_binary("usque")
+
+        # 5. Archive SHA matches but extracted executable digest mismatches -> rejected
+        release_u.assets[plat_key] = bin_mod.BinaryAsset(
+            orig_u.url, bad_zip_sha, orig_u.binary, good_bin_sha
+        )
+        exe_path.unlink()
+        receipt.unlink(missing_ok=True)
+
+        def _dl_bad_exe(_url: str, dest: Path) -> str:
+            dest.write_bytes(bad_zip)
+            return bad_zip_sha
+
+        with pytest.raises(TunnelError, match="SHA-256"):
+            install_binary("usque", confirm_download=True, home=tmp_path, downloader=_dl_bad_exe)
+        assert not exe_path.exists()
+
+        # 6. Explicit opt-in allows unmanaged binary and flags it clearly as unmanaged
+        release_u.assets[plat_key] = bin_mod.BinaryAsset(
+            orig_u.url, good_zip_sha, orig_u.binary, good_bin_sha
+        )
+        exe_path.write_bytes(bad_bin)
+        if os.name != "nt":
+            exe_path.chmod(0o755)
+        monkeypatch.setenv("FOXPROFILE_ALLOW_UNMANAGED_TUNNEL_BINARIES", "1")
+        st_unmanaged = binary_status("usque", home=tmp_path)
+        assert st_unmanaged["installed"] is True
+        assert st_unmanaged["verified_receipt"] is False
+        assert st_unmanaged["unmanaged"] is True
+        assert st_unmanaged["path"] == str(exe_path)
+        assert tm._require_binary("usque") == exe_path
+    finally:
+        release_u.assets.clear()
+        release_u.assets.update(orig_map_u)
+        tm.shutdown_all()
+
+
+def test_p1_5_wireproxy_post_spawn_failure_cleans_up_process_and_conf(tmp_path, monkeypatch):
+    """P1-5: Post-spawn exceptions (drainer start / readiness probe) terminate wireproxy and remove runtime conf."""
+    from src.services.tunnels import manager as mgr_mod
+
+    tm = TunnelManager(home=tmp_path)
+    monkeypatch.setattr(tm, "_require_binary", lambda _tool: tmp_path / "wireproxy")
+    tid = tm.import_wireguard("PostSpawnFail", VALID_WG_CONF)["id"]
+
+    spawned: list[MagicMock] = []
+    killpg_calls: list[tuple[int, int]] = []
+
+    def _stub_killpg(pid: int, sig: int) -> None:
+        killpg_calls.append((pid, sig))
+        raise ProcessLookupError("stubbed")
+
+    monkeypatch.setattr(mgr_mod.os, "killpg", _stub_killpg, raising=False)
+
+    def _make_spawn(cmd, **_kw):
+        proc = MagicMock(pid=777)
+        proc.poll.return_value = None
+        proc.stdin = MagicMock()
+        proc.stdout = MagicMock()
+        proc.terminate.side_effect = lambda: setattr(proc.poll, "return_value", 0)
+        proc.wait.return_value = 0
+        spawned.append(proc)
+        return proc
+
+    monkeypatch.setattr(mgr_mod, "_spawn_supervised", _make_spawn)
+
+    # Case 1: _start_pipe_drainer raises
+    monkeypatch.setattr(
+        mgr_mod,
+        "_start_pipe_drainer",
+        lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("can't start new thread")),
+    )
+    with pytest.raises(TunnelError, match="can't start new thread"):
+        tm.acquire_for_profile("p1", tid)
+    assert len(spawned) == 1
+    spawned[0].terminate.assert_called_once()
+    if os.name != "nt":
+        assert killpg_calls and killpg_calls[0][0] == 777
+    assert list(tm.runtime_dir.glob("wp_*.conf")) == []
+    assert tm.active_proxy_for_profile("p1") is None
+
+    # Case 2: _wait_for_tcp raises unexpectedly
+    killpg_calls.clear()
+    monkeypatch.setattr(mgr_mod, "_start_pipe_drainer", lambda *_a, **_kw: [])
+    monkeypatch.setattr(
+        mgr_mod,
+        "_wait_for_tcp",
+        lambda *_a, **_kw: (_ for _ in ()).throw(OSError("socket boom")),
+    )
+    with pytest.raises(TunnelError, match="socket boom"):
+        tm.acquire_for_profile("p2", tid)
+    assert len(spawned) == 2
+    spawned[1].terminate.assert_called_once()
+    if os.name != "nt":
+        assert killpg_calls and killpg_calls[0][0] == 777
+    assert list(tm.runtime_dir.glob("wp_*.conf")) == []
+    assert tm.active_proxy_for_profile("p2") is None
+    tm.shutdown_all()
+
+
+def test_p2_1_runtime_conf_removed_after_ready_and_crash_recovery(tmp_path, monkeypatch):
+    """P2-1: Runtime conf is unlinked once daemon listens, and abandoned files from dead managers are reclaimed safely."""
+    from src.services.tunnels import manager as mgr_mod
+
+    tm_live = TunnelManager(home=tmp_path)
+    monkeypatch.setattr(tm_live, "_require_binary", lambda _tool: tmp_path / "wireproxy")
+    monkeypatch.setattr(mgr_mod, "_wait_for_tcp", lambda *_a, **_kw: (True, ""))
+    monkeypatch.setattr(mgr_mod, "_start_pipe_drainer", lambda *_a, **_kw: [])
+
+    killpg_calls: list[tuple[int, int]] = []
+
+    def _stub_killpg(pid: int, sig: int) -> None:
+        killpg_calls.append((pid, sig))
+        raise ProcessLookupError("stubbed")
+
+    monkeypatch.setattr(mgr_mod.os, "killpg", _stub_killpg, raising=False)
+    created_procs: list[_FakeProc] = []
+
+    class _FakeProc:
+        def __init__(self):
+            self.pid = 888
+            self.stdout = None
+            self.stdin = None
+            self._alive = True
+            self.terminated = False
+
+        def poll(self):
+            return None if self._alive else 0
+
+        def terminate(self):
+            self.terminated = True
+            self._alive = False
+
+        def wait(self, timeout=None):
+            self._alive = False
+            return 0
+
+        def kill(self):
+            self._alive = False
+
+    def _make_fake_proc(*_a, **_kw):
+        proc = _FakeProc()
+        created_procs.append(proc)
+        return proc
+
+    monkeypatch.setattr(mgr_mod, "_spawn_supervised", _make_fake_proc)
+    tid = tm_live.import_wireguard("RuntimeCleanup", VALID_WG_CONF)["id"]
+
+    # 1. Immediately after acquire returns (daemon still running), runtime conf is already gone.
+    url = tm_live.acquire_for_profile("active-prof", tid)
+    assert url.startswith("http://")
+    assert list(tm_live.runtime_dir.glob("wp_*.conf")) == []
+
+    # 2. Simulate one abandoned file from a dead manager and one owned by tm_live.
+    dead_id = "deadbeef0123"
+    abandoned_conf = tm_live.runtime_dir / f"wp_{dead_id}_11111111111111111111111111111111.conf"
+    abandoned_lock = tm_live.runtime_dir / f".mgr_{dead_id}.lock"
+    abandoned_conf.write_text(VALID_WG_CONF, encoding="utf-8")
+    abandoned_lock.write_text("", encoding="utf-8")
+
+    live_conf = (
+        tm_live.runtime_dir / f"wp_{tm_live._manager_id}_22222222222222222222222222222222.conf"
+    )
+    live_conf.write_text(VALID_WG_CONF, encoding="utf-8")
+
+    tm_next = TunnelManager(home=tmp_path)
+    try:
+        assert not abandoned_conf.exists(), (
+            "Abandoned runtime conf from dead manager was not reclaimed"
+        )
+        assert not abandoned_lock.exists(), (
+            "Abandoned lock file from dead manager was not reclaimed"
+        )
+        assert live_conf.exists(), "Recovery touched a file belonging to a live manager!"
+    finally:
+        tm_next.shutdown_all()
+        tm_live.shutdown_all()
+    assert len(created_procs) == 1
+    assert created_procs[0].terminated is True
+    if os.name != "nt":
+        assert killpg_calls and killpg_calls[0][0] == 888
+
+
+def test_p2_2_delete_wireguard_surfaces_unlink_failure_and_stays_retryable(tmp_path, monkeypatch):
+    """P2-2: PermissionError on config unlink returns HTTP 500 and preserves retryable state until retry succeeds."""
+    container, client = _setup_r4_isolated_app(tmp_path, monkeypatch)
+    tm = container.tunnel_manager
+    tid = tm.import_wireguard("LockedWG", VALID_WG_CONF)["id"]
+    conf_path = tm._wg_conf_path(tid)
+    assert conf_path.is_file()
+
+    orig_unlink = Path.unlink
+
+    def _fail_deleting_unlink(self: Path, missing_ok: bool = False):
+        if self.name.startswith(f".deleting_{tid}_") or self == conf_path:
+            raise PermissionError("sharing violation")
+        return orig_unlink(self, missing_ok=missing_ok)
+
+    monkeypatch.setattr(Path, "unlink", _fail_deleting_unlink)
+    r_fail = client.delete(f"/api/v1/tunnels/wireguard/{tid}")
+    assert r_fail.status_code == 500, r_fail.text
+    # Tunnel must still be visible and retryable on disk (not silently dropped from inventory).
+    assert any(rec.get("id") == tid for rec in TunnelManager(home=tm.home_dir)._load_records())
+
+    # Once OS lock clears, retrying DELETE removes both inventory record and private-key file.
+    monkeypatch.setattr(Path, "unlink", orig_unlink)
+    r_ok = client.delete(f"/api/v1/tunnels/wireguard/{tid}")
+    assert r_ok.status_code == 200, r_ok.text
+    assert not conf_path.exists()
+    assert list(tm.wireguard_dir.glob(f".deleting_{tid}_*.conf")) == []
+    assert TunnelManager(home=tm.home_dir).has_tunnel(tid) is False
+    tm.shutdown_all()
+
+
+def test_p2_3_win32_spawns_suspended_assigns_job_then_resumes(tmp_path, monkeypatch):
+    """P2-3: On Windows, child is created CREATE_SUSPENDED, attached to Job Object, and only then resumed."""
+    from src.services.tunnels import manager as mgr_mod
+
+    monkeypatch.setattr(mgr_mod.sys, "platform", "win32")
+    monkeypatch.setattr(mgr_mod.os, "name", "nt")
+
+    events: list[str] = []
+    seen_flags: list[int] = []
+
+    def _make_proc():
+        proc = MagicMock(pid=123)
+        proc._handle = 4567
+        proc.poll.return_value = None
+        proc.stdin = MagicMock()
+        proc.stdout = MagicMock()
+        proc.terminate.side_effect = lambda: events.append("terminate")
+        proc.wait.return_value = 0
+        return proc
+
+    def _fake_popen(_cmd, **kw):
+        events.append("popen")
+        seen_flags.append(int(kw.get("creationflags", 0)))
+        return _make_proc()
+
+    monkeypatch.setattr(mgr_mod.subprocess, "Popen", _fake_popen)
+    monkeypatch.setattr(mgr_mod, "_ensure_win32_job_object", lambda: 777)
+    monkeypatch.setattr(mgr_mod, "_assign_win32_job", lambda _p: events.append("assign"))
+    monkeypatch.setattr(mgr_mod, "_resume_win32_process", lambda _p: events.append("resume"))
+
+    mgr_mod._spawn_supervised(["wireproxy.exe"], cwd=tmp_path, env={})
+    assert events == ["popen", "assign", "resume"]
+    assert seen_flags[0] & 0x00000004  # CREATE_SUSPENDED
+
+    # Missing job fails before Popen is even invoked
+    events.clear()
+    monkeypatch.setattr(mgr_mod, "_ensure_win32_job_object", lambda: None)
+    with pytest.raises(TunnelError, match="Windows Job Object"):
+        mgr_mod._spawn_supervised(["wireproxy.exe"], cwd=tmp_path, env={})
+    assert events == []
+
+    # Assign failure terminates child and never resumes
+    events.clear()
+    monkeypatch.setattr(mgr_mod, "_ensure_win32_job_object", lambda: 777)
+    monkeypatch.setattr(
+        mgr_mod,
+        "_assign_win32_job",
+        lambda _p: (events.append("assign_fail"), (_ for _ in ()).throw(TunnelError("job fail"))),
+    )
+    with pytest.raises(TunnelError, match="job fail"):
+        mgr_mod._spawn_supervised(["wireproxy.exe"], cwd=tmp_path, env={})
+    assert events == ["popen", "assign_fail", "terminate"]
+
+    # Resume failure terminates child
+    events.clear()
+    monkeypatch.setattr(mgr_mod, "_assign_win32_job", lambda _p: events.append("assign"))
+    monkeypatch.setattr(
+        mgr_mod,
+        "_resume_win32_process",
+        lambda _p: (
+            events.append("resume_fail"),
+            (_ for _ in ()).throw(TunnelError("resume fail")),
+        ),
+    )
+    with pytest.raises(TunnelError, match="resume fail"):
+        mgr_mod._spawn_supervised(["wireproxy.exe"], cwd=tmp_path, env={})
+    assert events == ["popen", "assign", "resume_fail", "terminate"]
+
+
+@pytest.mark.skipif(
+    sys.platform != "win32", reason="Native Windows suspended-attach parent-exit test"
+)
+def test_p2_3_win32_parent_exit_during_job_attach_prevents_child_run(tmp_path):
+    """P2-3: Killing the parent between CREATE_SUSPENDED Job assignment and resume stops the child before it runs."""
+    attached_file = tmp_path / "attached.txt"
+    ran_file = tmp_path / "child_ran.txt"
+    pid_file = tmp_path / "child.pid"
+    child_script = tmp_path / "child.py"
+    child_script.write_text(
+        f"from pathlib import Path\nPath({str(ran_file)!r}).write_text('ran', encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+    parent_script = tmp_path / "parent_attach.py"
+    parent_script.write_text(
+        f"""import os, sys, time
+from pathlib import Path
+import src.services.tunnels.manager as mgr
+orig_assign = mgr._assign_win32_job
+def _pause_after_assign(proc):
+    orig_assign(proc)
+    Path({str(pid_file)!r}).write_text(str(proc.pid), encoding="utf-8")
+    Path({str(attached_file)!r}).write_text("1", encoding="utf-8")
+    time.sleep(30)
+mgr._assign_win32_job = _pause_after_assign
+mgr._spawn_supervised([{sys.executable!r}, {str(child_script)!r}], cwd=Path({str(tmp_path)!r}), env=os.environ.copy())
+""",
+        encoding="utf-8",
+    )
+    repo_root = str(Path(__file__).resolve().parents[1])
+    parent = subprocess.Popen(
+        [sys.executable, str(parent_script)],
+        env={**os.environ, "PYTHONPATH": repo_root},
+    )
+    try:
+        deadline = time.monotonic() + 5
+        while not attached_file.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert attached_file.exists()
+        assert not ran_file.exists(), "Child executed before parent resumed it!"
+        parent.kill()
+        parent.wait(timeout=3)
+        time.sleep(0.5)
+        assert not ran_file.exists(), "Child resumed or ran after parent was killed!"
+    finally:
+        with contextlib.suppress(Exception):
+            parent.kill()
+
+
+def test_p2_4_cross_process_tunnel_assign_and_delete_are_atomic(tmp_path, monkeypatch):
+    """P2-4: Cross-process assign and delete hold multi_store_lease so never both succeed."""
+    import src.api.routes.profiles as profiles_route
+    import src.services.profile.manager as pm_mod
+    from src.services.profile.manager import ProfileManager
+
+    profiles_file = tmp_path / "profiles.json"
+    data_dir = tmp_path / "data"
+    tunnel_home = tmp_path / "tunnels"
+    monkeypatch.setattr(app_config, "PROFILES_FILE", str(profiles_file))
+    monkeypatch.setattr(app_config, "DATA_DIR", str(data_dir))
+    monkeypatch.setattr(app_config, "TUNNEL_HOME", str(tunnel_home))
+    monkeypatch.setattr(app_config, "API_TOKEN", "")
+    monkeypatch.setattr(pm_mod, "PROFILES_FILE", str(profiles_file))
+    monkeypatch.setattr(pm_mod, "DATA_DIR", str(data_dir))
+
+    # Process A container & Process B container share identical on-disk files, separate in-memory locks.
+    c_a = Container()
+    c_b = Container()
+    client_a = TestClient(create_app(c_a), base_url="http://127.0.0.1")
+    client_b = TestClient(create_app(c_b), base_url="http://127.0.0.1")
+    try:
+        tid = c_a.tunnel_manager.import_wireguard("SharedWG", VALID_WG_CONF)["id"]
+        assert c_a.profile_manager.add_profile("race-prof", "", "windows", engine="camoufox")
+
+        # Deterministic interleave: pause A right after _require_tunnel_id succeeds, then run B's DELETE.
+        # Under multi_store_lease, B cannot commit while A holds the lease (or B completes before A checks).
+        orig_require = profiles_route._require_tunnel_id
+        b_outcome: dict[str, int] = {}
+
+        def _interleave_delete(val, tm):
+            res = orig_require(val, tm)
+            if val == tid and not b_outcome:
+                # Run B's delete on a separate thread with its own Container (simulating a peer process).
+                def _run_b():
+                    try:
+                        r = client_b.delete(f"/api/v1/tunnels/wireguard/{tid}")
+                        b_outcome["status"] = r.status_code
+                    except Exception as exc:
+                        b_outcome["error"] = type(exc).__name__
+
+                t = threading.Thread(target=_run_b)
+                t.start()
+                t.join(timeout=3.0)
+            return res
+
+        monkeypatch.setattr(profiles_route, "_require_tunnel_id", _interleave_delete)
+        r_a = client_a.patch("/api/v1/profiles/race-prof", json={"tunnel_id": tid})
+        assert "status" in b_outcome, f"Process B did not finish cleanly: {b_outcome}"
+        assert not (r_a.status_code == 200 and b_outcome["status"] == 200), (
+            r_a.status_code,
+            b_outcome,
+        )
+        disk_profiles = json.loads(profiles_file.read_text(encoding="utf-8"))
+        bound_tid = disk_profiles["race-prof"].get("tunnel_id")
+        if bound_tid == tid:
+            assert TunnelManager(home=tunnel_home).has_tunnel(tid) is True
+        else:
+            assert TunnelManager(home=tunnel_home).has_tunnel(tid) is False
+
+        # Fresh read check on delete_wireguard: even if pm.list_profiles is stale, disk profiles.json wins.
+        tid2 = c_a.tunnel_manager.import_wireguard("FreshDiskWG", VALID_WG_CONF)["id"]
+        assert c_a.profile_manager.add_profile(
+            "disk-owner", "", "windows", engine="camoufox", tunnel_id=tid2
+        )
+        stale_pm = MagicMock(spec=ProfileManager)
+        stale_pm.profiles_file = str(profiles_file)
+        stale_pm._lock = threading.RLock()
+        stale_pm.list_profiles.return_value = []
+        with pytest.raises(TunnelConflictError, match="disk-owner"):
+            c_b.tunnel_manager.delete_wireguard(tid2, pm=stale_pm)
+        assert TunnelManager(home=tunnel_home).has_tunnel(tid2) is True
+    finally:
+        c_a.tunnel_manager.shutdown_all()
+        c_b.tunnel_manager.shutdown_all()
+
+
+@pytest.mark.parametrize("engine", ["camoufox", "chrome"])
+def test_p1_7_runner_proxy_credentials_sent_via_stdin_ipc_not_argv(tmp_path, monkeypatch, engine):
+    """P1-7: Authenticated proxy URLs never appear in runner argv or env; both runners receive them via stdin IPC."""
+    from src.services.browser import process
+
+    secret_user = "tunneluser99"
+    secret_pass = "supersecretpass88"
+    auth_proxy = f"http://{secret_user}:{secret_pass}@127.0.0.1:25000"
+    prof = Profile("ipc-prof", proxy=auth_proxy, os_type="macos", engine=engine)
+
+    # 1. runner_command must redact credentials from argv
+    cmd = process.runner_command(prof)
+    joined = " ".join(cmd)
+    assert secret_user not in joined
+    assert secret_pass not in joined
+    assert "@127.0.0.1" not in joined
+
+    # Other formats are redacted too; unauthenticated proxy stays inline
+    assert secret_user not in " ".join(
+        process.runner_command(
+            Profile("p2", proxy=f"socks5://{secret_user}:{secret_pass}@1.2.3.4:1080")
+        )
+    )
+    assert secret_pass not in " ".join(
+        process.runner_command(Profile("p3", proxy=f"1.2.3.4:8080:{secret_user}:{secret_pass}"))
+    )
+    assert "1.2.3.4:80" in process.runner_command(
+        Profile("b", proxy="1.2.3.4:80", os_type="macos", engine="chrome")
+    )
+
+    # 2. Missing IPC channel fails closed
+    monkeypatch.delenv("RONC_PROXY_STDIN", raising=False)
+    with pytest.raises(ValueError, match="IPC"):
+        process.read_runner_proxy_arg(cmd[cmd.index(prof.name) + 1])
+
+    # 3. Full real subprocess round-trip for both Camoufox and Chrome runners
+    out_file = tmp_path / f"captured_{engine}.json"
+    ready_file = tmp_path / f"ready_{engine}"
+    stopped_file = tmp_path / f"stopped_{engine}"
+    runner_mod = "chrome_engine.runner" if engine == "chrome" else "src.services.browser.runner"
+    entry = "r._async_main(sys.argv[1:])" if engine == "chrome" else "r._async_main()"
+    child_code = f"""
+import asyncio, json, os, sys
+from pathlib import Path
+from unittest.mock import MagicMock
+import {runner_mod} as r
+from src.services.browser import cores
+cores.launch_binding = lambda *_a, **_kw: ""
+async def _fake_run_browser(name, proxy_str, os_type, tz="", loc="", ver=""):
+    Path({str(out_file)!r}).write_text(json.dumps({{
+        "argv": sys.argv,
+        "env_has_user": {secret_user!r} in json.dumps(dict(os.environ)),
+        "env_has_pass": {secret_pass!r} in json.dumps(dict(os.environ)),
+        "proxy_str": proxy_str,
+    }}), encoding="utf-8")
+    Path({str(ready_file)!r}).write_text("1", encoding="utf-8")
+    await r._shutdown.wait()
+    Path({str(stopped_file)!r}).write_text("1", encoding="utf-8")
+    return 0
+r.run_browser = _fake_run_browser
+sys.exit(asyncio.run({entry}))
+"""
+    monkeypatch.setattr(
+        process,
+        "runner_command",
+        lambda _p: [sys.executable, "-c", child_code, *cmd[-5:]],
+    )
+    proc = process.spawn_browser(prof)
+    try:
+        deadline = time.monotonic() + 10
+        while not ready_file.exists() and time.monotonic() < deadline:
+            assert proc.poll() is None
+            time.sleep(0.02)
+        assert ready_file.exists(), "Child runner did not become ready"
+        data = json.loads(out_file.read_text(encoding="utf-8"))
+        assert data["proxy_str"] == auth_proxy
+        assert secret_user not in " ".join(data["argv"])
+        assert secret_pass not in " ".join(data["argv"])
+        assert data["env_has_user"] is False
+        assert data["env_has_pass"] is False
+        # Closing stdin still triggers watch_launcher shutdown!
+        assert proc.stdin is not None
+        proc.stdin.close()
+        deadline = time.monotonic() + 5
+        while not stopped_file.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert stopped_file.exists(), "watch_launcher did not detect stdin EOF after proxy IPC"
+        proc.wait(timeout=5)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=3)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX sh watchdog argv redaction test")
+def test_p1_7_posix_warp_watchdog_hides_creds_from_sh_argv_and_child_env(tmp_path):
+    """P1-7: WARP -u/-w flags stay out of sh watchdog argv and temp env vars are unset before execing usque."""
+    from src.services.tunnels import manager as mgr_mod
+
+    out_file = tmp_path / "usque_seen.json"
+    stub_py = tmp_path / "fake_usque.py"
+    stub_py.write_text(
+        f"""import json, os, sys
+from pathlib import Path
+Path({str(out_file)!r}).write_text(json.dumps({{
+    "argv": sys.argv[1:],
+    "wd_env": [k for k in os.environ if k.startswith("_RONC_WD_")],
+}}), encoding="utf-8")
+""",
+        encoding="utf-8",
+    )
+    proc = mgr_mod._spawn_supervised(
+        [sys.executable, str(stub_py), "http-proxy"],
+        cwd=tmp_path,
+        env=mgr_mod._scrubbed_env(tmp_path),
+        secret_args=["-u", "warpUserSecret", "-w", "warpPassSecret"],
+    )
+    try:
+        # sh watchdog argv must NOT expose WARP username/password
+        assert "warpUserSecret" not in " ".join(proc.args)
+        assert "warpPassSecret" not in " ".join(proc.args)
+        proc.wait(timeout=5)
+        seen = json.loads(out_file.read_text(encoding="utf-8"))
+        assert seen["argv"] == ["http-proxy", "-u", "warpUserSecret", "-w", "warpPassSecret"]
+        assert seen["wd_env"] == []
+    finally:
+        if proc.poll() is None:
+            mgr_mod._terminate_proc(proc, "test-warp-wd")
+
+
+def test_p1_1_warming_refuses_reuse_when_running_browser_route_differs(tmp_path, monkeypatch):
+    """P1-1: Warming refuses reuse on both Path A and Path B when running browser route differs from saved profile."""
+    import src.services.browser.launcher as launcher_mod
+    from src.services.profile.manager import ProfileManager
+    from src.services.warming.scheduler import WarmingSchedulerService
+
+    container, client = _setup_r4_isolated_app(tmp_path, monkeypatch)
+    pm: ProfileManager = container.profile_manager
+    bl: BrowserLauncher = container.browser_launcher
+    ws = WarmingSchedulerService(file_path=str(tmp_path / "warming.json"))
+    assert pm.add_profile("direct-p", "", "macos", engine="chrome")
+
+    class _FakeReadyProc:
+        def __init__(self):
+            self.pid = 4242
+            self.stdin = None
+            self.stdout = io.StringIO("BROWSER_STARTED\n")
+            self._alive = True
+
+        def poll(self):
+            return None if self._alive else 0
+
+        def terminate(self):
+            self._alive = False
+
+        def wait(self, timeout=None):
+            self._alive = False
+            return 0
+
+        def kill(self):
+            self._alive = False
+
+    fake_proc = _FakeReadyProc()
+    monkeypatch.setattr(launcher_mod, "spawn_browser", lambda *_a, **_kw: fake_proc)
+    monkeypatch.setattr(launcher_mod, "wait_for_exit", lambda *_a, **_kw: None)
+    control_calls: list[tuple[str, str]] = []
+    monkeypatch.setattr(
+        bl,
+        "control",
+        lambda name, action, *_a, **_kw: control_calls.append((name, action)) or None,
+    )
+
+    try:
+        # Start profile directly (no proxy, no tunnel_id).
+        assert bl.start_thread(pm.profiles["direct-p"], lambda _m: None) is True
+        ok, err = bl.wait_for_launch("direct-p", timeout=5.0)
+        assert ok is True, err
+
+        # PATCH profile to WARP while direct browser stays open.
+        r = client.patch("/api/v1/profiles/direct-p", json={"tunnel_id": "warp"})
+        assert r.status_code == 200, r.text
+
+        # Path B: browser already running -> warming MUST refuse reuse, 0 control calls, keep browser alive.
+        task_b = ws.add_task(
+            name="P1-1 Path B",
+            profile_names=["direct-p"],
+            preset="script",
+            script_steps=[{"action": "navigate", "url": "https://example.com/"}],
+            duration_minutes=1,
+        )
+        assert task_b is not None
+        assert ws.execute_task_sync(task_b.id, pm, bl) is False
+        assert control_calls == []
+        assert bl.is_running("direct-p") is True
+
+        # Path A: active_session_id returns None first, then start_thread returns False (browser appeared mid-race).
+        orig_active = bl.active_session_id
+        calls_active = {"n": 0}
+
+        def _race_active(name):
+            calls_active["n"] += 1
+            if calls_active["n"] == 1:
+                return None
+            return orig_active(name)
+
+        monkeypatch.setattr(bl, "active_session_id", _race_active)
+        task_a = ws.add_task(
+            name="P1-1 Path A",
+            profile_names=["direct-p"],
+            preset="script",
+            script_steps=[{"action": "navigate", "url": "https://example.com/"}],
+            duration_minutes=1,
+        )
+        assert task_a is not None
+        assert ws.execute_task_sync(task_a.id, pm, bl) is False
+        assert control_calls == []
+        assert bl.is_running("direct-p") is True
+
+        # Restore active_session_id and switch profile back to Direct -> reuse MUST succeed!
+        monkeypatch.setattr(bl, "active_session_id", orig_active)
+        assert (
+            client.patch("/api/v1/profiles/direct-p", json={"tunnel_id": None}).status_code == 200
+        )
+        task_ok = ws.add_task(
+            name="P1-1 Match OK",
+            profile_names=["direct-p"],
+            preset="script",
+            script_steps=[{"action": "navigate", "url": "https://example.com/"}],
+            duration_minutes=1,
+        )
+        assert task_ok is not None
+        assert ws.execute_task_sync(task_ok.id, pm, bl) is True
+        assert any(c[0] == "direct-p" and c[1] == "navigate" for c in control_calls)
+    finally:
+        bl.shutdown_all()
+        container.tunnel_manager.shutdown_all()
+
+
+@pytest.mark.parametrize("fail_on_thread", [1, 2])
+def test_p1_6_monitor_thread_start_failure_terminates_browser_before_releasing_tunnel(
+    monkeypatch, fail_on_thread
+):
+    """P1-6: If monitor or wait_for_exit Thread.start() raises, exact browser is terminated before tunnel release."""
+    import src.services.browser.launcher as launcher_mod
+
+    events: list[str] = []
+    mock_tm = MagicMock()
+    mock_tm.acquire_for_profile.return_value = "http://u:p@127.0.0.1:25000"
+    mock_tm.release_for_profile.side_effect = lambda *_a, **_kw: events.append("release_tunnel")
+
+    bl = BrowserLauncher(tunnel_manager=mock_tm)
+    proc = MagicMock(pid=9001)
+    proc.poll.return_value = None
+    proc.stdout = None
+    monkeypatch.setattr(launcher_mod, "spawn_browser", lambda *_a, **_kw: proc)
+
+    def _term_ok(p, _name, *_a, **_kw):
+        if p is proc:
+            events.append("terminate")
+            p.poll.return_value = 0
+
+    monkeypatch.setattr(launcher_mod, "terminate", _term_ok)
+
+    real_start = threading.Thread.start
+    seen = {"count": 0}
+
+    def _fail_nth(self):
+        seen["count"] += 1
+        if seen["count"] == fail_on_thread:
+            raise RuntimeError("can't start new thread")
+        return real_start(self)
+
+    monkeypatch.setattr(threading.Thread, "start", _fail_nth)
+    stops: list[str] = []
+    prof = Profile(name="mon-fail", tunnel_id="warp", os_type="macos", engine="chrome")
+    assert bl.start_thread(prof, lambda _m: None, on_stop=lambda: stops.append("stop")) is True
+
+    assert events == ["terminate", "release_tunnel"], events
+    assert bl.is_running("mon-fail") is False
+    assert "mon-fail" not in bl._busy
+    assert "mon-fail" not in bl._active_sessions
+    assert "mon-fail" not in bl._session_tokens
+    assert "mon-fail" not in bl._tunnel_releasers
+    assert stops == ["stop"]
+    ok, err = bl.wait_for_launch("mon-fail", timeout=1.0)
+    assert ok is False and "can't start new thread" in (err or "")
+
+
+def test_p1_2_shutdown_fences_pending_launch_and_drains_warming_workers(tmp_path, monkeypatch):
+    """P1-2: Shutdown invalidates in-flight spawns, fences new launches, and drains warming workers first."""
+    import src.services.browser.launcher as launcher_mod
+    from src.services.warming.scheduler import WarmingSchedulerService
+
+    mock_tm = MagicMock()
+    mock_tm.acquire_for_profile.return_value = "http://u:p@127.0.0.1:26000"
+    events: list[str] = []
+    mock_tm.release_for_profile.side_effect = lambda *_a, **_kw: events.append("release_tunnel")
+
+    bl = BrowserLauncher(tunnel_manager=mock_tm)
+    in_spawn = threading.Event()
+    allow_spawn_return = threading.Event()
+    late_proc = MagicMock(pid=7007)
+    late_proc.poll.return_value = None
+    late_proc.stdout = None
+
+    def _blocked_spawn(_prof, **_kw):
+        in_spawn.set()
+        allow_spawn_return.wait(timeout=5.0)
+        return late_proc
+
+    monkeypatch.setattr(launcher_mod, "spawn_browser", _blocked_spawn)
+
+    def _term_late_ok(p, _name, *_a, **_kw):
+        if p is late_proc:
+            events.append("terminate")
+            p.poll.return_value = 0
+
+    monkeypatch.setattr(launcher_mod, "terminate", _term_late_ok)
+
+    prof = Profile(name="late-prof", tunnel_id="warp", os_type="macos", engine="chrome")
+    launch_thread = threading.Thread(target=bl.start_thread, args=(prof, lambda _m: None))
+    launch_thread.start()
+    assert in_spawn.wait(timeout=3.0)
+
+    # Trigger shutdown while launch is blocked inside spawn_browser (not yet in _active_sessions).
+    shut_thread = threading.Thread(target=bl.shutdown_all)
+    shut_thread.start()
+    time.sleep(0.05)
+    # New launch while shutdown is active must be refused.
+    with pytest.raises(launcher_mod.ProfileBusyError):
+        bl.start_thread(Profile(name="other", os_type="macos", engine="chrome"), lambda _m: None)
+
+    allow_spawn_return.set()
+    launch_thread.join(timeout=5.0)
+    shut_thread.join(timeout=5.0)
+    assert events == ["terminate", "release_tunnel"], events
+    assert bl.is_running("late-prof") is False
+    assert bl.running_count() == 0
+
+    # begin_shutdown permanently fences further launches.
+    bl.begin_shutdown()
+    with pytest.raises(launcher_mod.ProfileBusyError):
+        bl.start_thread(
+            Profile(name="after-close", os_type="macos", engine="chrome"), lambda _m: None
+        )
+
+    # Active warming worker is cancelled and joined by stop_daemon() before it returns.
+    ws = WarmingSchedulerService(file_path=str(tmp_path / "warming_drain.json"))
+    worker_started = threading.Event()
+    worker_exited = threading.Event()
+
+    def _slow_exec(_task, cancel_ev, *_a, **_kw):
+        worker_started.set()
+        cancel_ev.wait(timeout=5.0)
+        time.sleep(0.05)
+        worker_exited.set()
+        return False
+
+    monkeypatch.setattr(ws, "_execute_task", _slow_exec)
+    t = ws.add_task(
+        name="DrainWorker",
+        profile_names=["p"],
+        preset="script",
+        script_steps=[{"action": "navigate", "url": "https://example.com/"}],
+        duration_minutes=1,
+    )
+    assert t is not None
+    assert ws.run_task_async(t.id, MagicMock(), bl) is True
+    assert worker_started.wait(timeout=3.0)
+    ws.stop_daemon(timeout=3.0)
+    assert worker_exited.is_set(), "stop_daemon() returned before active warming worker exited!"
+
+    # App lifespan tears down warming -> browser -> tunnel in strict order.
+    container, _client = _setup_r4_isolated_app(tmp_path, monkeypatch)
+    order: list[str] = []
+    orig_ws_stop = container.warming_scheduler.stop_daemon
+    orig_bl_shut = container.browser_launcher.shutdown_all
+    orig_tm_shut = container.tunnel_manager.shutdown_all
+    monkeypatch.setattr(
+        container.warming_scheduler,
+        "stop_daemon",
+        lambda *_a, **_kw: (order.append("warming"), orig_ws_stop()),
+    )
+    monkeypatch.setattr(
+        container.browser_launcher,
+        "shutdown_all",
+        lambda: (order.append("browser"), orig_bl_shut()),
+    )
+    monkeypatch.setattr(
+        container.tunnel_manager,
+        "shutdown_all",
+        lambda: (order.append("tunnel"), orig_tm_shut()),
+    )
+    with TestClient(create_app(container), base_url="http://127.0.0.1"):
+        pass
+    assert order == ["warming", "browser", "tunnel"], order
+
+
+def test_r2_p1_2_wireguard_rejects_ipv6_scope_id_smuggling(tmp_path, monkeypatch):
+    """R2-P1-2: Reject IPv6 %<scope_id> across Endpoint/Address/DNS/AllowedIPs with zero secret echo."""
+    container, client = _setup_r4_isolated_app(tmp_path, monkeypatch)
+    tm = container.tunnel_manager
+    secret = "SECRET_LEAK_SCOPE_987654"
+    scoped_cases = [
+        VALID_WG_CONF.replace("10.2.0.1, 1.1.1.1", f"fe80::1%PresharedKey={secret}"),
+        VALID_WG_CONF.replace("10.2.0.2/32, fd00::2/128", f"fe80::2%PrivateKey={secret}/64"),
+        VALID_WG_CONF.replace("us-free-01.example.com:51820", f"[fe80::3%{secret}]:51820"),
+        VALID_WG_CONF.replace("0.0.0.0/0, ::/0", f"fe80::1%{secret}/128"),
+    ]
+    for bad_conf in scoped_cases:
+        with pytest.raises(WireGuardConfigError) as exc_info:
+            parse_wireguard_conf(bad_conf)
+        msg = str(exc_info.value)
+        assert secret not in msg
+        assert "%" not in msg
+        resp = client.post(
+            "/api/v1/tunnels/wireguard", json={"name": "BadScope", "config_text": bad_conf}
+        )
+        assert resp.status_code == 400, resp.text
+        assert secret not in resp.text
+        assert "%" not in resp.text
+
+    valid_v6 = (
+        VALID_WG_CONF.replace("10.2.0.2/32, fd00::2/128", "fd00::2/128")
+        .replace("10.2.0.1, 1.1.1.1", "2606:4700:4700::1111")
+        .replace("us-free-01.example.com:51820", "[2001:db8::1]:51820")
+        .replace("0.0.0.0/0, ::/0", "::/0")
+    )
+    cfg = parse_wireguard_conf(valid_v6)
+    meta = extract_public_metadata(cfg)
+    assert meta["endpoint"] == "[2001:db8::1]:51820"
+    assert meta["address"] == "fd00::2/128"
+    assert meta["dns"] == "2606:4700:4700::1111"
+    assert cfg.peers[0].allowed_ips == ("::/0",)
+
+    ok_resp = client.post(
+        "/api/v1/tunnels/wireguard", json={"name": "GoodV6", "config_text": valid_v6}
+    )
+    assert ok_resp.status_code == 201, ok_resp.text
+    tid = ok_resp.json()["id"]
+    stored = json.loads(tm.store_file.read_text(encoding="utf-8"))
+    records = stored.get("wireguard", stored) if isinstance(stored, dict) else stored
+    rec = next(r for r in records if r["id"] == tid)
+    assert rec["endpoint"] == "[2001:db8::1]:51820"
+    assert rec["address"] == "fd00::2/128"
+    assert rec["dns"] == "2606:4700:4700::1111"
+    tm.shutdown_all()
+
+
+def test_r2_p2_3_non_utf8_receipt_handled_without_crash(tmp_path, monkeypatch):
+    """R2-P2-3: Corrupt non-UTF-8 .archive.sha256 receipt yields unverified status and can be overwritten."""
+    import hashlib
+    import io as _io
+    import tarfile
+
+    import src.services.tunnels.binaries as bin_mod
+
+    release, plat_key, asset = bin_mod._require_asset("wireproxy")
+    exe_path = bin_mod.binary_path("wireproxy", home=tmp_path)
+    exe_path.parent.mkdir(parents=True, exist_ok=True)
+    good_bin = b"fake-wireproxy-binary-bytes"
+    exe_path.write_bytes(good_bin)
+    if os.name != "nt":
+        exe_path.chmod(0o755)
+    receipt = bin_mod._receipt_path(exe_path)
+    receipt.write_bytes(b"\xff\xfe\x80\x00")
+
+    st = binary_status("wireproxy", home=tmp_path)
+    assert st["installed"] is False
+    assert st["verified_receipt"] is False
+    assert st.get("verification_error")
+
+    buf = _io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+        info = tarfile.TarInfo(name=asset.binary)
+        info.size = len(good_bin)
+        tf.addfile(info, _io.BytesIO(good_bin))
+    archive_bytes = buf.getvalue()
+    patched_asset = bin_mod.BinaryAsset(
+        url=asset.url,
+        sha256=hashlib.sha256(archive_bytes).hexdigest(),
+        binary=asset.binary,
+        binary_sha256=hashlib.sha256(good_bin).hexdigest(),
+    )
+    orig_map = dict(release.assets)
+    release.assets[plat_key] = patched_asset
+
+    class _FakeResp:
+        status = 200
+
+        def __init__(self, payload: bytes):
+            self._stream = _io.BytesIO(payload)
+            self.headers = {"Content-Length": str(len(payload))}
+
+        def read(self, n: int = -1) -> bytes:
+            return self._stream.read(n)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            return False
+
+    monkeypatch.setattr(
+        bin_mod.urllib.request, "urlopen", lambda *_a, **_kw: _FakeResp(archive_bytes)
+    )
+    try:
+        res = bin_mod.install_binary("wireproxy", home=tmp_path, confirm_download=True)
+        assert res["installed"] is True
+        assert res["verified_receipt"] is True
+    finally:
+        release.assets.clear()
+        release.assets.update(orig_map)
+
+
+def test_r2_p2_4_https_only_geo_cache_isolated_from_http(monkeypatch):
+    """R2-P2-4: https_only=True GeoIP lookups never reuse entries cached by plaintext HTTP."""
+    import requests as requests_mod
+
+    from src.services.proxy import geo_check as geo_mod
+
+    geo_mod._REMOTE_GEO_CACHE.clear()
+    geo_mod._REMOTE_GEO_HTTPS_CACHE.clear()
+    calls: list[tuple[str, dict | None]] = []
+
+    def _fake_get(url, timeout=None, proxies=None, **_kw):
+        calls.append((url, proxies))
+        resp = MagicMock(ok=True)
+        if url.startswith("http://ip-api.com/"):
+            resp.json.return_value = {
+                "status": "success",
+                "countryCode": "FR",
+                "timezone": "Europe/Paris",
+                "city": "Paris",
+            }
+        elif url.startswith("https://ipinfo.io/"):
+            resp.json.return_value = {
+                "country": "DE",
+                "timezone": "Europe/Berlin",
+                "city": "Berlin",
+            }
+        else:
+            raise AssertionError(f"Unexpected GeoIP URL: {url}")
+        return resp
+
+    monkeypatch.setattr(geo_mod, "_camoufox_geo_cached", lambda _ip: None)
+    monkeypatch.setattr(geo_mod, "_locale_for_country", lambda c, fb="": f"en-{c}" if c else fb)
+    monkeypatch.setattr(requests_mod, "get", _fake_get)
+    try:
+        hint_http = geo_mod.lookup_proxy_geo_hint("Proxy working. IP: 8.8.8.8", allow_remote=True)
+        assert hint_http is not None and hint_http[1] == "FR"
+        assert calls[0][0].startswith("http://ip-api.com/")
+
+        hint_https = geo_mod.lookup_proxy_geo_hint(
+            "Proxy working. IP: 8.8.8.8",
+            allow_remote=True,
+            proxy="http://u:p@127.0.0.1:18080",
+            https_only=True,
+        )
+        assert hint_https is not None and hint_https[1] == "DE"
+        assert len(calls) == 2
+        assert calls[1][0] == "https://ipinfo.io/8.8.8.8/json"
+        assert calls[1][1] and calls[1][1].get("https") == "http://u:p@127.0.0.1:18080"
+    finally:
+        geo_mod._REMOTE_GEO_CACHE.clear()
+        geo_mod._REMOTE_GEO_HTTPS_CACHE.clear()
+
+
+def test_r2_p2_2_monitor_thread_gated_behind_monitors_ready(monkeypatch):
+    """R2-P2-2: Thread 1 waits for monitors_ready so thread 2 start failure never publishes BROWSER_STARTED."""
+    import src.services.browser.launcher as launcher_mod
+
+    events: list[str] = []
+    mock_tm = MagicMock()
+    mock_tm.acquire_for_profile.return_value = "http://u:p@127.0.0.1:25123"
+    mock_tm.release_for_profile.side_effect = lambda *_a, **_kw: events.append("release_tunnel")
+
+    bl = BrowserLauncher(tunnel_manager=mock_tm)
+    proc = MagicMock(pid=9002)
+    proc.poll.return_value = None
+    proc.stdout = io.StringIO("BROWSER_STARTED\n")
+    monkeypatch.setattr(launcher_mod, "spawn_browser", lambda *_a, **_kw: proc)
+
+    def _term_ok(p, _name, *_a, **_kw):
+        if p is proc:
+            events.append("terminate")
+            p.poll.return_value = 0
+
+    monkeypatch.setattr(launcher_mod, "terminate", _term_ok)
+
+    real_start = threading.Thread.start
+    seen = {"count": 0}
+
+    def _fail_second(self):
+        seen["count"] += 1
+        if seen["count"] == 1:
+            res = real_start(self)
+            time.sleep(0.05)
+            return res
+        raise RuntimeError("can't start new thread")
+
+    monkeypatch.setattr(threading.Thread, "start", _fail_second)
+    readies: list[str] = []
+    stops: list[str] = []
+    prof = Profile(name="mon-ready-fail", tunnel_id="warp", os_type="macos", engine="chrome")
+    assert (
+        bl.start_thread(
+            prof,
+            lambda _m: None,
+            on_ready=lambda: readies.append("ready"),
+            on_stop=lambda: stops.append("stop"),
+        )
+        is True
+    )
+    assert events == ["terminate", "release_tunnel"], events
+    assert readies == []
+    assert stops == ["stop"]
+    assert bl.is_running("mon-ready-fail") is False
+    ok, err = bl.wait_for_launch("mon-ready-fail", timeout=1.0)
+    assert ok is False and "can't start new thread" in (err or "")
+
+
+def test_r2_p2_1_three_phase_delete_and_startup_recovery(tmp_path):
+    """R2-P2-1: Fresh TunnelManager recovers crash-mid-delete pending records and orphan .deleting files."""
+    # Case 1: crash after staging (pending_delete: True + .deleting_*.conf exists)
+    h1 = tmp_path / "case1"
+    tm1 = TunnelManager(home=h1)
+    tid1 = tm1.import_wireguard("CrashAfterStage", VALID_WG_CONF)["id"]
+    conf1 = tm1._wg_conf_path(tid1)
+    staged1 = conf1.with_name(f".deleting_{tid1}_abcd1234.conf")
+    conf1.rename(staged1)
+    store1 = json.loads(tm1.store_file.read_text(encoding="utf-8"))
+    for rec in store1["wireguard"]:
+        if rec["id"] == tid1:
+            rec["pending_delete"] = True
+    tm1.store_file.write_text(json.dumps(store1), encoding="utf-8")
+    tm1.shutdown_all()
+
+    tm1_rec = TunnelManager(home=h1)
+    try:
+        assert not staged1.exists()
+        assert tm1_rec.has_tunnel(tid1) is False
+    finally:
+        tm1_rec.shutdown_all()
+
+    # Case 2: crash after Phase 1 before staging (pending_delete: True + <tid>.conf exists)
+    h2 = tmp_path / "case2"
+    tm2 = TunnelManager(home=h2)
+    tid2 = tm2.import_wireguard("CrashBeforeStage", VALID_WG_CONF)["id"]
+    conf2 = tm2._wg_conf_path(tid2)
+    store2 = json.loads(tm2.store_file.read_text(encoding="utf-8"))
+    for rec in store2["wireguard"]:
+        if rec["id"] == tid2:
+            rec["pending_delete"] = True
+    tm2.store_file.write_text(json.dumps(store2), encoding="utf-8")
+    tm2.shutdown_all()
+
+    tm2_rec = TunnelManager(home=h2)
+    try:
+        assert not conf2.exists()
+        assert tm2_rec.has_tunnel(tid2) is False
+    finally:
+        tm2_rec.shutdown_all()
+
+    # Case 3: orphan .deleting_<wg_id>_*.conf with no inventory record
+    h3 = tmp_path / "case3"
+    wg_dir3 = h3 / "wireguard"
+    wg_dir3.mkdir(parents=True)
+    orphan = wg_dir3 / ".deleting_wg_deadbeef12_aaaa1111.conf"
+    orphan.write_text(VALID_WG_CONF, encoding="utf-8")
+    tm3_rec = TunnelManager(home=h3)
+    try:
+        assert not orphan.exists()
+    finally:
+        tm3_rec.shutdown_all()
+
+
+def test_r2_p1_3_shutdown_retains_tunnels_until_slow_stop_or_spawn_finishes(tmp_path, monkeypatch):
+    """R2-P1-3: Lifespan shutdown keeps WG/WARP tunnels alive until slow stop_profile or spawn_browser exits."""
+    # Default drain timeouts must exceed STOP_TIMEOUT_SECONDS.
+    import inspect
+
+    import src.services.browser.launcher as launcher_mod
+    from src.services.browser.process import STOP_TIMEOUT_SECONDS
+    from src.services.tunnels import manager as mgr_mod
+    from src.services.warming.scheduler import WarmingSchedulerService
+
+    ws_sig = inspect.signature(WarmingSchedulerService.stop_daemon)
+    assert ws_sig.parameters["timeout"].default > STOP_TIMEOUT_SECONDS
+
+    killpg_calls: list[tuple[int, int]] = []
+
+    def _stub_killpg(pid: int, sig: int) -> None:
+        killpg_calls.append((pid, sig))
+        raise ProcessLookupError("stubbed")
+
+    monkeypatch.setattr(mgr_mod.os, "killpg", _stub_killpg, raising=False)
+
+    # Case A1: Slow stop_profile on WireGuard
+    tm_wg = TunnelManager(home=tmp_path / "wg")
+    tid = tm_wg.import_wireguard("SlowStopWG", VALID_WG_CONF)["id"]
+    wg_proc = MagicMock(pid=31001)
+    wg_proc.poll.return_value = None
+    wg_proc.terminate.side_effect = lambda: setattr(wg_proc.poll, "return_value", 0)
+    wg_proc.wait.return_value = 0
+    monkeypatch.setattr(tm_wg, "_require_binary", lambda _t: tmp_path / "wireproxy")
+    monkeypatch.setattr(mgr_mod, "_spawn_supervised", lambda *_a, **_kw: wg_proc)
+    monkeypatch.setattr(mgr_mod, "_start_pipe_drainer", lambda *_a, **_kw: [])
+    monkeypatch.setattr(mgr_mod, "_wait_for_tcp", lambda *_a, **_kw: (True, ""))
+
+    bl_wg = BrowserLauncher(tunnel_manager=tm_wg)
+    term_entered = threading.Event()
+    allow_term_exit = threading.Event()
+    browser_proc = MagicMock(pid=31002)
+    browser_proc.poll.return_value = None
+    browser_proc.stdout = None
+    monkeypatch.setattr(launcher_mod, "spawn_browser", lambda *_a, **_kw: browser_proc)
+    monkeypatch.setattr(launcher_mod, "wait_for_exit", lambda *_a, **_kw: None)
+
+    def _slow_terminate(p, _name, *_a, **_kw):
+        if p is browser_proc:
+            term_entered.set()
+            allow_term_exit.wait(timeout=5.0)
+            p.poll.return_value = 0
+
+    monkeypatch.setattr(launcher_mod, "terminate", _slow_terminate)
+    prof_wg = Profile(name="slow-wg", tunnel_id=tid, os_type="macos", engine="chrome")
+    assert bl_wg.start_thread(prof_wg, lambda _m: None) is True
+    deadline = time.monotonic() + 3.0
+    while not bl_wg.is_running("slow-wg") and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert bl_wg.is_running("slow-wg")
+
+    stop_t = threading.Thread(target=bl_wg.stop_profile, args=("slow-wg",))
+    stop_t.start()
+    assert term_entered.wait(timeout=3.0)
+
+    drained = bl_wg.shutdown_all(timeout=0.1)
+    assert drained is False
+    retain = bl_wg.pending_tunnel_profiles()
+    assert "slow-wg" in retain
+    tm_wg.shutdown_all(retain_profiles=retain)
+    assert wg_proc.terminate.call_count == 0, "Retained WG lease terminated while browser stopping!"
+    allow_term_exit.set()
+    stop_t.join(timeout=5.0)
+    assert wg_proc.terminate.call_count == 1
+
+    # Case A2: Slow stop_profile on shared WARP daemon
+    tm_warp = TunnelManager(home=tmp_path / "warp")
+    warp_cfg = tm_warp.warp_config_file
+    warp_cfg.parent.mkdir(parents=True, exist_ok=True)
+    warp_cfg.write_text("{}", encoding="utf-8")
+    warp_proc = MagicMock(pid=32001)
+    warp_proc.poll.return_value = None
+    warp_proc.terminate.side_effect = lambda: setattr(warp_proc.poll, "return_value", 0)
+    warp_proc.wait.return_value = 0
+    monkeypatch.setattr(tm_warp, "_require_binary", lambda _t: tmp_path / "usque")
+    monkeypatch.setattr(mgr_mod, "_spawn_supervised", lambda *_a, **_kw: warp_proc)
+    tm_warp.start_warp(accept_tos=True)
+
+    term_entered.clear()
+    allow_term_exit.clear()
+    browser_proc.poll.return_value = None
+    bl_warp = BrowserLauncher(tunnel_manager=tm_warp)
+    prof_warp = Profile(name="slow-warp", tunnel_id="warp", os_type="macos", engine="chrome")
+    assert bl_warp.start_thread(prof_warp, lambda _m: None) is True
+    deadline = time.monotonic() + 3.0
+    while not bl_warp.is_running("slow-warp") and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert bl_warp.is_running("slow-warp")
+
+    stop_w = threading.Thread(target=bl_warp.stop_profile, args=("slow-warp",))
+    stop_w.start()
+    assert term_entered.wait(timeout=3.0)
+    assert bl_warp.shutdown_all(timeout=0.1) is False
+    retain_w = bl_warp.pending_tunnel_profiles()
+    assert "slow-warp" in retain_w
+    tm_warp.shutdown_all(retain_profiles=retain_w)
+    assert warp_proc.terminate.call_count == 0, (
+        "Deferred WARP daemon terminated while browser stopping!"
+    )
+    allow_term_exit.set()
+    stop_w.join(timeout=5.0)
+    assert warp_proc.terminate.call_count == 1
+
+    # Case B: Slow spawn_browser past drain timeout retains WG lease until spawn finishes
+    tm_sp = TunnelManager(home=tmp_path / "spawn")
+    tid_sp = tm_sp.import_wireguard("SlowSpawnWG", VALID_WG_CONF)["id"]
+    wg_sp = MagicMock(pid=33001)
+    wg_sp.poll.return_value = None
+    wg_sp.terminate.side_effect = lambda: setattr(wg_sp.poll, "return_value", 0)
+    wg_sp.wait.return_value = 0
+    monkeypatch.setattr(tm_sp, "_require_binary", lambda _t: tmp_path / "wireproxy")
+    monkeypatch.setattr(mgr_mod, "_spawn_supervised", lambda *_a, **_kw: wg_sp)
+
+    bl_sp = BrowserLauncher(tunnel_manager=tm_sp)
+    spawn_entered = threading.Event()
+    allow_spawn_exit = threading.Event()
+    late_browser = MagicMock(pid=33002)
+    late_browser.poll.return_value = None
+    late_browser.stdout = None
+    order_b: list[str] = []
+
+    def _blocked_spawn(_p, **_kw):
+        spawn_entered.set()
+        allow_spawn_exit.wait(timeout=5.0)
+        return late_browser
+
+    def _record_term(p, _name, *_a, **_kw):
+        if p is late_browser:
+            order_b.append("terminate_browser")
+            p.poll.return_value = 0
+
+    monkeypatch.setattr(launcher_mod, "spawn_browser", _blocked_spawn)
+    monkeypatch.setattr(launcher_mod, "terminate", _record_term)
+    wg_sp.terminate.side_effect = lambda: (
+        order_b.append("terminate_wg"),
+        setattr(wg_sp.poll, "return_value", 0),
+    )
+
+    prof_sp = Profile(name="slow-spawn", tunnel_id=tid_sp, os_type="macos", engine="chrome")
+    sp_t = threading.Thread(target=bl_sp.start_thread, args=(prof_sp, lambda _m: None))
+    sp_t.start()
+    assert spawn_entered.wait(timeout=3.0)
+    assert bl_sp.shutdown_all(timeout=0.1) is False
+    retain_sp = bl_sp.pending_tunnel_profiles()
+    assert "slow-spawn" in retain_sp
+    tm_sp.shutdown_all(retain_profiles=retain_sp)
+    assert wg_sp.terminate.call_count == 0
+    allow_spawn_exit.set()
+    sp_t.join(timeout=5.0)
+    assert order_b == ["terminate_browser", "terminate_wg"], order_b
+
+
+def test_r2_p1_4_ip_check_expected_tunnel_id_guards_stale_route(tmp_path, monkeypatch):
+    """R2-P1-4: GET /profiles/{name}/ip-check?expected_tunnel_id=... returns 409 with 0 geo calls on mismatch."""
+    import contextlib
+
+    import src.api.routes.profiles as profiles_route
+    from src.services.proxy.geo_check import GeoCheckResult
+
+    container, client = _setup_r4_isolated_app(tmp_path, monkeypatch)
+    pm = container.profile_manager
+    tm = container.tunnel_manager
+    tid1 = tm.import_wireguard("TunnelOne", VALID_WG_CONF)["id"]
+    tid2 = tm.import_wireguard(
+        "TunnelTwo", VALID_WG_CONF.replace("us-free-01.example.com", "us-free-02.example.com")
+    )["id"]
+    assert pm.add_profile("ip-stale-p", "", "macos", engine="chrome")
+    assert client.patch("/api/v1/profiles/ip-stale-p", json={"tunnel_id": tid1}).status_code == 200
+
+    geo_calls: list[tuple[str | None, bool]] = []
+
+    def _fake_check_geo(proxy, tz, loc, _dir, *, https_only=False):
+        geo_calls.append((proxy, https_only))
+        return GeoCheckResult(
+            exit_ip="203.0.113.10",
+            country="US",
+            auto_timezone="America/New_York",
+            suggested_locale="en-US",
+            timezone=tz or "America/New_York",
+            timezone_pinned=bool(tz),
+            locale=loc or "en-US",
+            locale_pinned=bool(loc),
+            sources=[],
+            warnings=[],
+        )
+
+    @contextlib.contextmanager
+    def _fake_ephemeral(tid):
+        yield "http://u:p@127.0.0.1:41000" if tid else ""
+
+    monkeypatch.setattr(profiles_route, "check_geo", _fake_check_geo)
+    monkeypatch.setattr(tm, "ephemeral_proxy", _fake_ephemeral)
+    monkeypatch.setattr(tm, "active_proxy_for_profile", lambda *_a, **_kw: None)
+
+    # Matching expected_tunnel_id -> 200
+    r_ok = client.get(f"/api/v1/profiles/ip-stale-p/ip-check?expected_tunnel_id={tid1}")
+    assert r_ok.status_code == 200, r_ok.text
+    assert len(geo_calls) == 1
+    assert geo_calls[0][1] is True
+
+    # Switch to Direct -> stale expected_tunnel_id returns 409, 0 geo calls!
+    assert (
+        client.patch("/api/v1/profiles/ip-stale-p", json={"tunnel_id": "", "proxy": ""}).status_code
+        == 200
+    )
+    geo_calls.clear()
+    r_direct_stale = client.get(f"/api/v1/profiles/ip-stale-p/ip-check?expected_tunnel_id={tid1}")
+    assert r_direct_stale.status_code == 409, r_direct_stale.text
+    assert geo_calls == []
+
+    # Switch to tid2 -> stale expected_tunnel_id=tid1 returns 409, 0 geo calls!
+    assert client.patch("/api/v1/profiles/ip-stale-p", json={"tunnel_id": tid2}).status_code == 200
+    r_switch_stale = client.get(f"/api/v1/profiles/ip-stale-p/ip-check?expected_tunnel_id={tid1}")
+    assert r_switch_stale.status_code == 409, r_switch_stale.text
+    assert geo_calls == []
+
+    # Omitting expected_tunnel_id preserves existing behavior (200)
+    r_omitted = client.get("/api/v1/profiles/ip-stale-p/ip-check")
+    assert r_omitted.status_code == 200, r_omitted.text
+    assert len(geo_calls) == 1
+    assert geo_calls[0][1] is True
+    tm.shutdown_all()
+
+
+def test_r3_p2_3_tunnel_profile_ip_check_uses_https_only_sources(tmp_path, monkeypatch):
+    """R3-P2-3: Tunnel-backed /profiles/{name}/ip-check excludes plaintext http://ip-api.com."""
+    import contextlib
+
+    import requests as requests_mod
+
+    from src.services.proxy import geo_check as geo_mod
+
+    container, client = _setup_r4_isolated_app(tmp_path, monkeypatch)
+    pm = container.profile_manager
+    tm = container.tunnel_manager
+    tid = tm.import_wireguard("HttpsGeoWG", VALID_WG_CONF)["id"]
+    assert pm.add_profile("https-geo-p", "", "macos", engine="chrome")
+    assert client.patch("/api/v1/profiles/https-geo-p", json={"tunnel_id": tid}).status_code == 200
+
+    seen: list[tuple[str, dict | None]] = []
+
+    def _fake_get(url, proxies=None, timeout=None):
+        seen.append((url, proxies))
+        resp = MagicMock(ok=True)
+        resp.raise_for_status.return_value = None
+        if "cloudflare.com" in url:
+            resp.text = "ip=203.0.113.20\nloc=US\n"
+        else:
+            resp.json.return_value = {
+                "status": "success",
+                "ip": "203.0.113.20",
+                "query": "203.0.113.20",
+                "country": "US",
+                "countryCode": "US",
+                "city": "New York",
+                "timezone": "America/New_York",
+            }
+        return resp
+
+    monkeypatch.setattr(requests_mod, "get", _fake_get)
+    monkeypatch.setattr(geo_mod, "_exit_ip", lambda _p: "203.0.113.20")
+    monkeypatch.setattr(
+        geo_mod, "_camoufox_geo_cached", lambda _ip: ("US", "America/New_York", "en-US", "New York")
+    )
+
+    # Branch 1: active lease proxy
+    active_url = "http://u:p@127.0.0.1:41111"
+    monkeypatch.setattr(tm, "active_proxy_for_profile", lambda *_a, **_kw: active_url)
+    r_active = client.get("/api/v1/profiles/https-geo-p/ip-check")
+    assert r_active.status_code == 200, r_active.text
+    assert sorted(u for u, _ in seen) == [
+        "https://ipinfo.io/json",
+        "https://www.cloudflare.com/cdn-cgi/trace",
+    ]
+    assert all(p == {"http": active_url, "https": active_url} for _, p in seen)
+
+    # Branch 2: ephemeral proxy
+    seen.clear()
+    eph_url = "http://u:p@127.0.0.1:41222"
+
+    @contextlib.contextmanager
+    def _fake_eph(_tid):
+        yield eph_url
+
+    monkeypatch.setattr(tm, "active_proxy_for_profile", lambda *_a, **_kw: None)
+    monkeypatch.setattr(tm, "ephemeral_proxy", _fake_eph)
+    r_eph = client.get("/api/v1/profiles/https-geo-p/ip-check")
+    assert r_eph.status_code == 200, r_eph.text
+    assert sorted(u for u, _ in seen) == [
+        "https://ipinfo.io/json",
+        "https://www.cloudflare.com/cdn-cgi/trace",
+    ]
+    assert all(p == {"http": eph_url, "https": eph_url} for _, p in seen)
+
+    # Non-tunnel default still queries all 3 sources including ip-api.com
+    seen.clear()
+    geo_mod.check_geo(None)
+    assert any(u.startswith("http://ip-api.com/") for u, _ in seen)
+    tm.shutdown_all()
+
+
+def test_r3_p2_4_runtime_staging_files_reclaimed_after_crash_preserving_live_manager(
+    tmp_path, monkeypatch
+):
+    """R3-P2-4: Runtime staging .tmp_<mgr_id>_*.part files are reclaimed safely after manager crash."""
+    from src.services.tunnels import manager as mgr_mod
+
+    tm_live = TunnelManager(home=tmp_path)
+    monkeypatch.setattr(tm_live, "_require_binary", lambda _t: tmp_path / "wireproxy")
+    monkeypatch.setattr(mgr_mod, "_wait_for_tcp", lambda *_a, **_kw: (True, ""))
+    monkeypatch.setattr(mgr_mod, "_start_pipe_drainer", lambda *_a, **_kw: [])
+
+    killpg_calls: list[tuple[int, int]] = []
+    monkeypatch.setattr(
+        mgr_mod.os,
+        "killpg",
+        lambda pid, sig: (
+            killpg_calls.append((pid, sig)),
+            (_ for _ in ()).throw(ProcessLookupError("stubbed")),
+        ),
+        raising=False,
+    )
+
+    staged_names: list[str] = []
+    orig_replace = mgr_mod.replace_file
+
+    def _spy_replace(src: str, dst: str) -> None:
+        staged_names.append(Path(src).name)
+        orig_replace(src, dst)
+
+    monkeypatch.setattr(mgr_mod, "replace_file", _spy_replace)
+    fake_proc = MagicMock(pid=44001)
+    fake_proc.poll.return_value = None
+    fake_proc.stdin = None
+    fake_proc.stdout = None
+    fake_proc.wait.return_value = 0
+    monkeypatch.setattr(mgr_mod, "_spawn_supervised", lambda *_a, **_kw: fake_proc)
+
+    tid = tm_live.import_wireguard("StagingWG", VALID_WG_CONF)["id"]
+    tm_live.acquire_for_profile("stg-prof", tid)
+    assert any(n.startswith(f".tmp_{tm_live._manager_id}_") for n in staged_names), staged_names
+
+    dead_id = "deadbeef0123"
+    dead_stage = tm_live.runtime_dir / f".tmp_{dead_id}_abc987.part"
+    dead_lock = tm_live.runtime_dir / f".mgr_{dead_id}.lock"
+    dead_stage.write_text(VALID_WG_CONF, encoding="utf-8")
+    dead_lock.write_text("", encoding="utf-8")
+
+    live_stage = tm_live.runtime_dir / f".tmp_{tm_live._manager_id}_xyz123.part"
+    live_stage.write_text(VALID_WG_CONF, encoding="utf-8")
+
+    tm_next = TunnelManager(home=tmp_path)
+    try:
+        assert not dead_stage.exists()
+        assert not dead_lock.exists()
+        assert live_stage.exists()
+    finally:
+        tm_next.shutdown_all()
+        tm_live.shutdown_all()
+
+
+def test_r3_p1_2_failed_termination_retains_tunnel_until_confirmed_exit_reap(tmp_path, monkeypatch):
+    """R3-P1-2: Unconfirmed process exit keeps tunnel alive, returns clean=False, and reaps once after exit."""
+    import src.services.browser.launcher as launcher_mod
+    from src.services.tunnels import manager as mgr_mod
+
+    monkeypatch.setattr(
+        mgr_mod.os,
+        "killpg",
+        lambda *_a: (_ for _ in ()).throw(ProcessLookupError("stubbed")),
+        raising=False,
+    )
+    monkeypatch.setattr(mgr_mod, "_start_pipe_drainer", lambda *_a, **_kw: [])
+    monkeypatch.setattr(mgr_mod, "_wait_for_tcp", lambda *_a, **_kw: (True, ""))
+    monkeypatch.setattr(launcher_mod, "wait_for_exit", lambda *_a, **_kw: None)
+
+    def _make_stubborn_pair(pid_wg: int, pid_br: int):
+        wg = MagicMock(pid=pid_wg)
+        wg.poll.return_value = None
+        wg.stdin = None
+        wg.stdout = None
+        wg.terminate.side_effect = lambda: setattr(wg.poll, "return_value", 0)
+        wg.wait.return_value = 0
+        br = MagicMock(pid=pid_br)
+        br.poll.return_value = None
+        br.stdout = None
+        return wg, br
+
+    # Case 1: shutdown_all with stubborn browser
+    tm1 = TunnelManager(home=tmp_path / "c1")
+    tid1 = tm1.import_wireguard("StubbornShutdown", VALID_WG_CONF)["id"]
+    wg1, br1 = _make_stubborn_pair(51001, 51002)
+    monkeypatch.setattr(tm1, "_require_binary", lambda _t: tmp_path / "wireproxy")
+    monkeypatch.setattr(mgr_mod, "_spawn_supervised", lambda *_a, **_kw: wg1)
+    monkeypatch.setattr(launcher_mod, "spawn_browser", lambda *_a, **_kw: br1)
+    monkeypatch.setattr(launcher_mod, "terminate", lambda *_a, **_kw: None)
+
+    bl1 = BrowserLauncher(tunnel_manager=tm1)
+    assert bl1.start_thread(Profile(name="s1", tunnel_id=tid1, os_type="macos"), lambda _m: None)
+    deadline = time.monotonic() + 3.0
+    while not bl1.is_running("s1") and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert bl1.shutdown_all(timeout=0.05) is False
+    retain1 = bl1.pending_tunnel_profiles()
+    assert "s1" in retain1
+    tm1.shutdown_all(retain_profiles=retain1)
+    assert wg1.terminate.call_count == 0
+    with pytest.raises(launcher_mod.ProfileBusyError), bl1.exclusive("s1"):
+        pass
+    # Once process finally exits, reap releases the exact tunnel owner once.
+    br1.poll.return_value = 0
+    bl1.reap_terminating_sessions()
+    assert wg1.terminate.call_count == 1
+    assert bl1.pending_tunnel_profiles() == set()
+
+    # Case 2: stop_profile with stubborn browser
+    tm2 = TunnelManager(home=tmp_path / "c2")
+    tid2 = tm2.import_wireguard("StubbornStop", VALID_WG_CONF)["id"]
+    wg2, br2 = _make_stubborn_pair(52001, 52002)
+    monkeypatch.setattr(tm2, "_require_binary", lambda _t: tmp_path / "wireproxy")
+    monkeypatch.setattr(mgr_mod, "_spawn_supervised", lambda *_a, **_kw: wg2)
+    monkeypatch.setattr(launcher_mod, "spawn_browser", lambda *_a, **_kw: br2)
+
+    bl2 = BrowserLauncher(tunnel_manager=tm2)
+    assert bl2.start_thread(Profile(name="s2", tunnel_id=tid2, os_type="macos"), lambda _m: None)
+    deadline = time.monotonic() + 3.0
+    while not bl2.is_running("s2") and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert bl2.stop_profile("s2", timeout=0.05) is False
+    assert wg2.terminate.call_count == 0
+    assert "s2" in bl2.pending_tunnel_profiles()
+    with pytest.raises(launcher_mod.ProfileBusyError):
+        bl2.start_thread(Profile(name="s2", tunnel_id=tid2, os_type="macos"), lambda _m: None)
+    br2.poll.return_value = 0
+    bl2.reap_terminating_sessions()
+    bl2.reap_terminating_sessions()
+    assert wg2.terminate.call_count == 1
+    assert bl2.pending_tunnel_profiles() == set()
+
+    # Case 3: post-spawn Thread.start failure with stubborn browser
+    tm3 = MagicMock()
+    tm3.acquire_for_profile.return_value = "http://u:p@127.0.0.1:43000"
+    br3 = MagicMock(pid=53002)
+    br3.poll.return_value = None
+    br3.stdout = None
+    monkeypatch.setattr(launcher_mod, "spawn_browser", lambda *_a, **_kw: br3)
+    real_start = threading.Thread.start
+
+    def _boom_thread(self):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(threading.Thread, "start", _boom_thread)
+    bl3 = BrowserLauncher(tunnel_manager=tm3)
+    assert bl3.start_thread(Profile(name="s3", tunnel_id="warp", os_type="macos"), lambda _m: None)
+    monkeypatch.setattr(threading.Thread, "start", real_start)
+    assert tm3.release_for_profile.call_count == 0
+    assert "s3" in bl3.pending_tunnel_profiles()
+    br3.poll.return_value = 0
+    bl3.reap_terminating_sessions()
+    assert tm3.release_for_profile.call_count == 1
+    assert bl3.pending_tunnel_profiles() == set()
+
+
+def test_r3_p2_1_relaunch_and_exclusive_blocked_while_profile_terminating(monkeypatch):
+    """R3-P2-1: Same-profile relaunch and exclusive() are rejected while previous VPN browser is stopping."""
+    import src.services.browser.launcher as launcher_mod
+
+    mock_tm = MagicMock()
+    mock_tm.acquire_for_profile.return_value = "http://u:p@127.0.0.1:44000"
+    bl = BrowserLauncher(tunnel_manager=mock_tm)
+    proc = MagicMock(pid=54001)
+    proc.poll.return_value = None
+    proc.stdout = None
+    monkeypatch.setattr(launcher_mod, "spawn_browser", lambda *_a, **_kw: proc)
+    monkeypatch.setattr(launcher_mod, "wait_for_exit", lambda *_a, **_kw: None)
+
+    term_entered = threading.Event()
+    allow_term = threading.Event()
+
+    def _blocking_terminate(p, _name, *_a, **_kw):
+        if p is proc:
+            term_entered.set()
+            allow_term.wait(timeout=5.0)
+            p.poll.return_value = 0
+
+    monkeypatch.setattr(launcher_mod, "terminate", _blocking_terminate)
+    prof = Profile(name="vpn-stop-race", tunnel_id="warp", os_type="macos", engine="chrome")
+    assert bl.start_thread(prof, lambda _m: None) is True
+    deadline = time.monotonic() + 3.0
+    while not bl.is_running("vpn-stop-race") and time.monotonic() < deadline:
+        time.sleep(0.01)
+
+    stop_t = threading.Thread(target=bl.stop_profile, args=("vpn-stop-race",))
+    stop_t.start()
+    assert term_entered.wait(timeout=3.0)
+
+    with pytest.raises(launcher_mod.ProfileBusyError):
+        bl.start_thread(prof, lambda _m: None)
+    with pytest.raises(launcher_mod.ProfileBusyError), bl.exclusive("vpn-stop-race"):
+        pass
+    assert mock_tm.acquire_for_profile.call_count == 1
+
+    allow_term.set()
+    stop_t.join(timeout=5.0)
+    assert mock_tm.release_for_profile.call_count == 1
+    assert bl.start_thread(prof, lambda _m: None) is True
+    bl.shutdown_all()
+
+
+def test_r3_p2_2_shutdown_all_bounds_multiple_slow_active_browsers_by_shared_deadline(monkeypatch):
+    """R3-P2-2: shutdown_all shares one remaining deadline across multiple slow active browsers."""
+    import src.services.browser.launcher as launcher_mod
+
+    bl = BrowserLauncher()
+    monkeypatch.setattr(launcher_mod, "wait_for_exit", lambda *_a, **_kw: None)
+    procs = {}
+    for idx in range(3):
+        name = f"slow-{idx}"
+        p = MagicMock(pid=55000 + idx)
+        p.poll.return_value = None
+        p.stdout = None
+        bl._active_sessions[name] = p
+        procs[name] = p
+
+    seen_timeouts: list[float] = []
+
+    def _slow_term(_p, _name, timeout=8):
+        seen_timeouts.append(float(timeout))
+        time.sleep(min(0.06, max(0.0, float(timeout))))
+
+    monkeypatch.setattr(launcher_mod, "terminate", _slow_term)
+    t0 = time.monotonic()
+    clean = bl.shutdown_all(timeout=0.05)
+    elapsed = time.monotonic() - t0
+    assert clean is False
+    assert seen_timeouts and all(t <= 0.05 for t in seen_timeouts), seen_timeouts
+    assert elapsed < 0.25, f"shutdown_all exceeded shared deadline: {elapsed:.3f}s"
+    assert bl.pending_tunnel_profiles() == {"slow-0", "slow-1", "slow-2"}
+    for p in procs.values():
+        p.poll.return_value = 0
+    deadline = time.monotonic() + 1.0
+    while bl.pending_tunnel_profiles() and time.monotonic() < deadline:
+        bl.reap_terminating_sessions()
+        time.sleep(0.01)
+    assert bl.pending_tunnel_profiles() == set()
+
+
+def test_r4_p1_1_wait_for_exit_error_retains_live_session_and_tunnel(monkeypatch):
+    """R4-P1-1: If proc.wait() raises while process is alive, session and tunnel remain owned until exit."""
+    import src.services.browser.launcher as launcher_mod
+
+    mock_tm = MagicMock()
+    mock_tm.acquire_for_profile.return_value = "http://u:p@127.0.0.1:46000"
+    bl = BrowserLauncher(tunnel_manager=mock_tm)
+    proc = MagicMock(pid=61001)
+    proc.poll.return_value = None
+    proc.stdout = None
+    proc.wait.side_effect = OSError("EINTR")
+    monkeypatch.setattr(launcher_mod, "spawn_browser", lambda *_a, **_kw: proc)
+
+    prof = Profile(name="wait-err-p", tunnel_id="warp", os_type="macos", engine="chrome")
+    assert bl.start_thread(prof, lambda _m: None) is True
+    deadline = time.monotonic() + 3.0
+    while not bl.is_running("wait-err-p") and time.monotonic() < deadline:
+        time.sleep(0.01)
+
+    time.sleep(0.1)
+    assert mock_tm.release_for_profile.call_count == 0
+    assert bl.is_running("wait-err-p") is True
+    assert "wait-err-p" in bl.pending_tunnel_profiles()
+
+    proc.poll.return_value = 0
+    deadline = time.monotonic() + 2.0
+    while mock_tm.release_for_profile.call_count == 0 and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert mock_tm.release_for_profile.call_count == 1
+    assert bl.is_running("wait-err-p") is False
+    assert bl.pending_tunnel_profiles() == set()
+
+
+def test_r4_p2_1_failed_stop_returns_409_and_retry_stop_targets_terminating_session(
+    tmp_path, monkeypatch
+):
+    """R4-P2-1: Failed stop returns 409 (not 200), retains session, and retry stop targets terminating proc."""
+    import src.services.browser.launcher as launcher_mod
+
+    container, client = _setup_r4_isolated_app(tmp_path, monkeypatch)
+    pm = container.profile_manager
+    bl = container.browser_launcher
+    assert pm.add_profile("retry-stop-p", "", "macos", engine="chrome")
+    assert (
+        client.patch("/api/v1/profiles/retry-stop-p", json={"tunnel_id": "warp"}).status_code == 200
+    )
+
+    monkeypatch.setattr(
+        container.tunnel_manager,
+        "acquire_for_profile",
+        lambda *_a, **_kw: "http://u:p@127.0.0.1:46100",
+    )
+    released: list[str | None] = []
+    monkeypatch.setattr(
+        container.tunnel_manager,
+        "release_for_profile",
+        lambda _name, owner_token=None: released.append(owner_token),
+    )
+
+    proc = MagicMock(pid=62001)
+    proc.poll.return_value = None
+    proc.stdout = None
+    monkeypatch.setattr(launcher_mod, "spawn_browser", lambda *_a, **_kw: proc)
+    monkeypatch.setattr(launcher_mod, "wait_for_exit", lambda *_a, **_kw: None)
+
+    term_state = {"succeed": False, "calls": 0}
+
+    def _term(p, _name, *_a, **_kw):
+        if p is proc:
+            term_state["calls"] += 1
+            if term_state["succeed"]:
+                p.poll.return_value = 0
+
+    monkeypatch.setattr(launcher_mod, "terminate", _term)
+    assert bl.start_thread(pm.profiles["retry-stop-p"], lambda _m: None) is True
+    deadline = time.monotonic() + 3.0
+    while not bl.is_running("retry-stop-p") and time.monotonic() < deadline:
+        time.sleep(0.01)
+
+    r1 = client.post("/api/v1/browser/retry-stop-p/stop")
+    assert r1.status_code == 409, r1.text
+    assert "still terminating" in r1.json()["detail"].lower()
+    assert released == []
+    assert bl.has_live_terminating("retry-stop-p") is True
+    # R5-P2-3: Failed stop stays visible in status/running/profile while warming reuse stays ineligible.
+    assert client.get("/api/v1/browser/retry-stop-p/status").json()["is_running"] is True
+    assert "retry-stop-p" in client.get("/api/v1/browser").json()["running"]
+    assert client.get("/api/v1/profiles/retry-stop-p").json()["is_running"] is True
+    assert bl.active_session_id("retry-stop-p") is None
+    with pytest.raises(launcher_mod.ProfileBusyError):
+        bl.start_thread(pm.profiles["retry-stop-p"], lambda _m: None)
+
+    term_state["succeed"] = True
+    r2 = client.post("/api/v1/browser/retry-stop-p/stop")
+    assert r2.status_code == 200, r2.text
+    assert term_state["calls"] == 2
+    assert len(released) == 1
+    assert bl.has_live_terminating("retry-stop-p") is False
+    assert client.get("/api/v1/browser/retry-stop-p/status").json()["is_running"] is False
+    assert "retry-stop-p" not in client.get("/api/v1/browser").json()["running"]
+    assert bl.pending_tunnel_profiles() == set()
+
+
+def test_r4_p2_2_shutdown_bounds_slow_releasers_and_real_terminate_budget(monkeypatch):
+    """R4-P2-2: shutdown_all bounds slow tunnel releasers, and process.terminate obeys remaining deadline."""
+    import src.services.browser.launcher as launcher_mod
+    from src.services.browser import process as proc_mod
+
+    bl = BrowserLauncher()
+    monkeypatch.setattr(launcher_mod, "wait_for_exit", lambda *_a, **_kw: None)
+
+    def _exit_now(p, _name, *_a, **_kw):
+        p.poll.return_value = 0
+
+    monkeypatch.setattr(launcher_mod, "terminate", _exit_now)
+    released: list[str] = []
+    for idx in range(3):
+        name = f"rel-{idx}"
+        p = MagicMock(pid=63000 + idx)
+        p.poll.return_value = None
+        p.stdout = None
+        bl._active_sessions[name] = p
+
+        def _slow_rel(n=name):
+            time.sleep(0.10)
+            released.append(n)
+
+        bl._tunnel_releasers[name] = _slow_rel
+
+    t0 = time.monotonic()
+    clean = bl.shutdown_all(timeout=0.05)
+    elapsed = time.monotonic() - t0
+    assert clean is False
+    assert elapsed < 0.14, f"shutdown_all blocked on slow releasers: {elapsed:.3f}s"
+    assert bl.pending_tunnel_profiles()
+
+    deadline = time.monotonic() + 1.0
+    while len(released) < 3 and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert set(released) == {"rel-0", "rel-1", "rel-2"}
+    assert bl.pending_tunnel_profiles() == set()
+
+    # Subcase B: real process.terminate() does NOT tack on an extra 1.0s after exhausting its budget.
+    class _SlowHungProc:
+        pid = 63999
+        stdin = None
+
+        def __init__(self):
+            self._killed = False
+
+        def poll(self):
+            return -9 if self._killed else None
+
+        def terminate(self):
+            pass
+
+        def kill(self):
+            self._killed = True
+
+        def wait(self, timeout=None):
+            if not self._killed:
+                time.sleep(min(0.30, max(0.0, float(timeout or 0))))
+                raise subprocess.TimeoutExpired("slow", timeout or 0)
+            return -9
+
+    monkeypatch.setattr(proc_mod, "cleanup", lambda _p: None)
+    t1 = time.monotonic()
+    proc_mod.terminate(_SlowHungProc(), "slow-hung", timeout=0.25)
+    dt = time.monotonic() - t1
+    assert dt < 0.55, f"process.terminate added extra kill_wait beyond budget: {dt:.3f}s"
+
+
+def test_r4_p2_3_tunnel_ip_check_never_downloads_mmdb(tmp_path, monkeypatch):
+    """R4-P2-3: Tunnel-backed check_geo(https_only=True) never calls download_mmdb even when DB is missing or stale."""
+    import contextlib
+
+    import camoucore.geolocation as camou_geo
+    import requests as requests_mod
+
+    from src.services.proxy import geo_check as geo_mod
+
+    mmdb_dir = tmp_path / "mmdb"
+    mmdb_dir.mkdir()
+    monkeypatch.setattr(camou_geo, "MMDB_DIR", mmdb_dir)
+
+    def _forbid_download(*_a, **_kw):
+        raise AssertionError("Direct MMDB download is forbidden for tunnel checks")
+
+    monkeypatch.setattr(camou_geo, "download_mmdb", _forbid_download, raising=False)
+    monkeypatch.setattr(camou_geo, "webdl", _forbid_download, raising=False)
+    geo_mod._REMOTE_GEO_CACHE.clear()
+    geo_mod._REMOTE_GEO_HTTPS_CACHE.clear()
+
+    container, client = _setup_r4_isolated_app(tmp_path, monkeypatch)
+    pm = container.profile_manager
+    tm = container.tunnel_manager
+    tid = tm.import_wireguard("NoDlWG", VALID_WG_CONF)["id"]
+    assert pm.add_profile("nodl-p", "", "macos", engine="chrome")
+    assert client.patch("/api/v1/profiles/nodl-p", json={"tunnel_id": tid}).status_code == 200
+
+    seen: list[tuple[str, dict | None]] = []
+
+    def _fake_get(url, proxies=None, timeout=None):
+        seen.append((url, proxies))
+        resp = MagicMock(ok=True)
+        resp.raise_for_status.return_value = None
+        if "cloudflare.com" in url:
+            resp.text = "ip=8.8.8.8\nloc=DE\n"
+        else:
+            resp.json.return_value = {
+                "ip": "8.8.8.8",
+                "country": "DE",
+                "city": "Frankfurt",
+                "timezone": "Europe/Berlin",
+            }
+        return resp
+
+    eph_url = "http://u:p@127.0.0.1:46200"
+
+    @contextlib.contextmanager
+    def _fake_eph(_tid):
+        yield eph_url
+
+    monkeypatch.setattr(requests_mod, "get", _fake_get)
+    monkeypatch.setattr(geo_mod, "_exit_ip", lambda _p: "8.8.8.8")
+    monkeypatch.setattr(tm, "active_proxy_for_profile", lambda *_a, **_kw: None)
+    monkeypatch.setattr(tm, "ephemeral_proxy", _fake_eph)
+
+    # Case 1: missing MMDB
+    r1 = client.get("/api/v1/profiles/nodl-p/ip-check")
+    assert r1.status_code == 200, r1.text
+    assert r1.json()["country"] == "DE"
+    assert seen and all(u.startswith("https://") for u, _ in seen)
+    assert all(p == {"http": eph_url, "https": eph_url} for _, p in seen)
+
+    # Case 2: corrupt/unreadable MMDB file (real exception from local reader falls back to proxied HTTPS)
+    geo_mod._REMOTE_GEO_HTTPS_CACHE.clear()
+    seen.clear()
+    stale_db = mmdb_dir / "geolite2-ipv4.mmdb"
+    stale_db.write_bytes(b"not-a-real-mmdb")
+    os.utime(stale_db, (946684800, 946684800))
+    r2 = client.get("/api/v1/profiles/nodl-p/ip-check")
+    assert r2.status_code == 200, r2.text
+    assert r2.json()["country"] == "DE"
+    assert seen and all(u.startswith("https://") for u, _ in seen)
+    assert any(u == "https://ipinfo.io/8.8.8.8/json" for u, _ in seen)
+    assert all(p == {"http": eph_url, "https": eph_url} for _, p in seen)
+
+    # Case 3: explicit OSError from _camoufox_geo_cached still falls back cleanly
+    geo_mod._REMOTE_GEO_HTTPS_CACHE.clear()
+    seen.clear()
+    monkeypatch.setattr(
+        geo_mod,
+        "_camoufox_geo_cached",
+        lambda _ip: (_ for _ in ()).throw(OSError("corrupt mmdb")),
+    )
+    r3 = client.get("/api/v1/profiles/nodl-p/ip-check")
+    assert r3.status_code == 200, r3.text
+    assert r3.json()["country"] == "DE"
+    assert any(u == "https://ipinfo.io/8.8.8.8/json" for u, _ in seen)
+    tm.shutdown_all()
+
+
+def test_r5_p2_1_shutdown_bounds_slow_display_cleanup(monkeypatch):
+    """R5-P2-1: Slow display.stop_for_runner does not exceed shutdown_all's shared deadline."""
+    import src.services.browser.display as display_mod
+    import src.services.browser.launcher as launcher_mod
+
+    disp_done = threading.Event()
+
+    def _slow_stop_for_runner(_pid, grace=2.0):
+        time.sleep(0.18)
+        disp_done.set()
+        return True
+
+    monkeypatch.setattr(display_mod, "stop_for_runner", _slow_stop_for_runner)
+    monkeypatch.setattr(launcher_mod, "wait_for_exit", lambda *_a, **_kw: None)
+    bl = BrowserLauncher()
+    proc = MagicMock(pid=65001)
+    proc.poll.return_value = None
+    proc.stdin = None
+    proc.terminate.side_effect = lambda: setattr(proc.poll, "return_value", 0)
+    proc.wait.return_value = 0
+    bl._active_sessions["disp-slow"] = proc
+
+    t0 = time.monotonic()
+    clean = bl.shutdown_all(timeout=0.03)
+    elapsed = time.monotonic() - t0
+    assert clean is False
+    assert elapsed < 0.12, f"shutdown_all blocked on slow display cleanup: {elapsed:.3f}s"
+    assert "disp-slow" in bl.pending_tunnel_profiles()
+    assert disp_done.wait(timeout=1.0)
+    deadline = time.monotonic() + 1.0
+    while bl.pending_tunnel_profiles() and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert bl.pending_tunnel_profiles() == set()
+
+
+def test_r5_p2_2_pending_tunnel_profiles_is_nonblocking_with_slow_releaser(monkeypatch):
+    """R5-P2-2: pending_tunnel_profiles() never blocks on slow releasers after late process exit."""
+    import src.services.browser.launcher as launcher_mod
+
+    monkeypatch.setattr(launcher_mod, "wait_for_exit", lambda *_a, **_kw: None)
+    monkeypatch.setattr(launcher_mod, "terminate", lambda *_a, **_kw: None)
+    bl = BrowserLauncher()
+    proc = MagicMock(pid=65101)
+    proc.poll.return_value = None
+    proc.stdout = None
+    released: list[str] = []
+
+    def _slow_rel():
+        time.sleep(0.18)
+        released.append("late")
+
+    bl._active_sessions["late-rel"] = proc
+    bl._tunnel_releasers["late-rel"] = _slow_rel
+    assert bl.shutdown_all(timeout=0.03) is False
+
+    # Process exits after final kill; pending_tunnel_profiles must still return immediately.
+    proc.poll.return_value = 0
+    t0 = time.monotonic()
+    names = bl.pending_tunnel_profiles()
+    elapsed = time.monotonic() - t0
+    assert elapsed < 0.05, f"pending_tunnel_profiles blocked for {elapsed:.3f}s"
+    assert "late-rel" in names
+
+    deadline = time.monotonic() + 1.0
+    while not released and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert released == ["late"]
+    assert bl.pending_tunnel_profiles() == set()
+
+
+def test_r5_p2_5_patch_profile_expected_tunnel_id_precondition(tmp_path, monkeypatch):
+    """R5-P2-5: PATCH /profiles/{name} enforces expected_tunnel_id atomically."""
+    container, client = _setup_r4_isolated_app(tmp_path, monkeypatch)
+    pm = container.profile_manager
+    tm = container.tunnel_manager
+    tid = tm.import_wireguard("PrecondWG", VALID_WG_CONF)["id"]
+    assert pm.add_profile("precond-p", "", "macos", engine="chrome")
+    assert client.patch("/api/v1/profiles/precond-p", json={"tunnel_id": tid}).status_code == 200
+
+    # Matching precondition -> 200
+    r_ok = client.patch(
+        "/api/v1/profiles/precond-p",
+        json={"timezone": "Europe/Berlin", "locale": "de-DE", "expected_tunnel_id": tid},
+    )
+    assert r_ok.status_code == 200, r_ok.text
+    assert r_ok.json()["timezone"] == "Europe/Berlin"
+    assert r_ok.json()["locale"] == "de-DE"
+
+    # Switch to Direct behind the editor, then submit stale expected_tunnel_id -> 409, no overwrite!
+    assert (
+        client.patch("/api/v1/profiles/precond-p", json={"tunnel_id": "", "proxy": ""}).status_code
+        == 200
+    )
+    r_stale = client.patch(
+        "/api/v1/profiles/precond-p",
+        json={"timezone": "Asia/Tokyo", "locale": "ja-JP", "expected_tunnel_id": tid},
+    )
+    assert r_stale.status_code == 409, r_stale.text
+    after = client.get("/api/v1/profiles/precond-p").json()
+    assert after["tunnel_id"] is None
+    assert after["timezone"] == "Europe/Berlin"
+    assert after["locale"] == "de-DE"
+
+    # R6-P2-5: Proxy -> WARP direction also rejects stale expected_tunnel_id=None without clearing WARP.
+    assert (
+        client.patch(
+            "/api/v1/profiles/precond-p", json={"proxy": "http://1.2.3.4:8080", "tunnel_id": None}
+        ).status_code
+        == 200
+    )
+    assert client.patch("/api/v1/profiles/precond-p", json={"tunnel_id": "warp"}).status_code == 200
+    r_proxy_stale = client.patch(
+        "/api/v1/profiles/precond-p",
+        json={
+            "proxy": "http://1.2.3.4:8080",
+            "timezone": "UTC",
+            "locale": "en-US",
+            "expected_tunnel_id": None,
+        },
+    )
+    assert r_proxy_stale.status_code == 409, r_proxy_stale.text
+    after_warp = client.get("/api/v1/profiles/precond-p").json()
+    assert after_warp["tunnel_id"] == "warp"
+    assert after_warp["timezone"] == "Europe/Berlin"
+    tm.shutdown_all()
+
+
+def test_r6_p2_1_shutdown_all_gives_responsive_browsers_graceful_terminate_despite_hung_first(
+    monkeypatch,
+):
+    """R6-P2-1: One hung browser does not deprive subsequent responsive browsers of graceful terminate()."""
+    import src.services.browser.launcher as launcher_mod
+
+    bl = BrowserLauncher()
+    monkeypatch.setattr(launcher_mod, "wait_for_exit", lambda *_a, **_kw: None)
+    actions: dict[str, list[str]] = {"b0": [], "b1": [], "b2": []}
+
+    for idx, name in enumerate(("b0", "b1", "b2")):
+        p = MagicMock(pid=71000 + idx)
+        p.poll.return_value = None
+        p.stdout = None
+        p.kill.side_effect = lambda n=name, proc=p: (
+            actions[n].append("kill"),
+            setattr(proc.poll, "return_value", -9),
+        )
+        bl._active_sessions[name] = p
+
+    def _term(p, name, timeout=8):
+        if name == "b0":
+            actions[name].append("graceful")
+            time.sleep(min(0.08, max(0.0, float(timeout))))
+            p.kill()
+        else:
+            actions[name].append("graceful")
+            p.poll.return_value = 0
+
+    monkeypatch.setattr(launcher_mod, "terminate", _term)
+    clean = bl.shutdown_all(timeout=0.25)
+    assert clean is True
+    assert actions["b0"][0] == "graceful"
+    assert actions["b1"] == ["graceful"], actions
+    assert actions["b2"] == ["graceful"], actions
+
+
+def test_r6_p2_2_monitor_and_post_spawn_terminating_entries_preserve_session_id(monkeypatch):
+    """R6-P2-2: Monitor (BROWSER_CLOSED/LAUNCH_FAILED) and post-spawn failure entries keep session_id."""
+    import src.services.browser.launcher as launcher_mod
+    from src.services.browser.launcher import _LaunchResult
+
+    # Case 1: BROWSER_CLOSED retains session_id for scoped retry stop_profile
+    bl = BrowserLauncher()
+    proc1 = MagicMock(pid=72001)
+    proc1.poll.return_value = None
+    proc1.stdout = io.StringIO("BROWSER_CLOSED\n")
+    monkeypatch.setattr(launcher_mod, "wait_for_exit", lambda *_a, **_kw: None)
+    allow_exit = {"ok": False}
+
+    def _term(p, _name, *_a, **_kw):
+        if allow_exit["ok"]:
+            p.poll.return_value = 0
+
+    monkeypatch.setattr(launcher_mod, "terminate", _term)
+    bl._active_sessions["m-closed"] = proc1
+    sid1 = bl._session_token_locked("m-closed")
+    assert sid1 is not None
+    bl._monitor_process(proc1, "m-closed", lambda _m: None, None, lambda: None, _LaunchResult(sid1))
+    assert bl.stop_profile("m-closed", expected_session_id=sid1 + 999) is False
+    allow_exit["ok"] = True
+    assert bl.stop_profile("m-closed", expected_session_id=sid1) is True
+
+    # Case 2: LAUNCH_FAILED retains session_id
+    proc2 = MagicMock(pid=72002)
+    proc2.poll.return_value = None
+    proc2.stdout = io.StringIO("LAUNCH_FAILED: boom\n")
+    allow_exit["ok"] = False
+    bl._active_sessions["m-fail"] = proc2
+    sid2 = bl._session_token_locked("m-fail")
+    assert sid2 is not None
+    bl._monitor_process(proc2, "m-fail", lambda _m: None, None, lambda: None, _LaunchResult(sid2))
+    assert bl.stop_profile("m-fail", expected_session_id=sid2 + 999) is False
+    allow_exit["ok"] = True
+    assert bl.stop_profile("m-fail", expected_session_id=sid2) is True
+
+    # Case 3: post-spawn startup failure retains session_id
+    proc3 = MagicMock(pid=72003)
+    proc3.poll.return_value = None
+    proc3.stdout = None
+    allow_exit["ok"] = False
+    monkeypatch.setattr(launcher_mod, "spawn_browser", lambda *_a, **_kw: proc3)
+    real_start = threading.Thread.start
+
+    def _fail_start(self):
+        raise RuntimeError("no threads")
+
+    monkeypatch.setattr(threading.Thread, "start", _fail_start)
+    bl.start_thread(Profile(name="m-spawn", os_type="macos", engine="chrome"), lambda _m: None)
+    monkeypatch.setattr(threading.Thread, "start", real_start)
+    with bl._lock:
+        sids = [
+            e.session_id for e in bl._terminating_sessions.values() if e.profile_name == "m-spawn"
+        ]
+    assert len(sids) == 1 and sids[0] is not None
+    assert bl.stop_profile("m-spawn", expected_session_id=sids[0] + 999) is False
+    allow_exit["ok"] = True
+    assert bl.stop_profile("m-spawn", expected_session_id=sids[0]) is True
+
+
+def test_r6_p2_3_wait_for_exit_display_cleanup_tracked_by_shutdown_all(monkeypatch):
+    """R6-P2-3: Display cleanup started by wait_for_exit is shared with and tracked by shutdown_all."""
+    import src.services.browser.display as display_mod
+    from src.services.browser import process as proc_mod
+
+    entered = threading.Event()
+    release = threading.Event()
+    calls = {"n": 0}
+
+    def _blocked_stop(_pid, grace=2.0):
+        calls["n"] += 1
+        entered.set()
+        release.wait(timeout=5.0)
+        return True
+
+    monkeypatch.setattr(display_mod, "stop_for_runner", _blocked_stop)
+    bl = BrowserLauncher()
+    proc = MagicMock(pid=73001)
+    proc.poll.return_value = 0
+    proc.stdin = None
+    bl._active_sessions["disp-watch"] = proc
+
+    watcher = threading.Thread(target=proc_mod.cleanup, args=(proc,), daemon=True)
+    watcher.start()
+    assert entered.wait(timeout=3.0)
+
+    t0 = time.monotonic()
+    clean = bl.shutdown_all(timeout=0.03)
+    elapsed = time.monotonic() - t0
+    assert clean is False
+    assert elapsed < 0.12, f"shutdown_all blocked on watcher display cleanup: {elapsed:.3f}s"
+    assert "disp-watch" in bl.pending_tunnel_profiles()
+    assert calls["n"] == 1
+
+    release.set()
+    watcher.join(timeout=3.0)
+    deadline = time.monotonic() + 1.0
+    while bl.pending_tunnel_profiles() and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert bl.pending_tunnel_profiles() == set()
+    assert calls["n"] == 1
+
+
+def test_r6_p2_4_thread_start_failure_does_not_block_shutdown_cleanup_inline(monkeypatch):
+    """R6-P2-4: Thread.start RuntimeError defers display and tunnel cleanup without blocking shutdown_all."""
+    import src.services.browser.display as display_mod
+    import src.services.browser.launcher as launcher_mod
+
+    disp_calls: list[int] = []
+    rel_calls: list[str] = []
+
+    def _slow_disp(pid, grace=2.0):
+        time.sleep(0.17)
+        disp_calls.append(pid)
+        return True
+
+    monkeypatch.setattr(display_mod, "stop_for_runner", _slow_disp)
+    monkeypatch.setattr(launcher_mod, "wait_for_exit", lambda *_a, **_kw: None)
+
+    bl = BrowserLauncher()
+    proc = MagicMock(pid=74001)
+    proc.poll.return_value = None
+    proc.stdin = None
+    proc.terminate.side_effect = lambda: setattr(proc.poll, "return_value", 0)
+    proc.wait.return_value = 0
+
+    def _slow_rel():
+        time.sleep(0.17)
+        rel_calls.append("rel")
+
+    bl._active_sessions["oom-thread"] = proc
+    bl._tunnel_releasers["oom-thread"] = _slow_rel
+
+    real_start = threading.Thread.start
+
+    def _no_threads(self):
+        raise RuntimeError("can't start new thread")
+
+    monkeypatch.setattr(threading.Thread, "start", _no_threads)
+    t0 = time.monotonic()
+    clean = bl.shutdown_all(timeout=0.03)
+    elapsed = time.monotonic() - t0
+    monkeypatch.setattr(threading.Thread, "start", real_start)
+
+    assert clean is False
+    assert elapsed < 0.10, f"shutdown_all blocked inline on RuntimeError: {elapsed:.3f}s"
+    assert disp_calls == []
+    assert rel_calls == []
+    assert "oom-thread" in bl.pending_tunnel_profiles()
+
+    # Once threads are available again, reap/background cleanup finishes deferred cleanup.
+    deadline = time.monotonic() + 1.0
+    while (rel_calls != ["rel"] or bl.pending_tunnel_profiles()) and time.monotonic() < deadline:
+        bl.reap_terminating_sessions()
+        time.sleep(0.02)
+    assert rel_calls == ["rel"]
+    assert bl.pending_tunnel_profiles() == set()
+
+
+def test_r7_p2_1_shutdown_all_not_starved_by_blocked_on_session_ready(monkeypatch):
+    """R7-P2-1: A blocked on_session_ready callback holding notify_lock does not starve later browsers."""
+    import src.services.browser.launcher as launcher_mod
+
+    bl = BrowserLauncher()
+    monkeypatch.setattr(launcher_mod, "wait_for_exit", lambda *_a, **_kw: None)
+    ready_entered = threading.Event()
+    release_ready = threading.Event()
+    b_events: list[str] = []
+
+    def _slow_ready(*_a, **_kw):
+        ready_entered.set()
+        release_ready.wait(timeout=5.0)
+
+    proc_a = MagicMock(pid=75001)
+    proc_a.poll.return_value = None
+    proc_a.stdout = io.StringIO("BROWSER_STARTED\n")
+    proc_b = MagicMock(pid=75002)
+    proc_b.poll.return_value = None
+    proc_b.stdout = None
+    procs = iter([proc_a, proc_b])
+    monkeypatch.setattr(launcher_mod, "spawn_browser", lambda *_a, **_kw: next(procs))
+
+    def _term(p, _name, *_a, **_kw):
+        if p is proc_b:
+            b_events.append("graceful")
+            p.poll.return_value = 0
+
+    monkeypatch.setattr(launcher_mod, "terminate", _term)
+    assert bl.start_thread(
+        Profile(name="blk-a", os_type="macos", engine="chrome"),
+        lambda _m: None,
+        on_session_ready=_slow_ready,
+    )
+    assert ready_entered.wait(timeout=3.0)
+    assert bl.start_thread(Profile(name="rsp-b", os_type="macos", engine="chrome"), lambda _m: None)
+    deadline = time.monotonic() + 3.0
+    while not bl.is_running("rsp-b") and time.monotonic() < deadline:
+        time.sleep(0.01)
+
+    t0 = time.monotonic()
+    clean = bl.shutdown_all(timeout=0.05)
+    elapsed = time.monotonic() - t0
+    assert clean is False
+    assert elapsed < 0.18, f"shutdown_all blocked on blk-a canceller: {elapsed:.3f}s"
+    assert b_events == ["graceful"], b_events
+    release_ready.set()
+    deadline = time.monotonic() + 1.0
+    while bl.pending_tunnel_profiles() and time.monotonic() < deadline:
+        bl.reap_terminating_sessions()
+        time.sleep(0.01)
+
+
+def test_r7_p2_2_status_polling_preserves_pending_display_cleanup_for_shutdown(monkeypatch):
+    """R7-P2-2: Polling status after exit retains pending display cleanup so shutdown_all returns False."""
+    import src.services.browser.display as display_mod
+    from src.services.browser import process as proc_mod
+
+    entered = threading.Event()
+    release = threading.Event()
+
+    def _blocked_disp(_pid, grace=2.0):
+        entered.set()
+        release.wait(timeout=5.0)
+        return True
+
+    monkeypatch.setattr(display_mod, "stop_for_runner", _blocked_disp)
+    bl = BrowserLauncher()
+    proc = MagicMock(pid=76001)
+    proc.poll.return_value = 0
+    proc.stdin = None
+    bl._active_sessions["poll-disp"] = proc
+
+    watcher = threading.Thread(target=proc_mod.cleanup, args=(proc,), daemon=True)
+    watcher.start()
+    assert entered.wait(timeout=3.0)
+
+    # Poll every active-reaping helper BEFORE calling shutdown_all().
+    assert "poll-disp" not in bl.running_profile_names()
+    assert bl.is_running("poll-disp") is False
+    assert bl.active_session_id("poll-disp") is None
+    assert "poll-disp" in bl.pending_tunnel_profiles()
+    assert bl.shutdown_all(timeout=0.03) is False
+    assert "poll-disp" in bl.pending_tunnel_profiles()
+
+    release.set()
+    watcher.join(timeout=3.0)
+    deadline = time.monotonic() + 1.0
+    while bl.pending_tunnel_profiles() and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert bl.pending_tunnel_profiles() == set()
+
+
+def test_r7_p2_3_deferred_display_cleanup_wakes_existing_waiters(monkeypatch):
+    """R7-P2-3: Existing cleanup waiter is woken when a subsequent cleanup() completes."""
+    import src.services.browser.display as display_mod
+    from src.services.browser import process as proc_mod
+
+    disp_ran = threading.Event()
+    monkeypatch.setattr(
+        display_mod, "stop_for_runner", lambda _pid, grace=2.0: disp_ran.set() or True
+    )
+    proc = MagicMock(pid=77001)
+    proc.poll.return_value = 0
+    proc.stdin = None
+
+    real_start = threading.Thread.start
+    # Simulate a waiter obtaining the shared Event right before owner Thread.start raises RuntimeError.
+    orig_event = proc_mod.threading.Event
+    captured: list[threading.Event] = []
+    waiter_done = threading.Event()
+
+    def _spy_event():
+        ev = orig_event()
+        captured.append(ev)
+        return ev
+
+    def _fail_start(self):
+        # Waiter observes the shared event while it is registered in _PENDING_DISPLAY_CLEANUPS.
+        assert proc_mod.pending_cleanup_event(proc) is captured[0]
+        raise RuntimeError("no threads")
+
+    monkeypatch.setattr(proc_mod.threading, "Event", _spy_event)
+    monkeypatch.setattr(threading.Thread, "start", _fail_start)
+    assert proc_mod.cleanup(proc, deadline=time.monotonic() + 0.5) is False
+    monkeypatch.setattr(threading.Thread, "start", real_start)
+    monkeypatch.setattr(proc_mod.threading, "Event", orig_event)
+
+    shared_ev = captured[0]
+    assert proc_mod.has_deferred_cleanup(proc) is True
+
+    def _waiter():
+        assert shared_ev.wait(timeout=2.0)
+        waiter_done.set()
+
+    wt = threading.Thread(target=_waiter, daemon=True)
+    wt.start()
+    time.sleep(0.03)
+    assert not waiter_done.is_set()
+    proc_mod.cleanup(proc, deadline=None)
+    assert disp_ran.is_set()
+    assert waiter_done.wait(timeout=1.0)
+    wt.join(timeout=1.0)
+
+
+def test_r7_p2_4_post_spawn_failure_retains_deferred_display_cleanup(monkeypatch):
+    """R7-P2-4: Post-spawn monitor Thread.start failure retains deferred display teardown."""
+    import src.services.browser.display as display_mod
+    import src.services.browser.launcher as launcher_mod
+    from src.services.browser import process as proc_mod
+
+    disp_calls: list[int] = []
+    monkeypatch.setattr(
+        display_mod, "stop_for_runner", lambda pid, grace=2.0: disp_calls.append(pid) or True
+    )
+    bl = BrowserLauncher()
+    proc = MagicMock(pid=78001)
+    proc.poll.return_value = None
+    proc.stdin = None
+    proc.stdout = None
+    proc.terminate.side_effect = lambda: setattr(proc.poll, "return_value", 0)
+    proc.wait.return_value = 0
+    monkeypatch.setattr(launcher_mod, "spawn_browser", lambda *_a, **_kw: proc)
+
+    real_start = threading.Thread.start
+
+    def _fail_start(self):
+        raise RuntimeError("can't start new thread")
+
+    monkeypatch.setattr(threading.Thread, "start", _fail_start)
+    bl.start_thread(Profile(name="post-disp", os_type="macos", engine="chrome"), lambda _m: None)
+    assert proc_mod.has_deferred_cleanup(proc) is True
+    assert disp_calls == []
+    assert bl.shutdown_all(timeout=0.03) is False
+    assert "post-disp" in bl.pending_tunnel_profiles()
+    monkeypatch.setattr(threading.Thread, "start", real_start)
+
+    deadline = time.monotonic() + 1.0
+    while (disp_calls != [78001] or bl.pending_tunnel_profiles()) and time.monotonic() < deadline:
+        bl.reap_terminating_sessions()
+        time.sleep(0.02)
+    assert disp_calls == [78001]
+    assert bl.pending_tunnel_profiles() == set()
+
+
+def test_r8_p2_1_shutdown_tracks_unregistered_and_already_exited_display_cleanup(monkeypatch):
+    """R8-P2-1: Unregistered cleanup and already-exited terminate still run/track display teardown."""
+    import src.services.browser.display as display_mod
+    import src.services.browser.launcher as launcher_mod
+    from src.services.browser import process as proc_mod
+
+    disp_entered = threading.Event()
+    disp_release = threading.Event()
+    disp_calls: list[int] = []
+
+    def _blocked_stop(pid, grace=2.0):
+        disp_calls.append(pid)
+        disp_entered.set()
+        disp_release.wait(timeout=2.0)
+        return True
+
+    monkeypatch.setattr(display_mod, "stop_for_runner", _blocked_stop)
+    # Part A: Already-exited process passed to terminate() must still run cleanup.
+    exited_proc = MagicMock(pid=81001)
+    exited_proc.poll.return_value = 0
+    exited_proc.stdin = None
+    t_term = threading.Thread(target=proc_mod.terminate, args=(exited_proc, "already-gone", 0.05))
+    t_term.start()
+    assert disp_entered.wait(timeout=1.0)
+    assert proc_mod.is_display_cleaned(exited_proc) is False
+    assert proc_mod.pending_cleanup_event(exited_proc) is not None
+    disp_release.set()
+    t_term.join(timeout=1.0)
+    assert disp_calls == [81001]
+    assert proc_mod.is_display_cleaned(exited_proc) is True
+
+    # Part B: Exited active session with no registered cleanup event must NOT report shutdown clean.
+    disp_entered.clear()
+    disp_release.clear()
+    disp_calls.clear()
+    bl = BrowserLauncher()
+    proc = MagicMock(pid=81002)
+    proc.poll.return_value = 0
+    proc.stdin = None
+    proc.stdout = None
+    bl._active_sessions["unreg-disp"] = proc
+    bl._session_tokens["unreg-disp"] = (proc, 1)
+    # Status polling pops active session into _terminating_sessions because cleanup has not completed.
+    assert bl.active_session_id("unreg-disp") is None
+    assert "unreg-disp" in bl.pending_tunnel_profiles()
+    assert disp_entered.wait(timeout=1.0)
+    assert bl.shutdown_all(timeout=0.05) is False
+    disp_release.set()
+    deadline = time.monotonic() + 1.0
+    while (
+        not proc_mod.is_display_cleaned(proc) or bl.pending_tunnel_profiles()
+    ) and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert proc_mod.is_display_cleaned(proc) is True
+    assert bl.shutdown_all(timeout=0.5) is True
+    assert disp_calls == [81002]
+    # Also sanity-check no leftover monkeypatch requirement on launcher_mod.
+    assert launcher_mod.is_display_cleaned(proc) is True
+
+
+@pytest.mark.parametrize("use_proc_reaper", [False, True])
+def test_r8_p2_2_synchronous_reapers_retain_ownership_during_blocked_cleanup(
+    monkeypatch, use_proc_reaper
+):
+    """R8-P2-2: _reap_terminating_sessions and _reap_terminating_proc retain ownership while cleaning."""
+    import src.services.browser.display as display_mod
+    from src.services.browser import process as proc_mod
+    from src.services.browser.launcher import _TerminatingSession
+
+    disp_entered = threading.Event()
+    disp_release = threading.Event()
+    pid = 82001 if not use_proc_reaper else 82002
+
+    def _blocked_stop(_pid, grace=2.0):
+        disp_entered.set()
+        disp_release.wait(timeout=2.0)
+        return True
+
+    monkeypatch.setattr(display_mod, "stop_for_runner", _blocked_stop)
+    bl = BrowserLauncher()
+    proc = MagicMock(pid=pid)
+    proc.poll.return_value = 0
+    proc.stdin = None
+    done_ev = threading.Event()
+    done_ev.set()
+    bl._terminating_sessions[1] = _TerminatingSession(
+        profile_name="reap-own",
+        proc=proc,
+        done=done_ev,
+        has_tunnel=False,
+        session_id=1,
+    )
+    reaper = (
+        (lambda: bl._reap_terminating_proc(proc))
+        if use_proc_reaper
+        else bl._reap_terminating_sessions
+    )
+    t_reap = threading.Thread(target=reaper, daemon=True)
+    t_reap.start()
+    assert disp_entered.wait(timeout=1.0)
+    # While blocked inside display cleanup, ownership must remain visible and shutdown incomplete.
+    assert "reap-own" in bl.pending_tunnel_profiles()
+    assert bl.shutdown_all(timeout=0.05) is False
+    assert proc_mod.is_display_cleaned(proc) is False
+    disp_release.set()
+    t_reap.join(timeout=1.0)
+    assert proc_mod.is_display_cleaned(proc) is True
+    assert bl.pending_tunnel_profiles() == set()
+    assert bl.shutdown_all(timeout=0.5) is True
+
+
+def test_r8_p2_3_shutdown_fallback_settles_pending_launch_and_preserves_ready(monkeypatch):
+    """R8-P2-3: Thread-start fallback settles pending _LaunchResult without clobbering ready results."""
+    import src.services.browser.launcher as launcher_mod
+    from src.services.browser import process as proc_mod
+
+    bl = BrowserLauncher()
+    pending_proc = MagicMock(pid=83001)
+    pending_proc.poll.return_value = 0
+    pending_proc.stdin = None
+    ready_proc = MagicMock(pid=83002)
+    ready_proc.poll.return_value = 0
+    ready_proc.stdin = None
+
+    pending_res = launcher_mod._LaunchResult(session_id=1)
+    ready_res = launcher_mod._LaunchResult(session_id=2)
+    ready_res.settle(True)
+
+    pending_notifier = threading.Event()
+    ready_notifier = threading.Event()
+
+    bl._active_sessions["pending-fb"] = pending_proc
+    bl._session_tokens["pending-fb"] = (pending_proc, 1)
+    bl._stop_notifiers["pending-fb"] = pending_notifier
+    bl._launch_results["pending-fb"] = pending_res
+
+    bl._active_sessions["ready-fb"] = ready_proc
+    bl._session_tokens["ready-fb"] = (ready_proc, 2)
+    bl._stop_notifiers["ready-fb"] = ready_notifier
+    bl._launch_results["ready-fb"] = ready_res
+
+    monkeypatch.setattr(proc_mod.display, "stop_for_runner", lambda _pid, grace=2.0: True)
+
+    def _fail_start(self):
+        raise RuntimeError("can't start new thread")
+
+    monkeypatch.setattr(threading.Thread, "start", _fail_start)
+    bl.shutdown_all(timeout=0.05)
+
+    assert pending_notifier.is_set() is True
+    assert ready_notifier.is_set() is True
+    assert bl.wait_for_launch("pending-fb", timeout=0.1, expected_session_id=1) == (
+        False,
+        launcher_mod._STOPPED_BEFORE_READY,
+    )
+    assert bl.wait_for_launch("ready-fb", timeout=0.1, expected_session_id=2) == (True, None)
+
+
+def test_r8_p2_5_proxy_ipc_shared_frame_limit_ascii_and_unicode(monkeypatch):
+    """R8-P2-5: Sender, validator, and reader enforce one shared UTF-8 JSON IPC frame limit."""
+    import io
+    import os
+    import types
+
+    from src.services.browser import process as proc_mod
+    from src.utils.proxy_parser import PROXY_IPC_MAX_BYTES, encode_proxy_ipc_payload
+    from src.utils.validation import validate_proxy_format
+
+    prefix = "http://"
+    suffix = ":pass@127.0.0.1:8080"
+    overhead = len(encode_proxy_ipc_payload(f"{prefix}{suffix}"))
+    # Exact boundary (ASCII)
+    exact_ascii = f"{prefix}{'u' * (PROXY_IPC_MAX_BYTES - overhead)}{suffix}"
+    assert len(encode_proxy_ipc_payload(exact_ascii)) == PROXY_IPC_MAX_BYTES
+    assert validate_proxy_format(exact_ascii)[0] is True
+
+    # +1 byte over boundary (ASCII) must fail validation and never spawn a child process.
+    over_ascii = f"{prefix}{'u' * (PROXY_IPC_MAX_BYTES - overhead + 1)}{suffix}"
+    ok, msg = validate_proxy_format(over_ascii)
+    assert ok is False and "IPC" in msg
+    spawned = []
+    monkeypatch.setattr(proc_mod.subprocess, "Popen", lambda *a, **kw: spawned.append(a))
+    with pytest.raises(ValueError, match="IPC"):
+        proc_mod.spawn_browser(Profile(name="over-ipc", proxy=over_ascii))
+    assert spawned == []
+
+    # Shorter Unicode string whose UTF-8 JSON exceeds PROXY_IPC_MAX_BYTES must also fail validation.
+    unicode_proxy = f"{prefix}{'é' * ((PROXY_IPC_MAX_BYTES - overhead) // 2 + 1)}{suffix}"
+    assert len(unicode_proxy) < PROXY_IPC_MAX_BYTES
+    ok_uni, msg_uni = validate_proxy_format(unicode_proxy)
+    assert ok_uni is False and "IPC" in msg_uni
+
+    # Reader accepts exact-boundary UTF-8 payload terminated with '\n', rejects missing '\n' and +1 byte.
+    monkeypatch.setattr(proc_mod.sys, "platform", "linux")
+
+    def _run_reader(raw: bytes) -> str:
+        # A synchronous pipe write can block before the reader starts on small pipes.
+        stream = io.BytesIO(raw)
+        monkeypatch.setattr(proc_mod.sys, "stdin", types.SimpleNamespace(fileno=lambda: 0))
+        monkeypatch.setenv(proc_mod._PROXY_STDIN_ENV, "1")
+        with monkeypatch.context() as reader:
+            reader.setattr(os, "read", lambda _fd, size: stream.read(size))
+            return proc_mod.read_runner_proxy_arg(proc_mod._PROXY_IPC_SENTINEL)
+
+    valid_frame = encode_proxy_ipc_payload(exact_ascii) + b"\n"
+    assert PROXY_IPC_MAX_BYTES == 4095
+    assert len(valid_frame) <= 4096
+    assert _run_reader(valid_frame) == exact_ascii
+    with pytest.raises(ValueError, match="Invalid proxy credentials IPC payload"):
+        _run_reader(valid_frame[:-1])
+    with pytest.raises(ValueError, match="Invalid proxy credentials IPC payload"):
+        _run_reader(b'{"proxy":"' + b"x" * PROXY_IPC_MAX_BYTES + b'"}\n')
+
+    # spawn_browser writes exact UTF-8 bytes via stdin.buffer when available.
+    buf = io.BytesIO()
+    fake_stdin = types.SimpleNamespace(buffer=buf, write=lambda _s: None, flush=lambda: None)
+    fake_proc = types.SimpleNamespace(stdin=fake_stdin)
+    monkeypatch.setattr(proc_mod.subprocess, "Popen", lambda *a, **kw: fake_proc)
+    uni_ok_proxy = "http://người:mật@127.0.0.1:8080"
+    assert validate_proxy_format(uni_ok_proxy)[0] is True
+    proc_mod.spawn_browser(Profile(name="uni-ipc", proxy=uni_ok_proxy))
+    assert buf.getvalue() == encode_proxy_ipc_payload(uni_ok_proxy) + b"\n"
+
+
+@pytest.mark.parametrize("poll_exit", [False, True])
+def test_r9_exit_tracks_release_and_finalizer_until_done(monkeypatch, poll_exit):
+    from src.services.browser import launcher, process
+
+    tm = MagicMock()
+    tm.acquire_for_profile.return_value = "http://127.0.0.1:45678"
+    bl = BrowserLauncher(tunnel_manager=tm)
+    proc = MagicMock(pid=90001, stdin=None, stdout=io.StringIO("BROWSER_STARTED\n"))
+    proc.poll.return_value = None
+    notify = []
+    ready = threading.Event()
+    releasing, released = threading.Event(), threading.Event()
+    finalizing, finalized = threading.Event(), threading.Event()
+    monkeypatch.setattr(launcher, "spawn_browser", lambda *_a: proc)
+    monkeypatch.setattr(launcher, "wait_for_exit", lambda _p, _n, cb: notify.append(cb))
+    monkeypatch.setattr(process.display, "stop_for_runner", lambda _pid: True)
+
+    def release(*_args, **_kwargs):
+        releasing.set()
+        released.wait(5)
+
+    def finalize(_ts):
+        finalizing.set()
+        finalized.wait(5)
+
+    tm.release_for_profile.side_effect = release
+    assert bl.start_thread(
+        Profile(name="exit", tunnel_id="warp"),
+        lambda _msg: None,
+        on_ready=ready.set,
+        on_session_stop=finalize,
+    )
+    assert ready.wait(2) and _wait_until(lambda: bool(notify))
+    proc.poll.return_value = 0
+    process.cleanup(proc)
+    worker = threading.Thread(
+        target=(lambda: bl.active_session_id("exit")) if poll_exit else notify[0]
+    )
+    worker.start()
+    try:
+        assert releasing.wait(2)
+        assert not bl.shutdown_all(timeout=0.03)
+        assert bl.pending_tunnel_profiles() == {"exit"}
+        released.set()
+        assert finalizing.wait(2)
+        assert not bl.shutdown_all(timeout=0.03)
+        assert bl.pending_tunnel_profiles() == {"exit"}
+    finally:
+        released.set()
+        finalized.set()
+        worker.join(2)
+    if poll_exit:
+        notify[0]()
+    tm.release_for_profile.assert_called_once()
+    assert bl.shutdown_all(timeout=0.2)
+
+
+def test_r9_fallback_cancel_during_ready_suppresses_success(monkeypatch):
+    from src.services.browser import launcher
+
+    bl = BrowserLauncher()
+    proc = MagicMock(pid=90002, stdin=None, stdout=io.StringIO("BROWSER_STARTED\n"))
+    proc.poll.return_value = None
+    proc.terminate.side_effect = lambda: setattr(proc.poll, "return_value", 0)
+    entered, release = threading.Event(), threading.Event()
+    ready, stopped = MagicMock(), MagicMock()
+    monkeypatch.setattr(launcher, "spawn_browser", lambda *_a: proc)
+    monkeypatch.setattr(launcher, "wait_for_exit", lambda *_a: None)
+
+    def publish(*_args):
+        entered.set()
+        release.wait(5)
+
+    assert bl.start_thread(
+        Profile(name="cancel"),
+        lambda _msg: None,
+        on_ready=ready,
+        on_session_ready=publish,
+        on_session_stop=stopped,
+    )
+    try:
+        assert entered.wait(2)
+        with monkeypatch.context() as fallback:
+            fallback.setattr(threading.Thread, "start", MagicMock(side_effect=RuntimeError))
+            assert not bl.shutdown_all(timeout=0.05)
+        assert bl.wait_for_launch("cancel", 0) == (False, launcher._STOPPED_BEFORE_READY)
+    finally:
+        release.set()
+    assert _wait_until(lambda: proc.stdout.closed)
+    bl.reap_terminating_sessions()
+    ready.assert_not_called()
+    stopped.assert_not_called()
+    assert bl.shutdown_all(timeout=0.2)
+
+
+def test_r9_polled_exit_rejects_buffered_ready_before_watcher(monkeypatch):
+    from src.services.browser import launcher
+
+    bl = BrowserLauncher()
+    proc = MagicMock(pid=90003, stdin=None, stdout=io.StringIO("HOLD\nBROWSER_STARTED\n"))
+    proc.poll.return_value = None
+    entered, release = threading.Event(), threading.Event()
+    ready = MagicMock()
+    monkeypatch.setattr(launcher, "spawn_browser", lambda *_a: proc)
+    monkeypatch.setattr(launcher, "wait_for_exit", lambda *_a: None)
+
+    def log(msg):
+        if "HOLD" in msg:
+            entered.set()
+            release.wait(5)
+
+    assert bl.start_thread(Profile(name="polled"), log, on_ready=ready)
+    try:
+        assert entered.wait(2)
+        proc.poll.return_value = 0
+        assert bl.active_session_id("polled") is None
+    finally:
+        release.set()
+    assert _wait_until(lambda: proc.stdout.closed)
+    assert bl.wait_for_launch("polled", 0) == (False, "Browser exited before it was ready")
+    ready.assert_not_called()
+    assert bl.shutdown_all(timeout=1)
+
+
+def test_r10_concurrent_stop_cannot_claim_inflight_termination(monkeypatch):
+    from src.services.browser import launcher, process
+
+    tm = MagicMock()
+    tm.acquire_for_profile.return_value = "http://127.0.0.1:45678"
+    bl = BrowserLauncher(tunnel_manager=tm)
+    proc = MagicMock(pid=91001, stdin=None, stdout=None)
+    proc.poll.return_value = None
+    entered, allow_exit = threading.Event(), threading.Event()
+    releasing, released = threading.Event(), threading.Event()
+
+    def terminate(*_args, **_kwargs):
+        if not entered.is_set():
+            entered.set()
+            allow_exit.wait(5)
+        proc.poll.return_value = 0
+        process.cleanup(proc)
+
+    def release(*_args, **_kwargs):
+        releasing.set()
+        released.wait(5)
+
+    tm.release_for_profile.side_effect = release
+    monkeypatch.setattr(launcher, "spawn_browser", lambda *_a: proc)
+    monkeypatch.setattr(launcher, "wait_for_exit", lambda *_a: None)
+    monkeypatch.setattr(launcher, "terminate", terminate)
+    monkeypatch.setattr(process.display, "stop_for_runner", lambda _pid: True)
+    assert bl.start_thread(Profile(name="overlap", tunnel_id="warp"), lambda _m: None)
+    sid = bl.active_session_id("overlap")
+    assert sid is not None
+    results = []
+    first = threading.Thread(target=lambda: results.append(bl.stop_profile("overlap")))
+    second = threading.Thread(
+        target=lambda: results.append(bl.stop_profile("overlap", expected_session_id=sid))
+    )
+    first.start()
+    try:
+        assert entered.wait(2)
+        second.start()
+        second.join(1)
+        assert results == [False]
+        allow_exit.set()
+        assert releasing.wait(2)
+        assert bl.pending_tunnel_profiles() == {"overlap"}
+        assert not bl.shutdown_all(timeout=0.03)
+    finally:
+        allow_exit.set()
+        released.set()
+        first.join(2)
+        if second.ident is not None:
+            second.join(2)
+    assert results == [False, True]
+    tm.release_for_profile.assert_called_once()
+    assert bl.shutdown_all(timeout=0.2)
+
+
+@pytest.mark.parametrize("via_notify", [False, True])
+def test_r12_dead_tunnel_exit_preserves_shutdown_ownership_and_allows_replacement(
+    monkeypatch, via_notify
+):
+    from src.services.browser import launcher, process
+
+    tm = MagicMock()
+    tm.acquire_for_profile.return_value = "http://127.0.0.1:45678"
+    bl = BrowserLauncher(tunnel_manager=tm)
+    proc = MagicMock(pid=92001, stdin=None, stdout=io.StringIO("BROWSER_STARTED\n"))
+    proc.poll.return_value = None
+    notify = []
+    ready = threading.Event()
+    releasing, released = threading.Event(), threading.Event()
+    monkeypatch.setattr(launcher, "spawn_browser", lambda *_a: proc)
+    monkeypatch.setattr(launcher, "wait_for_exit", lambda _p, _n, cb: notify.append(cb))
+    monkeypatch.setattr(process.display, "stop_for_runner", lambda _pid: True)
+
+    def release(*_args, **_kwargs):
+        releasing.set()
+        released.wait(5)
+
+    tm.release_for_profile.side_effect = release
+    assert bl.start_thread(
+        Profile(name="p-wg", tunnel_id="wg-1"),
+        lambda _m: None,
+        on_ready=ready.set,
+    )
+    assert ready.wait(2) and _wait_until(lambda: bool(notify))
+    proc.poll.return_value = 0
+    process.cleanup(proc)
+    worker = threading.Thread(
+        target=notify[0] if via_notify else (lambda: bl.active_session_id("p-wg"))
+    )
+    worker.start()
+    try:
+        assert releasing.wait(2)
+        assert bl.pending_tunnel_profiles() == {"p-wg"}
+        with bl.exclusive("p-wg"):
+            pass
+        assert bl.shutdown_all(timeout=0.03) is False
+    finally:
+        released.set()
+        worker.join(2)
+    assert bl.pending_tunnel_profiles() == set()
+    assert bl.shutdown_all(timeout=0.5) is True
+
+
+def test_r12_control_endpoint_returns_409_while_stopping(monkeypatch):
+    from src.services.browser import launcher, process
+    from src.services.browser.launcher import BrowserControlError
+
+    bl = BrowserLauncher()
+    proc = MagicMock(pid=92011, stdin=None, stdout=None)
+    proc.poll.return_value = None
+    entered, allow_exit = threading.Event(), threading.Event()
+
+    def terminate(*_args, **_kwargs):
+        entered.set()
+        allow_exit.wait(5)
+        proc.poll.return_value = 0
+        process.cleanup(proc)
+
+    monkeypatch.setattr(launcher, "spawn_browser", lambda *_a: proc)
+    monkeypatch.setattr(launcher, "wait_for_exit", lambda *_a: None)
+    monkeypatch.setattr(launcher, "terminate", terminate)
+    monkeypatch.setattr(process.display, "stop_for_runner", lambda _pid: True)
+    assert bl.start_thread(Profile(name="p-stop"), lambda _m: None)
+    stopper = threading.Thread(target=lambda: bl.stop_profile("p-stop"))
+    stopper.start()
+    try:
+        assert entered.wait(2)
+        with pytest.raises(BrowserControlError) as exc_info:
+            bl.control_endpoint("p-stop")
+        assert exc_info.value.status == 409
+    finally:
+        allow_exit.set()
+        stopper.join(2)
+    assert bl.shutdown_all(timeout=0.5) is True
+
+
+def test_r12_monitor_browser_closed_does_not_preempt_active_stop(monkeypatch):
+    import queue
+
+    from src.services.browser import launcher, process
+
+    class _QueueStdout:
+        def __init__(self) -> None:
+            self.q: queue.Queue[str] = queue.Queue()
+            self.closed = False
+
+        def readline(self) -> str:
+            return self.q.get()
+
+        def close(self) -> None:
+            self.closed = True
+
+    bl = BrowserLauncher()
+    stdout = _QueueStdout()
+    proc = MagicMock(pid=92021, stdin=None, stdout=stdout)
+    proc.poll.return_value = None
+    term_calls: list[int | float] = []
+    entered, allow_exit = threading.Event(), threading.Event()
+    stopped = threading.Event()
+
+    def terminate(_p, _n, timeout=8, *_args, **_kwargs):
+        term_calls.append(timeout)
+        entered.set()
+        allow_exit.wait(5)
+        proc.poll.return_value = 0
+        process.cleanup(proc)
+
+    monkeypatch.setattr(launcher, "terminate", terminate)
+    monkeypatch.setattr(process.display, "stop_for_runner", lambda _pid: True)
+    bl._active_sessions["p-race"] = proc
+    bl._session_tokens["p-race"] = (proc, 1)
+    monitor = threading.Thread(
+        target=bl._monitor_process,
+        args=(
+            proc,
+            "p-race",
+            lambda _m: None,
+            None,
+            stopped.set,
+            launcher._LaunchResult(session_id=1),
+        ),
+        daemon=True,
+    )
+    monitor.start()
+    stopper = threading.Thread(target=lambda: bl.stop_profile("p-race", timeout=8))
+    stopper.start()
+    try:
+        assert entered.wait(2)
+        stdout.q.put("BROWSER_CLOSED\n")
+        stdout.q.put("")
+        monitor.join(2)
+        assert not monitor.is_alive()
+        assert len(term_calls) == 1
+        assert term_calls[0] == 8
+        with bl._lock:
+            assert len(bl._terminating_sessions) == 1
+    finally:
+        allow_exit.set()
+        stopper.join(2)
+    assert term_calls == [8]
+    assert bl.shutdown_all(timeout=0.5) is True

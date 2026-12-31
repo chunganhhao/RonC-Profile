@@ -218,6 +218,7 @@ def _ipapi(proxies: dict[str, str] | None) -> SourceResult:
 
 
 _SOURCES = {"cloudflare": _cloudflare, "ipinfo": _ipinfo, "ip-api": _ipapi}
+_HTTPS_SOURCES = {name: fn for name, fn in _SOURCES.items() if name != "ip-api"}
 
 
 def _short_error(exc: BaseException) -> str:
@@ -295,14 +296,18 @@ def check_geo(
     timezone: str | None = None,
     locale: str | None = None,
     profile_dir: str | None = None,
+    *,
+    https_only: bool = False,
 ) -> GeoCheckResult:
     """Look up the exit IP through `proxy` and compare GeoIP sources (blocking, <= ~20s).
 
     With `profile_dir`, an automatic locale is the one that profile keeps for the
     exit IP's country, when it has launched there before.
+    When `https_only=True`, skip plaintext HTTP sources (e.g. `ip-api`).
     """
     proxies = _requests_proxies(proxy)
-    pool = ThreadPoolExecutor(max_workers=len(_SOURCES) + 1)
+    selected_sources = _HTTPS_SOURCES if https_only else _SOURCES
+    pool = ThreadPoolExecutor(max_workers=len(selected_sources) + 1)
     deadline = time.monotonic() + _DEADLINE
 
     def remaining() -> float:
@@ -310,7 +315,9 @@ def check_geo(
 
     try:
         exit_future = pool.submit(_exit_ip, proxy)
-        source_futures = {name: pool.submit(_query_source, name, proxies) for name in _SOURCES}
+        source_futures = {
+            name: pool.submit(_query_source, name, proxies) for name in selected_sources
+        }
         sources = []
         for name, future in source_futures.items():
             try:
@@ -330,10 +337,23 @@ def check_geo(
 
     country = auto_timezone = suggested_locale = None
     if exit_ip:
-        try:
-            country, auto_timezone, suggested_locale = _camoufox_geo(exit_ip)
-        except Exception as e:
-            error = _short_error(e)
+        if https_only:
+            try:
+                cached = _camoufox_geo_cached(exit_ip)
+            except Exception:
+                cached = None
+            if cached is None and proxy:
+                try:
+                    cached = _remote_geo_lookup_cached(exit_ip, proxy=proxy, https_only=True)
+                except Exception as e:
+                    error = _short_error(e)
+            if cached is not None:
+                country, auto_timezone, suggested_locale, _city = cached
+        else:
+            try:
+                country, auto_timezone, suggested_locale = _camoufox_geo(exit_ip)
+            except Exception as e:
+                error = _short_error(e)
 
     effective_tz = timezone or auto_timezone
     warnings = compare(exit_ip, country, effective_tz, locale, bool(locale), sources)
@@ -387,17 +407,35 @@ def extract_ip_from_proxy_message(message: str | None) -> str | None:
 
 
 _REMOTE_GEO_CACHE: dict[str, tuple[str, str, str, str]] = {}
+_REMOTE_GEO_HTTPS_CACHE: dict[str, tuple[str, str, str, str]] = {}
 _REMOTE_GEO_LOCK = threading.Lock()
 _REMOTE_GEO_CACHE_MAX = 512
 
 
-def _remote_geo_lookup_cached(ip: str) -> tuple[str, str, str, str] | None:
-    """Fast direct GeoIP fallback for an already-known exit IP when local MMDB is absent.
+def _remote_geo_lookup_cached(
+    ip: str,
+    *,
+    proxy: str | None = None,
+    https_only: bool = False,
+) -> tuple[str, str, str, str] | None:
+    """GeoIP fallback for an already-known exit IP when local MMDB is absent.
 
+    When `proxy` is supplied (not None), requests are routed strictly through it
+    with no direct fallback. When `https_only=True`, only HTTPS endpoints are used.
     Caches only successful lookups so transient timeouts or rate-limits do not stick as None.
     """
+    proxies: dict[str, str] | None = None
+    if proxy is not None:
+        try:
+            proxies = _requests_proxies(proxy)
+        except Exception:
+            return None
+        if not proxies:
+            return None
+
+    cache = _REMOTE_GEO_HTTPS_CACHE if https_only else _REMOTE_GEO_CACHE
     with _REMOTE_GEO_LOCK:
-        hit = _REMOTE_GEO_CACHE.get(ip)
+        hit = cache.get(ip)
     if hit is not None:
         return hit
 
@@ -411,24 +449,28 @@ def _remote_geo_lookup_cached(ip: str) -> tuple[str, str, str, str] | None:
         return (c, t, loc, ci) if (c or loc) else None
 
     found: tuple[str, str, str, str] | None = None
-    try:
-        resp = requests.get(
-            f"http://ip-api.com/json/{ip}?fields=status,countryCode,city,timezone",
-            timeout=(1.5, 2.5),
-        )
-        if resp.ok:
-            data = resp.json()
-            if isinstance(data, dict) and data.get("status") == "success":
-                found = _finish(
-                    str(data.get("countryCode") or ""),
-                    str(data.get("timezone") or ""),
-                    str(data.get("city") or ""),
-                )
-    except Exception:
-        pass
+    req_kwargs: dict[str, Any] = {"timeout": (1.5, 2.5)}
+    if proxies is not None:
+        req_kwargs["proxies"] = proxies
+    if not https_only:
+        try:
+            resp = requests.get(
+                f"http://ip-api.com/json/{ip}?fields=status,countryCode,city,timezone",
+                **req_kwargs,
+            )
+            if resp.ok:
+                data = resp.json()
+                if isinstance(data, dict) and data.get("status") == "success":
+                    found = _finish(
+                        str(data.get("countryCode") or ""),
+                        str(data.get("timezone") or ""),
+                        str(data.get("city") or ""),
+                    )
+        except Exception:
+            pass
     if found is None:
         try:
-            resp = requests.get(f"https://ipinfo.io/{ip}/json", timeout=(1.5, 2.5))
+            resp = requests.get(f"https://ipinfo.io/{ip}/json", **req_kwargs)
             if resp.ok:
                 data = resp.json()
                 if isinstance(data, dict):
@@ -441,14 +483,18 @@ def _remote_geo_lookup_cached(ip: str) -> tuple[str, str, str, str] | None:
             pass
     if found is not None:
         with _REMOTE_GEO_LOCK:
-            if len(_REMOTE_GEO_CACHE) >= _REMOTE_GEO_CACHE_MAX:
-                _REMOTE_GEO_CACHE.clear()
-            _REMOTE_GEO_CACHE[ip] = found
+            if len(cache) >= _REMOTE_GEO_CACHE_MAX:
+                cache.clear()
+            cache[ip] = found
     return found
 
 
 def lookup_proxy_geo_hint(
-    message_or_ip: str | None, *, allow_remote: bool = False
+    message_or_ip: str | None,
+    *,
+    allow_remote: bool = False,
+    proxy: str | None = None,
+    https_only: bool = False,
 ) -> tuple[str, str, str, str, str] | None:
     """Resolve (exit_ip, country, timezone, locale, city) from local MMDB (and optional remote)."""
     ip = extract_ip_from_proxy_message(message_or_ip)
@@ -461,7 +507,7 @@ def lookup_proxy_geo_hint(
         cached = None
     if cached is None and allow_remote:
         try:
-            cached = _remote_geo_lookup_cached(ip)
+            cached = _remote_geo_lookup_cached(ip, proxy=proxy, https_only=https_only)
         except Exception:
             cached = None
     if cached is None:

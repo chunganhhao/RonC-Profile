@@ -201,10 +201,19 @@ def stop_browser(
     bus: EventBus = Depends(get_event_bus),
 ) -> SuccessResponse:
     require_profile(name, pm)
-    if not bl.is_running(name):
+    has_terminating = getattr(bl, "has_live_terminating", None)
+    stopping_live = bool(callable(has_terminating) and has_terminating(name))
+    if not bl.is_running(name) and not stopping_live:
         raise HTTPException(status_code=409, detail="Browser is not running")
 
-    bl.stop_profile(name)
-    logger.info("API stopped browser for: %s", name)
+    stopped = bl.stop_profile(name)
     bus.emit()
+    if stopped is False:
+        if callable(has_terminating) and has_terminating(name):
+            raise HTTPException(
+                status_code=409,
+                detail=f"Browser for '{name}' is still terminating; retry stop",
+            )
+        raise HTTPException(status_code=409, detail="Browser is not running")
+    logger.info("API stopped browser for: %s", name)
     return SuccessResponse(message=f"Browser stopped for '{name}'")

@@ -1,5 +1,22 @@
+import json
 import re
 from urllib.parse import quote, unquote, urlparse
+
+# 4095 + '\n' <= 4096 B stays atomic in Windows CreatePipe(nSize=0) and POSIX single-page pipes (python/cpython#158570).
+PROXY_IPC_MAX_BYTES = 4095
+
+
+def encode_proxy_ipc_payload(proxy_str: str) -> bytes:
+    """Serialize a proxy string into a bounded UTF-8 JSON payload (excluding '\\n')."""
+    encoded = json.dumps(
+        {"proxy": str(proxy_str)}, ensure_ascii=False, separators=(",", ":")
+    ).encode("utf-8")
+    if len(encoded) > PROXY_IPC_MAX_BYTES:
+        raise ValueError(
+            f"Proxy configuration exceeds maximum IPC size ({PROXY_IPC_MAX_BYTES} bytes)"
+        )
+    return encoded
+
 
 _SCHEME_PREFIX = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*://")
 _HOST_PORT = re.compile(r"^(?:[a-zA-Z0-9.-]+|\[[a-fA-F0-9:]+\]):\d{1,5}$")

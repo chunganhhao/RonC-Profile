@@ -23,17 +23,20 @@ from ...core.logging import get_logger
 from ..browser.control import ControlError, PartialActionError, _check_url
 from ..browser.launcher import (
     BrowserControlError,
+    BrowserLauncher,
+    LaunchRouteMetadata,
     ProfileBusyError,
     StaleLaunchProfileError,
     snapshot_launch_profile,
 )
 from ..browser.lease import discard_lease, profile_lease, replace_file, waiting_lease
-from ..browser.process import host_supports_headed
+from ..browser.process import STOP_TIMEOUT_SECONDS, host_supports_headed
 
 if TYPE_CHECKING:
     from ...interfaces.protocols import IBrowserLauncher, IProfileManager
 
 logger = get_logger("warming.scheduler")
+_current_thread = threading.current_thread
 
 WARMING_PRESETS: dict[str, list[str]] = {
     "youtube_trust": [
@@ -1179,12 +1182,15 @@ class WarmingSchedulerService:
         self._saved_tasks: dict[str, dict] = {}
         self._manual_peer_tasks: set[str] = set()
         self._cancel_flags: dict[str, threading.Event] = {}
+        self._worker_cancel_flags: set[threading.Event] = set()
         self._live_progress: dict[str, str] = {}
         self._profile_active_users: dict[str, int] = {}
         self._profile_launched_by_warming: dict[str, int | None] = {}
         self._profile_script_owners: dict[str, threading.Event] = {}
         self._daemon_stop = threading.Event()
         self._daemon_thread: threading.Thread | None = None
+        self._worker_threads: set[threading.Thread] = set()
+        self._shutting_down = False
         self._daemon_log_fn: Callable[[str], None] | None = None
         self._daemon_on_update: Callable[[], None] | None = None
         self.reload()
@@ -2256,9 +2262,30 @@ class WarmingSchedulerService:
                 ran_profile = False
                 active_session_fn = getattr(bl, "active_session_id", None)
                 supports_session_id = callable(active_session_fn)
+                has_route_api = isinstance(bl, BrowserLauncher) or callable(
+                    getattr(type(bl), "active_session_route", None)
+                )
+
+                def _verify_reusable_route(
+                    sid: int | None,
+                    _has_api: bool = has_route_api,
+                    _name: str = prof_name,
+                    _prof: Any = prof,
+                ) -> None:
+                    if not _has_api:
+                        return
+                    active_route = bl.active_session_route(_name, expected_session_id=sid)
+                    expected_route = LaunchRouteMetadata.from_profile(_prof)
+                    if active_route is None or active_route != expected_route:
+                        raise StaleLaunchProfileError(
+                            "Running browser route differs from configured profile route"
+                        )
+
                 bound_session_id: int | None = None
                 try:
                     with self._lease_lock:
+                        if cancel_ev.is_set():
+                            continue
                         active = self._profile_active_users.get(prof_name, 0)
                         script_busy = prof_name in self._profile_script_owners
                         if (is_playbook and (active > 0 or script_busy)) or (
@@ -2321,6 +2348,7 @@ class WarmingSchedulerService:
                                     if supports_session_id:
                                         bound_session_id = active_session_fn(prof_name)
                                     verify_launch_snapshot()
+                                    _verify_reusable_route(bound_session_id)
                             except StaleLaunchProfileError:
                                 launch_stale = True
                             except ProfileBusyError:
@@ -2332,6 +2360,7 @@ class WarmingSchedulerService:
                         else:
                             try:
                                 verify_launch_snapshot()
+                                _verify_reusable_route(bound_session_id)
                             except StaleLaunchProfileError:
                                 launch_stale = True
                             else:
@@ -2777,20 +2806,49 @@ class WarmingSchedulerService:
         require_exists: bool = False,
         scheduled_slot: str | None = None,
     ) -> bool:
+        with self._lock:
+            if self._shutting_down:
+                return False
         with self._store_lease():
+            with self._lock:
+                if self._shutting_down:
+                    return False
             started = self._begin_task(
                 task_id, require_exists=require_exists, scheduled_slot=scheduled_slot
             )
             if started is None:
                 return False
             task, cancel_ev, previous_state, run_lease = started
+
+            def _worker() -> None:
+                cur = _current_thread()
+                try:
+                    self._own_run(run_lease, task, cancel_ev, pm, bl, log_fn, None, on_update)
+                finally:
+                    with self._lock:
+                        self._worker_threads.discard(cur)
+                        self._worker_cancel_flags.discard(cancel_ev)
+
+            worker = threading.Thread(target=_worker, daemon=True)
+            with self._lock:
+                if self._shutting_down:
+                    current = self._tasks[task_id]
+                    current.status, current.last_triggered_slot = previous_state
+                    self._cancel_flags.pop(task_id, None)
+                    try:
+                        self._save()
+                    finally:
+                        self._forget_manual_peer_task(task_id)
+                        run_lease.close()
+                    return False
+                self._worker_threads.add(worker)
+                self._worker_cancel_flags.add(cancel_ev)
             try:
-                threading.Thread(
-                    target=self._own_run,
-                    args=(run_lease, task, cancel_ev, pm, bl, log_fn, None, on_update),
-                    daemon=True,
-                ).start()
+                worker.start()
             except RuntimeError:
+                with self._lock:
+                    self._worker_threads.discard(worker)
+                    self._worker_cancel_flags.discard(cancel_ev)
                 current = self._tasks[task_id]
                 current.status, current.last_triggered_slot = previous_state
                 self._cancel_flags.pop(task_id, None)
@@ -2844,6 +2902,7 @@ class WarmingSchedulerService:
         on_update: Callable[[], None] | None = None,
     ) -> None:
         with self._lock:
+            self._shutting_down = False
             if log_fn is not None:
                 self._daemon_log_fn = log_fn
             if on_update is not None:
@@ -2871,6 +2930,24 @@ class WarmingSchedulerService:
             self._daemon_thread = threading.Thread(target=_loop, daemon=True)
             self._daemon_thread.start()
 
-    def stop_daemon(self) -> None:
+    def stop_daemon(self, timeout: float = STOP_TIMEOUT_SECONDS + 4.0) -> None:
+        deadline = time.monotonic() + max(0.0, timeout)
+        current = _current_thread()
         with self._lock:
+            self._shutting_down = True
             self._daemon_stop.set()
+            for cancel_ev in list(self._worker_cancel_flags):
+                cancel_ev.set()
+            daemon = self._daemon_thread
+            workers = list(self._worker_threads)
+        if daemon is not None and daemon is not current:
+            remaining = deadline - time.monotonic()
+            if remaining > 0:
+                daemon.join(timeout=remaining)
+        for worker in workers:
+            if worker is current:
+                continue
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            worker.join(timeout=remaining)

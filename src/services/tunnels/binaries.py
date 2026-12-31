@@ -8,8 +8,10 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import json
 import os
 import platform
+import re
 import stat
 import sys
 import tarfile
@@ -30,6 +32,7 @@ MAX_BINARY_BYTES = 64 * 1024 * 1024  # 64 MiB
 MAX_TAR_MEMBERS = 256
 _DOWNLOAD_TIMEOUT = 60
 _CHUNK_SIZE = 256 * 1024
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _INSTALL_LOCKS: dict[str, threading.Lock] = {}
 _INSTALL_LOCKS_GUARD = threading.Lock()
 
@@ -39,6 +42,7 @@ class BinaryAsset:
     url: str
     sha256: str
     binary: str
+    binary_sha256: str = ""
 
 
 @dataclass(frozen=True)
@@ -63,31 +67,37 @@ TUNNEL_BINARIES: dict[str, BinaryRelease] = {
                 "https://github.com/Diniboy1123/usque/releases/download/v5.0.0/usque_5.0.0_darwin_arm64.zip",
                 "839cf55b34e16ea3b5746c5a097b569f3f89302681cd1cf293e42d5928ec6fa0",
                 "usque",
+                "614e658906894d6ccbc75d6bf96d771472b9607030d0e216307d4942db71b429",
             ),
             "darwin-amd64": BinaryAsset(
                 "https://github.com/Diniboy1123/usque/releases/download/v5.0.0/usque_5.0.0_darwin_amd64.zip",
                 "c8e9e9aafdda82d3c38a1a18032dc59d47fcd520e280e88bd9aa599e34a495a9",
                 "usque",
+                "0c4f54c8d941b2a161ec29bb2c75e75de125e685bb901cf22c471b514ccbaac2",
             ),
             "linux-amd64": BinaryAsset(
                 "https://github.com/Diniboy1123/usque/releases/download/v5.0.0/usque_5.0.0_linux_amd64.zip",
                 "5a59df1db181e4bb3b8f362534c033d5a547477656c231b6bea906b01ce7be72",
                 "usque",
+                "685eaae54fb08cbc4f4723032801b00ab519ab7216deaa28d9adf403c27f7084",
             ),
             "linux-arm64": BinaryAsset(
                 "https://github.com/Diniboy1123/usque/releases/download/v5.0.0/usque_5.0.0_linux_arm64.zip",
                 "8139041c0eaf372c2dd5408c3be0bfee56b736d50aba4d03ef1856b135783531",
                 "usque",
+                "4687a8aa4a1a7f897ffffffef8133ee34532b5713c9263601601678f8f320b4a",
             ),
             "windows-amd64": BinaryAsset(
                 "https://github.com/Diniboy1123/usque/releases/download/v5.0.0/usque_5.0.0_windows_amd64.zip",
                 "0d0f9d9083386a3e73922839d9ade8bcdd1347d12534a5b944e1850865484dd3",
                 "usque.exe",
+                "e4e2dad55da5527b40a726d7baa22684ceb389f25ad25a1987052b04703e59ff",
             ),
             "windows-arm64": BinaryAsset(
                 "https://github.com/Diniboy1123/usque/releases/download/v5.0.0/usque_5.0.0_windows_arm64.zip",
                 "8c20edf97429bc94991bacb95f8569d3869a3b840078b7d1bcce5b6a2ba924f7",
                 "usque.exe",
+                "3dbd90d63614bf01543bba4d656b9d81b01a8f836cdcaafd310f9863053b60f7",
             ),
         },
     ),
@@ -102,32 +112,38 @@ TUNNEL_BINARIES: dict[str, BinaryRelease] = {
                 "https://github.com/windtf/wireproxy/releases/download/v1.1.3/wireproxy_darwin_arm64.tar.gz",
                 "28d34342c48c309b628d9c06ab4efc05b82fba49821f360605c02139c02547a5",
                 "wireproxy",
+                "37889c2f0ea4a9f2f59fc1bfefc372b24ffc4e56e2e34a0188aabe3a4e8c1ec3",
             ),
             "darwin-amd64": BinaryAsset(
                 "https://github.com/windtf/wireproxy/releases/download/v1.1.3/wireproxy_darwin_amd64.tar.gz",
                 "5d89742a0f381d9508d3ad828a0d300dceee24fa49015427eaff42a23f7a50bd",
                 "wireproxy",
+                "1e76b051e47fa34d40904712484ae94b82d9a9ee01afe0a5ceb8f7eac555c7b4",
             ),
             "linux-amd64": BinaryAsset(
                 "https://github.com/windtf/wireproxy/releases/download/v1.1.3/wireproxy_linux_amd64.tar.gz",
                 "e88c1d090740373fc606c1bafd81d9a5eadc642cce5667616e20e9d7a444f51c",
                 "wireproxy",
+                "70ae5e52223dac7974af8d98a321f14a0e1689d2b14655ebc8dadfa1ec69466d",
             ),
             "linux-arm64": BinaryAsset(
                 "https://github.com/windtf/wireproxy/releases/download/v1.1.3/wireproxy_linux_arm64.tar.gz",
                 "370e00bd2167960d1ecd1c3c1439715bbaa94a0a110a2040468670c9af6021b6",
                 "wireproxy",
+                "5852e32671afb8918c39c59330b85f833c187ed41b6b1f683c90b6bfd320f3fa",
             ),
             "windows-amd64": BinaryAsset(
                 "https://github.com/windtf/wireproxy/releases/download/v1.1.3/wireproxy_windows_amd64.tar.gz",
                 "bce041ea9fe0f8a3351301dcbe29cdf6a523bb25cf9c62f17ebb5699a8051d0f",
                 "wireproxy.exe",
+                "b176b561fd8bf15d828fcab484cfd5b4fb941cb9f61807901ca64b955af27e1f",
             ),
             # Windows ARM64 runs the x64 binary cleanly under emulation (same pinned SHA-256).
             "windows-arm64": BinaryAsset(
                 "https://github.com/windtf/wireproxy/releases/download/v1.1.3/wireproxy_windows_amd64.tar.gz",
                 "bce041ea9fe0f8a3351301dcbe29cdf6a523bb25cf9c62f17ebb5699a8051d0f",
                 "wireproxy.exe",
+                "b176b561fd8bf15d828fcab484cfd5b4fb941cb9f61807901ca64b955af27e1f",
             ),
         },
     ),
@@ -198,27 +214,93 @@ def binary_path(tool: str, home: Path | None = None, *, plat: str | None = None)
     return root / "bin" / release.tool / release.version / asset.binary
 
 
+def allow_unmanaged_binaries() -> bool:
+    """Return True only when the user explicitly opts into unverified pre-staged tunnel binaries."""
+    return os.getenv("FOXPROFILE_ALLOW_UNMANAGED_TUNNEL_BINARIES", "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+    )
+
+
+def _file_sha256(path: Path) -> str:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    fd = os.open(path, flags)
+    digest = hashlib.sha256()
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise TunnelError("Tunnel binary is not a regular file")
+        with os.fdopen(fd, "rb") as stream:
+            fd = -1
+            while chunk := stream.read(_CHUNK_SIZE):
+                digest.update(chunk)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    return digest.hexdigest()
+
+
 def _receipt_path(exe_path: Path) -> Path:
     return exe_path.parent / ".archive.sha256"
 
 
-def _has_verified_receipt(exe_path: Path, expected_sha256: str) -> bool:
+def _has_verified_receipt(exe_path: Path, asset: BinaryAsset) -> bool:
     receipt = _receipt_path(exe_path)
-    if not receipt.is_file():
+    try:
+        st = os.lstat(receipt)
+    except OSError:
         return False
-    with contextlib.suppress(OSError):
-        return receipt.read_text(encoding="utf-8").strip().lower() == expected_sha256.lower()
-    return False
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        return False
+    try:
+        raw = receipt.read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeDecodeError):
+        return False
+    if raw.startswith("{"):
+        try:
+            data = json.loads(raw)
+        except ValueError:
+            return False
+        return (
+            isinstance(data, dict)
+            and str(data.get("archive_sha256") or "").lower() == asset.sha256.lower()
+            and str(data.get("binary_sha256") or "").lower() == asset.binary_sha256.lower()
+        )
+    # Legacy plain-text archive receipt is accepted only when paired with a matching binary hash.
+    return raw.lower() == asset.sha256.lower()
 
 
-def _is_installed(exe_path: Path, expected_sha256: str) -> bool:
-    if not exe_path.is_file() or exe_path.is_symlink():
-        return False
-    receipt = _receipt_path(exe_path)
-    if receipt.is_file():
-        return _has_verified_receipt(exe_path, expected_sha256)
-    # Allow pre-staged binaries dropped without a receipt only when executable.
-    return os.name == "nt" or os.access(exe_path, os.X_OK)
+def _is_regular_executable(exe_path: Path) -> tuple[bool, str | None]:
+    try:
+        st = os.lstat(exe_path)
+    except FileNotFoundError:
+        return False, None
+    except OSError as exc:
+        return False, f"Could not inspect tunnel binary: {exc}"
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        return False, "Tunnel binary is not a regular file"
+    if os.name != "nt" and not os.access(exe_path, os.X_OK):
+        return False, "Tunnel binary is not executable"
+    return True, None
+
+
+def _is_verified_executable(exe_path: Path, asset: BinaryAsset) -> tuple[bool, str | None]:
+    ok_file, file_err = _is_regular_executable(exe_path)
+    if not ok_file:
+        return False, file_err
+    expected_bin = asset.binary_sha256.lower()
+    if not _SHA256_RE.fullmatch(expected_bin):
+        return False, "Missing pinned executable SHA-256"
+    if not _has_verified_receipt(exe_path, asset):
+        return False, "Missing or invalid installation receipt"
+    try:
+        actual_bin = _file_sha256(exe_path).lower()
+    except (OSError, TunnelError):
+        return False, "Failed to verify executable SHA-256"
+    if actual_bin != expected_bin:
+        return False, "Executable SHA-256 verification failed"
+    return True, None
 
 
 def binary_status(tool: str, home: Path | None = None) -> dict:
@@ -239,14 +321,23 @@ def binary_status(tool: str, home: Path | None = None) -> dict:
             "supported": False,
             "installed": False,
             "verified_receipt": False,
+            "unmanaged": False,
+            "verification_error": None,
             "path": None,
             "expected_sha256": None,
+            "expected_binary_sha256": None,
             "archive_url": None,
         }
     root = (home if home is not None else tunnel_home()).resolve()
     exe_path = root / "bin" / release.tool / release.version / asset.binary
-    installed = _is_installed(exe_path, asset.sha256)
-    verified = installed and _has_verified_receipt(exe_path, asset.sha256)
+    verified, verify_err = _is_verified_executable(exe_path, asset)
+    unmanaged = False
+    installed = verified
+    if not verified and verify_err is not None and allow_unmanaged_binaries():
+        ok_unmanaged, _ = _is_regular_executable(exe_path)
+        if ok_unmanaged:
+            installed = True
+            unmanaged = True
     return {
         "tool": release.tool,
         "version": release.version,
@@ -256,8 +347,11 @@ def binary_status(tool: str, home: Path | None = None) -> dict:
         "supported": True,
         "installed": installed,
         "verified_receipt": verified,
+        "unmanaged": unmanaged,
+        "verification_error": verify_err,
         "path": str(exe_path) if installed else None,
         "expected_sha256": asset.sha256,
+        "expected_binary_sha256": asset.binary_sha256,
         "archive_url": asset.url,
     }
 
@@ -375,7 +469,8 @@ def install_binary(
     exe_path = root / "bin" / release.tool / release.version / asset.binary
     lock = _tool_lock(release.tool)
     with lock:
-        if _is_installed(exe_path, asset.sha256):
+        verified, _ = _is_verified_executable(exe_path, asset)
+        if verified:
             return binary_status(release.tool, home=root)
         temp_paths: list[Path] = []
         try:
@@ -417,10 +512,24 @@ def install_binary(
                 _extract_targz_binary(archive_path, asset.binary, tmp_bin)
             else:
                 raise TunnelError(f"Unsupported archive format: {release.archive_format}")
+            expected_bin_sha = asset.binary_sha256.lower()
+            actual_bin_sha = _file_sha256(tmp_bin).lower()
+            if not _SHA256_RE.fullmatch(expected_bin_sha) or actual_bin_sha != expected_bin_sha:
+                raise TunnelError(
+                    f"Extracted binary SHA-256 mismatch for {tool} {release.version}: "
+                    f"expected {expected_bin_sha}, got {actual_bin_sha}"
+                )
             if os.name != "nt":
                 os.chmod(tmp_bin, 0o755)
             os.replace(tmp_bin, exe_path)
-            tmp_rcp.write_text(f"{asset.sha256.lower()}\n", encoding="utf-8")
+            receipt_payload = json.dumps(
+                {
+                    "archive_sha256": asset.sha256.lower(),
+                    "binary_sha256": actual_bin_sha,
+                },
+                sort_keys=True,
+            )
+            tmp_rcp.write_text(f"{receipt_payload}\n", encoding="utf-8")
             if os.name != "nt":
                 os.chmod(tmp_rcp, 0o600)
             os.replace(tmp_rcp, _receipt_path(exe_path))
