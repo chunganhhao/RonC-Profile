@@ -887,10 +887,11 @@ class BrowserLauncher:
         def on_browser_started() -> bool:
             nonlocal session_started_at
             with notify_lock:
-                if stop_event.is_set():
-                    result.settle(False, "Browser exited before it was ready")
-                    return False
                 with self._lock:
+                    # Stop may have claimed the session before its canceller runs.
+                    # Only that owner may publish the pending cancellation.
+                    if stop_event.is_set():
+                        return False
                     active = self._active_sessions.get(launch_name)
                     latest = self._latest_ready_session_id.get(launch_name, 0)
                     if active is not proc_spawned or session_id <= latest:
@@ -965,14 +966,13 @@ class BrowserLauncher:
                 )
                 return
             finish_exit = None
-            with notify_lock:
+            with notify_lock, self._lock:
                 already_stopped = stop_event.is_set()
                 if not already_stopped:
                     stop_event.set()
                     result.settle(False, "Browser exited before it was ready")
-                    with self._lock:
-                        if self._stop_notifiers.get(launch_name) is stop_event:
-                            finish_exit = self._pop_exited_active_locked(launch_name)
+                    if self._stop_notifiers.get(launch_name) is stop_event:
+                        finish_exit = self._pop_exited_active_locked(launch_name)
             if finish_exit is not None:
                 finish_exit()
             elif proc_spawned is not None:
@@ -1506,11 +1506,14 @@ class BrowserLauncher:
                     continue
                 if msg.startswith("LAUNCH_FAILED:") or msg == "LAUNCH_CANCELLED":
                     reason = msg.removeprefix("LAUNCH_FAILED:").strip()
-                    if reason == LAUNCH_STORE_BUSY_CODE:
-                        result.settle(False, ProfileStoreBusyMessage())
+                    busy = reason == LAUNCH_STORE_BUSY_CODE
+                    with self._lock:
+                        if stop_event is None or not stop_event.is_set():
+                            result.settle(False, ProfileStoreBusyMessage() if busy else reason)
+                    # A natural exit may settle first; still deliver the runner's diagnostic.
+                    if busy:
                         log_callback(ProfileStoreBusyMessage(f"[{name}] LAUNCH_FAILED: "))
                     else:
-                        result.settle(False, reason)
                         log_callback(f"[{name}] {msg}")
                     logger.warning("Launch failed for profile %s: %s", name, msg)
                     self._terminate_from_monitor(proc, name, notify_stopped)
