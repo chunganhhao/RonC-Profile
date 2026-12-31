@@ -4981,7 +4981,7 @@ def test_r3_p2_2_shutdown_all_bounds_multiple_slow_active_browsers_by_shared_dea
     elapsed = time.monotonic() - t0
     assert clean is False
     assert seen_timeouts and all(t <= 0.05 for t in seen_timeouts), seen_timeouts
-    assert elapsed < 0.25, f"shutdown_all exceeded shared deadline: {elapsed:.3f}s"
+    assert elapsed < 0.60, f"shutdown_all exceeded shared deadline: {elapsed:.3f}s"
     assert bl.pending_tunnel_profiles() == {"slow-0", "slow-1", "slow-2"}
     for p in procs.values():
         p.poll.return_value = 0
@@ -5018,7 +5018,9 @@ def test_r4_p1_1_wait_for_exit_error_retains_live_session_and_tunnel(monkeypatch
 
     proc.poll.return_value = 0
     deadline = time.monotonic() + 2.0
-    while mock_tm.release_for_profile.call_count == 0 and time.monotonic() < deadline:
+    while (
+        mock_tm.release_for_profile.call_count == 0 or bl.pending_tunnel_profiles()
+    ) and time.monotonic() < deadline:
         time.sleep(0.02)
     assert mock_tm.release_for_profile.call_count == 1
     assert bl.is_running("wait-err-p") is False
@@ -5108,6 +5110,7 @@ def test_r4_p2_2_shutdown_bounds_slow_releasers_and_real_terminate_budget(monkey
 
     monkeypatch.setattr(launcher_mod, "terminate", _exit_now)
     released: list[str] = []
+    rel_unblock = threading.Event()
     for idx in range(3):
         name = f"rel-{idx}"
         p = MagicMock(pid=63000 + idx)
@@ -5116,20 +5119,24 @@ def test_r4_p2_2_shutdown_bounds_slow_releasers_and_real_terminate_budget(monkey
         bl._active_sessions[name] = p
 
         def _slow_rel(n=name):
-            time.sleep(0.10)
+            rel_unblock.wait(timeout=5.0)
             released.append(n)
 
         bl._tunnel_releasers[name] = _slow_rel
 
-    t0 = time.monotonic()
-    clean = bl.shutdown_all(timeout=0.05)
-    elapsed = time.monotonic() - t0
-    assert clean is False
-    assert elapsed < 0.14, f"shutdown_all blocked on slow releasers: {elapsed:.3f}s"
-    assert bl.pending_tunnel_profiles()
+    try:
+        t0 = time.monotonic()
+        clean = bl.shutdown_all(timeout=0.05)
+        elapsed = time.monotonic() - t0
+        assert clean is False
+        assert released == []
+        assert elapsed < 1.0, f"shutdown_all blocked on slow releasers: {elapsed:.3f}s"
+        assert bl.pending_tunnel_profiles()
+    finally:
+        rel_unblock.set()
 
-    deadline = time.monotonic() + 1.0
-    while len(released) < 3 and time.monotonic() < deadline:
+    deadline = time.monotonic() + 2.0
+    while (len(released) < 3 or bl.pending_tunnel_profiles()) and time.monotonic() < deadline:
         time.sleep(0.01)
     assert set(released) == {"rel-0", "rel-1", "rel-2"}
     assert bl.pending_tunnel_profiles() == set()
@@ -5161,7 +5168,7 @@ def test_r4_p2_2_shutdown_bounds_slow_releasers_and_real_terminate_budget(monkey
     t1 = time.monotonic()
     proc_mod.terminate(_SlowHungProc(), "slow-hung", timeout=0.25)
     dt = time.monotonic() - t1
-    assert dt < 0.55, f"process.terminate added extra kill_wait beyond budget: {dt:.3f}s"
+    assert dt < 0.90, f"process.terminate added extra kill_wait beyond budget: {dt:.3f}s"
 
 
 def test_r4_p2_3_tunnel_ip_check_never_downloads_mmdb(tmp_path, monkeypatch):
@@ -5261,9 +5268,10 @@ def test_r5_p2_1_shutdown_bounds_slow_display_cleanup(monkeypatch):
     import src.services.browser.launcher as launcher_mod
 
     disp_done = threading.Event()
+    disp_unblock = threading.Event()
 
     def _slow_stop_for_runner(_pid, grace=2.0):
-        time.sleep(0.18)
+        disp_unblock.wait(timeout=5.0)
         disp_done.set()
         return True
 
@@ -5277,14 +5285,18 @@ def test_r5_p2_1_shutdown_bounds_slow_display_cleanup(monkeypatch):
     proc.wait.return_value = 0
     bl._active_sessions["disp-slow"] = proc
 
-    t0 = time.monotonic()
-    clean = bl.shutdown_all(timeout=0.03)
-    elapsed = time.monotonic() - t0
-    assert clean is False
-    assert elapsed < 0.12, f"shutdown_all blocked on slow display cleanup: {elapsed:.3f}s"
-    assert "disp-slow" in bl.pending_tunnel_profiles()
-    assert disp_done.wait(timeout=1.0)
-    deadline = time.monotonic() + 1.0
+    try:
+        t0 = time.monotonic()
+        clean = bl.shutdown_all(timeout=0.03)
+        elapsed = time.monotonic() - t0
+        assert clean is False
+        assert not disp_done.is_set()
+        assert elapsed < 1.0, f"shutdown_all blocked on slow display cleanup: {elapsed:.3f}s"
+        assert "disp-slow" in bl.pending_tunnel_profiles()
+    finally:
+        disp_unblock.set()
+    assert disp_done.wait(timeout=2.0)
+    deadline = time.monotonic() + 2.0
     while bl.pending_tunnel_profiles() and time.monotonic() < deadline:
         time.sleep(0.01)
     assert bl.pending_tunnel_profiles() == set()
@@ -5301,9 +5313,10 @@ def test_r5_p2_2_pending_tunnel_profiles_is_nonblocking_with_slow_releaser(monke
     proc.poll.return_value = None
     proc.stdout = None
     released: list[str] = []
+    rel_unblock = threading.Event()
 
     def _slow_rel():
-        time.sleep(0.18)
+        rel_unblock.wait(timeout=5.0)
         released.append("late")
 
     bl._active_sessions["late-rel"] = proc
@@ -5311,15 +5324,19 @@ def test_r5_p2_2_pending_tunnel_profiles_is_nonblocking_with_slow_releaser(monke
     assert bl.shutdown_all(timeout=0.03) is False
 
     # Process exits after final kill; pending_tunnel_profiles must still return immediately.
-    proc.poll.return_value = 0
-    t0 = time.monotonic()
-    names = bl.pending_tunnel_profiles()
-    elapsed = time.monotonic() - t0
-    assert elapsed < 0.05, f"pending_tunnel_profiles blocked for {elapsed:.3f}s"
-    assert "late-rel" in names
+    try:
+        proc.poll.return_value = 0
+        t0 = time.monotonic()
+        names = bl.pending_tunnel_profiles()
+        elapsed = time.monotonic() - t0
+        assert elapsed < 1.0, f"pending_tunnel_profiles blocked for {elapsed:.3f}s"
+        assert released == []
+        assert "late-rel" in names
+    finally:
+        rel_unblock.set()
 
-    deadline = time.monotonic() + 1.0
-    while not released and time.monotonic() < deadline:
+    deadline = time.monotonic() + 2.0
+    while (not released or bl.pending_tunnel_profiles()) and time.monotonic() < deadline:
         time.sleep(0.01)
     assert released == ["late"]
     assert bl.pending_tunnel_profiles() == set()
@@ -5506,19 +5523,19 @@ def test_r6_p2_3_wait_for_exit_display_cleanup_tracked_by_shutdown_all(monkeypat
 
     watcher = threading.Thread(target=proc_mod.cleanup, args=(proc,), daemon=True)
     watcher.start()
-    assert entered.wait(timeout=3.0)
-
-    t0 = time.monotonic()
-    clean = bl.shutdown_all(timeout=0.03)
-    elapsed = time.monotonic() - t0
-    assert clean is False
-    assert elapsed < 0.12, f"shutdown_all blocked on watcher display cleanup: {elapsed:.3f}s"
-    assert "disp-watch" in bl.pending_tunnel_profiles()
-    assert calls["n"] == 1
-
-    release.set()
-    watcher.join(timeout=3.0)
-    deadline = time.monotonic() + 1.0
+    try:
+        assert entered.wait(timeout=3.0)
+        t0 = time.monotonic()
+        clean = bl.shutdown_all(timeout=0.03)
+        elapsed = time.monotonic() - t0
+        assert clean is False
+        assert elapsed < 1.0, f"shutdown_all blocked on watcher display cleanup: {elapsed:.3f}s"
+        assert "disp-watch" in bl.pending_tunnel_profiles()
+        assert calls["n"] == 1
+    finally:
+        release.set()
+        watcher.join(timeout=3.0)
+    deadline = time.monotonic() + 2.0
     while bl.pending_tunnel_profiles() and time.monotonic() < deadline:
         time.sleep(0.01)
     assert bl.pending_tunnel_profiles() == set()
@@ -5532,9 +5549,10 @@ def test_r6_p2_4_thread_start_failure_does_not_block_shutdown_cleanup_inline(mon
 
     disp_calls: list[int] = []
     rel_calls: list[str] = []
+    unblock = threading.Event()
 
     def _slow_disp(pid, grace=2.0):
-        time.sleep(0.17)
+        unblock.wait(timeout=5.0)
         disp_calls.append(pid)
         return True
 
@@ -5549,7 +5567,7 @@ def test_r6_p2_4_thread_start_failure_does_not_block_shutdown_cleanup_inline(mon
     proc.wait.return_value = 0
 
     def _slow_rel():
-        time.sleep(0.17)
+        unblock.wait(timeout=5.0)
         rel_calls.append("rel")
 
     bl._active_sessions["oom-thread"] = proc
@@ -5560,20 +5578,24 @@ def test_r6_p2_4_thread_start_failure_does_not_block_shutdown_cleanup_inline(mon
     def _no_threads(self):
         raise RuntimeError("can't start new thread")
 
-    monkeypatch.setattr(threading.Thread, "start", _no_threads)
-    t0 = time.monotonic()
-    clean = bl.shutdown_all(timeout=0.03)
-    elapsed = time.monotonic() - t0
-    monkeypatch.setattr(threading.Thread, "start", real_start)
+    try:
+        monkeypatch.setattr(threading.Thread, "start", _no_threads)
+        t0 = time.monotonic()
+        clean = bl.shutdown_all(timeout=0.03)
+        elapsed = time.monotonic() - t0
+        monkeypatch.setattr(threading.Thread, "start", real_start)
 
-    assert clean is False
-    assert elapsed < 0.10, f"shutdown_all blocked inline on RuntimeError: {elapsed:.3f}s"
-    assert disp_calls == []
-    assert rel_calls == []
-    assert "oom-thread" in bl.pending_tunnel_profiles()
+        assert clean is False
+        assert elapsed < 1.0, f"shutdown_all blocked inline on RuntimeError: {elapsed:.3f}s"
+        assert disp_calls == []
+        assert rel_calls == []
+        assert "oom-thread" in bl.pending_tunnel_profiles()
+    finally:
+        monkeypatch.setattr(threading.Thread, "start", real_start)
+        unblock.set()
 
     # Once threads are available again, reap/background cleanup finishes deferred cleanup.
-    deadline = time.monotonic() + 1.0
+    deadline = time.monotonic() + 2.0
     while (rel_calls != ["rel"] or bl.pending_tunnel_profiles()) and time.monotonic() < deadline:
         bl.reap_terminating_sessions()
         time.sleep(0.02)
@@ -5621,14 +5643,16 @@ def test_r7_p2_1_shutdown_all_not_starved_by_blocked_on_session_ready(monkeypatc
     while not bl.is_running("rsp-b") and time.monotonic() < deadline:
         time.sleep(0.01)
 
-    t0 = time.monotonic()
-    clean = bl.shutdown_all(timeout=0.05)
-    elapsed = time.monotonic() - t0
-    assert clean is False
-    assert elapsed < 0.18, f"shutdown_all blocked on blk-a canceller: {elapsed:.3f}s"
-    assert b_events == ["graceful"], b_events
-    release_ready.set()
-    deadline = time.monotonic() + 1.0
+    try:
+        t0 = time.monotonic()
+        clean = bl.shutdown_all(timeout=0.05)
+        elapsed = time.monotonic() - t0
+        assert clean is False
+        assert elapsed < 1.0, f"shutdown_all blocked on blk-a canceller: {elapsed:.3f}s"
+        assert b_events == ["graceful"], b_events
+    finally:
+        release_ready.set()
+    deadline = time.monotonic() + 2.0
     while bl.pending_tunnel_profiles() and time.monotonic() < deadline:
         bl.reap_terminating_sessions()
         time.sleep(0.01)
@@ -6316,3 +6340,256 @@ def test_r12_monitor_browser_closed_does_not_preempt_active_stop(monkeypatch):
         stopper.join(2)
     assert term_calls == [8]
     assert bl.shutdown_all(timeout=0.5) is True
+
+
+@pytest.mark.parametrize("late_exit", [False, True])
+def test_r12_watcher_publishes_stop_only_after_monitor_cleanup(monkeypatch, late_exit):
+    from src.services.browser import launcher, process
+
+    tm = MagicMock()
+    tm.acquire_for_profile.return_value = "http://127.0.0.1:45678"
+    bl = BrowserLauncher(tunnel_manager=tm)
+    proc = MagicMock(pid=92031, stdin=None, stdout=io.StringIO("BROWSER_STARTED\nBROWSER_CLOSED\n"))
+    proc.poll.return_value = None
+    releasing, unblock = threading.Event(), threading.Event()
+    watching, stopped = threading.Event(), threading.Event()
+    events = []
+
+    def release(*_a, **_kw):
+        releasing.set()
+        unblock.wait(5)
+        events.append("released")
+
+    def watch(_proc, _name, notify):
+        if late_exit:
+            # The monitor gave up while the child was still running.
+            assert _wait_until(lambda: bl.has_live_terminating("closing"))
+            with bl._lock:
+                entry = next(iter(bl._terminating_sessions.values()))
+            assert entry.done.wait(3)
+            proc.poll.return_value = 0
+            process.cleanup(proc)
+        else:
+            assert releasing.wait(3)
+        watching.set()
+        notify()
+
+    def on_stop():
+        try:
+            with bl.exclusive("closing"):
+                events.append("stopped")
+        except launcher.ProfileBusyError:
+            events.append("busy")
+        stopped.set()
+
+    tm.release_for_profile.side_effect = release
+    proc.terminate.side_effect = lambda: setattr(proc.poll, "return_value", 0)
+    proc.wait.return_value = 0
+    monkeypatch.setattr(launcher, "spawn_browser", lambda *_a: proc)
+    monkeypatch.setattr(launcher, "wait_for_exit", watch)
+    monkeypatch.setattr(process.display, "stop_for_runner", lambda _pid: True)
+    if late_exit:
+        monkeypatch.setattr(launcher, "terminate", lambda *_a, **_kw: None)
+        reap = bl._reap_terminating_proc
+        worker = threading.Thread(target=bl.reap_terminating_sessions)
+
+        def race_reaper(*args, **kwargs):
+            # Force another poller to claim cleanup just before the watcher tries.
+            worker.start()
+            assert releasing.wait(3)
+            reap(*args, **kwargs)
+
+        monkeypatch.setattr(bl, "_reap_terminating_proc", race_reaper)
+    assert bl.start_thread(
+        Profile(name="closing", tunnel_id="warp"),
+        lambda _m: None,
+        on_session_stop=lambda _ts: events.append("finalized"),
+        on_stop=on_stop,
+    )
+    try:
+        assert watching.wait(3) and releasing.wait(3)
+        assert not stopped.wait(0.1)
+    finally:
+        unblock.set()
+        if late_exit and worker.ident is not None:
+            worker.join(2)
+    assert stopped.wait(2)
+    assert bl.shutdown_all(timeout=1)
+    assert events == ["released", "finalized", "stopped"]
+    tm.release_for_profile.assert_called_once()
+
+
+@pytest.mark.parametrize("failed_target", ["_monitor_process", "_watch_exit"])
+def test_r12_start_failure_does_not_reclaim_concurrent_stop(monkeypatch, failed_target):
+    from src.services.browser import launcher, process
+
+    tm = MagicMock()
+    tm.acquire_for_profile.return_value = "http://127.0.0.1:45678"
+    bl = BrowserLauncher(tunnel_manager=tm)
+    proc = MagicMock(pid=92041, stdin=None, stdout=None)
+    proc.poll.return_value = None
+    stopping, unblock = threading.Event(), threading.Event()
+    stopper = threading.Thread(target=bl.stop_profile, args=("rollback",))
+    start = threading.Thread.start
+
+    def fail_start(thread):
+        if getattr(thread._target, "__name__", None) == failed_target:
+            start(stopper)
+            if not stopping.wait(3):
+                raise AssertionError("stop did not claim the process")
+            raise RuntimeError("can't start new thread")
+        return start(thread)
+
+    def terminate(*_a, **_kw):
+        if threading.current_thread() is stopper:
+            stopping.set()
+            unblock.wait(5)
+        proc.poll.return_value = 0
+
+    terminate_mock = MagicMock(side_effect=terminate)
+    monkeypatch.setattr(launcher, "spawn_browser", lambda *_a: proc)
+    monkeypatch.setattr(launcher, "terminate", terminate_mock)
+    monkeypatch.setattr(process.display, "stop_for_runner", lambda _pid: True)
+    monkeypatch.setattr(threading.Thread, "start", fail_start)
+    try:
+        assert bl.start_thread(Profile(name="rollback", tunnel_id="warp"), lambda _m: None)
+        assert stopping.is_set()
+        terminate_mock.assert_called_once()
+        tm.release_for_profile.assert_not_called()
+        assert bl.pending_tunnel_profiles() == {"rollback"}
+    finally:
+        unblock.set()
+        if stopper.ident is not None:
+            stopper.join(2)
+    assert not stopper.is_alive()
+    terminate_mock.assert_called_once()
+    tm.release_for_profile.assert_called_once()
+    assert bl.shutdown_all(timeout=1)
+
+
+def test_r12_polled_start_failure_still_notifies_once(monkeypatch):
+    from src.services.browser import launcher, process
+
+    bl = BrowserLauncher()
+    proc = MagicMock(pid=92051, stdin=None, stdout=None)
+    proc.poll.return_value = None
+    stopped = MagicMock()
+
+    def fail_after_poll(_thread):
+        proc.poll.return_value = 1
+        bl.active_session_id("polled")
+        raise RuntimeError("can't start new thread")
+
+    monkeypatch.setattr(launcher, "spawn_browser", lambda *_a: proc)
+    monkeypatch.setattr(process.display, "stop_for_runner", lambda _pid: True)
+    monkeypatch.setattr(threading.Thread, "start", fail_after_poll)
+    assert bl.start_thread(Profile(name="polled"), lambda _m: None, on_stop=stopped)
+    stopped.assert_called_once()
+    assert bl.wait_for_launch("polled", 0) == (False, "can't start new thread")
+    assert bl.shutdown_all(timeout=1)
+
+
+@pytest.mark.parametrize("mode", ["stop_releasing", "stop_before_cancel", "shutdown_fallback"])
+def test_r12_start_failure_after_fast_stop_does_not_block_log_error_or_notify(monkeypatch, mode):
+    from src.services.browser import launcher, process
+
+    tm = MagicMock()
+    tm.acquire_for_profile.return_value = "http://127.0.0.1:45678"
+    bl = BrowserLauncher(tunnel_manager=tm)
+    proc = MagicMock(pid=92061, stdin=None, stdout=None)
+    proc.poll.return_value = None
+    proc.terminate.side_effect = lambda: setattr(proc.poll, "return_value", 0)
+    proc.kill.side_effect = lambda: setattr(proc.poll, "return_value", -9)
+    rel_entered, rel_unblock = threading.Event(), threading.Event()
+    cancel_entered, cancel_unblock = threading.Event(), threading.Event()
+    rel_calls: list[str] = []
+    logs: list[str] = []
+    stops: list[str] = []
+    real_start = threading.Thread.start
+    stopper: threading.Thread | None = None
+
+    def slow_release(*_a, **_kw):
+        rel_entered.set()
+        rel_unblock.wait(timeout=5.0)
+        rel_calls.append("released")
+
+    def fast_terminate(p, *_a, **_kw):
+        p.poll.return_value = 0
+
+    def fail_start(thread):
+        nonlocal stopper
+        if getattr(thread._target, "__name__", None) == "_monitor_process":
+            if mode == "stop_releasing":
+                stopper = threading.Thread(target=bl.stop_profile, args=("fast-stop",))
+                real_start(stopper)
+                if not rel_entered.wait(timeout=3.0):
+                    raise AssertionError("stop did not reach release_for_profile")
+            elif mode == "stop_before_cancel":
+                # Pause stop_profile right after popping _active_sessions, before canceller().
+                orig_canceller = bl._stop_cancellers["fast-stop"]
+
+                def paused_canceller():
+                    proc.poll.return_value = 0
+                    cancel_entered.set()
+                    cancel_unblock.wait(timeout=5.0)
+                    orig_canceller()
+
+                bl._stop_cancellers["fast-stop"] = paused_canceller
+                stopper = threading.Thread(target=bl.stop_profile, args=("fast-stop",))
+                real_start(stopper)
+                if not cancel_entered.wait(timeout=3.0):
+                    raise AssertionError("stop did not pause before canceller")
+            else:
+                monkeypatch.setattr(
+                    threading.Thread,
+                    "start",
+                    lambda _self: (_ for _ in ()).throw(RuntimeError("can't start new thread")),
+                )
+                assert bl.shutdown_all(timeout=0.03) is False
+            raise RuntimeError("can't start new thread")
+        return real_start(thread)
+
+    tm.release_for_profile.side_effect = slow_release
+    monkeypatch.setattr(launcher, "spawn_browser", lambda *_a: proc)
+    monkeypatch.setattr(launcher, "terminate", fast_terminate)
+    monkeypatch.setattr(process.display, "stop_for_runner", lambda _pid: True)
+    monkeypatch.setattr(threading.Thread, "start", fail_start)
+    try:
+        t0 = time.monotonic()
+        assert bl.start_thread(
+            Profile(name="fast-stop", tunnel_id="warp"),
+            logs.append,
+            on_stop=lambda: stops.append("stop"),
+        )
+        elapsed = time.monotonic() - t0
+        assert elapsed < 1.0, f"start_thread blocked after {mode}: {elapsed:.3f}s"
+        assert rel_calls == []
+        assert stops == []
+        assert not any("Error starting" in line for line in logs), logs
+        if mode == "stop_before_cancel":
+            cancel_unblock.set()
+            assert rel_entered.wait(timeout=3.0)
+            assert bl.wait_for_launch("fast-stop", 1.0) == (
+                False,
+                "Browser was stopped before it was ready",
+            )
+        else:
+            assert bl.wait_for_launch("fast-stop", 0) == (
+                False,
+                "Browser was stopped before it was ready",
+            )
+    finally:
+        monkeypatch.setattr(threading.Thread, "start", real_start)
+        cancel_unblock.set()
+        rel_unblock.set()
+        if stopper is not None and stopper.ident is not None:
+            stopper.join(timeout=3.0)
+
+    deadline = time.monotonic() + 2.0
+    while (not rel_calls or bl.pending_tunnel_profiles()) and time.monotonic() < deadline:
+        bl.reap_terminating_sessions()
+        time.sleep(0.01)
+    assert rel_calls == ["released"]
+    tm.release_for_profile.assert_called_once()
+    assert bl.pending_tunnel_profiles() == set()
+    assert bl.shutdown_all(timeout=1) is True

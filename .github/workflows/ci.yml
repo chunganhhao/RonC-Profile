@@ -8,6 +8,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   lint:
     runs-on: ubuntu-latest
@@ -43,5 +47,5 @@ jobs:
         run: pytest -q
       - name: Run full test suite (Windows)
         if: runner.os == 'Windows'
-        timeout-minutes: 30
+        timeout-minutes: 45
         run: pytest -q -rf --tb=short

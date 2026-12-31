@@ -363,17 +363,34 @@ class BrowserLauncher:
             for entry in self._terminating_sessions.values()
         )
 
-    def _pop_exited_active_locked(self, profile_name: str) -> Callable[[], None] | None:
-        proc = self._active_sessions.pop(profile_name)
-        sid = self._session_tokens.pop(profile_name, None)
-        sid_val = sid[1] if (sid is not None and sid[0] is proc) else None
+    def _pop_active_state_locked(
+        self, profile_name: str
+    ) -> tuple[
+        subprocess.Popen | None,
+        int | None,
+        threading.Event | None,
+        Callable[..., None] | None,
+        Callable[[], None] | None,
+        Callable[[], None] | None,
+    ]:
+        proc = self._active_sessions.pop(profile_name, None)
+        tok = self._session_tokens.pop(profile_name, None)
+        sid = tok[1] if (tok is not None and tok[0] is proc) else None
         self._session_routes.pop(profile_name, None)
-        self._stop_notifiers.pop(profile_name, None)
+        notifier = self._stop_notifiers.pop(profile_name, None)
         finalizer = self._stop_finalizers.pop(profile_name, None)
-        self._stop_cancellers.pop(profile_name, None)
+        canceller = self._stop_cancellers.pop(profile_name, None)
         releaser = self._tunnel_releasers.pop(profile_name, None)
         self._controls.pop(profile_name, None)
         self._no_control.discard(profile_name)
+        return proc, sid, notifier, finalizer, canceller, releaser
+
+    def _pop_exited_active_locked(self, profile_name: str) -> Callable[[], None] | None:
+        proc, sid_val, _notifier, finalizer, _canceller, releaser = self._pop_active_state_locked(
+            profile_name
+        )
+        if proc is None:
+            return None
         has_callbacks = releaser is not None or finalizer is not None
         if not has_callbacks and is_display_cleaned(proc):
             return None
@@ -413,13 +430,20 @@ class BrowserLauncher:
                     entry.has_tunnel = False
                 entry.done.set()
 
-    def _reap_terminating(self, *, only_proc: subprocess.Popen | None = None) -> None:
+    def _reap_terminating(
+        self, *, only_proc: subprocess.Popen | None = None
+    ) -> threading.Event | None:
+        """Claim cleanup or return the current owner's event for a specific runner."""
         claimed: list[tuple[int, _TerminatingSession]] = []
         with self._lock:
             for tid, entry in list(self._terminating_sessions.items()):
                 if only_proc is not None and entry.proc is not only_proc:
                     continue
-                if not entry.done.is_set() or entry.proc.poll() is None:
+                if not entry.done.is_set():
+                    if only_proc is not None:
+                        return entry.done
+                    continue
+                if entry.proc.poll() is None:
                     continue
                 ev = pending_cleanup_event(entry.proc)
                 if ev is not None and not ev.is_set():
@@ -436,14 +460,20 @@ class BrowserLauncher:
                 claimed.append((tid, entry))
         for tid, entry in claimed:
             self._finish_terminating(tid, entry)
+        return None
 
     def _reap_terminating_sessions(self) -> None:
         self._reap_terminating()
 
     reap_terminating_sessions = _reap_terminating_sessions
 
-    def _reap_terminating_proc(self, proc: subprocess.Popen) -> None:
-        self._reap_terminating(only_proc=proc)
+    def _reap_terminating_proc(
+        self, proc: subprocess.Popen, *, wait_for_owner: bool = False
+    ) -> None:
+        # Finalizers need both locks. Wait outside them, then recheck: a late
+        # exit can transfer cleanup to a poller with a new completion event.
+        while (done := self._reap_terminating(only_proc=proc)) is not None and wait_for_owner:
+            done.wait()
 
     def has_live_terminating(self, profile_name: str) -> bool:
         """Return True if the profile has a terminating session whose process is still alive."""
@@ -619,6 +649,8 @@ class BrowserLauncher:
                 finalizer = self._stop_finalizers.pop(name, None)
                 canceller = self._stop_cancellers.pop(name, None)
                 tunnel_releaser = self._tunnel_releasers.pop(name, None)
+                if notifier is not None:
+                    notifier.set()
                 entry = _TerminatingSession(
                     profile_name=name,
                     proc=proc,
@@ -944,8 +976,7 @@ class BrowserLauncher:
             if finish_exit is not None:
                 finish_exit()
             elif proc_spawned is not None:
-                # Polling, stop, or a monitor already transferred this session.
-                self._reap_terminating_proc(proc_spawned)
+                self._reap_terminating_proc(proc_spawned, wait_for_owner=not already_stopped)
             if already_stopped:
                 return
             log_callback(get_string("session_ended", name=launch_name))
@@ -1041,33 +1072,32 @@ class BrowserLauncher:
                 monitors_ready.set()
             except Exception as e:
                 with notify_lock:
-                    stop_event.set()
-                    result.settle(False, str(e))
-                monitors_ready.set() if "monitors_ready" in locals() else None
-                if proc_spawned is not None:
-                    term_done = threading.Event()
                     with self._lock:
-                        if self._active_sessions.get(launch_name) is proc_spawned:
-                            self._controls.pop(launch_name, None)
-                            self._no_control.discard(launch_name)
-                            self._active_sessions.pop(launch_name, None)
-                            self._session_tokens.pop(launch_name, None)
-                            self._session_routes.pop(launch_name, None)
-                            self._stop_notifiers.pop(launch_name, None)
-                            self._stop_finalizers.pop(launch_name, None)
-                            self._stop_cancellers.pop(launch_name, None)
-                            self._tunnel_releasers.pop(launch_name, None)
-                        self._session_seq += 1
-                        term_id = self._session_seq
-                        self._terminating_sessions[term_id] = _TerminatingSession(
-                            profile_name=launch_name,
-                            proc=proc_spawned,
-                            done=term_done,
-                            tunnel_releaser=release_tunnel_once if tunnel_acquired else None,
-                            finalizer=None,
-                            has_tunnel=tunnel_acquired,
-                            session_id=session_id,
+                        already_stopped = stop_event.is_set()
+                        stop_event.set()
+                        # Never take the process back from stop, shutdown or an exit poll.
+                        rollback = proc_spawned is not None and (
+                            not registered or self._active_sessions.get(launch_name) is proc_spawned
                         )
+                        if rollback:
+                            term_done = threading.Event()
+                            if registered:
+                                self._pop_active_state_locked(launch_name)
+                            self._session_seq += 1
+                            term_id = self._session_seq
+                            self._terminating_sessions[term_id] = _TerminatingSession(
+                                profile_name=launch_name,
+                                proc=proc_spawned,
+                                done=term_done,
+                                tunnel_releaser=release_tunnel_once if tunnel_acquired else None,
+                                finalizer=None,
+                                has_tunnel=tunnel_acquired,
+                                session_id=session_id,
+                            )
+                    if not already_stopped:
+                        result.settle(False, str(e))
+                monitors_ready.set() if "monitors_ready" in locals() else None
+                if rollback:
                     exited = False
                     try:
                         terminate(proc_spawned, launch_name)
@@ -1093,8 +1123,13 @@ class BrowserLauncher:
                                     kept.tunnel_releaser = None
                                     kept.has_tunnel = False
                         term_done.set()
-                else:
+                elif proc_spawned is None:
                     release_tunnel_once()
+                elif not already_stopped and proc_spawned.poll() is not None:
+                    # Startup failed before the watcher could publish this polled exit.
+                    self._reap_terminating_proc(proc_spawned, wait_for_owner=True)
+                else:
+                    return True
                 logger.exception(f"Error starting browser for {launch_name}: {e}")
                 log_callback(get_string("error_starting", error=e))
                 _call_on_stop_once()
@@ -1123,15 +1158,12 @@ class BrowserLauncher:
                 sid = self._session_token_locked(profile_name)
                 if expected_session_id is not None and sid != expected_session_id:
                     return False
-                proc = self._active_sessions.pop(profile_name)
-                self._session_tokens.pop(profile_name, None)
-                self._session_routes.pop(profile_name, None)
-                notifier = self._stop_notifiers.pop(profile_name, None)
-                finalizer = self._stop_finalizers.pop(profile_name, None)
-                canceller = self._stop_cancellers.pop(profile_name, None)
-                tunnel_releaser = self._tunnel_releasers.pop(profile_name, None)
-                self._controls.pop(profile_name, None)
-                self._no_control.discard(profile_name)
+                proc, _sid, notifier, finalizer, canceller, tunnel_releaser = (
+                    self._pop_active_state_locked(profile_name)
+                )
+                assert proc is not None
+                if notifier is not None:
+                    notifier.set()
                 self._session_seq += 1
                 term_id = self._session_seq
                 term_done = threading.Event()
@@ -1368,15 +1400,9 @@ class BrowserLauncher:
             if self._active_sessions.get(name) is not proc:
                 return
             sid = self._session_token_locked(name)
-            self._active_sessions.pop(name, None)
-            self._session_tokens.pop(name, None)
-            self._session_routes.pop(name, None)
-            self._stop_notifiers.pop(name, None)
-            finalizer = self._stop_finalizers.pop(name, None)
-            self._stop_cancellers.pop(name, None)
-            tunnel_releaser = self._tunnel_releasers.pop(name, None)
-            self._controls.pop(name, None)
-            self._no_control.discard(name)
+            _proc, _sid, _notifier, finalizer, _canceller, tunnel_releaser = (
+                self._pop_active_state_locked(name)
+            )
             self._session_seq += 1
             term_id = self._session_seq
             self._terminating_sessions[term_id] = _TerminatingSession(
