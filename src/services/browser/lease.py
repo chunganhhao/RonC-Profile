@@ -145,6 +145,21 @@ def has_profile_lease(profile_dir) -> bool:
     return True
 
 
+def verify_profile_lease_dir(profile_dir) -> None:
+    """Raise RuntimeError if this thread holds a lease whose directory changed or turned symlink."""
+    target = profile_dir if isinstance(profile_dir, Path) else Path(profile_dir)
+    key = (threading.get_ident(), _lease_key(target))
+    with _HELD_LEASE_LOCK:
+        entry = _HELD_PROFILE_LEASES.get(key)
+        if entry is None or int(entry[0]) <= 0:  # type: ignore[arg-type]
+            return
+        pinned_id = entry[1]
+    if target.is_symlink():
+        raise RuntimeError("Profile directory became a symbolic link under active lease")
+    if pinned_id is not None and _dir_identity(target) != pinned_id:
+        raise RuntimeError("Profile directory identity changed under active lease")
+
+
 @contextmanager
 def profile_lease(profile_dir, *, session_owner: str | None = None):
     """Take the profile lock; an empty session owner defers marker publication."""
@@ -291,7 +306,17 @@ def _is_local_lock_host(host: str) -> bool:
     return False
 
 
+_MAX_POSIX_PID = 0x7FFF_FFFF
+_MAX_WIN_PID = 0xFFFF_FFFF
+
+
+def _max_os_pid() -> int:
+    return _MAX_WIN_PID if os.name == "nt" else _MAX_POSIX_PID
+
+
 def _is_local_pid_alive(pid: int) -> bool | None:
+    if pid <= 0 or pid > _max_os_pid():
+        return None
     if os.name == "nt":
         import ctypes
         from ctypes import wintypes
@@ -324,12 +349,14 @@ def _is_local_pid_alive(pid: int) -> bool | None:
         return True
     except ProcessLookupError:
         return False
-    except OSError:
+    except (OSError, OverflowError):
         return None
 
 
-def _verify_firefox_symlink_lock_stale(source: Path, *, dir_fd: int | None = None) -> None:
-    """Reject live or uncertain Gecko symlink-only fallback locks (<host>:<pid> without '+')."""
+def _read_firefox_lock_symlink(
+    source: Path, *, dir_fd: int | None = None
+) -> tuple[int, int, str] | None:
+    """Return `(st_dev, st_ino, target)` for symlink `lock`, or None if absent/non-symlink."""
     try:
         st = (
             os.stat("lock", dir_fd=dir_fd, follow_symlinks=False)
@@ -337,9 +364,9 @@ def _verify_firefox_symlink_lock_stale(source: Path, *, dir_fd: int | None = Non
             else os.lstat(source / "lock")
         )
     except FileNotFoundError:
-        return
+        return None
     if not stat.S_ISLNK(st.st_mode):
-        return
+        return None
     try:
         target = (
             os.readlink("lock", dir_fd=dir_fd)
@@ -347,12 +374,24 @@ def _verify_firefox_symlink_lock_stale(source: Path, *, dir_fd: int | None = Non
             else os.readlink(source / "lock")
         )
     except FileNotFoundError:
-        return
+        return None
     except OSError as exc:
         if exc.errno == errno.EINVAL:
-            return
+            return None
         raise RuntimeError(f"Cannot inspect Firefox symlink lock: {exc}") from exc
+    return (st.st_dev, st.st_ino, target)
+
+
+def _verify_firefox_symlink_lock_stale(
+    source: Path, *, dir_fd: int | None = None
+) -> tuple[int, int, str] | None:
+    """Reject live or uncertain Gecko symlink-only fallback locks (<host>:<pid> without '+')."""
+    snapshot = _read_firefox_lock_symlink(source, dir_fd=dir_fd)
+    if snapshot is None:
+        return None
+    _, _, target = snapshot
     host, sep, rest = target.rpartition(":")
+    max_pid = _max_os_pid()
     # Gecko prefixes record-lock companion symlinks with '+'; .parentlock was already verified free.
     if (
         sep
@@ -360,15 +399,24 @@ def _verify_firefox_symlink_lock_stale(source: Path, *, dir_fd: int | None = Non
         and rest.startswith("+")
         and rest[1:].isascii()
         and rest[1:].isdigit()
-        and int(rest[1:]) > 0
+        and len(rest) <= 11
+        and 1 <= int(rest[1:]) <= max_pid
     ):
-        return
-    if sep and host and rest.isascii() and rest.isdigit() and int(rest) > 0:
+        return snapshot
+    if sep and host and rest.isascii() and rest.isdigit():
+        if len(rest) > 10:
+            raise RuntimeError(f"Firefox symlink lock PID is out of range: {target!r}")
+        pid = int(rest)
+        if pid <= 0 or pid > max_pid:
+            raise RuntimeError(f"Firefox symlink lock PID is out of range: {target!r}")
         if not _is_local_lock_host(host):
             raise RuntimeError(f"Firefox symlink lock owner is remote or uncertain: {target!r}")
-        alive = _is_local_pid_alive(int(rest))
+        alive = _is_local_pid_alive(pid)
         if alive is False:
-            return
+            # Re-verify link identity/target right after PID probing so a swap cannot reuse stale proof.
+            if _read_firefox_lock_symlink(source, dir_fd=dir_fd) != snapshot:
+                raise RuntimeError("Firefox symlink lock changed during PID verification")
+            return snapshot
         if alive is True:
             raise RuntimeError(f"Firefox symlink lock is held by live PID {rest}")
         raise RuntimeError(f"Firefox symlink lock PID {rest} status is uncertain")
@@ -380,8 +428,7 @@ def firefox_native_lock_guard(source: Path, *, dir_fd: int | None = None):
     """Hold Firefox's persistent native lock without rejecting transient lock symlinks."""
     with ExitStack() as stack:
         _acquire_firefox_native_locks(stack, source, "camoufox", dir_fd=dir_fd)
-        _verify_firefox_symlink_lock_stale(source, dir_fd=dir_fd)
-        yield
+        yield _verify_firefox_symlink_lock_stale(source, dir_fd=dir_fd)
 
 
 @contextmanager

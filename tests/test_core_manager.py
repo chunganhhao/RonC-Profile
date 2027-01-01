@@ -3194,12 +3194,12 @@ def test_cleanup_dir_fd_survives_mid_cleanup_swap(tmp_path, monkeypatch):
     @contextmanager
     def swapping_guard(source: Path, *, dir_fd: int | None = None):
         nonlocal swapped
-        with orig_guard(source, dir_fd=dir_fd):
+        with orig_guard(source, dir_fd=dir_fd) as verified_lock:
             if not swapped:
                 swapped = True
                 pdir.rename(moved)
                 replacement.rename(pdir)
-            yield
+            yield verified_lock
 
     monkeypatch.setattr(cores, "firefox_native_lock_guard", swapping_guard)
     with profile_lease(pdir):
@@ -3286,4 +3286,168 @@ def test_cleanup_respects_symlink_only_firefox_lock_and_recovers_after_exit(tmp_
         )
     assert exe == exe_159
     assert pending is False
+    assert not lock_path.is_symlink()
+
+
+def test_cleanup_refuses_lock_swapped_during_pid_probe(tmp_path, monkeypatch):
+    import subprocess
+    from contextlib import contextmanager
+
+    from src.models.profile import Profile
+    from src.services.browser import lease
+    from src.services.browser.lease import profile_lease
+
+    pm, _bl, data, _, _, _, _, _exe_159 = _camoufox_test_env(tmp_path, monkeypatch)
+    pdir = data / "swap_during_pid"
+    pdir.mkdir()
+    (pdir / "compatibility.ini").write_text(
+        f"[Compatibility]\nLastVersion={cores.CAMOUFOX_VERSION}_1/1\n"
+    )
+    pm.profiles["swap_during_pid"] = Profile(
+        "swap_during_pid",
+        os_type="linux",
+        engine="camoufox",
+        core_version=cores.CAMOUFOX_VERSION,
+    )
+    pm.save_profiles(strict=True)
+
+    dead_proc = subprocess.Popen([sys.executable, "-c", "pass"])
+    dead_proc.wait(timeout=5)
+    live_proc = subprocess.Popen(
+        [sys.executable, "-c", "import sys; sys.stdin.read()"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    orig_guard = cores.firefox_native_lock_guard
+    try:
+        modes = [False] if os.name == "nt" else [True, False]
+        for use_dir_fd in modes:
+            monkeypatch.setattr(cores, "_SUPPORTS_CLEANUP_DIR_FD", use_dir_fd)
+            lock_path = pdir / "lock"
+            if lock_path.is_symlink():
+                lock_path.unlink()
+            _make_symlink(lock_path, f"127.0.0.1:{dead_proc.pid}")
+
+            swapped = False
+
+            def fake_pid_alive(_pid, _live=live_proc.pid, _lp=lock_path):
+                nonlocal swapped
+                if not swapped:
+                    swapped = True
+                    _lp.unlink()
+                    _make_symlink(_lp, f"127.0.0.1:{_live}")
+                return False
+
+            monkeypatch.setattr(lease, "_is_local_pid_alive", fake_pid_alive)
+            with (
+                profile_lease(pdir),
+                pytest.raises(cores.CoreError, match="native profile lock"),
+            ):
+                cores.resolve_camoufox_launch_target(
+                    "swap_during_pid", pdir, cores.CAMOUFOX_VERSION
+                )
+            assert swapped is True
+            assert lock_path.is_symlink()
+            assert os.readlink(lock_path) == f"127.0.0.1:{live_proc.pid}"
+
+            # Also refuse when link is replaced after the guard yields, right before unlink.
+            monkeypatch.setattr(lease, "_is_local_pid_alive", lambda _pid: False)
+            lock_path.unlink()
+            _make_symlink(lock_path, f"127.0.0.1:{dead_proc.pid}")
+            swapped_after = False
+
+            @contextmanager
+            def post_guard_swap(source: Path, *, dir_fd: int | None = None, _lp=lock_path):
+                nonlocal swapped_after
+                with orig_guard(source, dir_fd=dir_fd) as verified_lock:
+                    if not swapped_after:
+                        swapped_after = True
+                        _lp.unlink()
+                        _make_symlink(_lp, f"127.0.0.1:{live_proc.pid}")
+                    yield verified_lock
+
+            monkeypatch.setattr(cores, "firefox_native_lock_guard", post_guard_swap)
+            with (
+                profile_lease(pdir),
+                pytest.raises(cores.CoreError, match="native profile lock"),
+            ):
+                cores.resolve_camoufox_launch_target(
+                    "swap_during_pid", pdir, cores.CAMOUFOX_VERSION
+                )
+            assert swapped_after is True
+            assert lock_path.is_symlink()
+            assert os.readlink(lock_path) == f"127.0.0.1:{live_proc.pid}"
+            monkeypatch.setattr(cores, "firefox_native_lock_guard", orig_guard)
+    finally:
+        if live_proc.stdin:
+            live_proc.stdin.close()
+        live_proc.wait(timeout=5)
+
+
+def test_cleanup_rejects_out_of_range_pids_without_unlink(tmp_path, monkeypatch):
+    from src.services.browser import lease
+    from src.services.browser.lease import profile_lease
+
+    pdir = tmp_path / "pid_bounds"
+    pdir.mkdir()
+    lock_path = pdir / "lock"
+
+    # POSIX signed 32-bit boundary: 2147483648+ must fail closed without OverflowError or os.kill.
+    monkeypatch.setattr(lease, "_max_os_pid", lambda: 0x7FFF_FFFF)
+    kill_calls: list[int] = []
+
+    def spy_kill(pid: int, sig: int) -> None:
+        kill_calls.append(pid)
+        raise ProcessLookupError(pid)
+
+    if os.name != "nt":
+        monkeypatch.setattr(lease.os, "kill", spy_kill)
+
+    for bad_pid in ("2147483648", "4294967296", "99999999999999999999", "0"):
+        if lock_path.is_symlink():
+            lock_path.unlink()
+        _make_symlink(lock_path, f"127.0.0.1:{bad_pid}")
+        with (
+            profile_lease(pdir),
+            pytest.raises(cores.CoreError, match="native profile lock"),
+        ):
+            cores.cleanup_stale_transient_lockfiles(pdir)
+        assert lock_path.is_symlink()
+    assert kill_calls == []
+    assert lease._is_local_pid_alive(2147483648) is None
+    assert lease._is_local_pid_alive(0) is None
+
+    if os.name != "nt":
+        lock_path.unlink()
+        _make_symlink(lock_path, "127.0.0.1:2147483647")
+        with profile_lease(pdir):
+            assert cores.cleanup_stale_transient_lockfiles(pdir) == ["lock"]
+        assert kill_calls == [2147483647]
+        assert not lock_path.is_symlink()
+
+    # Windows unsigned 32-bit boundary: 4294967296 must be rejected before probing; 4294967295 allowed.
+    monkeypatch.setattr(lease, "_max_os_pid", lambda: 0xFFFF_FFFF)
+    probed: list[int] = []
+
+    def fake_probe(pid: int) -> bool | None:
+        probed.append(pid)
+        return False
+
+    monkeypatch.setattr(lease, "_is_local_pid_alive", fake_probe)
+    _make_symlink(lock_path, "127.0.0.1:4294967296")
+    with (
+        profile_lease(pdir),
+        pytest.raises(cores.CoreError, match="native profile lock"),
+    ):
+        cores.cleanup_stale_transient_lockfiles(pdir)
+    assert probed == []
+    assert lock_path.is_symlink()
+
+    lock_path.unlink()
+    _make_symlink(lock_path, "127.0.0.1:4294967295")
+    with profile_lease(pdir):
+        assert cores.cleanup_stale_transient_lockfiles(pdir) == ["lock"]
+    assert probed == [4294967295]
     assert not lock_path.is_symlink()

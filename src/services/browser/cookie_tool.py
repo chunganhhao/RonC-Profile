@@ -44,7 +44,12 @@ from src.services.browser.fingerprint import (
     load_or_create,
     save_fingerprint,
 )
-from src.services.browser.lease import has_profile_lease, pin_profile_lease_dir, profile_lease
+from src.services.browser.lease import (
+    has_profile_lease,
+    pin_profile_lease_dir,
+    profile_lease,
+    verify_profile_lease_dir,
+)
 from src.utils.validation import validate_profile_name
 
 
@@ -140,8 +145,16 @@ async def _run(
             )
             had_fp = Path(fingerprint_path(profile_dir)).exists()
             _prepare_storage()
+            try:
+                verify_profile_lease_dir(profile_dir)
+            except RuntimeError as exc:
+                raise CoreError(str(exc)) from exc
             fp = load_or_create(profile_dir, os_type, persist=not pending_migration)
             pin_profile_lease_dir(profile_dir)
+            try:
+                verify_profile_lease_dir(profile_dir)
+            except RuntimeError as exc:
+                raise CoreError(str(exc)) from exc
             ctx_mgr = _open(profile_dir, os_type, engine, executable=executable, fp=fp)
         try:
             browser_launch_attempted = True

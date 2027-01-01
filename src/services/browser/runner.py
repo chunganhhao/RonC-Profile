@@ -52,6 +52,7 @@ from src.services.browser.lease import (
     pin_profile_lease_dir,
     profile_lease,
     publish_ready_lease_owner,
+    verify_profile_lease_dir,
 )
 from src.services.browser.process import (
     DOWNLOAD_DRAIN_SECONDS,
@@ -844,6 +845,11 @@ async def run_browser(
     except (StorageVolumeUnmountedError, PendingProfileDeleteError, OSError) as exc:
         _safe_print(f"LAUNCH_FAILED: {_compact_error(exc, 220)}")
         return 1
+    try:
+        verify_profile_lease_dir(profile_dir)
+    except (OSError, RuntimeError) as exc:
+        _safe_print(f"LAUNCH_FAILED: {_compact_error(exc, 220)}")
+        return 1
     had_fp = pathlib.Path(fingerprint_path(profile_dir)).exists()
     with launch_stage("fingerprint"):
         fp = load_or_create(profile_dir, os_type, persist=not pending_migration)
@@ -984,6 +990,7 @@ async def run_browser(
         async with contextlib.AsyncExitStack() as stack:
             # Time entry only: the browser context stays open for the session.
             with launch_stage("browser_start"):
+                verify_profile_lease_dir(profile_dir)
                 browser_launch_attempted = True
                 context = await stack.enter_async_context(_async_camoucat(**launch_config))
                 pin_profile_lease_dir(profile_dir)

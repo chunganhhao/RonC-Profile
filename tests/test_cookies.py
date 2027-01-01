@@ -874,3 +874,184 @@ def test_cookie_and_runner_preserve_live_symlink_only_lock_and_clean_stale_on_ex
         rc = asyncio.run(runner.run_browser("sym_p", "", "linux", "", "en-US", ver))
     assert rc == 1
     assert not lock_path.is_symlink()
+
+
+def test_cookie_prelaunch_strict_verification_blocks_writes_and_browser_on_errors_or_swap(
+    monkeypatch, tmp_path
+):
+    import errno
+    import sys
+    from contextlib import contextmanager
+    from pathlib import Path
+
+    from src.core import config
+    from src.models.profile import Profile
+    from src.services.browser import cookie_tool, cores, fingerprint
+    from src.services.profile.manager import ProfileManager
+
+    monkeypatch.chdir(tmp_path)
+    data_dir = tmp_path / "data"
+    pdir = data_dir / "strict_p"
+    pdir.mkdir(parents=True)
+    ver = cores.CAMOUFOX_VERSION
+    (pdir / "compatibility.ini").write_text(f"[Compatibility]\nLastVersion={ver}_1/1\n")
+    exe = tmp_path / "camoucat"
+    exe.write_bytes(b"bin")
+    store = tmp_path / "profiles.json"
+
+    monkeypatch.setattr(config, "DATA_DIR", str(data_dir))
+    monkeypatch.setattr(config, "PROFILES_FILE", str(store))
+    monkeypatch.setattr(cookie_tool, "DATA_DIR", str(data_dir))
+    pm = ProfileManager()
+    pm.profiles["strict_p"] = Profile(
+        "strict_p", os_type="linux", engine="camoufox", core_version=ver
+    )
+    pm.profiles["NoDirProf"] = Profile(
+        "NoDirProf", os_type="linux", engine="camoufox", core_version=ver
+    )
+    pm.save_profiles(strict=True)
+    monkeypatch.setattr(cores, "bound_executable", lambda _eng, _ver: exe)
+
+    fp_writes = 0
+    open_calls = 0
+
+    def spy_load_or_create(profile_dir, os_type, *, persist=True):
+        nonlocal fp_writes
+        if persist:
+            fp_writes += 1
+        return fingerprint.load_or_create(profile_dir, os_type, persist=persist)
+
+    def spy_open(*_a, **_kw):
+        nonlocal open_calls
+        open_calls += 1
+
+        class _Ctx:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_):
+                return False
+
+            async def cookies(self):
+                return []
+
+        return _Ctx()
+
+    monkeypatch.setattr(cookie_tool, "load_or_create", spy_load_or_create)
+    monkeypatch.setattr(cookie_tool, "_open", spy_open)
+    monkeypatch.setattr(fingerprint, "ensure_camoucat_ready", lambda: None)
+    monkeypatch.setattr(
+        "sys.modules",
+        dict(
+            sys.modules,
+            **{
+                "camoucat.fingerprints": type(
+                    "FakeFp", (), {"generate_fingerprint": staticmethod(lambda os: {"os": os})}
+                )()
+            },
+        ),
+    )
+
+    if os.name != "nt":
+        # Sub-case 1: EMFILE on os.open(pdir) raises CoreError with zero writes and zero launches.
+        _make_symlink(pdir / "lock", f"127.0.0.1:{os.getpid()}")
+        orig_open = cores.os.open
+
+        def emfile_open(path, flags, *args, **kwargs):
+            if Path(path) == pdir:
+                raise OSError(errno.EMFILE, "Too many open files")
+            return orig_open(path, flags, *args, **kwargs)
+
+        monkeypatch.setattr(cores.os, "open", emfile_open)
+        with pytest.raises(cores.CoreError, match="Cannot open profile directory"):
+            asyncio.run(cookie_tool._run("export", "strict_p", "linux", [], "camoufox"))
+        assert fp_writes == 0 and open_calls == 0
+        assert (pdir / "lock").is_symlink()
+        assert not (pdir / "fingerprint.json").exists()
+        monkeypatch.setattr(cores.os, "open", orig_open)
+
+        # Sub-case 2: mismatched os.fstat(dir_fd) raises CoreError with zero writes and zero launches.
+        orig_fstat = cores.os.fstat
+
+        def bad_fstat(fd):
+            st = orig_fstat(fd)
+            return os.stat_result(
+                (
+                    st.st_mode,
+                    st.st_ino + 999,
+                    st.st_dev,
+                    st.st_nlink,
+                    st.st_uid,
+                    st.st_gid,
+                    st.st_size,
+                    st.st_atime,
+                    st.st_mtime,
+                    st.st_ctime,
+                )
+            )
+
+        monkeypatch.setattr(cores.os, "fstat", bad_fstat)
+        with pytest.raises(cores.CoreError, match="identity changed"):
+            asyncio.run(cookie_tool._run("export", "strict_p", "linux", [], "camoufox"))
+        assert fp_writes == 0 and open_calls == 0
+        assert (pdir / "lock").is_symlink()
+        assert not (pdir / "fingerprint.json").exists()
+        monkeypatch.setattr(cores.os, "fstat", orig_fstat)
+
+        # Sub-case 3: mid-cleanup dir swap cleans orig/lock but blocks write/launch on replacement.
+        (pdir / "lock").unlink()
+        _make_symlink(pdir / "lock", "127.0.0.1:+10001")
+        moved = tmp_path / "strict_moved"
+        replacement = tmp_path / "strict_replacement"
+        replacement.mkdir()
+        _make_symlink(replacement / "lock", "127.0.0.1:+10002")
+        orig_guard = cores.firefox_native_lock_guard
+        swapped = False
+
+        @contextmanager
+        def swapping_guard(source: Path, *, dir_fd: int | None = None):
+            nonlocal swapped
+            with orig_guard(source, dir_fd=dir_fd) as verified_lock:
+                if not swapped:
+                    swapped = True
+                    pdir.rename(moved)
+                    replacement.rename(pdir)
+                yield verified_lock
+
+        monkeypatch.setattr(cores, "firefox_native_lock_guard", swapping_guard)
+        with pytest.raises(cores.CoreError, match="identity changed"):
+            asyncio.run(cookie_tool._run("export", "strict_p", "linux", [], "camoufox"))
+        assert swapped is True
+        assert fp_writes == 0 and open_calls == 0
+        assert not (moved / "lock").is_symlink()
+        assert (pdir / "lock").is_symlink()
+        assert not (pdir / "fingerprint.json").exists()
+        monkeypatch.setattr(cores, "firefox_native_lock_guard", orig_guard)
+
+        # Restore original profile dir for sub-case 4.
+        pdir.rename(replacement)
+        moved.rename(pdir)
+
+    # Sub-case 4: pre-write swap right after resolve_camoufox_launch_target blocks write/launch.
+    replacement4 = tmp_path / "strict_repl4"
+    moved4 = tmp_path / "strict_moved4"
+    replacement4.mkdir()
+    orig_resolve = cookie_tool.resolve_camoufox_launch_target
+
+    def swapping_resolve(name: str, profile_dir: Path, bound_core: str):
+        res = orig_resolve(name, profile_dir, bound_core)
+        profile_dir.rename(moved4)
+        replacement4.rename(profile_dir)
+        return res
+
+    monkeypatch.setattr(cookie_tool, "resolve_camoufox_launch_target", swapping_resolve)
+    with pytest.raises(cores.CoreError, match="identity changed"):
+        asyncio.run(cookie_tool._run("export", "strict_p", "linux", [], "camoufox"))
+    assert fp_writes == 0 and open_calls == 0
+    assert not (pdir / "fingerprint.json").exists()
+    monkeypatch.setattr(cookie_tool, "resolve_camoufox_launch_target", orig_resolve)
+
+    # Sub-case 5: brand-new absent profile still passes strict verification and launches.
+    res = asyncio.run(cookie_tool._run("export", "NoDirProf", "linux", [], "camoufox"))
+    assert res == {"cookies": []}
+    assert fp_writes == 1 and open_calls == 1

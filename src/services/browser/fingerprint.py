@@ -303,6 +303,9 @@ def load_or_create(profile_dir: str, os_type: str, *, persist: bool = True) -> d
 
     fingerprint = generate_fingerprint(os=os_type)
     if persist:
+        from .lease import verify_profile_lease_dir
+
+        verify_profile_lease_dir(profile_dir)
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(
             json.dumps({"os": os_type, "fingerprint": fingerprint}),
