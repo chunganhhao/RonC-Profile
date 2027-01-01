@@ -3187,16 +3187,22 @@ def test_final_migration_digest_blocks_concurrent_addition_and_walk_error(monkey
         "dig_post_exp",
         "dig_post_imp",
         "dig_post_run",
+        "dig_rw_exp",
+        "dig_rw_imp",
+        "dig_rw_run",
+        "dig_ctime_c",
     )
     pm = ProfileManager()
     for name in names:
         p = data_dir / name
         p.mkdir()
         (p / "compatibility.ini").write_text(f"[Compatibility]\nLastVersion={legacy_ver}_1/1\n")
-        if name.startswith("dig_post_"):
+        if name.startswith(("dig_post_", "dig_rw_")):
             sub = p / "storage"
             sub.mkdir()
             (sub / "a.dat").write_bytes(b"nested")
+        if name.startswith("dig_rw_") or name == "dig_ctime_c":
+            (p / "places.sqlite").write_bytes(b"old")
         pm.profiles[name] = Profile(name, os_type="linux", engine="camoufox", core_version=ver)
         pm._profile_instance_id[name] = f"inst-{name}"
     pm.save_profiles(strict=True)
@@ -3335,13 +3341,16 @@ def test_final_migration_digest_blocks_concurrent_addition_and_walk_error(monkey
         assert walk_inject_count == 1
         assert browser_calls == 0
 
-    # Subcase C (R10 #3): on call #3's second (post-hash) walk, add root places.sqlite
-    # after root was already listed while descending into storage/.
+    # Subcase C (R10 #3) and C2 (R11 #1): on call #3's second (post-hash) walk,
+    # add or rewrite root places.sqlite while descending into storage/.
     monkeypatch.setattr(cores, "_file_sha256", real_sha)
     for name, mode in (
         ("dig_post_exp", "export"),
         ("dig_post_imp", "import"),
         ("dig_post_run", "runner"),
+        ("dig_rw_exp", "export"),
+        ("dig_rw_imp", "import"),
+        ("dig_rw_run", "runner"),
     ):
         pdir = data_dir / name
         digest_state["calls"] = 0
@@ -3350,7 +3359,7 @@ def test_final_migration_digest_blocks_concurrent_addition_and_walk_error(monkey
         armed_walk_count = 0
         post_inject_count = 0
 
-        def walk_add_root_during_subdir(top, *args, _pdir=pdir, **kwargs):
+        def walk_mutate_root_during_subdir(top, *args, _pdir=pdir, **kwargs):
             nonlocal armed_walk_count, post_inject_count
             is_second_walk = False
             if digest_state["armed"] and Path(top) == _pdir:
@@ -3362,7 +3371,7 @@ def test_final_migration_digest_blocks_concurrent_addition_and_walk_error(monkey
                     (_pdir / "places.sqlite").write_bytes(b"sqlite")
                 yield base, dirs, files
 
-        monkeypatch.setattr(cores.os, "walk", walk_add_root_during_subdir)
+        monkeypatch.setattr(cores.os, "walk", walk_mutate_root_during_subdir)
         if mode == "runner":
             emitted = []
             monkeypatch.setattr(runner, "_safe_print", emitted.append)
@@ -3377,6 +3386,42 @@ def test_final_migration_digest_blocks_concurrent_addition_and_walk_error(monkey
         assert digest_state["gen_calls"] == 1
         assert digest_state["calls"] == 3
         assert post_inject_count == 1
+        assert browser_calls == 0
+
+    # Subcase C3 (R11 #1): POSIX equal-length mtime-preserving rewrite after hashing advances st_ctime_ns.
+    if os.name != "nt":
+        import time
+
+        pdir = data_dir / "dig_ctime_c"
+        digest_state["calls"] = 0
+        digest_state["armed"] = False
+        digest_state["gen_calls"] = 0
+        ctime_inject_count = 0
+
+        def sha_then_rewrite_same_mtime(path, _pdir=pdir):
+            nonlocal ctime_inject_count
+            out = real_sha(path)
+            target = Path(path)
+            if (
+                digest_state["armed"]
+                and ctime_inject_count == 0
+                and target == _pdir / "places.sqlite"
+            ):
+                ctime_inject_count += 1
+                orig_st = os.lstat(target)
+                time.sleep(0.015)
+                with open(target, "r+b") as fh:
+                    fh.write(b"new")
+                os.utime(target, ns=(orig_st.st_atime_ns, orig_st.st_mtime_ns))
+            return out
+
+        monkeypatch.setattr(cores.os, "walk", real_walk)
+        monkeypatch.setattr(cores, "_file_sha256", sha_then_rewrite_same_mtime)
+        with pytest.raises(cores.CoreError, match="changed during migration verification"):
+            asyncio.run(cookie_tool._run("export", "dig_ctime_c", "linux", [], "camoufox"))
+        assert digest_state["gen_calls"] == 1
+        assert digest_state["calls"] == 3
+        assert ctime_inject_count == 1
         assert browser_calls == 0
 
     assert digest_depths and all(d == 0 for d in digest_depths)

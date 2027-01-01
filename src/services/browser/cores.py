@@ -1168,9 +1168,13 @@ def _dir_sig(st: os.stat_result) -> tuple[int, int, int, int]:
     return (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns)
 
 
+def _file_sig(st: os.stat_result) -> tuple[int, int, int, int, int]:
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
 def _snapshot_profile_tree_metadata(
     source: Path,
-) -> tuple[dict[str, tuple[int, int, int, int]], dict[str, tuple[int, int, int, int]]]:
+) -> tuple[dict[str, tuple[int, int, int, int]], dict[str, tuple[int, int, int, int, int]]]:
     """Strict, no-follow metadata snapshot matching backup_and_apply()'s traversal rules."""
     from ..profile.transfer import is_widevine_cdm_dir_name
 
@@ -1196,7 +1200,7 @@ def _snapshot_profile_tree_metadata(
 
     dir_sigs: dict[str, tuple[int, int, int, int]] = {".": _dir_sig(root_st)}
     dir_entries: dict[str, frozenset[str]] = {}
-    files: dict[str, tuple[int, int, int, int]] = {}
+    files: dict[str, tuple[int, int, int, int, int]] = {}
     for base, dirs, names in os.walk(source, followlinks=False, onerror=_raise_walk_error):
         base_path = Path(base)
         rel_base = "." if base_path == source else str(base_path.relative_to(source))
@@ -1227,7 +1231,7 @@ def _snapshot_profile_tree_metadata(
             if not stat.S_ISREG(st.st_mode):
                 raise CoreError("Profile contains non-regular files")
             rel = str((base_path / item).relative_to(source))
-            files[rel] = (st.st_dev, st.st_size, st.st_mtime_ns, st.st_ino)
+            files[rel] = _file_sig(st)
     if set(dir_entries) != set(dir_sigs):
         raise CoreError("Profile data changed during migration verification; refusing launch")
     for rel_dir, expected_sig in dir_sigs.items():
@@ -1244,6 +1248,19 @@ def _snapshot_profile_tree_metadata(
             or not stat.S_ISDIR(post_st.st_mode)
             or _dir_sig(post_st) != expected_sig
             or post_names != dir_entries[rel_dir]
+        ):
+            raise CoreError("Profile data changed during migration verification; refusing launch")
+    for rel_file, expected_file_sig in files.items():
+        try:
+            post_st = os.lstat(source / rel_file)
+        except OSError as exc:
+            raise CoreError(
+                f"Profile data became unavailable during verification: {exc.strerror or exc}"
+            ) from exc
+        if (
+            stat.S_ISLNK(post_st.st_mode)
+            or not stat.S_ISREG(post_st.st_mode)
+            or _file_sig(post_st) != expected_file_sig
         ):
             raise CoreError("Profile data changed during migration verification; refusing launch")
     return dir_sigs, files
