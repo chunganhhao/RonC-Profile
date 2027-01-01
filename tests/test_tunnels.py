@@ -5418,6 +5418,9 @@ def test_r6_p2_1_shutdown_all_gives_responsive_browsers_graceful_terminate_despi
     bl = BrowserLauncher()
     monkeypatch.setattr(launcher_mod, "wait_for_exit", lambda *_a, **_kw: None)
     actions: dict[str, list[str]] = {"b0": [], "b1": [], "b2": []}
+    responsive_done = threading.Event()
+    responsive_lock = threading.Lock()
+    responsive_remaining = {"count": 2}
 
     for idx, name in enumerate(("b0", "b1", "b2")):
         p = MagicMock(pid=71000 + idx)
@@ -5432,16 +5435,21 @@ def test_r6_p2_1_shutdown_all_gives_responsive_browsers_graceful_terminate_despi
     def _term(p, name, timeout=8):
         if name == "b0":
             actions[name].append("graceful")
-            time.sleep(min(0.08, max(0.0, float(timeout))))
+            responsive_done.wait(timeout=max(0.0, float(timeout)))
             p.kill()
         else:
             actions[name].append("graceful")
             p.poll.return_value = 0
+            with responsive_lock:
+                responsive_remaining["count"] -= 1
+                if responsive_remaining["count"] == 0:
+                    responsive_done.set()
 
     monkeypatch.setattr(launcher_mod, "terminate", _term)
-    clean = bl.shutdown_all(timeout=0.25)
+    clean = bl.shutdown_all(timeout=2.0)
+    assert responsive_done.is_set()
     assert clean is True
-    assert actions["b0"][0] == "graceful"
+    assert actions["b0"] == ["graceful", "kill"], actions
     assert actions["b1"] == ["graceful"], actions
     assert actions["b2"] == ["graceful"], actions
 
