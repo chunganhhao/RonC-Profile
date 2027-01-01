@@ -2104,22 +2104,33 @@ def test_fingerprint_write_guard_blocks_busy_lock_and_swap_during_encode(
         (repl / "fingerprint.json").write_text(sentinel, encoding="utf-8")
         monkeypatch.setattr(fingerprint, "json", real_json)
         real_write_all = fingerprint._write_all
+        real_close = os.close
         real_unlink = Path.unlink
         unlinked_paths: list[str] = []
+        written_fd: list[int] = []
 
-        def write_then_swap(fd, payload):
-            real_write_all(fd, payload)
-            pdir.rename(moved)
-            repl.rename(pdir)
+        def record_fd_and_write(fd, payload):
+            written_fd.append(fd)
+            return real_write_all(fd, payload)
+
+        def close_then_swap(fd):
+            real_close(fd)
+            if written_fd and fd == written_fd[0]:
+                written_fd.clear()
+                pdir.rename(moved)
+                repl.rename(pdir)
 
         def spy_unlink(self, *args, **kwargs):
             unlinked_paths.append(str(self))
             return real_unlink(self, *args, **kwargs)
 
-        monkeypatch.setattr(fingerprint, "_write_all", write_then_swap)
+        monkeypatch.setattr(fingerprint, "_write_all", record_fd_and_write)
+        monkeypatch.setattr(os, "close", close_then_swap)
         monkeypatch.setattr(Path, "unlink", spy_unlink)
         with profile_lease(pdir), pytest.raises(RuntimeError, match="identity changed"):
             fingerprint.load_or_create(str(pdir), "linux", persist=True)
+        assert not written_fd
+        assert moved.exists()
         assert (pdir / "fingerprint.json").read_text(encoding="utf-8") == sentinel
         assert not any(str(pdir) in p for p in unlinked_paths)
 
