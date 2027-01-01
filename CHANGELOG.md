@@ -11,6 +11,13 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); version
 - Added Docker Compose for Linux amd64 with an allowlisted build context and default seccomp/AppArmor. One container locks its private volume, cleans stale lock symlinks and checks Camoucat, fpgen and GeoIP before API startup. See the [deployment guide](docs/DEPLOY.md).
 - CI checks image layers, smoke-tests the API and reloads the saved image on PRs. Manual runs never publish. Only the current main tip updates GHCR `:main` and `:latest`; stable `vX.Y.Z` releases publish only `:X.Y.Z`, not floating minor tags. Co-authored with `@haiphamhoang` (PR #102).
 
+### Fixed
+
+- Cleaned stale Linux Camoufox transient lock symlinks (`lock`, `SingletonLock`, `SingletonCookie`, `SingletonSocket`) safely under the exclusive profile lease while keeping symlinked roots, non-allowlisted symlinks, and backup/migration active-lock checks fail-closed (#138).
+- Applied Windows `MAX_PATH` (>260-char) extended-length (`\\?\`) paths across staged profile delete, rollback restore, empty staging directory cleanup, and legacy staging detection (#139).
+- Handled Linux/Ubuntu 24.04 unprivileged user-namespace sandbox restrictions (`apparmor_restrict_unprivileged_userns=1` / `unprivileged_userns_clone=0`), preserved `--no-sandbox` when `sandbox=False`, added actionable Linux sandbox error guidance, and added the optional `FOXPROFILE_CHROME_SANDBOX` override (#140).
+- Serialized cold-start `camoucat` `_Alias` import loading to eliminate multithreaded `ModuleNotFoundError` / HTTP 500 races on `GET /api/v1/cores` while keeping discovery read-only and `application.ini` version checks fail-closed (#141).
+
 ## 2.6.1 - 2026-12-28
 
 ### Changed

@@ -32,6 +32,7 @@ from src.core.config import (
     storage_root_identity,
 )
 from src.models.profile import ENGINES
+from src.services.browser.camoucat_loader import ensure_camoucat_ready
 from src.services.browser.cores import (
     CoreError,
     ProfileStoreBusyError,
@@ -48,8 +49,6 @@ from src.utils.validation import validate_profile_name
 
 
 def _async_camoucat(**kwargs: Any) -> Any:
-    from src.services.browser.camoucat_loader import ensure_camoucat_ready
-
     ensure_camoucat_ready()
     from camoucat.async_api import AsyncCamoucat
 

@@ -1981,7 +1981,7 @@ def test_linux_sandbox_crash_raises_actionable_apparmor_error(tmp_path, monkeypa
     prof = tmp_path / "prof_crash"
     personas.save(prof, personas.generate("linux", seed=23))
 
-    # Explicit sandbox marker error raises actionable EngineError even without sysctl file.
+    # Explicit sandbox marker error with both sysctls unrestricted gives generic guidance.
     captured: list[dict] = []
     monkeypatch.setattr(
         pw,
@@ -2003,12 +2003,32 @@ def test_linux_sandbox_crash_raises_actionable_apparmor_error(tmp_path, monkeypa
     with pytest.raises(EngineError) as exc_info:
         asyncio.run(eng.start())
     msg = str(exc_info.value)
-    assert "apparmor_restrict_unprivileged_userns=1" in msg
+    assert "Linux sandbox error" in msg
     assert "FOXPROFILE_CHROME_SANDBOX=0" in msg
-    assert "AppArmor" in msg and "userns" in msg
+    assert "apparmor_restrict_unprivileged_userns=1" not in msg
 
-    # SIGABRT raises actionable EngineError when userns sandbox is restricted.
+    # unprivileged_userns_clone=0 reports that exact sysctl reason.
+    apparmor_path.write_text("0\n", encoding="ascii")
+    unpriv_path.write_text("0\n", encoding="ascii")
+    eng_clone = ChromeEngine(
+        prof,
+        platform="linux",
+        executable=exe,
+        version="148.0.7778.215",
+        sandbox=True,
+        geoip=False,
+        stealth_js=False,
+    )
+    with pytest.raises(EngineError) as exc_clone_info:
+        asyncio.run(eng_clone.start())
+    clone_msg = str(exc_clone_info.value)
+    assert "kernel.unprivileged_userns_clone=0" in clone_msg
+    assert "apparmor_restrict_unprivileged_userns=1" not in clone_msg
+    assert "FOXPROFILE_CHROME_SANDBOX=0" in clone_msg
+
+    # SIGABRT raises actionable EngineError when AppArmor userns sandbox is restricted.
     apparmor_path.write_text("1\n", encoding="ascii")
+    unpriv_path.write_text("1\n", encoding="ascii")
     monkeypatch.setattr(
         pw,
         "async_playwright",
@@ -2026,8 +2046,12 @@ def test_linux_sandbox_crash_raises_actionable_apparmor_error(tmp_path, monkeypa
         geoip=False,
         stealth_js=False,
     )
-    with pytest.raises(EngineError, match="apparmor_restrict_unprivileged_userns=1"):
+    with pytest.raises(EngineError) as exc_sigabrt_info:
         asyncio.run(eng_sigabrt.start())
+    sigabrt_msg = str(exc_sigabrt_info.value)
+    assert "kernel.apparmor_restrict_unprivileged_userns=1" in sigabrt_msg
+    assert "FOXPROFILE_CHROME_SANDBOX=0" in sigabrt_msg
+    assert "AppArmor" in sigabrt_msg and "userns" in sigabrt_msg
 
     # SIGABRT without userns restriction is left as the original error.
     apparmor_path.write_text("0\n", encoding="ascii")

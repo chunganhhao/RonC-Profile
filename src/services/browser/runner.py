@@ -40,6 +40,7 @@ from src.core.config import (
 from src.core.strings import LAUNCH_STORE_BUSY_CODE
 from src.services.browser import control, session
 from src.services.browser import display as xvfb
+from src.services.browser.camoucat_loader import ensure_camoucat_ready
 from src.services.browser.fingerprint import (
     available_gpus,
     fingerprint_path,
@@ -390,8 +391,6 @@ def _read_profile_extra(profile_name: str) -> dict:
 
 
 def _async_camoucat(**kwargs: Any) -> Any:
-    from src.services.browser.camoucat_loader import ensure_camoucat_ready
-
     ensure_camoucat_ready()
     from camoucat.async_api import AsyncCamoucat
 
@@ -584,8 +583,6 @@ def _apply_cross_os_dpr_pref(
         if persist:
             _write_pinned_dpr(user_data_dir, None)
         return ""
-    from src.services.browser.camoucat_loader import ensure_camoucat_ready
-
     ensure_camoucat_ready()
     from camoucat import coherence
     from camoucat.utils import saved_pref
@@ -638,8 +635,6 @@ def _apply_compact_camoufox_window(
     """Override Camoufox headed window geometry via config without mutating fp."""
     if headed_window_scale() >= 0.99:
         return None
-
-    from src.services.browser.camoucat_loader import ensure_camoucat_ready
 
     ensure_camoucat_ready()
     from camoucat import coherence
@@ -871,8 +866,6 @@ async def run_browser(
             cfg_override["navigator.hardwareConcurrency"] = int(nav["hardwareConcurrency"])
             if os_type == "linux":
                 try:
-                    from src.services.browser.camoucat_loader import ensure_camoucat_ready
-
                     ensure_camoucat_ready()
                     from camoucat.fingerprints import fix_navigator_arch
 
@@ -899,8 +892,6 @@ async def run_browser(
             and (vendor, renderer) in available_gpus(os_type)
         ):
             try:
-                from src.services.browser.camoucat_loader import ensure_camoucat_ready
-
                 ensure_camoucat_ready()
                 from camoucat import coherence
 
@@ -974,8 +965,6 @@ async def run_browser(
             await asyncio.to_thread(ensure_google_search, str(executable))
         with launch_stage("virtual_display"):
             if HEADLESS == "virtual":
-                from src.services.browser.camoucat_loader import ensure_camoucat_ready
-
                 ensure_camoucat_ready()
                 from camoucat.product import PRODUCT
                 from camoucore.virtdisplay import VirtualDisplay

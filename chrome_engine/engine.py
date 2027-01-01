@@ -455,13 +455,27 @@ _LINUX_SANDBOX_CRASH_MARKERS = (
 )
 
 
-def linux_userns_sandbox_restricted() -> bool:
-    if not sys.platform.startswith("linux"):
+def _sandbox_env_override() -> bool | None:
+    override = os.environ.get("FOXPROFILE_CHROME_SANDBOX", "").strip().lower()
+    if override in ("0", "false", "no", "off"):
         return False
-    return (
-        _read_linux_sysctl_flag(_LINUX_APPARMOR_USERNS_PATH) == "1"
-        or _read_linux_sysctl_flag(_LINUX_UNPRIV_USERNS_PATH) == "0"
-    )
+    if override in ("1", "true", "yes", "on"):
+        return True
+    return None
+
+
+def _linux_userns_restriction_reason() -> str | None:
+    if not sys.platform.startswith("linux"):
+        return None
+    if _read_linux_sysctl_flag(_LINUX_APPARMOR_USERNS_PATH) == "1":
+        return "kernel.apparmor_restrict_unprivileged_userns=1"
+    if _read_linux_sysctl_flag(_LINUX_UNPRIV_USERNS_PATH) == "0":
+        return "kernel.unprivileged_userns_clone=0"
+    return None
+
+
+def linux_userns_sandbox_restricted() -> bool:
+    return _linux_userns_restriction_reason() is not None
 
 
 def _is_linux_sandbox_crash(exc: BaseException) -> bool:
@@ -474,11 +488,9 @@ def _is_linux_sandbox_crash(exc: BaseException) -> bool:
 
 
 def default_sandbox() -> bool:
-    override = os.environ.get("FOXPROFILE_CHROME_SANDBOX", "").strip().lower()
-    if override in ("0", "false", "no", "off"):
-        return False
-    if override in ("1", "true", "yes", "on"):
-        return True
+    override = _sandbox_env_override()
+    if override is not None:
+        return override
     if sys.platform.startswith("linux"):
         # Chromium refuses to run sandboxed as root on Linux.
         if hasattr(os, "geteuid") and os.geteuid() == 0:
@@ -1029,8 +1041,7 @@ class ChromeEngine:
             and not self.sandbox
             and sys.platform.startswith("linux")
             and not (hasattr(os, "geteuid") and os.geteuid() == 0)
-            and os.environ.get("FOXPROFILE_CHROME_SANDBOX", "").strip().lower()
-            not in ("0", "false", "no", "off")
+            and _sandbox_env_override() is None
             and linux_userns_sandbox_restricted()
         ):
             self.warnings.append(
@@ -1380,11 +1391,19 @@ class ChromeEngine:
                     )
                 except Exception as exc:
                     if self.sandbox and _is_linux_sandbox_crash(exc):
+                        reason = _linux_userns_restriction_reason()
+                        if reason is not None:
+                            raise EngineError(
+                                "Chromium failed to start because Linux restricts unprivileged "
+                                f"user namespaces ({reason}). "
+                                "Launch with sandbox=False (or set FOXPROFILE_CHROME_SANDBOX=0), "
+                                "or configure an AppArmor userns profile for the Chrome binary. "
+                                f"Details: {exc}"
+                            ) from exc
                         raise EngineError(
-                            "Chromium failed to start because Linux restricts unprivileged "
-                            "user namespaces (kernel.apparmor_restrict_unprivileged_userns=1). "
+                            "Chromium failed to start due to a Linux sandbox error. "
                             "Launch with sandbox=False (or set FOXPROFILE_CHROME_SANDBOX=0), "
-                            f"or configure an AppArmor userns profile for the Chrome binary. "
+                            "or configure your environment to support Chromium sandboxing. "
                             f"Details: {exc}"
                         ) from exc
                     raise

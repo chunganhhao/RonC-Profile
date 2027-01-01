@@ -22,6 +22,7 @@ from ...core.config import (
     require_no_pending_delete,
 )
 from ...core.logging import get_logger
+from .camoucat_loader import ensure_camoucat_ready
 
 logger = get_logger("browser.fingerprint")
 
@@ -42,8 +43,6 @@ def fingerprint_path(profile_dir: str) -> str:
 def available_gpus(os_type: str) -> list[tuple[str, str]]:
     """Return sorted, non-software, OS-coherent (vendor, renderer) GPU pairs for `os_type`."""
     try:
-        from .camoucat_loader import ensure_camoucat_ready
-
         ensure_camoucat_ready()
         from camoucat import coherence
         from camoucat.fingerprints import is_software_renderer
@@ -71,8 +70,6 @@ def available_gpus(os_type: str) -> list[tuple[str, str]]:
 def available_cores(os_type: str, gpu_renderer: str = "") -> list[int]:
     """Return valid CPU core counts for `os_type` and `gpu_renderer` per camoucat.coherence."""
     try:
-        from .camoucat_loader import ensure_camoucat_ready
-
         ensure_camoucat_ready()
         from camoucat import coherence
         from camoucat.fingerprints import PLAUSIBLE_CORE_COUNTS
@@ -96,8 +93,6 @@ def generate_coherent_fingerprint(
     base_fp: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Generate or customize a fingerprint and validate it through Camoufox's coherence rules."""
-    from .camoucat_loader import ensure_camoucat_ready
-
     ensure_camoucat_ready()
     from camoucat import coherence
     from camoucat.fingerprints import (
@@ -302,8 +297,6 @@ def load_or_create(profile_dir: str, os_type: str, *, persist: bool = True) -> d
             logger.info("Fingerprint OS changed for %s, regenerating", profile_dir)
         except (OSError, ValueError) as e:
             logger.warning("Unreadable fingerprint in %s (%s), regenerating", path, e)
-
-    from .camoucat_loader import ensure_camoucat_ready
 
     ensure_camoucat_ready()
     from camoucat.fingerprints import generate_fingerprint

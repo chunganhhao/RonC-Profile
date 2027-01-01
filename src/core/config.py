@@ -96,6 +96,13 @@ def _win_long_path(path: str | os.PathLike[str]) -> pathlib.Path:
     return pathlib.Path(_win_long_path_str(path))
 
 
+def _rename_path(src: pathlib.Path, dst: pathlib.Path) -> None:
+    if os.name == "nt" and pathlib.Path.rename is _ORIG_PATH_RENAME:
+        os.rename(_win_long_path_str(src), _win_long_path_str(dst))
+    else:
+        src.rename(dst)
+
+
 def _rmtree_win_long(
     path: str | os.PathLike[str],
     *,
@@ -115,7 +122,9 @@ def _rmtree_win_long(
         rmtree_fn(target, ignore_errors=ignore_errors)
         return
 
-    def _clear_readonly(func: Callable[..., object], p: str | os.PathLike[str], exc: BaseException):
+    def _clear_readonly(
+        func: Callable[..., object], p: str | os.PathLike[str], exc: BaseException
+    ) -> None:
         if not isinstance(exc, PermissionError):
             if ignore_errors:
                 return
@@ -135,7 +144,11 @@ def _rmtree_win_long(
         rmtree_fn(os.fspath(target), ignore_errors=False, onexc=_clear_readonly)
     else:
 
-        def _onerror(func: Callable[..., object], p: str, exc_info: tuple) -> None:
+        def _onerror(
+            func: Callable[..., object],
+            p: str,
+            exc_info: tuple[type[BaseException], BaseException, object],
+        ) -> None:
             _clear_readonly(func, p, exc_info[1])
 
         rmtree_fn(os.fspath(target), ignore_errors=False, onerror=_onerror)
@@ -1096,12 +1109,7 @@ class PinnedStorageRoot:
             if self.fd is not None and pathlib.Path.rename is _ORIG_PATH_RENAME:
                 os.rename(src_name, dst_name, src_dir_fd=self.fd, dst_dir_fd=self.fd)
             else:
-                src = self.data_dir / src_name
-                dst = self.data_dir / dst_name
-                if os.name == "nt" and pathlib.Path.rename is _ORIG_PATH_RENAME:
-                    os.rename(_win_long_path_str(src), _win_long_path_str(dst))
-                else:
-                    src.rename(dst)
+                _rename_path(self.data_dir / src_name, self.data_dir / dst_name)
         except OSError:
             self.verify()
             raise
@@ -1169,12 +1177,7 @@ class PinnedStorageRoot:
                 finally:
                     os.close(sub_fd)
             else:
-                src = self.data_dir / src_name
-                dst = self.data_dir / subdir_name / dst_name
-                if os.name == "nt" and pathlib.Path.rename is _ORIG_PATH_RENAME:
-                    os.rename(_win_long_path_str(src), _win_long_path_str(dst))
-                else:
-                    src.rename(dst)
+                _rename_path(self.data_dir / src_name, self.data_dir / subdir_name / dst_name)
         except OSError:
             self.verify()
             raise
@@ -1196,12 +1199,9 @@ class PinnedStorageRoot:
                     for fd in reversed(fds):
                         os.close(fd)
             else:
-                src = self.data_dir.joinpath(*subdir_parts) / src_name
-                dst = self.data_dir / dst_name
-                if os.name == "nt" and pathlib.Path.rename is _ORIG_PATH_RENAME:
-                    os.rename(_win_long_path_str(src), _win_long_path_str(dst))
-                else:
-                    src.rename(dst)
+                _rename_path(
+                    self.data_dir.joinpath(*subdir_parts) / src_name, self.data_dir / dst_name
+                )
         except OSError:
             self.verify()
             raise
@@ -1257,12 +1257,7 @@ class PinnedStorageRoot:
                 stage_root_lp.mkdir(mode=0o700, exist_ok=True)
                 slot_lp.mkdir(mode=0o700)
                 (slot_lp / "meta.json").write_bytes(meta_bytes)
-                src = self.data_dir / name
-                dst = slot_path / "payload"
-                if os.name == "nt" and pathlib.Path.rename is _ORIG_PATH_RENAME:
-                    os.rename(_win_long_path_str(src), _win_long_path_str(dst))
-                else:
-                    src.rename(dst)
+                _rename_path(self.data_dir / name, slot_path / "payload")
             except BaseException:
                 with contextlib.suppress(OSError):
                     _rmtree_win_long(slot_path)
@@ -1297,12 +1292,7 @@ class PinnedStorageRoot:
             finally:
                 os.close(stage_fd)
         else:
-            src = entry.path / "payload"
-            dst = self.data_dir / target_name
-            if os.name == "nt" and pathlib.Path.rename is _ORIG_PATH_RENAME:
-                os.rename(_win_long_path_str(src), _win_long_path_str(dst))
-            else:
-                src.rename(dst)
+            _rename_path(entry.path / "payload", self.data_dir / target_name)
             with contextlib.suppress(OSError):
                 _win_long_path(entry.path / "meta.json").unlink(missing_ok=True)
                 _win_long_path(entry.path).rmdir()
