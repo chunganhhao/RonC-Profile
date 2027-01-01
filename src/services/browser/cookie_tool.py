@@ -37,6 +37,7 @@ from src.services.browser.cores import (
     CoreError,
     ProfileStoreBusyError,
     cleanup_stale_transient_lockfiles,
+    ensure_pinned_new_profile_dir,
     resolve_camoufox_launch_target,
     verify_profile_ready_for_camoufox,
 )
@@ -148,9 +149,11 @@ async def _run(
             executable, pending_migration = resolve_camoufox_launch_target(
                 profile_name, Path(profile_dir), version
             )
-            had_fp = Path(fingerprint_path(profile_dir)).exists()
             _prepare_storage()
             verify_profile_ready_for_camoufox(Path(profile_dir), require_lease=True)
+            if not pending_migration:
+                ensure_pinned_new_profile_dir(Path(profile_dir), require_lease=True)
+            had_fp = Path(fingerprint_path(profile_dir)).exists()
             fp = load_or_create(profile_dir, os_type, persist=not pending_migration)
             pin_profile_lease_dir(profile_dir)
             verify_profile_ready_for_camoufox(Path(profile_dir), require_lease=True)
@@ -159,6 +162,10 @@ async def _run(
             browser_launch_attempted = True
             async with ctx_mgr as context:
                 pin_profile_lease_dir(profile_dir)
+                try:
+                    verify_profile_lease_dir(profile_dir, require_lease=True)
+                except RuntimeError as exc:
+                    raise CoreError(str(exc)) from exc
                 if pending_migration and not had_fp and isinstance(fp, dict):
                     save_fingerprint(profile_dir, os_type, fp)
                 if action == "export":

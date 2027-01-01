@@ -33,6 +33,7 @@ from .lease import (
     firefox_native_lock_guard,
     has_profile_lease,
     held_profile_lease_identity,
+    pin_profile_lease_dir,
     profile_lease,
     verify_profile_lease_dir,
 )
@@ -584,6 +585,11 @@ def cleanup_stale_transient_lockfiles(profile_dir: Path, *, strict: bool = False
                 verify_profile_lease_dir(profile_dir)
             except RuntimeError as exc:
                 raise CoreError(str(exc)) from exc
+            _, pinned_id = held_profile_lease_identity(profile_dir)
+            if pinned_id is not None:
+                raise CoreError(
+                    "Profile directory disappeared under active lease; refusing launch"
+                ) from None
         return []
     except OSError as exc:
         if strict:
@@ -599,6 +605,10 @@ def cleanup_stale_transient_lockfiles(profile_dir: Path, *, strict: bool = False
     if not lease_held:
         raise CoreError(
             "Cannot clean transient browser lockfiles without holding the exclusive profile lease"
+        )
+    if strict and pinned_id is None:
+        raise CoreError(
+            "Profile directory appeared unexpectedly during lock verification; refusing launch"
         )
     current_id = (l_st.st_dev, l_st.st_ino)
     if pinned_id is not None and current_id != pinned_id:
@@ -774,15 +784,23 @@ def verify_profile_ready_for_camoufox(profile_dir: Path, *, require_lease: bool 
         verify_profile_lease_dir(profile_dir, require_lease=require_lease)
     except RuntimeError as exc:
         raise CoreError(str(exc)) from exc
+    held, pinned_id = held_profile_lease_identity(profile_dir)
     try:
         l_st = os.lstat(profile_dir)
     except FileNotFoundError:
+        if pinned_id is not None:
+            raise CoreError(
+                "Profile directory disappeared under active lease; refusing launch"
+            ) from None
         return
     except OSError as exc:
         raise CoreError(f"Cannot inspect profile directory before launch: {exc}") from exc
     if not stat.S_ISDIR(l_st.st_mode):
         raise CoreError("Profile path is not a valid directory before launch")
-    _, pinned_id = held_profile_lease_identity(profile_dir)
+    if held and pinned_id is None:
+        raise CoreError(
+            "Profile directory appeared unexpectedly after version verification; refusing launch"
+        )
     current_id = (l_st.st_dev, l_st.st_ino)
     if pinned_id is not None and current_id != pinned_id:
         raise CoreError("Profile directory identity changed before launch")
@@ -851,6 +869,85 @@ def verify_profile_ready_for_camoufox(profile_dir: Path, *, require_lease: bool 
         raise CoreError(str(exc)) from exc
     if not _verify_dir_identity_matches(profile_dir, current_id, pinned_id):
         raise CoreError("Profile directory identity changed before launch")
+
+
+def ensure_pinned_new_profile_dir(profile_dir: Path, *, require_lease: bool = False) -> None:
+    """Exclusively create and pin a brand-new absent profile directory before writes."""
+    try:
+        verify_profile_lease_dir(profile_dir, require_lease=require_lease)
+    except RuntimeError as exc:
+        raise CoreError(str(exc)) from exc
+    held, pinned_id = held_profile_lease_identity(profile_dir)
+    if not held or pinned_id is not None:
+        return
+    try:
+        os.lstat(profile_dir)
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        raise CoreError(f"Cannot inspect absent profile directory before creation: {exc}") from exc
+    else:
+        raise CoreError(
+            "Profile directory appeared unexpectedly after version verification; refusing launch"
+        )
+    try:
+        profile_dir.parent.mkdir(parents=True, exist_ok=True)
+        os.mkdir(profile_dir)
+    except FileExistsError as exc:
+        raise CoreError(
+            "Profile directory appeared unexpectedly before initialization; refusing launch"
+        ) from exc
+    except OSError as exc:
+        raise CoreError(f"Cannot create new profile directory: {exc}") from exc
+    if _SUPPORTS_CLEANUP_DIR_FD:
+        open_flags = (
+            os.O_RDONLY
+            | os.O_DIRECTORY
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_CLOEXEC", 0)
+        )
+        try:
+            dir_fd = os.open(profile_dir, open_flags)
+        except OSError as exc:
+            raise CoreError(f"Cannot open new profile directory for pinning: {exc}") from exc
+        try:
+            f_st = os.fstat(dir_fd)
+            opened_id = (f_st.st_dev, f_st.st_ino)
+            if os.listdir in os.supports_fd:
+                entries = os.listdir(dir_fd)
+            else:
+                entries = os.listdir(profile_dir)
+                l_st = os.lstat(profile_dir)
+                if not stat.S_ISDIR(l_st.st_mode) or (l_st.st_dev, l_st.st_ino) != opened_id:
+                    raise CoreError("New profile directory changed before pinning; refusing launch")
+            if entries:
+                raise CoreError(
+                    "New profile directory is unexpectedly non-empty before pinning; refusing launch"
+                )
+        finally:
+            os.close(dir_fd)
+    else:
+        if profile_dir.is_symlink():
+            raise CoreError("New profile directory became a symbolic link; refusing launch")
+        try:
+            l_st = os.lstat(profile_dir)
+            entries = os.listdir(profile_dir)
+        except OSError as exc:
+            raise CoreError(f"Cannot verify new profile directory before pinning: {exc}") from exc
+        if not stat.S_ISDIR(l_st.st_mode):
+            raise CoreError("New profile path is not a valid directory; refusing launch")
+        if entries:
+            raise CoreError(
+                "New profile directory is unexpectedly non-empty before pinning; refusing launch"
+            )
+        opened_id = (l_st.st_dev, l_st.st_ino)
+    pinned = pin_profile_lease_dir(profile_dir, identity=opened_id)
+    if pinned != opened_id:
+        raise CoreError("Failed to pin newly created profile directory; refusing launch")
+    try:
+        verify_profile_lease_dir(profile_dir, require_lease=require_lease)
+    except RuntimeError as exc:
+        raise CoreError(str(exc)) from exc
 
 
 def is_pending_camoufox_migration(profile_dir: Path, bound_core: str | None) -> bool:
@@ -1050,6 +1147,8 @@ def resolve_camoufox_launch_target(
     except RuntimeError as exc:
         raise CoreError(str(exc)) from exc
     lease_held = has_profile_lease(profile_dir)
+    if lease_held:
+        pin_profile_lease_dir(profile_dir)
     try:
         data_ver = inspect_camoufox_profile_version(
             profile_dir, allow_transient_lockfiles=lease_held

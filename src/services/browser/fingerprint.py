@@ -303,13 +303,16 @@ def load_or_create(profile_dir: str, os_type: str, *, persist: bool = True) -> d
 
     fingerprint = generate_fingerprint(os=os_type)
     if persist:
-        from .lease import verify_profile_lease_dir
+        from .cores import verify_profile_ready_for_camoufox
+        from .lease import is_profile_lease_held, verify_profile_lease_dir
 
         if os.path.islink(profile_dir):
             raise RuntimeError(
                 "Refusing to persist fingerprint into symbolic link profile directory"
             )
         verify_profile_lease_dir(profile_dir)
+        if is_profile_lease_held(profile_dir):
+            verify_profile_ready_for_camoufox(pathlib.Path(profile_dir), require_lease=True)
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(
             json.dumps({"os": os_type, "fingerprint": fingerprint}),

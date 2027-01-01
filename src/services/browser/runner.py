@@ -825,6 +825,7 @@ async def run_browser(
     had_lease = is_profile_lease_held(profile_dir)
     try:
         from src.services.browser.cores import (
+            ensure_pinned_new_profile_dir,
             resolve_camoufox_launch_target,
             verify_profile_ready_for_camoufox,
         )
@@ -852,13 +853,15 @@ async def run_browser(
         return 1
     try:
         verify_profile_ready_for_camoufox(pathlib.Path(profile_dir), require_lease=had_lease)
+        if had_lease and not pending_migration:
+            ensure_pinned_new_profile_dir(pathlib.Path(profile_dir), require_lease=True)
+        had_fp = pathlib.Path(fingerprint_path(profile_dir)).exists()
+        with launch_stage("fingerprint"):
+            fp = load_or_create(profile_dir, os_type, persist=not pending_migration)
+        pin_profile_lease_dir(profile_dir)
     except (ValueError, OSError, RuntimeError) as exc:
         _safe_print(f"LAUNCH_FAILED: {_compact_error(exc, 220)}")
         return 1
-    had_fp = pathlib.Path(fingerprint_path(profile_dir)).exists()
-    with launch_stage("fingerprint"):
-        fp = load_or_create(profile_dir, os_type, persist=not pending_migration)
-    pin_profile_lease_dir(profile_dir)
 
     launch_config = {
         "headless": HEADLESS,
@@ -1005,10 +1008,10 @@ async def run_browser(
                 browser_launch_attempted = True
                 context = await stack.enter_async_context(_async_camoucat(**launch_config))
                 pin_profile_lease_dir(profile_dir)
+                verify_profile_lease_dir(profile_dir, require_lease=had_lease)
             if dpr_pin_action is not None:
                 _write_pinned_dpr(profile_dir, dpr_pin_action or None)
             if pending_migration:
-                verify_profile_lease_dir(profile_dir, require_lease=had_lease)
                 if not had_fp and isinstance(fp, dict):
                     save_fingerprint(profile_dir, os_type, fp)
                 if not locale and pending_locale_region:

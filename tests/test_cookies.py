@@ -1286,3 +1286,463 @@ def test_runner_swap_during_exit_ip_blocks_geo_locale_write_and_launch(monkeypat
     assert rc == 1
     assert not (pdir / "geo_locale.json").exists()
     assert browser_calls == 0
+
+
+def test_generation_time_locks_block_fingerprint_write_and_browser(monkeypatch, tmp_path):
+    """R6 #1: locks acquired during generate_fingerprint block writes and browser entry."""
+    import sys
+
+    from src.core import config
+    from src.models.profile import Profile
+    from src.services.browser import cookie_tool, cores, fingerprint, runner
+    from src.services.browser.lease import profile_lease
+    from src.services.profile.manager import ProfileManager
+    from tests.test_core_manager import _hold_native_lock_subprocess
+
+    monkeypatch.chdir(tmp_path)
+    data_dir = tmp_path / "data"
+    pdir = data_dir / "gen_lock_p"
+    pdir.mkdir(parents=True)
+    ver = cores.CAMOUFOX_VERSION
+    (pdir / "compatibility.ini").write_text(f"[Compatibility]\nLastVersion={ver}_1/1\n")
+    exe = tmp_path / "camoucat"
+    exe.write_bytes(b"bin")
+    store = tmp_path / "profiles.json"
+
+    monkeypatch.setattr(config, "DATA_DIR", str(data_dir))
+    monkeypatch.setattr(config, "PROFILES_FILE", str(store))
+    monkeypatch.setattr(cookie_tool, "DATA_DIR", str(data_dir))
+    monkeypatch.setattr(runner, "DATA_DIR", str(data_dir))
+    monkeypatch.setattr(runner, "PROFILES_FILE", str(store))
+    pm = ProfileManager()
+    pm.profiles["gen_lock_p"] = Profile(
+        "gen_lock_p", os_type="linux", engine="camoufox", core_version=ver
+    )
+    pm.save_profiles(strict=True)
+    monkeypatch.setattr(cores, "bound_executable", lambda _eng, _ver: exe)
+    monkeypatch.setattr(fingerprint, "ensure_camoucat_ready", lambda: None)
+
+    open_calls = 0
+    browser_calls = 0
+    emitted: list[str] = []
+
+    def spy_open(*_a, **_kw):
+        nonlocal open_calls
+        open_calls += 1
+        raise AssertionError("cookie_tool must not open browser when lock appears during gen")
+
+    class ForbiddenCamoucat:
+        def __init__(self, **_kwargs):
+            nonlocal browser_calls
+            browser_calls += 1
+
+        async def __aenter__(self):
+            raise AssertionError("runner must not enter browser when lock appears during gen")
+
+        async def __aexit__(self, *_):
+            return False
+
+    monkeypatch.setattr(cookie_tool, "_open", spy_open)
+    monkeypatch.setattr(runner, "_async_camoucat", ForbiddenCamoucat)
+    monkeypatch.setattr(runner, "_safe_print", emitted.append)
+    monkeypatch.setattr(runner, "HEADLESS", True)
+
+    modes = [False]
+    if cores._SUPPORTS_CLEANUP_DIR_FD:
+        modes.append(True)
+
+    lock_name = "parent.lock" if os.name == "nt" else ".parentlock"
+    native_lock = pdir / lock_name
+    lock_link = pdir / "lock"
+
+    # Unleased caller continues to work normally.
+    unleased_dir = tmp_path / "unleased_fp"
+    monkeypatch.setitem(
+        sys.modules,
+        "camoucat.fingerprints",
+        type("FakeFp", (), {"generate_fingerprint": staticmethod(lambda os: {"os": os})})(),
+    )
+    assert fingerprint.load_or_create(str(unleased_dir), "linux", persist=True) == {"os": "linux"}
+    assert (unleased_dir / "fingerprint.json").exists()
+
+    held_procs: list = []
+    os_pid = os.getpid()
+    for use_dir_fd in modes:
+        monkeypatch.setattr(cores, "_SUPPORTS_CLEANUP_DIR_FD", use_dir_fd)
+
+        # (a) Busy native .parentlock/parent.lock acquired during generate_fingerprint.
+        held_procs.clear()
+
+        def inject_native_lock(*, os: str):
+            native_lock.write_bytes(b"")
+            held_procs.append(_hold_native_lock_subprocess(native_lock))
+            return {"os": os}
+
+        monkeypatch.setitem(
+            sys.modules,
+            "camoucat.fingerprints",
+            type("FakeFp", (), {"generate_fingerprint": staticmethod(inject_native_lock)})(),
+        )
+        try:
+            with pytest.raises(cores.CoreError, match="native profile lock"):
+                asyncio.run(cookie_tool._run("export", "gen_lock_p", "linux", [], "camoufox"))
+            assert not (pdir / "fingerprint.json").exists()
+            assert open_calls == 0
+        finally:
+            for proc in held_procs:
+                if proc.stdin:
+                    proc.stdin.close()
+                proc.wait(timeout=5)
+            held_procs.clear()
+
+        emitted.clear()
+        try:
+            with profile_lease(pdir):
+                rc = asyncio.run(runner.run_browser("gen_lock_p", "", "linux", "", "", ver))
+            assert rc == 1
+            assert any(
+                line.startswith("LAUNCH_FAILED:") and "native profile lock" in line
+                for line in emitted
+            )
+            assert not (pdir / "fingerprint.json").exists()
+            assert browser_calls == 0
+        finally:
+            for proc in held_procs:
+                if proc.stdin:
+                    proc.stdin.close()
+                proc.wait(timeout=5)
+            held_procs.clear()
+        native_lock.unlink(missing_ok=True)
+
+        # (b) Live PID symlink appearing during generate_fingerprint.
+        def inject_live_link(*, os: str):
+            _make_symlink(lock_link, f"127.0.0.1:{os_pid}")
+            return {"os": os}
+
+        monkeypatch.setitem(
+            sys.modules,
+            "camoucat.fingerprints",
+            type("FakeFp", (), {"generate_fingerprint": staticmethod(inject_live_link)})(),
+        )
+        with pytest.raises(cores.CoreError, match="browser lock artifact is present"):
+            asyncio.run(cookie_tool._run("export", "gen_lock_p", "linux", [], "camoufox"))
+        assert not (pdir / "fingerprint.json").exists()
+        assert lock_link.is_symlink()
+        assert open_calls == 0
+        lock_link.unlink()
+
+        emitted.clear()
+        with profile_lease(pdir):
+            rc = asyncio.run(runner.run_browser("gen_lock_p", "", "linux", "", "", ver))
+        assert rc == 1
+        assert any(
+            line.startswith("LAUNCH_FAILED:") and "browser lock artifact" in line
+            for line in emitted
+        )
+        assert not (pdir / "fingerprint.json").exists()
+        assert lock_link.is_symlink()
+        assert browser_calls == 0
+        lock_link.unlink()
+
+
+def test_absent_profile_exclusive_pin_and_unexpected_158_restore_rejected(monkeypatch, tmp_path):
+    """R6 #2: absent profiles exclusively create & pin; unexpected 158 restore fails closed."""
+    import sys
+    from pathlib import Path
+
+    from src.core import config
+    from src.models.profile import Profile
+    from src.services.browser import cookie_tool, cores, fingerprint
+    from src.services.browser.lease import held_profile_lease_identity, profile_lease
+    from src.services.profile.manager import ProfileManager
+
+    monkeypatch.chdir(tmp_path)
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    ver = cores.CAMOUFOX_VERSION
+    legacy = cores.CAMOUFOX_LEGACY_VERSION
+    exe = tmp_path / "camoucat"
+    exe.write_bytes(b"bin")
+    store = tmp_path / "profiles.json"
+
+    monkeypatch.setattr(config, "DATA_DIR", str(data_dir))
+    monkeypatch.setattr(config, "PROFILES_FILE", str(store))
+    monkeypatch.setattr(cookie_tool, "DATA_DIR", str(data_dir))
+    pm = ProfileManager()
+    for name in ("restored_158", "race_158", "brand_new_ok"):
+        pm.profiles[name] = Profile(name, os_type="linux", engine="camoufox", core_version=ver)
+    pm.save_profiles(strict=True)
+    monkeypatch.setattr(cores, "bound_executable", lambda _eng, _ver: exe)
+    monkeypatch.setattr(fingerprint, "ensure_camoucat_ready", lambda: None)
+    monkeypatch.setitem(
+        sys.modules,
+        "camoucat.fingerprints",
+        type("FakeFp", (), {"generate_fingerprint": staticmethod(lambda os: {"os": os})})(),
+    )
+
+    open_calls = 0
+
+    def spy_open(*_a, **_kw):
+        nonlocal open_calls
+        open_calls += 1
+
+        class _Ctx:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_):
+                return False
+
+            async def cookies(self):
+                return []
+
+        return _Ctx()
+
+    monkeypatch.setattr(cookie_tool, "_open", spy_open)
+
+    # Outcome A: unlocked 158 directory restored during storage preparation after absent resolve.
+    orig_pinned = cookie_tool.PinnedStorageRoot
+    restored_dir = data_dir / "restored_158"
+
+    class Restore158Pinned(orig_pinned):
+        def clear_resolved_import_journals(self, names, *args, **kwargs):
+            res = super().clear_resolved_import_journals(names, *args, **kwargs)
+            restored_dir.mkdir()
+            (restored_dir / "compatibility.ini").write_text(
+                f"[Compatibility]\nLastVersion={legacy}_1/1\n"
+            )
+            return res
+
+    monkeypatch.setattr(cookie_tool, "PinnedStorageRoot", Restore158Pinned)
+    with pytest.raises(cores.CoreError, match="appeared unexpectedly"):
+        asyncio.run(cookie_tool._run("export", "restored_158", "linux", [], "camoufox"))
+    assert open_calls == 0
+    assert not (restored_dir / "fingerprint.json").exists()
+    monkeypatch.setattr(cookie_tool, "PinnedStorageRoot", orig_pinned)
+
+    # Outcome B: directory appears right at the os.mkdir race boundary.
+    race_dir = data_dir / "race_158"
+    orig_mkdir = cores.os.mkdir
+
+    def race_mkdir(path, *args, **kwargs):
+        if Path(path) == race_dir:
+            orig_mkdir(path, *args, **kwargs)
+            (race_dir / "compatibility.ini").write_text(
+                f"[Compatibility]\nLastVersion={legacy}_1/1\n"
+            )
+            raise FileExistsError("simulated concurrent restore")
+        return orig_mkdir(path, *args, **kwargs)
+
+    monkeypatch.setattr(cores.os, "mkdir", race_mkdir)
+    with (
+        profile_lease(race_dir),
+        pytest.raises(cores.CoreError, match="appeared unexpectedly"),
+    ):
+        cores.ensure_pinned_new_profile_dir(race_dir, require_lease=True)
+    assert held_profile_lease_identity(race_dir)[1] is None
+    assert not (race_dir / "fingerprint.json").exists()
+    monkeypatch.setattr(cores.os, "mkdir", orig_mkdir)
+
+    # Outcome C: genuinely brand-new absent profile creates, pins, writes fp, and launches.
+    new_dir = data_dir / "brand_new_ok"
+    assert not new_dir.exists()
+    res = asyncio.run(cookie_tool._run("export", "brand_new_ok", "linux", [], "camoufox"))
+    assert res == {"cookies": []}
+    assert open_calls == 1
+    assert new_dir.is_dir()
+    assert (new_dir / "fingerprint.json").exists()
+
+
+def test_post_entry_directory_swap_blocks_deferred_writes_and_cookies(monkeypatch, tmp_path):
+    """R6 #3: swap inside __aenter__ blocks deferred writes/cookies; own native lock succeeds."""
+    from src.core import config
+    from src.models.profile import Profile
+    from src.services.browser import cookie_tool, cores, fingerprint, runner
+    from src.services.browser.lease import profile_lease
+    from src.services.profile.manager import ProfileManager
+    from tests.test_core_manager import _hold_native_lock_subprocess
+
+    monkeypatch.chdir(tmp_path)
+    data_dir = tmp_path / "data"
+    pdir = data_dir / "post_entry_p"
+    pdir.mkdir(parents=True)
+    moved = tmp_path / "post_moved_101"
+    replacement = tmp_path / "post_repl_102"
+    replacement.mkdir()
+    ver = cores.CAMOUFOX_VERSION
+    (pdir / "compatibility.ini").write_text(f"[Compatibility]\nLastVersion={ver}_1/1\n")
+    exe = tmp_path / "camoucat"
+    exe.write_bytes(b"bin")
+    store = tmp_path / "profiles.json"
+
+    monkeypatch.setattr(config, "DATA_DIR", str(data_dir))
+    monkeypatch.setattr(config, "PROFILES_FILE", str(store))
+    monkeypatch.setattr(cookie_tool, "DATA_DIR", str(data_dir))
+    monkeypatch.setattr(runner, "DATA_DIR", str(data_dir))
+    monkeypatch.setattr(runner, "PROFILES_FILE", str(store))
+    pm = ProfileManager()
+    pm.profiles["post_entry_p"] = Profile(
+        "post_entry_p", os_type="linux", engine="camoufox", core_version=ver
+    )
+    pm.save_profiles(strict=True)
+    monkeypatch.setattr(cores, "bound_executable", lambda _eng, _ver: exe)
+
+    # Sub-case A: cookie_tool with pending_migration=True & had_fp=False swaps inside __aenter__.
+    monkeypatch.setattr(
+        cookie_tool, "resolve_camoufox_launch_target", lambda *_a, **_kw: (exe, True)
+    )
+    monkeypatch.setattr(cookie_tool, "load_or_create", lambda *_a, **_kw: {"navigator": {}})
+    cookies_called = 0
+
+    def swap_open(*_a, **_kw):
+        class _Ctx:
+            async def __aenter__(self):
+                pdir.rename(moved)
+                replacement.rename(pdir)
+                return self
+
+            async def __aexit__(self, *_):
+                return False
+
+            async def cookies(self):
+                nonlocal cookies_called
+                cookies_called += 1
+                return []
+
+        return _Ctx()
+
+    monkeypatch.setattr(cookie_tool, "_open", swap_open)
+    with pytest.raises(cores.CoreError, match="identity changed"):
+        asyncio.run(cookie_tool._run("export", "post_entry_p", "linux", [], "camoufox"))
+    assert not (pdir / "fingerprint.json").exists()
+    assert cookies_called == 0
+    pdir.rename(replacement)
+    moved.rename(pdir)
+
+    # Sub-case B: runner with pending dpr_pin_action + pending_migration swaps inside __aenter__.
+    monkeypatch.setattr(cores, "resolve_camoufox_launch_target", lambda *_a, **_kw: (exe, True))
+    monkeypatch.setattr(runner, "load_or_create", lambda *_a, **_kw: {"navigator": {}})
+    monkeypatch.setattr(runner, "_apply_cross_os_dpr_pref", lambda *_a, **_kw: "2.0")
+    monkeypatch.setattr(runner, "HEADLESS", True)
+    monkeypatch.setattr(runner, "exit_ip", lambda _p: "203.0.113.10")
+    monkeypatch.setattr(runner, "pin_geoip_locale", lambda *_a, **_kw: None)
+    monkeypatch.setattr(runner, "ensure_google_search", lambda *_a, **_kw: None)
+    monkeypatch.setattr(runner, "_stable_locale_with_region", lambda *_a, **_kw: ("en-US", None))
+    emitted: list[str] = []
+    monkeypatch.setattr(runner, "_safe_print", emitted.append)
+
+    class SwapCamoucat:
+        def __init__(self, **_kwargs):
+            pass
+
+        async def __aenter__(self):
+            pdir.rename(moved)
+            replacement.rename(pdir)
+            return self
+
+        async def __aexit__(self, *_):
+            return False
+
+    monkeypatch.setattr(runner, "_async_camoucat", SwapCamoucat)
+    with profile_lease(pdir):
+        rc = asyncio.run(runner.run_browser("post_entry_p", "", "linux", "", "", ver))
+    assert rc == 1
+    assert any(line.startswith("LAUNCH_FAILED:") for line in emitted)
+    assert not (pdir / "launcher_dpr.json").exists()
+    assert not (pdir / "fingerprint.json").exists()
+    pdir.rename(replacement)
+    moved.rename(pdir)
+
+    # Sub-case C: browser holding its own native lock after entry must succeed (identity-only).
+    lock_name = "parent.lock" if os.name == "nt" else ".parentlock"
+    native_lock = pdir / lock_name
+    native_lock.write_bytes(b"")
+    proc_holder: list = []
+
+    def lock_holding_open(*_a, **_kw):
+        class _Ctx:
+            async def __aenter__(self):
+                proc_holder.append(_hold_native_lock_subprocess(native_lock))
+                return self
+
+            async def __aexit__(self, *_):
+                for p in proc_holder:
+                    if p.stdin:
+                        p.stdin.close()
+                    p.wait(timeout=5)
+                proc_holder.clear()
+                return False
+
+            async def cookies(self):
+                nonlocal cookies_called
+                cookies_called += 1
+                return []
+
+        return _Ctx()
+
+    monkeypatch.setattr(fingerprint, "save_fingerprint", lambda *_a, **_kw: None)
+    monkeypatch.setattr(cookie_tool, "_open", lock_holding_open)
+    res = asyncio.run(cookie_tool._run("export", "post_entry_p", "linux", [], "camoufox"))
+    assert res == {"cookies": []}
+    assert cookies_called == 1
+
+
+def test_runner_fingerprint_symlink_refusal_emits_launch_failed(monkeypatch, tmp_path):
+    """R6 #4: symlink refusal inside load_or_create emits LAUNCH_FAILED and exits 1."""
+    import sys
+
+    from src.core import config
+    from src.services.browser import cores, fingerprint, runner
+    from src.services.browser.lease import profile_lease
+
+    monkeypatch.chdir(tmp_path)
+    data_dir = tmp_path / "data"
+    pdir = data_dir / "sym_fp_p"
+    pdir.mkdir(parents=True)
+    moved = tmp_path / "sym_fp_moved_101"
+    other = tmp_path / "sym_fp_other_102"
+    other.mkdir()
+    ver = cores.CAMOUFOX_VERSION
+    (pdir / "compatibility.ini").write_text(f"[Compatibility]\nLastVersion={ver}_1/1\n")
+    exe = tmp_path / "camoucat"
+    exe.write_bytes(b"bin")
+    store = tmp_path / "profiles.json"
+    store.write_text(json.dumps({"sym_fp_p": {"engine": "camoufox", "core_version": ver}}))
+
+    monkeypatch.setattr(runner, "DATA_DIR", str(data_dir))
+    monkeypatch.setattr(runner, "PROFILES_FILE", str(store))
+    monkeypatch.setattr(config, "DATA_DIR", str(data_dir))
+    monkeypatch.setattr(config, "PROFILES_FILE", str(store))
+    monkeypatch.setattr(cores, "resolve_camoufox_launch_target", lambda *_a, **_kw: (exe, False))
+    monkeypatch.setattr(fingerprint, "ensure_camoucat_ready", lambda: None)
+
+    def swap_to_symlink(*, os: str):
+        pdir.rename(moved)
+        _make_symlink(pdir, other)
+        return {"os": os}
+
+    monkeypatch.setitem(
+        sys.modules,
+        "camoucat.fingerprints",
+        type("FakeFp", (), {"generate_fingerprint": staticmethod(swap_to_symlink)})(),
+    )
+
+    browser_calls = 0
+
+    class ForbiddenCamoucat:
+        def __init__(self, **_kwargs):
+            nonlocal browser_calls
+            browser_calls += 1
+
+    monkeypatch.setattr(runner, "_async_camoucat", ForbiddenCamoucat)
+    emitted: list[str] = []
+    monkeypatch.setattr(runner, "_safe_print", emitted.append)
+
+    with profile_lease(pdir):
+        rc = asyncio.run(runner.run_browser("sym_fp_p", "", "linux", "", "", ver))
+    assert rc == 1
+    failures = [line for line in emitted if line.startswith("LAUNCH_FAILED:")]
+    assert len(failures) == 1
+    assert "symbolic link" in failures[0]
+    assert not (other / "fingerprint.json").exists()
+    assert browser_calls == 0

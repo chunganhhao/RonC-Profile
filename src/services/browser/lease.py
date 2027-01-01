@@ -119,16 +119,20 @@ def _dir_identity(path: Path) -> tuple[int, int] | None:
     return (st.st_dev, st.st_ino)
 
 
-def pin_profile_lease_dir(profile_dir) -> tuple[int, int] | None:
+def pin_profile_lease_dir(
+    profile_dir, *, identity: tuple[int, int] | None = None
+) -> tuple[int, int] | None:
     """Pin the on-disk directory identity for a lease already held by this thread."""
     target = profile_dir if isinstance(profile_dir, Path) else Path(profile_dir)
-    key = (threading.get_ident(), _lease_key(target))
+    if target.is_symlink():
+        return None
+    found = _lookup_held_lease_entry(target)
+    if found is None:
+        return None
+    _, entry = found
     with _HELD_LEASE_LOCK:
-        entry = _HELD_PROFILE_LEASES.get(key)
-        if entry is None:
-            return None
         if entry[1] is None:
-            ident = _dir_identity(target)
+            ident = identity if identity is not None else _dir_identity(target)
             if ident is not None:
                 entry[1] = ident
         return entry[1]  # type: ignore[return-value]
