@@ -782,3 +782,95 @@ def test_cookie_and_runner_preserve_lock_when_native_lock_busy_or_prelaunch_fail
         rc_pre = asyncio.run(runner.run_browser("busy_p", "", "linux", "", "en-US", ver))
     assert rc_pre == 1
     assert (pdir / "lock").is_symlink()
+
+
+def test_cookie_and_runner_preserve_live_symlink_only_lock_and_clean_stale_on_exit(
+    monkeypatch, tmp_path
+):
+    import subprocess
+    import sys
+
+    from src.core import config
+    from src.services.browser import cookie_tool, cores, runner
+    from src.services.browser.lease import profile_lease
+
+    monkeypatch.chdir(tmp_path)
+    data_dir = tmp_path / "data"
+    pdir = data_dir / "sym_p"
+    pdir.mkdir(parents=True)
+    ver = cores.CAMOUFOX_VERSION
+    (pdir / "compatibility.ini").write_text(f"[Compatibility]\nLastVersion={ver}_1/1\n")
+    exe = tmp_path / "camoucat"
+    exe.write_bytes(b"bin")
+    store = tmp_path / "profiles.json"
+    store.write_text(json.dumps({"sym_p": {"engine": "camoufox", "core_version": ver}}))
+
+    monkeypatch.setattr(cookie_tool, "DATA_DIR", str(data_dir))
+    monkeypatch.setattr(runner, "DATA_DIR", str(data_dir))
+    monkeypatch.setattr(runner, "PROFILES_FILE", str(store))
+    monkeypatch.setattr(config, "DATA_DIR", str(data_dir))
+    monkeypatch.setattr(config, "PROFILES_FILE", str(store))
+    monkeypatch.setattr(cores, "resolve_camoufox_launch_target", lambda *_a, **_kw: (exe, False))
+    monkeypatch.setattr(
+        cookie_tool, "resolve_camoufox_launch_target", lambda *_a, **_kw: (exe, False)
+    )
+    monkeypatch.setattr(cookie_tool, "load_or_create", lambda *_a, **_kw: {"navigator": {}})
+    monkeypatch.setattr(runner, "load_or_create", lambda *_a, **_kw: {"navigator": {}})
+    monkeypatch.setattr(runner, "HEADLESS", True)
+    monkeypatch.setattr(runner, "exit_ip", lambda _p: "203.0.113.10")
+    monkeypatch.setattr(runner, "stable_locale", lambda *_a, **_kw: "en-US")
+    monkeypatch.setattr(runner, "pin_geoip_locale", lambda *_a, **_kw: None)
+    monkeypatch.setattr(runner, "ensure_google_search", lambda *_a, **_kw: None)
+
+    class CrashingCamoucat:
+        def __init__(self, **_kwargs):
+            pass
+
+        async def __aenter__(self):
+            raise RuntimeError("boom during enter")
+
+        async def __aexit__(self, *_):
+            return False
+
+    monkeypatch.setattr(cookie_tool, "_async_camoucat", CrashingCamoucat)
+    monkeypatch.setattr(runner, "_async_camoucat", CrashingCamoucat)
+
+    lock_path = pdir / "lock"
+    proc = subprocess.Popen(
+        [sys.executable, "-c", "import sys; sys.stdin.read()"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        for target in (f"127.0.0.1:{proc.pid}", "198.51.100.99:4242"):
+            if lock_path.is_symlink():
+                lock_path.unlink()
+            _make_symlink(lock_path, target)
+            with pytest.raises(RuntimeError, match="boom during enter"):
+                asyncio.run(cookie_tool._run("export", "sym_p", "linux", [], "camoufox"))
+            assert lock_path.is_symlink()
+
+            with profile_lease(pdir):
+                rc = asyncio.run(runner.run_browser("sym_p", "", "linux", "", "en-US", ver))
+            assert rc == 1
+            assert lock_path.is_symlink()
+    finally:
+        if proc.stdin:
+            proc.stdin.close()
+        proc.wait(timeout=5)
+
+    # Dead local PID fallback symlink is confirmed stale and cleaned up on exit for both paths.
+    if lock_path.is_symlink():
+        lock_path.unlink()
+    _make_symlink(lock_path, f"127.0.0.1:{proc.pid}")
+    with pytest.raises(RuntimeError, match="boom during enter"):
+        asyncio.run(cookie_tool._run("export", "sym_p", "linux", [], "camoufox"))
+    assert not lock_path.is_symlink()
+
+    _make_symlink(lock_path, f"127.0.0.1:{proc.pid}")
+    with profile_lease(pdir):
+        rc = asyncio.run(runner.run_browser("sym_p", "", "linux", "", "en-US", ver))
+    assert rc == 1
+    assert not lock_path.is_symlink()

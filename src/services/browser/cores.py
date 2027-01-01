@@ -35,12 +35,14 @@ from .lease import (
     profile_lease,
 )
 
-_ORIG_OS_LSTAT = os.lstat
 _SUPPORTS_CLEANUP_DIR_FD = (
     os.name != "nt"
     and hasattr(os, "O_DIRECTORY")
-    and os.lstat in os.supports_dir_fd
+    and os.open in os.supports_dir_fd
+    and os.stat in os.supports_dir_fd
+    and os.stat in os.supports_follow_symlinks
     and os.unlink in os.supports_dir_fd
+    and os.readlink in os.supports_dir_fd
 )
 
 # Reviewed paired stack. Add candidates only after compatibility/E2E review.
@@ -585,15 +587,14 @@ def cleanup_stale_transient_lockfiles(profile_dir: Path) -> list[str]:
         except OSError:
             return []
         try:
-            if os.lstat is _ORIG_OS_LSTAT:
-                f_st = os.fstat(dir_fd)
-                opened_id = (f_st.st_dev, f_st.st_ino)
-                if opened_id != current_id or (pinned_id is not None and opened_id != pinned_id):
-                    return []
+            f_st = os.fstat(dir_fd)
+            opened_id = (f_st.st_dev, f_st.st_ino)
+            if opened_id != current_id or (pinned_id is not None and opened_id != pinned_id):
+                return []
             candidates: list[str] = []
             for name in _TRANSIENT_LOCKFILES:
                 try:
-                    entry_st = os.lstat(name, dir_fd=dir_fd)
+                    entry_st = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
                 except FileNotFoundError:
                     continue
                 if stat.S_ISLNK(entry_st.st_mode):
@@ -605,7 +606,9 @@ def cleanup_stale_transient_lockfiles(profile_dir: Path) -> list[str]:
                     removed: list[str] = []
                     for name in candidates:
                         try:
-                            if not stat.S_ISLNK(os.lstat(name, dir_fd=dir_fd).st_mode):
+                            if not stat.S_ISLNK(
+                                os.stat(name, dir_fd=dir_fd, follow_symlinks=False).st_mode
+                            ):
                                 continue
                             os.unlink(name, dir_fd=dir_fd)
                             removed.append(name)
@@ -631,7 +634,8 @@ def cleanup_stale_transient_lockfiles(profile_dir: Path) -> list[str]:
                 return []
             if not stat.S_ISDIR(rechecked.st_mode):
                 return []
-            if pinned_id is not None and (rechecked.st_dev, rechecked.st_ino) != pinned_id:
+            rechecked_id = (rechecked.st_dev, rechecked.st_ino)
+            if rechecked_id != current_id or (pinned_id is not None and rechecked_id != pinned_id):
                 return []
             removed = []
             for name in candidates:

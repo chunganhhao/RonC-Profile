@@ -2,7 +2,9 @@
 
 import errno
 import hashlib
+import ipaddress
 import os
+import socket
 import stat
 import tempfile
 import threading
@@ -214,7 +216,7 @@ def _acquire_firefox_native_locks(
     for name in (".parentlock", "parent.lock"):
         if dir_fd is not None:
             try:
-                st = os.lstat(name, dir_fd=dir_fd)
+                st = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
             except FileNotFoundError:
                 continue
             if stat.S_ISLNK(st.st_mode):
@@ -271,11 +273,114 @@ def _acquire_firefox_native_locks(
             fcntl.lockf(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
 
+def _is_local_lock_host(host: str) -> bool:
+    host_clean = host[1:-1] if host.startswith("[") and host.endswith("]") else host
+    if host_clean.lower() == "localhost":
+        return True
+    try:
+        ip = ipaddress.ip_address(host_clean)
+    except ValueError:
+        with suppress(OSError):
+            return host_clean.lower() == socket.gethostname().lower()
+        return False
+    if ip.is_loopback:
+        return True
+    with suppress(OSError):
+        infos = socket.getaddrinfo(socket.gethostname(), None)
+        return str(ip) in {info[4][0].split("%")[0] for info in infos}
+    return False
+
+
+def _is_local_pid_alive(pid: int) -> bool | None:
+    if os.name == "nt":
+        import ctypes
+        from ctypes import wintypes
+
+        api = ctypes.WinDLL("kernel32", use_last_error=True)
+        api.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        api.OpenProcess.restype = wintypes.HANDLE
+        api.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+        api.GetExitCodeProcess.restype = wintypes.BOOL
+        api.CloseHandle.argtypes = [wintypes.HANDLE]
+        handle = api.OpenProcess(0x1000, False, pid)
+        if not handle:
+            err = ctypes.get_last_error()
+            if err == 5:
+                return True
+            if err == 87:
+                return False
+            return None
+        try:
+            code = wintypes.DWORD()
+            if not api.GetExitCodeProcess(handle, ctypes.byref(code)):
+                return None
+            return code.value == 259
+        finally:
+            api.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+        return True
+    except PermissionError:
+        return True
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return None
+
+
+def _verify_firefox_symlink_lock_stale(source: Path, *, dir_fd: int | None = None) -> None:
+    """Reject live or uncertain Gecko symlink-only fallback locks (<host>:<pid> without '+')."""
+    try:
+        st = (
+            os.stat("lock", dir_fd=dir_fd, follow_symlinks=False)
+            if dir_fd is not None
+            else os.lstat(source / "lock")
+        )
+    except FileNotFoundError:
+        return
+    if not stat.S_ISLNK(st.st_mode):
+        return
+    try:
+        target = (
+            os.readlink("lock", dir_fd=dir_fd)
+            if dir_fd is not None
+            else os.readlink(source / "lock")
+        )
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        if exc.errno == errno.EINVAL:
+            return
+        raise RuntimeError(f"Cannot inspect Firefox symlink lock: {exc}") from exc
+    host, sep, rest = target.rpartition(":")
+    # Gecko prefixes record-lock companion symlinks with '+'; .parentlock was already verified free.
+    if (
+        sep
+        and host
+        and rest.startswith("+")
+        and rest[1:].isascii()
+        and rest[1:].isdigit()
+        and int(rest[1:]) > 0
+    ):
+        return
+    if sep and host and rest.isascii() and rest.isdigit() and int(rest) > 0:
+        if not _is_local_lock_host(host):
+            raise RuntimeError(f"Firefox symlink lock owner is remote or uncertain: {target!r}")
+        alive = _is_local_pid_alive(int(rest))
+        if alive is False:
+            return
+        if alive is True:
+            raise RuntimeError(f"Firefox symlink lock is held by live PID {rest}")
+        raise RuntimeError(f"Firefox symlink lock PID {rest} status is uncertain")
+    raise RuntimeError(f"Firefox symlink lock target is unrecognized or uncertain: {target!r}")
+
+
 @contextmanager
 def firefox_native_lock_guard(source: Path, *, dir_fd: int | None = None):
     """Hold Firefox's persistent native lock without rejecting transient lock symlinks."""
     with ExitStack() as stack:
         _acquire_firefox_native_locks(stack, source, "camoufox", dir_fd=dir_fd)
+        _verify_firefox_symlink_lock_stale(source, dir_fd=dir_fd)
         yield
 
 
