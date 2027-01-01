@@ -11,6 +11,7 @@ The last stdout line is "RESULT:<json>".
 """
 
 import asyncio
+import contextlib
 import json
 import os
 import sys
@@ -32,7 +33,9 @@ from src.core.config import (
 )
 from src.models.profile import ENGINES
 from src.services.browser.cores import (
+    CoreError,
     ProfileStoreBusyError,
+    cleanup_stale_transient_lockfiles,
     resolve_camoufox_launch_target,
 )
 from src.services.browser.fingerprint import (
@@ -136,13 +139,18 @@ async def _run(
             _prepare_storage()
             fp = load_or_create(profile_dir, os_type, persist=not pending_migration)
             ctx_mgr = _open(profile_dir, os_type, engine, executable=executable, fp=fp)
-        async with ctx_mgr as context:
-            if pending_migration and not had_fp and isinstance(fp, dict):
-                save_fingerprint(profile_dir, os_type, fp)
-            if action == "export":
-                return {"cookies": await context.cookies()}
-            await context.add_cookies(payload)
-            return {"imported": len(payload)}
+        try:
+            async with ctx_mgr as context:
+                if pending_migration and not had_fp and isinstance(fp, dict):
+                    save_fingerprint(profile_dir, os_type, fp)
+                if action == "export":
+                    return {"cookies": await context.cookies()}
+                await context.add_cookies(payload)
+                return {"imported": len(payload)}
+        finally:
+            if engine == "camoufox":
+                with contextlib.suppress(OSError, CoreError):
+                    cleanup_stale_transient_lockfiles(Path(profile_dir))
 
 
 def main() -> int:

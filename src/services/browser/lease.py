@@ -60,7 +60,8 @@ def read_lease_owner(profile_dir) -> str | None:
 
 
 def _lease_key(path) -> str:
-    return unicodedata.normalize("NFC", str(Path(path).resolve()))
+    target = path if isinstance(path, Path) else Path(path)
+    return unicodedata.normalize("NFC", str(target.resolve()))
 
 
 def _lease_file(profile_dir) -> Path:
@@ -89,6 +90,20 @@ def _lease_file(profile_dir) -> Path:
     return root / (key + ".lock")
 
 
+_HELD_LEASE_LOCK = threading.Lock()
+_HELD_PROFILE_LEASES: dict[tuple[int, str], int] = {}
+
+
+def has_profile_lease(profile_dir) -> bool:
+    """Return True iff the current thread holds `profile_lease(profile_dir)`."""
+    target = profile_dir if isinstance(profile_dir, Path) else Path(profile_dir)
+    if target.is_symlink():
+        return False
+    key = (threading.get_ident(), _lease_key(target))
+    with _HELD_LEASE_LOCK:
+        return _HELD_PROFILE_LEASES.get(key, 0) > 0
+
+
 @contextmanager
 def profile_lease(profile_dir, *, session_owner: str | None = None):
     """Take the profile lock; an empty session owner defers marker publication."""
@@ -96,6 +111,7 @@ def profile_lease(profile_dir, *, session_owner: str | None = None):
         _lease_file(profile_dir), os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600
     )
     locked = False
+    held_key: tuple[int, str] | None = None
     try:
         if os.name == "nt":
             import msvcrt
@@ -112,11 +128,21 @@ def profile_lease(profile_dir, *, session_owner: str | None = None):
 
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         locked = True
+        held_key = (threading.get_ident(), _lease_key(profile_dir))
+        with _HELD_LEASE_LOCK:
+            _HELD_PROFILE_LEASES[held_key] = _HELD_PROFILE_LEASES.get(held_key, 0) + 1
         owner = session_owner if session_owner is not None else os.environ.get(LEASE_OWNER_ENV)
         if owner:
             write_lease_owner(profile_dir, owner)
         yield
     finally:
+        if held_key is not None:
+            with _HELD_LEASE_LOCK:
+                remaining = _HELD_PROFILE_LEASES.get(held_key, 0) - 1
+                if remaining <= 0:
+                    _HELD_PROFILE_LEASES.pop(held_key, None)
+                else:
+                    _HELD_PROFILE_LEASES[held_key] = remaining
         if locked:
             if os.name == "nt":
                 os.lseek(fd, 0, 0)

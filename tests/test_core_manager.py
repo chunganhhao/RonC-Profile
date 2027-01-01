@@ -2794,3 +2794,244 @@ def test_chrome_unbound_staged_stack_drift_retains_on_prune(tmp_path, monkeypatc
     assert f"chrome:{release.FURY_159_VERSION}" in res["removed_cores"]
     assert exe.is_file()
     assert not unused.exists()
+
+
+def _make_symlink(link: Path, target: str | Path) -> None:
+    try:
+        link.symlink_to(target)
+    except OSError as exc:
+        pytest.skip(f"Symlinks unavailable on this platform: {exc}")
+
+
+def test_has_profile_lease_tracks_current_thread_and_rejects_symlink_root(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from src.services.browser.lease import has_profile_lease, profile_lease
+
+    pdir = tmp_path / "profile_a"
+    pdir.mkdir()
+    sym_root = tmp_path / "profile_sym"
+    _make_symlink(sym_root, pdir)
+
+    assert has_profile_lease(pdir) is False
+    assert has_profile_lease(sym_root) is False
+    with profile_lease(pdir):
+        assert has_profile_lease(pdir) is True
+        assert has_profile_lease(sym_root) is False
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            assert pool.submit(has_profile_lease, pdir).result() is False
+    assert has_profile_lease(pdir) is False
+
+
+def test_camoufox_transient_lock_symlink_inspection_and_cleanup(tmp_path):
+    from src.services.browser.lease import profile_lease
+
+    ver = cores.CAMOUFOX_VERSION
+    pdir = tmp_path / "p_with_ini"
+    pdir.mkdir()
+    (pdir / "compatibility.ini").write_text(f"[Compatibility]\nLastVersion={ver}_1/1\n")
+    _make_symlink(pdir / "lock", "127.0.0.1:+12345")
+    for name in ("SingletonLock", "SingletonCookie", "SingletonSocket"):
+        _make_symlink(pdir / name, "stale-target")
+
+    # Default stays fail-closed for backup/ZIP inspection.
+    with pytest.raises(ValueError, match="symbolic link"):
+        cores.inspect_camoufox_profile_version(pdir)
+
+    # Explicit opt-in tolerates only allowlisted transient lock symlinks.
+    assert cores.inspect_camoufox_profile_version(pdir, allow_transient_lockfiles=True) == ver
+
+    # Fresh profile with only a dangling lock symlink returns None when opted in.
+    fresh = tmp_path / "fresh_locked"
+    fresh.mkdir()
+    (fresh / "fingerprint.json").write_text("{}")
+    _make_symlink(fresh / "lock", "127.0.0.1:+99999")
+    assert cores.inspect_camoufox_profile_version(fresh, allow_transient_lockfiles=True) is None
+
+    # Regular file named `lock` without compatibility.ini still fails closed.
+    reg_lock_dir = tmp_path / "reg_lock_no_ini"
+    reg_lock_dir.mkdir()
+    (reg_lock_dir / "lock").write_bytes(b"not-a-symlink")
+    with pytest.raises(ValueError, match="without a valid compatibility.ini"):
+        cores.inspect_camoufox_profile_version(reg_lock_dir, allow_transient_lockfiles=True)
+
+    # Symlinked profile root, non-allowlisted symlink, compatibility.ini, and .parentlock fail closed.
+    sym_root = tmp_path / "sym_root"
+    _make_symlink(sym_root, pdir)
+    with pytest.raises(ValueError, match="symbolic link"):
+        cores.inspect_camoufox_profile_version(sym_root, allow_transient_lockfiles=True)
+
+    for bad_name in ("places.sqlite", "compatibility.ini", ".parentlock", "parent.lock", "evil"):
+        bad = tmp_path / f"bad_{bad_name}"
+        bad.mkdir()
+        (bad / "compatibility.ini").write_text(f"[Compatibility]\nLastVersion={ver}_1/1\n")
+        if bad_name == "compatibility.ini":
+            (bad / bad_name).unlink()
+        _make_symlink(bad / bad_name, tmp_path / "target")
+        with pytest.raises(ValueError, match="symbolic link"):
+            cores.inspect_camoufox_profile_version(bad, allow_transient_lockfiles=True)
+
+    # Cleanup refuses without holding profile_lease.
+    with pytest.raises(cores.CoreError, match="exclusive profile lease"):
+        cores.cleanup_stale_transient_lockfiles(pdir)
+    assert (pdir / "lock").is_symlink()
+
+    # Absent dir, file, and symlinked root return [] without touching targets.
+    assert cores.cleanup_stale_transient_lockfiles(tmp_path / "absent") == []
+    not_dir = tmp_path / "file.txt"
+    not_dir.write_text("x")
+    assert cores.cleanup_stale_transient_lockfiles(not_dir) == []
+    with profile_lease(pdir):
+        assert cores.cleanup_stale_transient_lockfiles(sym_root) == []
+        assert (pdir / "lock").is_symlink()
+
+        # Regular file/dir named like transient locks and .parentlock symlink are never unlinked.
+        keep_dir = tmp_path / "keep_non_symlinks"
+        keep_dir.mkdir()
+        (keep_dir / "lock").write_bytes(b"regular")
+        (keep_dir / "SingletonLock").mkdir()
+        _make_symlink(keep_dir / ".parentlock", "parent-target")
+        _make_symlink(keep_dir / "other", "other-target")
+        with profile_lease(keep_dir):
+            assert cores.cleanup_stale_transient_lockfiles(keep_dir) == []
+        assert (keep_dir / "lock").is_file()
+        assert (keep_dir / "SingletonLock").is_dir()
+        assert (keep_dir / ".parentlock").is_symlink()
+        assert (keep_dir / "other").is_symlink()
+
+        removed = cores.cleanup_stale_transient_lockfiles(pdir)
+        assert removed == ["lock", "SingletonLock", "SingletonCookie", "SingletonSocket"]
+        for name in removed:
+            assert not (pdir / name).is_symlink()
+            assert not (pdir / name).exists()
+
+
+def test_camoufox_launch_recovery_and_strict_pending_and_backup_guards(tmp_path, monkeypatch):
+    from src.models.profile import Profile
+    from src.services.browser.lease import profile_lease
+
+    pm, bl, data, _, _, _, _, exe_159 = _camoufox_test_env(tmp_path, monkeypatch)
+    # Non-pending profile with stale lock symlink recovers under lease, rejects without lease.
+    pdir = data / "linux_relaunch"
+    pdir.mkdir()
+    (pdir / "compatibility.ini").write_text(
+        f"[Compatibility]\nLastVersion={cores.CAMOUFOX_VERSION}_1/1\n"
+    )
+    _make_symlink(pdir / "lock", "127.0.0.1:+43210")
+    pm.profiles["linux_relaunch"] = Profile(
+        "linux_relaunch", os_type="linux", engine="camoufox", core_version=cores.CAMOUFOX_VERSION
+    )
+    pm.save_profiles(strict=True)
+
+    with pytest.raises(cores.CoreError, match="symbolic link"):
+        cores.resolve_camoufox_launch_target("linux_relaunch", pdir, cores.CAMOUFOX_VERSION)
+    assert (pdir / "lock").is_symlink()
+
+    with profile_lease(pdir):
+        exe, pending = cores.resolve_camoufox_launch_target(
+            "linux_relaunch", pdir, cores.CAMOUFOX_VERSION
+        )
+    assert exe == exe_159
+    assert pending is False
+    assert not (pdir / "lock").is_symlink()
+
+    # Non-allowlisted and .parentlock symlinks still fail closed even WITH lease.
+    for bad_name in ("evil_link", ".parentlock"):
+        _make_symlink(pdir / bad_name, "bad-target")
+        with profile_lease(pdir), pytest.raises(cores.CoreError, match="symbolic link"):
+            cores.resolve_camoufox_launch_target("linux_relaunch", pdir, cores.CAMOUFOX_VERSION)
+        (pdir / bad_name).unlink()
+
+    # Symlinked profile root fails closed even WITH lease.
+    sym_root = data / "linux_relaunch_sym"
+    _make_symlink(sym_root, pdir)
+    with profile_lease(pdir), pytest.raises(cores.CoreError, match="symbolic link"):
+        cores.resolve_camoufox_launch_target("linux_relaunch_sym", sym_root, cores.CAMOUFOX_VERSION)
+
+    # Pending 158 -> 159 migration stays True and digest/backup checks still refuse active lock.
+    pend = data / "pend_158"
+    pend.mkdir()
+    (pend / "compatibility.ini").write_text(
+        f"[Compatibility]\nLastVersion={cores.CAMOUFOX_LEGACY_VERSION}_1/1\n"
+    )
+    _make_symlink(pend / "lock", "127.0.0.1:+54321")
+    pm.profiles["pend_158"] = Profile(
+        "pend_158", os_type="linux", engine="camoufox", core_version=cores.CAMOUFOX_VERSION
+    )
+    pm._profile_instance_id["pend_158"] = "inst-pend-158"
+    pm.save_profiles(strict=True)
+    assert cores.is_pending_camoufox_migration(pend, cores.CAMOUFOX_VERSION) is True
+    with pytest.raises(cores.CoreError, match="Browser lock artifact present"):
+        cores._compute_profile_tree_digest(pend)
+    with profile_lease(pend), pytest.raises(cores.CoreError, match="Browser lock artifact present"):
+        cores.resolve_camoufox_launch_target("pend_158", pend, cores.CAMOUFOX_VERSION)
+    assert (pend / "lock").is_symlink()
+
+    if sys.platform != "win32":
+        bkp_158 = data / "bound_158_locked"
+        bkp_158.mkdir()
+        (bkp_158 / "compatibility.ini").write_text(
+            f"[Compatibility]\nLastVersion={cores.CAMOUFOX_LEGACY_VERSION}_1/1\n"
+        )
+        _make_symlink(bkp_158 / "lock", "127.0.0.1:+54322")
+        pm.profiles["bound_158_locked"] = Profile(
+            "bound_158_locked",
+            os_type="linux",
+            engine="camoufox",
+            core_version=cores.CAMOUFOX_LEGACY_VERSION,
+        )
+        pm.save_profiles(strict=True)
+        with pytest.raises((cores.CoreError, RuntimeError), match="Browser lock artifact present"):
+            cores.backup_and_apply(
+                pm,
+                bl,
+                "bound_158_locked",
+                "camoufox",
+                cores.CAMOUFOX_VERSION,
+                confirm_backup=True,
+                confirm_apply=True,
+            )
+        assert (bkp_158 / "lock").is_symlink()
+
+        unbound_158 = data / "unbound_158_locked"
+        unbound_158.mkdir()
+        (unbound_158 / "compatibility.ini").write_text(
+            f"[Compatibility]\nLastVersion={cores.CAMOUFOX_LEGACY_VERSION}_1/1\n"
+        )
+        _make_symlink(unbound_158 / "lock", "127.0.0.1:+54323")
+        pm.profiles["unbound_158_locked"] = Profile(
+            "unbound_158_locked", os_type="linux", engine="camoufox", core_version=None
+        )
+        pm.save_profiles(strict=True)
+        with pytest.raises(cores.CoreError, match="symbolic link"):
+            cores.backup_and_apply(
+                pm,
+                bl,
+                "unbound_158_locked",
+                "camoufox",
+                cores.CAMOUFOX_VERSION,
+                confirm_backup=True,
+                confirm_apply=True,
+            )
+        assert (unbound_158 / "lock").is_symlink()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="No pruning on Windows")
+def test_camoufox_prune_tolerates_stale_transient_lock_symlink(tmp_path, monkeypatch):
+    from src.models.profile import Profile
+
+    pm, bl, data, _, _, _, exe_158, _ = _camoufox_test_env(tmp_path, monkeypatch)
+    pdir = data / "unbound_locked"
+    pdir.mkdir()
+    (pdir / "compatibility.ini").write_text(
+        f"[Compatibility]\nLastVersion={cores.CAMOUFOX_LEGACY_VERSION}_1/1\n"
+    )
+    _make_symlink(pdir / "lock", "127.0.0.1:+11111")
+    pm.profiles["unbound_locked"] = Profile(
+        "unbound_locked", os_type="linux", engine="camoufox", core_version=None
+    )
+    pm.save_profiles(strict=True)
+
+    res = cores.prune_unused(pm, bl, confirm_prune=True)
+    assert res["pruned"] is True
+    assert exe_158.is_file()
