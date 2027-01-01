@@ -29,6 +29,7 @@ from ..core.config import (
 )
 from ..core.logging import get_logger
 from ..core.version import APP_VERSION
+from ..services.browser.camoucat_loader import ensure_camoucat_ready
 from ..services.profile.manager import ProfileStoreChangedError
 from ..services.vault.crypto import VaultValidationError
 from . import mcp_http
@@ -96,6 +97,8 @@ def create_app(
 
     @contextlib.asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        with contextlib.suppress(ImportError):
+            ensure_camoucat_ready()
         container.warming_scheduler.start_daemon(
             container.profile_manager,
             container.browser_launcher,

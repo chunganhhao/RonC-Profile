@@ -5,8 +5,11 @@ import os
 import tempfile
 from pathlib import Path
 
+from .camoucat_loader import ensure_camoucat_ready
+
 
 def ensure_google_search(executable: str = "") -> bool:
+    ensure_camoucat_ready()
     from camoucat.pkgman import build_file
 
     if not executable:

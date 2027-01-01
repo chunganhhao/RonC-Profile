@@ -25,6 +25,7 @@ from chrome_engine import fetch
 from chrome_engine.release import RELEASES, Asset, Release, UnsupportedPlatformError, host_platform
 
 from ...core.strings import get_string
+from .camoucat_loader import ensure_camoucat_ready
 from .lease import _lease_key, has_profile_lease, profile_lease
 
 # Reviewed paired stack. Add candidates only after compatibility/E2E review.
@@ -258,6 +259,7 @@ def _find_camoufox_binary(root: Path) -> Path | None:
 
 
 def _read_camoufox_app_version(exe: Path) -> str | None:
+    ensure_camoucat_ready()
     from camoucat.pkgman import build_file
 
     ini = build_file(exe, "application.ini")
@@ -293,6 +295,7 @@ def _staged_camoufox(version: str) -> Path | None:
 
 
 def _camoufox_override_raw() -> str | None:
+    ensure_camoucat_ready()
     from camoucat.product import PRODUCT
 
     return PRODUCT.getenv("EXECUTABLE_PATH")
@@ -305,6 +308,7 @@ def _scan_cache_entries(
     config_file = install_dir / "config.json"
     browsers_dir = install_dir / "browsers"
     if use_multiversion:
+        ensure_camoucat_ready()
         from camoucat import multiversion
 
         config_file = Path(multiversion.CONFIG_FILE)
@@ -320,6 +324,7 @@ def _scan_cache_entries(
             config = {}
     entries: list[tuple[Path, str, str]] = []
     if use_multiversion:
+        ensure_camoucat_ready()
         from camoucat.multiversion import list_installed
 
         for item in list_installed():
@@ -354,6 +359,7 @@ def _select_active_from_cache(
     *,
     browsers_dir: Path | None = None,
 ) -> Path | None:
+    ensure_camoucat_ready()
     from camoucat.browser_pin import effective_pin, matches
 
     if not config and not entries:
@@ -420,6 +426,7 @@ def resolve_camoufox_executable(
             if config.get("active_version"):
                 bdir = cdir / "browsers"
                 if use_multiversion_module and idx == 0:
+                    ensure_camoucat_ready()
                     from camoucat import multiversion
 
                     bdir = Path(multiversion.BROWSERS_DIR)
@@ -446,6 +453,7 @@ def resolve_camoufox_executable(
             bdir: Path | None = None
             cdir_eff = cdir
             if use_mv:
+                ensure_camoucat_ready()
                 from camoucat import multiversion
 
                 bdir = Path(multiversion.BROWSERS_DIR)
