@@ -6,11 +6,14 @@ import platform
 import subprocess
 import sys
 
-from camoucat import utils
-from camoucat.gpudisplay import GPU_PREFS
-from camoucat.host_rendering import host_gpu
-
+from .camoucat_loader import ensure_camoucat_ready
 from .timing import launch_stage
+
+ensure_camoucat_ready()
+
+from camoucat import utils  # noqa: E402
+from camoucat.gpudisplay import GPU_PREFS  # noqa: E402
+from camoucat.host_rendering import host_gpu  # noqa: E402
 
 # shortcut: only the tested M4/macOS/core pair; re-measure before widening.
 # Upstream probe work: https://github.com/daijro/camoufox/pull/985

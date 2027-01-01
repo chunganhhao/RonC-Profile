@@ -45,6 +45,9 @@ from src.utils.validation import validate_profile_name
 
 
 def _async_camoucat(**kwargs: Any) -> Any:
+    from src.services.browser.camoucat_loader import ensure_camoucat_ready
+
+    ensure_camoucat_ready()
     from camoucat.async_api import AsyncCamoucat
 
     return AsyncCamoucat(**kwargs)

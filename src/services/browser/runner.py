@@ -390,6 +390,9 @@ def _read_profile_extra(profile_name: str) -> dict:
 
 
 def _async_camoucat(**kwargs: Any) -> Any:
+    from src.services.browser.camoucat_loader import ensure_camoucat_ready
+
+    ensure_camoucat_ready()
     from camoucat.async_api import AsyncCamoucat
 
     return AsyncCamoucat(**kwargs)
@@ -581,6 +584,9 @@ def _apply_cross_os_dpr_pref(
         if persist:
             _write_pinned_dpr(user_data_dir, None)
         return ""
+    from src.services.browser.camoucat_loader import ensure_camoucat_ready
+
+    ensure_camoucat_ready()
     from camoucat import coherence
     from camoucat.utils import saved_pref
 
@@ -633,6 +639,9 @@ def _apply_compact_camoufox_window(
     if headed_window_scale() >= 0.99:
         return None
 
+    from src.services.browser.camoucat_loader import ensure_camoucat_ready
+
+    ensure_camoucat_ready()
     from camoucat import coherence
     from camoucat.fingerprints import (
         clamp_screen_to_display,
@@ -862,6 +871,9 @@ async def run_browser(
             cfg_override["navigator.hardwareConcurrency"] = int(nav["hardwareConcurrency"])
             if os_type == "linux":
                 try:
+                    from src.services.browser.camoucat_loader import ensure_camoucat_ready
+
+                    ensure_camoucat_ready()
                     from camoucat.fingerprints import fix_navigator_arch
 
                     tmp_nav = {
@@ -887,6 +899,9 @@ async def run_browser(
             and (vendor, renderer) in available_gpus(os_type)
         ):
             try:
+                from src.services.browser.camoucat_loader import ensure_camoucat_ready
+
+                ensure_camoucat_ready()
                 from camoucat import coherence
 
                 target_os = {"windows": "win", "macos": "mac", "linux": "lin"}.get(os_type, "win")
@@ -959,6 +974,9 @@ async def run_browser(
             await asyncio.to_thread(ensure_google_search, str(executable))
         with launch_stage("virtual_display"):
             if HEADLESS == "virtual":
+                from src.services.browser.camoucat_loader import ensure_camoucat_ready
+
+                ensure_camoucat_ready()
                 from camoucat.product import PRODUCT
                 from camoucore.virtdisplay import VirtualDisplay
 
