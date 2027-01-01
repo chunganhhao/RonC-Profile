@@ -19,7 +19,7 @@ import threading
 import time
 import uuid
 import zipfile
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 from chrome_engine import fetch
@@ -33,7 +33,9 @@ from .lease import (
     firefox_native_lock_guard,
     has_profile_lease,
     held_profile_lease_identity,
+    held_profile_lease_version,
     pin_profile_lease_dir,
+    pin_profile_lease_version,
     profile_lease,
     verify_profile_lease_dir,
 )
@@ -494,8 +496,23 @@ def resolve_camoufox_executable(
     return None, None
 
 
+def _parse_camoufox_compat_ini(content: str) -> str:
+    parser = configparser.ConfigParser()
+    try:
+        parser.read_string(content)
+    except configparser.Error as exc:
+        raise ValueError(f"Unreadable compatibility.ini: {exc}") from exc
+    raw = parser.get("Compatibility", "LastVersion", fallback="").strip()
+    if not raw:
+        raise ValueError("compatibility.ini is missing Compatibility.LastVersion")
+    ver = raw.split("_", 1)[0].strip()
+    if ver not in CAMOUFOX_RELEASES:
+        raise ValueError(f"Unrecognized Camoufox profile version: {ver!r}")
+    return ver
+
+
 def inspect_camoufox_profile_version(
-    profile_dir: Path, *, allow_transient_lockfiles: bool = False
+    profile_dir: Path, *, allow_transient_lockfiles: bool = False, dir_fd: int | None = None
 ) -> str | None:
     """Stateless, fail-closed Camoufox on-disk version check via compatibility.ini.
 
@@ -516,6 +533,50 @@ def inspect_camoufox_profile_version(
     from .session import LAUNCHER_DPR_FILE, TABS_FILE
 
     allowed_new_files = frozenset(IDENTITY_FILES) | {TABS_FILE, LAUNCHER_DPR_FILE}
+    if (
+        dir_fd is not None
+        and os.listdir in os.supports_fd
+        and os.open in os.supports_dir_fd
+        and os.stat in os.supports_dir_fd
+        and os.stat in os.supports_follow_symlinks
+    ):
+        stats: dict[str, os.stat_result] = {}
+        for name in os.listdir(dir_fd):
+            st = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+            if stat.S_ISLNK(st.st_mode):
+                if allow_transient_lockfiles and name in _TRANSIENT_LOCKFILES_SET:
+                    continue
+                raise ValueError(f"Profile contains symbolic link: {name}")
+            stats[name] = st
+
+        ini_st = stats.get("compatibility.ini")
+        if ini_st is not None:
+            if not stat.S_ISREG(ini_st.st_mode):
+                raise ValueError("compatibility.ini is not a regular file")
+            try:
+                fd = os.open(
+                    "compatibility.ini",
+                    os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0),
+                    dir_fd=dir_fd,
+                )
+                try:
+                    stream = os.fdopen(fd, "r", encoding="utf-8")
+                except BaseException:
+                    os.close(fd)
+                    raise
+                with stream:
+                    content = stream.read()
+            except (OSError, UnicodeDecodeError) as exc:
+                raise ValueError(f"Unreadable compatibility.ini: {exc}") from exc
+            return _parse_camoufox_compat_ini(content)
+
+        for name, st in stats.items():
+            if not stat.S_ISREG(st.st_mode) or name not in allowed_new_files:
+                raise ValueError(
+                    f"Profile contains browser data without a valid compatibility.ini ({name})"
+                )
+        return None
+
     if profile_dir.is_symlink():
         raise ValueError("Profile directory is a symbolic link")
     if not profile_dir.exists():
@@ -534,19 +595,11 @@ def inspect_camoufox_profile_version(
     if ini.exists():
         if not ini.is_file():
             raise ValueError("compatibility.ini is not a regular file")
-        parser = configparser.ConfigParser()
         try:
             content = ini.read_text(encoding="utf-8")
-            parser.read_string(content)
-        except (OSError, configparser.Error, UnicodeDecodeError) as exc:
+        except (OSError, UnicodeDecodeError) as exc:
             raise ValueError(f"Unreadable compatibility.ini: {exc}") from exc
-        raw = parser.get("Compatibility", "LastVersion", fallback="").strip()
-        if not raw:
-            raise ValueError("compatibility.ini is missing Compatibility.LastVersion")
-        ver = raw.split("_", 1)[0].strip()
-        if ver not in CAMOUFOX_RELEASES:
-            raise ValueError(f"Unrecognized Camoufox profile version: {ver!r}")
-        return ver
+        return _parse_camoufox_compat_ini(content)
 
     for entry in entries:
         if (
@@ -778,8 +831,36 @@ def cleanup_stale_transient_lockfiles(profile_dir: Path, *, strict: bool = False
     return removed
 
 
-def verify_profile_ready_for_camoufox(profile_dir: Path, *, require_lease: bool = False) -> None:
-    """Non-deleting pre-write/pre-entry check for lease identity, new locks, and native locks."""
+def _verify_expected_camoufox_version(
+    profile_dir: Path,
+    *,
+    dir_fd: int | None,
+    expected_id: tuple[int, int],
+    pinned_id: tuple[int, int] | None,
+) -> None:
+    has_expected, expected_ver = held_profile_lease_version(profile_dir)
+    if not has_expected:
+        return
+    try:
+        current_ver = inspect_camoufox_profile_version(
+            profile_dir, allow_transient_lockfiles=False, dir_fd=dir_fd
+        )
+    except (ValueError, OSError) as exc:
+        raise CoreError(f"Profile data changed unexpectedly during launch: {exc}") from exc
+    if current_ver != expected_ver:
+        raise CoreError(
+            f"Profile data version changed during launch ({expected_ver!r} -> {current_ver!r}); "
+            "refusing launch"
+        )
+    if not _verify_dir_identity_matches(profile_dir, expected_id, pinned_id):
+        raise CoreError("Profile directory identity changed before launch")
+
+
+@contextlib.contextmanager
+def camoufox_profile_ready_guard(
+    profile_dir: Path, *, require_lease: bool = False
+) -> Iterator[int | None]:
+    """Hold native lock guard + optional `dir_fd` after checking lease, locks, and version."""
     try:
         verify_profile_lease_dir(profile_dir, require_lease=require_lease)
     except RuntimeError as exc:
@@ -792,6 +873,7 @@ def verify_profile_ready_for_camoufox(profile_dir: Path, *, require_lease: bool 
             raise CoreError(
                 "Profile directory disappeared under active lease; refusing launch"
             ) from None
+        yield None
         return
     except OSError as exc:
         raise CoreError(f"Cannot inspect profile directory before launch: {exc}") from exc
@@ -833,13 +915,25 @@ def verify_profile_ready_for_camoufox(profile_dir: Path, *, require_lease: bool 
                     f"Refusing launch because browser lock artifact is present ({name}); "
                     "close and verify the profile first"
                 )
-            try:
-                with firefox_native_lock_guard(profile_dir, dir_fd=dir_fd):
-                    pass
-            except (OSError, RuntimeError) as exc:
-                raise CoreError(
-                    f"Refusing launch because native profile lock is busy or uncertain: {exc}"
-                ) from exc
+            with contextlib.ExitStack() as native_stack:
+                try:
+                    native_stack.enter_context(
+                        firefox_native_lock_guard(profile_dir, dir_fd=dir_fd)
+                    )
+                except (OSError, RuntimeError) as exc:
+                    raise CoreError(
+                        f"Refusing launch because native profile lock is busy or uncertain: {exc}"
+                    ) from exc
+                _verify_expected_camoufox_version(
+                    profile_dir, dir_fd=dir_fd, expected_id=opened_id, pinned_id=pinned_id
+                )
+                try:
+                    verify_profile_lease_dir(profile_dir, require_lease=require_lease)
+                except RuntimeError as exc:
+                    raise CoreError(str(exc)) from exc
+                if not _verify_dir_identity_matches(profile_dir, opened_id, pinned_id):
+                    raise CoreError("Profile directory identity changed before launch")
+                yield dir_fd
         finally:
             os.close(dir_fd)
     else:
@@ -856,19 +950,35 @@ def verify_profile_ready_for_camoufox(profile_dir: Path, *, require_lease: bool 
                 f"Refusing launch because browser lock artifact is present ({name}); "
                 "close and verify the profile first"
             )
-        try:
-            with firefox_native_lock_guard(profile_dir):
-                pass
-        except (OSError, RuntimeError) as exc:
-            raise CoreError(
-                f"Refusing launch because native profile lock is busy or uncertain: {exc}"
-            ) from exc
+        with contextlib.ExitStack() as native_stack:
+            try:
+                native_stack.enter_context(firefox_native_lock_guard(profile_dir))
+            except (OSError, RuntimeError) as exc:
+                raise CoreError(
+                    f"Refusing launch because native profile lock is busy or uncertain: {exc}"
+                ) from exc
+            _verify_expected_camoufox_version(
+                profile_dir, dir_fd=None, expected_id=current_id, pinned_id=pinned_id
+            )
+            try:
+                verify_profile_lease_dir(profile_dir, require_lease=require_lease)
+            except RuntimeError as exc:
+                raise CoreError(str(exc)) from exc
+            if not _verify_dir_identity_matches(profile_dir, current_id, pinned_id):
+                raise CoreError("Profile directory identity changed before launch")
+            yield None
     try:
         verify_profile_lease_dir(profile_dir, require_lease=require_lease)
     except RuntimeError as exc:
         raise CoreError(str(exc)) from exc
     if not _verify_dir_identity_matches(profile_dir, current_id, pinned_id):
         raise CoreError("Profile directory identity changed before launch")
+
+
+def verify_profile_ready_for_camoufox(profile_dir: Path, *, require_lease: bool = False) -> None:
+    """Non-deleting pre-write/pre-entry check for lease identity, new locks, and native locks."""
+    with camoufox_profile_ready_guard(profile_dir, require_lease=require_lease):
+        pass
 
 
 def ensure_pinned_new_profile_dir(profile_dir: Path, *, require_lease: bool = False) -> None:
@@ -1200,6 +1310,8 @@ def resolve_camoufox_launch_target(
                 verify_profile_lease_dir(profile_dir)
             except RuntimeError as exc:
                 raise CoreError(str(exc)) from exc
+            if lease_held:
+                pin_profile_lease_version(profile_dir, data_ver)
             return exe, True
     if lease_held:
         cleanup_stale_transient_lockfiles(profile_dir, strict=True)
@@ -1207,6 +1319,7 @@ def resolve_camoufox_launch_target(
             verify_profile_lease_dir(profile_dir)
         except RuntimeError as exc:
             raise CoreError(str(exc)) from exc
+        pin_profile_lease_version(profile_dir, data_ver)
     return exe, False
 
 

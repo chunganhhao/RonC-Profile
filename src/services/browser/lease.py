@@ -107,6 +107,7 @@ def _lease_file(profile_dir) -> Path:
 
 _HELD_LEASE_LOCK = threading.Lock()
 _HELD_PROFILE_LEASES: dict[tuple[int, str], list[object]] = {}
+_UNSET_VERSION = object()
 
 
 def _dir_identity(path: Path) -> tuple[int, int] | None:
@@ -149,6 +150,37 @@ def held_profile_lease_identity(profile_dir) -> tuple[bool, tuple[int, int] | No
         if entry is None or int(entry[0]) <= 0:  # type: ignore[arg-type]
             return False, None
         return True, entry[1]  # type: ignore[return-value]
+
+
+def pin_profile_lease_version(profile_dir, data_version: str | None) -> bool:
+    """Record the inspected on-disk Camoufox version (None = new) for a held lease."""
+    target = profile_dir if isinstance(profile_dir, Path) else Path(profile_dir)
+    if target.is_symlink():
+        return False
+    found = _lookup_held_lease_entry(target)
+    if found is None:
+        return False
+    _, entry = found
+    with _HELD_LEASE_LOCK:
+        if len(entry) < 4:
+            entry.append(_UNSET_VERSION)
+        entry[3] = data_version
+    return True
+
+
+def held_profile_lease_version(profile_dir) -> tuple[bool, str | None]:
+    """Return `(has_pinned_version, data_version)` for a held lease, rejecting symlinks."""
+    target = profile_dir if isinstance(profile_dir, Path) else Path(profile_dir)
+    if target.is_symlink():
+        return False, None
+    found = _lookup_held_lease_entry(target)
+    if found is None:
+        return False, None
+    _, entry = found
+    with _HELD_LEASE_LOCK:
+        if len(entry) < 4 or entry[3] is _UNSET_VERSION:
+            return False, None
+        return True, entry[3]  # type: ignore[return-value]
 
 
 def has_profile_lease(profile_dir) -> bool:
@@ -243,13 +275,15 @@ def profile_lease(profile_dir, *, session_owner: str | None = None):
         with _HELD_LEASE_LOCK:
             entry = _HELD_PROFILE_LEASES.get(held_key)
             if entry is None:
-                _HELD_PROFILE_LEASES[held_key] = [1, initial_id, raw_key]
+                _HELD_PROFILE_LEASES[held_key] = [1, initial_id, raw_key, _UNSET_VERSION]
             else:
                 entry[0] = int(entry[0]) + 1  # type: ignore[arg-type]
                 if entry[1] is None and initial_id is not None:
                     entry[1] = initial_id
                 if len(entry) < 3:
                     entry.append(raw_key)
+                if len(entry) < 4:
+                    entry.append(_UNSET_VERSION)
         owner = session_owner if session_owner is not None else os.environ.get(LEASE_OWNER_ENV)
         if owner:
             write_lease_owner(profile_dir, owner)

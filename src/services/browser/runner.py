@@ -1013,10 +1013,12 @@ async def run_browser(
                 _write_pinned_dpr(profile_dir, dpr_pin_action or None)
             if pending_migration:
                 if not had_fp and isinstance(fp, dict):
+                    verify_profile_lease_dir(profile_dir, require_lease=had_lease)
                     save_fingerprint(profile_dir, os_type, fp)
                 if not locale and pending_locale_region:
                     from chrome_engine.geo import remembered_locale
 
+                    verify_profile_lease_dir(profile_dir, require_lease=had_lease)
                     remembered_locale(
                         profile_dir, pending_locale_region, launch_config["locale"], persist=True
                     )
@@ -1166,7 +1168,17 @@ async def _async_main() -> int:
     from src.services.browser.cores import ProfileStoreBusyError, launch_binding
     from src.services.browser.gpu_probe import install_headless_gpu_probe
 
-    with profile_lease(os.path.join(os.getcwd(), DATA_DIR, sys.argv[1]), session_owner=""):
+    with contextlib.ExitStack() as lease_stack:
+        try:
+            lease_stack.enter_context(
+                profile_lease(os.path.join(os.getcwd(), DATA_DIR, sys.argv[1]), session_owner="")
+            )
+        except (BlockingIOError, PermissionError):
+            _safe_print("LAUNCH_FAILED: Profile is already running or busy in another process")
+            return 1
+        except (OSError, RuntimeError) as exc:
+            _safe_print(f"LAUNCH_FAILED: {_compact_error(exc, 220)}")
+            return 1
         try:
             with launch_stage("launch_binding"):
                 version = launch_binding(

@@ -1746,3 +1746,472 @@ def test_runner_fingerprint_symlink_refusal_emits_launch_failed(monkeypatch, tmp
     assert "symbolic link" in failures[0]
     assert not (other / "fingerprint.json").exists()
     assert browser_calls == 0
+
+
+def test_runner_post_dpr_and_post_fp_swaps_protect_migration_writes(monkeypatch, tmp_path):
+    """R7 #1: swaps during DPR or fingerprint migration writes block subsequent writes."""
+    from chrome_engine import geo
+    from src.core import config
+    from src.models.profile import Profile
+    from src.services.browser import cores, runner
+    from src.services.browser.lease import profile_lease
+    from src.services.profile.manager import ProfileManager
+
+    monkeypatch.chdir(tmp_path)
+    data_dir = tmp_path / "data"
+    pdir = data_dir / "post_dpr_p"
+    pdir.mkdir(parents=True)
+    moved = tmp_path / "post_dpr_moved_101"
+    replacement = tmp_path / "post_dpr_repl_102"
+    replacement.mkdir()
+    ver = cores.CAMOUFOX_VERSION
+    (pdir / "compatibility.ini").write_text(f"[Compatibility]\nLastVersion={ver}_1/1\n")
+    exe = tmp_path / "camoucat"
+    exe.write_bytes(b"bin")
+    store = tmp_path / "profiles.json"
+
+    monkeypatch.setattr(config, "DATA_DIR", str(data_dir))
+    monkeypatch.setattr(config, "PROFILES_FILE", str(store))
+    monkeypatch.setattr(runner, "DATA_DIR", str(data_dir))
+    monkeypatch.setattr(runner, "PROFILES_FILE", str(store))
+    pm = ProfileManager()
+    pm.profiles["post_dpr_p"] = Profile(
+        "post_dpr_p", os_type="linux", engine="camoufox", core_version=ver
+    )
+    pm.save_profiles(strict=True)
+
+    monkeypatch.setattr(cores, "resolve_camoufox_launch_target", lambda *_a, **_kw: (exe, True))
+    monkeypatch.setattr(runner, "load_or_create", lambda *_a, **_kw: {"navigator": {}})
+    monkeypatch.setattr(runner, "_apply_cross_os_dpr_pref", lambda *_a, **_kw: "2.0")
+    monkeypatch.setattr(runner, "HEADLESS", True)
+    monkeypatch.setattr(runner, "exit_ip", lambda _p: "203.0.113.10")
+    monkeypatch.setattr(runner, "pin_geoip_locale", lambda *_a, **_kw: None)
+    monkeypatch.setattr(runner, "ensure_google_search", lambda *_a, **_kw: None)
+    monkeypatch.setattr(runner, "_stable_locale_with_region", lambda *_a, **_kw: ("fr-FR", "FR"))
+
+    class EnterOk:
+        def __init__(self, **_kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_):
+            return False
+
+    monkeypatch.setattr(runner, "_async_camoucat", EnterOk)
+
+    # Sub-case A: swap 101 -> 102 immediately after replacing launcher_dpr.json.
+    fp_sentinel = '{"sentinel":"fp_102"}'
+    locale_sentinel = '{"sentinel":"locale_102"}'
+    (replacement / "fingerprint.json").write_text(fp_sentinel, encoding="utf-8")
+    (replacement / "geo_locale.json").write_text(locale_sentinel, encoding="utf-8")
+    real_write_dpr = runner._write_pinned_dpr
+    locale_calls = 0
+
+    def spy_locale(*_a, **_kw):
+        nonlocal locale_calls
+        locale_calls += 1
+
+    def swap_after_dpr(profile_dir, value):
+        real_write_dpr(profile_dir, value)
+        pdir.rename(moved)
+        replacement.rename(pdir)
+
+    monkeypatch.setattr(runner, "_write_pinned_dpr", swap_after_dpr)
+    monkeypatch.setattr(geo, "remembered_locale", spy_locale)
+    emitted: list[str] = []
+    monkeypatch.setattr(runner, "_safe_print", emitted.append)
+    with profile_lease(pdir):
+        rc = asyncio.run(runner.run_browser("post_dpr_p", "", "linux", "", "", ver))
+    assert rc == 1
+    assert any(line.startswith("LAUNCH_FAILED:") for line in emitted)
+    assert "BROWSER_STARTED" not in emitted
+    assert (pdir / "fingerprint.json").read_text(encoding="utf-8") == fp_sentinel
+    assert (pdir / "geo_locale.json").read_text(encoding="utf-8") == locale_sentinel
+    assert locale_calls == 0
+    pdir.rename(replacement)
+    moved.rename(pdir)
+
+    # Sub-case B: swap 101 -> 102 inside save_fingerprint (after fp write, before geo_locale).
+    real_save_fp = runner.save_fingerprint
+    (replacement / "geo_locale.json").write_text(locale_sentinel, encoding="utf-8")
+    monkeypatch.setattr(runner, "_write_pinned_dpr", real_write_dpr)
+
+    def swap_after_save_fp(profile_dir, os_type, fp, **kwargs):
+        real_save_fp(profile_dir, os_type, fp, **kwargs)
+        pdir.rename(moved)
+        replacement.rename(pdir)
+
+    monkeypatch.setattr(runner, "save_fingerprint", swap_after_save_fp)
+    emitted.clear()
+    with profile_lease(pdir):
+        rc = asyncio.run(runner.run_browser("post_dpr_p", "", "linux", "", "", ver))
+    assert rc == 1
+    assert any(line.startswith("LAUNCH_FAILED:") for line in emitted)
+    assert "BROWSER_STARTED" not in emitted
+    assert (pdir / "geo_locale.json").read_text(encoding="utf-8") == locale_sentinel
+    assert locale_calls == 0
+    pdir.rename(replacement)
+    moved.rename(pdir)
+
+
+@pytest.mark.parametrize("use_dir_fd", [True, False])
+def test_inplace_158_restore_into_same_dir_blocks_write_and_entry(
+    monkeypatch, tmp_path, use_dir_fd
+):
+    """R7 #2: copying a 158 compatibility.ini into the same dir inode aborts without writes."""
+    import sys
+
+    from src.core import config
+    from src.models.profile import Profile
+    from src.services.browser import cookie_tool, cores, fingerprint, runner
+    from src.services.browser.lease import profile_lease
+    from src.services.profile.manager import ProfileManager
+
+    if use_dir_fd and not cores._SUPPORTS_CLEANUP_DIR_FD:
+        pytest.skip("dir_fd not supported on this platform")
+    if not use_dir_fd:
+        monkeypatch.setattr(cores, "_SUPPORTS_CLEANUP_DIR_FD", False)
+
+    monkeypatch.chdir(tmp_path)
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    ver = cores.CAMOUFOX_VERSION
+    legacy_ver = cores.CAMOUFOX_LEGACY_VERSION
+    exe = tmp_path / "camoucat"
+    exe.write_bytes(b"bin")
+    store = tmp_path / "profiles.json"
+
+    monkeypatch.setattr(config, "DATA_DIR", str(data_dir))
+    monkeypatch.setattr(config, "PROFILES_FILE", str(store))
+    monkeypatch.setattr(cookie_tool, "DATA_DIR", str(data_dir))
+    monkeypatch.setattr(runner, "DATA_DIR", str(data_dir))
+    monkeypatch.setattr(runner, "PROFILES_FILE", str(store))
+    monkeypatch.setattr(cores, "bound_executable", lambda _eng, _ver: exe)
+    monkeypatch.setattr(fingerprint, "ensure_camoucat_ready", lambda: None)
+
+    pm = ProfileManager()
+    for name in ("inplace_c", "inplace_r", "inplace_late_c"):
+        pm.profiles[name] = Profile(name, os_type="linux", engine="camoufox", core_version=ver)
+    pm.save_profiles(strict=True)
+
+    browser_calls = 0
+
+    class ForbiddenCamoucat:
+        def __init__(self, **_kwargs):
+            nonlocal browser_calls
+            browser_calls += 1
+
+    def _make_restore_gen(target_dir):
+        def gen(*, os: str):
+            (target_dir / "compatibility.ini").write_text(
+                f"[Compatibility]\nLastVersion={legacy_ver}_1/1\n"
+            )
+            return {"os": os}
+
+        return gen
+
+    # cookie_tool: 158 restored in-place during generate_fingerprint -> no write, no entry.
+    pdir_c = data_dir / "inplace_c"
+    monkeypatch.setitem(
+        sys.modules,
+        "camoucat.fingerprints",
+        type("FakeFp", (), {"generate_fingerprint": staticmethod(_make_restore_gen(pdir_c))})(),
+    )
+    monkeypatch.setattr(cookie_tool, "_async_camoucat", ForbiddenCamoucat)
+    with pytest.raises(cores.CoreError, match="version changed"):
+        asyncio.run(cookie_tool._run("export", "inplace_c", "linux", [], "camoufox"))
+    assert not (pdir_c / "fingerprint.json").exists()
+    assert browser_calls == 0
+
+    # runner: 158 restored in-place during generate_fingerprint -> rc 1, no write, no entry.
+    pdir_r = data_dir / "inplace_r"
+    monkeypatch.setitem(
+        sys.modules,
+        "camoucat.fingerprints",
+        type("FakeFp", (), {"generate_fingerprint": staticmethod(_make_restore_gen(pdir_r))})(),
+    )
+    monkeypatch.setattr(runner, "_async_camoucat", ForbiddenCamoucat)
+    emitted: list[str] = []
+    monkeypatch.setattr(runner, "_safe_print", emitted.append)
+    with profile_lease(pdir_r):
+        rc = asyncio.run(runner.run_browser("inplace_r", "", "linux", "", "", ver))
+    assert rc == 1
+    assert any(line.startswith("LAUNCH_FAILED:") for line in emitted)
+    assert not (pdir_r / "fingerprint.json").exists()
+    assert browser_calls == 0
+
+    # Restore AFTER load_or_create succeeds (before browser entry) -> still blocked.
+    pdir_late = data_dir / "inplace_late_c"
+    monkeypatch.setitem(
+        sys.modules,
+        "camoucat.fingerprints",
+        type("FakeFp", (), {"generate_fingerprint": staticmethod(lambda *, os: {"os": os})})(),
+    )
+    real_prepare = cookie_tool.load_or_create
+
+    def load_then_restore(*args, **kwargs):
+        res = real_prepare(*args, **kwargs)
+        (pdir_late / "compatibility.ini").write_text(
+            f"[Compatibility]\nLastVersion={legacy_ver}_1/1\n"
+        )
+        return res
+
+    monkeypatch.setattr(cookie_tool, "load_or_create", load_then_restore)
+    with pytest.raises(cores.CoreError, match="version changed"):
+        asyncio.run(cookie_tool._run("export", "inplace_late_c", "linux", [], "camoufox"))
+    assert browser_calls == 0
+
+
+@pytest.mark.parametrize("use_dir_fd", [True, False])
+def test_fingerprint_write_guard_blocks_busy_lock_and_swap_during_encode(
+    monkeypatch, tmp_path, use_dir_fd
+):
+    """R7 #3: native lock or dir swap injected during json.dumps never writes fingerprint.json."""
+    import sys
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    from src.core import config
+    from src.models.profile import Profile
+    from src.services.browser import cookie_tool, cores, fingerprint, runner
+    from src.services.browser.lease import profile_lease
+    from src.services.profile.manager import ProfileManager
+    from tests.test_core_manager import _hold_native_lock_subprocess
+
+    if use_dir_fd and not cores._SUPPORTS_CLEANUP_DIR_FD:
+        pytest.skip("dir_fd not supported on this platform")
+    if not use_dir_fd:
+        monkeypatch.setattr(cores, "_SUPPORTS_CLEANUP_DIR_FD", False)
+
+    monkeypatch.chdir(tmp_path)
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    ver = cores.CAMOUFOX_VERSION
+    exe = tmp_path / "camoucat"
+    exe.write_bytes(b"bin")
+    store = tmp_path / "profiles.json"
+
+    monkeypatch.setattr(config, "DATA_DIR", str(data_dir))
+    monkeypatch.setattr(config, "PROFILES_FILE", str(store))
+    monkeypatch.setattr(cookie_tool, "DATA_DIR", str(data_dir))
+    monkeypatch.setattr(runner, "DATA_DIR", str(data_dir))
+    monkeypatch.setattr(runner, "PROFILES_FILE", str(store))
+    monkeypatch.setattr(cores, "bound_executable", lambda _eng, _ver: exe)
+    monkeypatch.setattr(fingerprint, "ensure_camoucat_ready", lambda: None)
+    monkeypatch.setitem(
+        sys.modules,
+        "camoucat.fingerprints",
+        type("FakeFp", (), {"generate_fingerprint": staticmethod(lambda *, os: {"os": os})})(),
+    )
+
+    names = ("enc_busy_c", "enc_busy_r", "enc_swap_c", "enc_swap_r")
+    pm = ProfileManager()
+    for name in names:
+        p = data_dir / name
+        p.mkdir()
+        (p / "compatibility.ini").write_text(f"[Compatibility]\nLastVersion={ver}_1/1\n")
+        pm.profiles[name] = Profile(name, os_type="linux", engine="camoufox", core_version=ver)
+    pm.save_profiles(strict=True)
+
+    browser_calls = 0
+
+    class ForbiddenCamoucat:
+        def __init__(self, **_kwargs):
+            nonlocal browser_calls
+            browser_calls += 1
+
+    monkeypatch.setattr(cookie_tool, "_async_camoucat", ForbiddenCamoucat)
+    monkeypatch.setattr(runner, "_async_camoucat", ForbiddenCamoucat)
+    real_json = fingerprint.json
+
+    # (a) Inject busy native lock during json.dumps for both cookie_tool and runner.
+    for name, is_runner in (("enc_busy_c", False), ("enc_busy_r", True)):
+        pdir = data_dir / name
+        native_lock = pdir / ("parent.lock" if os.name == "nt" else ".parentlock")
+        held_procs: list = []
+
+        def dumps_with_busy(obj, _lock=native_lock, _procs=held_procs, **kw):
+            if isinstance(obj, dict) and "fingerprint" in obj:
+                _lock.write_bytes(b"")
+                _procs.append(_hold_native_lock_subprocess(_lock))
+            return real_json.dumps(obj, **kw)
+
+        monkeypatch.setattr(
+            fingerprint, "json", SimpleNamespace(loads=real_json.loads, dumps=dumps_with_busy)
+        )
+        try:
+            if is_runner:
+                emitted: list[str] = []
+                monkeypatch.setattr(runner, "_safe_print", emitted.append)
+                with profile_lease(pdir):
+                    rc = asyncio.run(runner.run_browser(name, "", "linux", "", "", ver))
+                assert rc == 1
+                assert any(line.startswith("LAUNCH_FAILED:") for line in emitted)
+            else:
+                with pytest.raises(cores.CoreError, match="native profile lock"):
+                    asyncio.run(cookie_tool._run("export", name, "linux", [], "camoufox"))
+            assert not (pdir / "fingerprint.json").exists()
+            assert browser_calls == 0
+        finally:
+            for proc in held_procs:
+                if proc.stdin:
+                    proc.stdin.close()
+                proc.wait(timeout=5)
+
+    # (b) Inject 101 -> 102 directory swap during json.dumps for both cookie_tool and runner.
+    for name, is_runner in (("enc_swap_c", False), ("enc_swap_r", True)):
+        pdir = data_dir / name
+        moved = tmp_path / f"{name}_moved_101"
+        repl = tmp_path / f"{name}_repl_102"
+        repl.mkdir()
+        sentinel = '{"sentinel":"keep_102"}'
+        (repl / "fingerprint.json").write_text(sentinel, encoding="utf-8")
+
+        def dumps_with_swap(obj, _pdir=pdir, _moved=moved, _repl=repl, **kw):
+            if isinstance(obj, dict) and "fingerprint" in obj and not _moved.exists():
+                _pdir.rename(_moved)
+                _repl.rename(_pdir)
+            return real_json.dumps(obj, **kw)
+
+        monkeypatch.setattr(
+            fingerprint, "json", SimpleNamespace(loads=real_json.loads, dumps=dumps_with_swap)
+        )
+        if is_runner:
+            emitted = []
+            monkeypatch.setattr(runner, "_safe_print", emitted.append)
+            with profile_lease(pdir):
+                rc = asyncio.run(runner.run_browser(name, "", "linux", "", "", ver))
+            assert rc == 1
+            assert any(line.startswith("LAUNCH_FAILED:") for line in emitted)
+        else:
+            with pytest.raises(RuntimeError, match="identity changed"):
+                asyncio.run(cookie_tool._run("export", name, "linux", [], "camoufox"))
+        assert (pdir / "fingerprint.json").read_text(encoding="utf-8") == sentinel
+        assert not (moved / "fingerprint.json").exists()
+        assert browser_calls == 0
+
+    # (c) Fallback path: swap 101 -> 102 right before os.replace never overwrites or unlinks 102.
+    if not use_dir_fd:
+        pdir = data_dir / "enc_mid_replace"
+        pdir.mkdir()
+        (pdir / "compatibility.ini").write_text(f"[Compatibility]\nLastVersion={ver}_1/1\n")
+        moved = tmp_path / "enc_mid_moved_101"
+        repl = tmp_path / "enc_mid_repl_102"
+        repl.mkdir()
+        sentinel = '{"sentinel":"mid_102"}'
+        (repl / "fingerprint.json").write_text(sentinel, encoding="utf-8")
+        monkeypatch.setattr(fingerprint, "json", real_json)
+        real_write_all = fingerprint._write_all
+        real_unlink = Path.unlink
+        unlinked_paths: list[str] = []
+
+        def write_then_swap(fd, payload):
+            real_write_all(fd, payload)
+            pdir.rename(moved)
+            repl.rename(pdir)
+
+        def spy_unlink(self, *args, **kwargs):
+            unlinked_paths.append(str(self))
+            return real_unlink(self, *args, **kwargs)
+
+        monkeypatch.setattr(fingerprint, "_write_all", write_then_swap)
+        monkeypatch.setattr(Path, "unlink", spy_unlink)
+        with profile_lease(pdir), pytest.raises(RuntimeError, match="identity changed"):
+            fingerprint.load_or_create(str(pdir), "linux", persist=True)
+        assert (pdir / "fingerprint.json").read_text(encoding="utf-8") == sentinel
+        assert not any(str(pdir) in p for p in unlinked_paths)
+
+
+def test_runner_non_object_fingerprint_emits_launch_failed(monkeypatch, tmp_path):
+    """R7 #4: non-object fingerprint JSON emits LAUNCH_FAILED and preserves the file."""
+    from src.core import config
+    from src.services.browser import cores, runner
+    from src.services.browser.lease import profile_lease
+
+    monkeypatch.chdir(tmp_path)
+    data_dir = tmp_path / "data"
+    pdir = data_dir / "list_fp_p"
+    pdir.mkdir(parents=True)
+    ver = cores.CAMOUFOX_VERSION
+    (pdir / "compatibility.ini").write_text(f"[Compatibility]\nLastVersion={ver}_1/1\n")
+    fp_path = pdir / "fingerprint.json"
+    fp_path.write_text("[]", encoding="utf-8")
+    exe = tmp_path / "camoucat"
+    exe.write_bytes(b"bin")
+    store = tmp_path / "profiles.json"
+    store.write_text(json.dumps({"list_fp_p": {"engine": "camoufox", "core_version": ver}}))
+
+    monkeypatch.setattr(runner, "DATA_DIR", str(data_dir))
+    monkeypatch.setattr(runner, "PROFILES_FILE", str(store))
+    monkeypatch.setattr(config, "DATA_DIR", str(data_dir))
+    monkeypatch.setattr(config, "PROFILES_FILE", str(store))
+    monkeypatch.setattr(cores, "resolve_camoufox_launch_target", lambda *_a, **_kw: (exe, False))
+
+    browser_calls = 0
+
+    class ForbiddenCamoucat:
+        def __init__(self, **_kwargs):
+            nonlocal browser_calls
+            browser_calls += 1
+
+    monkeypatch.setattr(runner, "_async_camoucat", ForbiddenCamoucat)
+    emitted: list[str] = []
+    monkeypatch.setattr(runner, "_safe_print", emitted.append)
+
+    with profile_lease(pdir):
+        rc = asyncio.run(runner.run_browser("list_fp_p", "", "linux", "", "", ver))
+    assert rc == 1
+    failures = [line for line in emitted if line.startswith("LAUNCH_FAILED:")]
+    assert len(failures) == 1
+    assert "expected object" in failures[0]
+    assert fp_path.read_text(encoding="utf-8") == "[]"
+    assert browser_calls == 0
+
+
+def test_runner_async_main_profile_lease_contention_emits_launch_failed(
+    monkeypatch, tmp_path, capsys
+):
+    """R7 #5: profile lease contention emits a distinct LAUNCH_FAILED line and exits 1."""
+    import contextlib
+    import errno
+    import sys
+
+    from src.core import config
+    from src.services.browser import cores, runner
+
+    monkeypatch.chdir(tmp_path)
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    store = tmp_path / "profiles.json"
+    store.write_text("{}")
+
+    monkeypatch.setattr(config, "DATA_DIR", str(data_dir))
+    monkeypatch.setattr(config, "PROFILES_FILE", str(store))
+    monkeypatch.setattr(runner, "DATA_DIR", str(data_dir))
+    monkeypatch.setattr(runner, "_setup_signals", lambda *_: None)
+    monkeypatch.setattr(runner, "watch_launcher", lambda *_: True)
+    monkeypatch.setattr(sys, "argv", ["runner", "busy_cli", "None", "linux"])
+
+    @contextlib.contextmanager
+    def busy_profile_lease(*_a, **_kw):
+        raise BlockingIOError(errno.EAGAIN, "Lease is held by another process")
+        yield  # pragma: no cover
+
+    monkeypatch.setattr(runner, "profile_lease", busy_profile_lease)
+    monkeypatch.setattr(
+        cores, "launch_binding", lambda *_a, **_kw: pytest.fail("must not bind when busy")
+    )
+    monkeypatch.setattr(
+        runner, "run_browser", lambda *_a, **_kw: pytest.fail("must not start browser")
+    )
+
+    rc = asyncio.run(runner._async_main())
+    assert rc == 1
+    failures = [
+        line for line in capsys.readouterr().out.splitlines() if line.startswith("LAUNCH_FAILED:")
+    ]
+    assert len(failures) == 1
+    assert runner.LAUNCH_STORE_BUSY_CODE not in failures[0]
+    assert "Profile is already running or busy" in failures[0]

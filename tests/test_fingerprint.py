@@ -52,6 +52,15 @@ def test_corrupt_file_regenerates(tmp_path, fake_generator):
     assert fake_generator == ["linux"]
 
 
+def test_non_object_fingerprint_json_rejected_without_overwrite(tmp_path, fake_generator):
+    fp_path = tmp_path / "fingerprint.json"
+    fp_path.write_text("[]", encoding="utf-8")
+    with pytest.raises(ValueError, match="expected object, got list"):
+        fingerprint.load_or_create(str(tmp_path), "linux")
+    assert fp_path.read_text(encoding="utf-8") == "[]"
+    assert fake_generator == []
+
+
 def test_reset_and_summary(tmp_path, fake_generator):
     assert fingerprint.summary(str(tmp_path)) is None
     fingerprint.load_or_create(str(tmp_path), "windows")
