@@ -167,7 +167,7 @@ async def _run(
                 except RuntimeError as exc:
                     raise CoreError(str(exc)) from exc
                 if pending_migration and not had_fp and isinstance(fp, dict):
-                    save_fingerprint(profile_dir, os_type, fp)
+                    save_fingerprint(profile_dir, os_type, fp, expect_absent=True)
                 try:
                     verify_profile_lease_dir(profile_dir, require_lease=True)
                 except RuntimeError as exc:

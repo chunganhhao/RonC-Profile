@@ -1014,7 +1014,7 @@ async def run_browser(
             verify_profile_lease_dir(profile_dir, require_lease=had_lease)
             if pending_migration:
                 if not had_fp and isinstance(fp, dict):
-                    save_fingerprint(profile_dir, os_type, fp)
+                    save_fingerprint(profile_dir, os_type, fp, expect_absent=True)
                 if not locale and pending_locale_region:
                     from chrome_engine.geo import remembered_locale
 

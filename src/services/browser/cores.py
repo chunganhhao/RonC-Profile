@@ -1164,8 +1164,10 @@ def require_not_pending_camoufox_migration_by_name(
         require_not_pending_camoufox_migration(profile_dir, profile.core_version, action=action)
 
 
-def _compute_profile_tree_digest(source: Path) -> str:
-    """Compute deterministic SHA-256 matching backup_and_apply()'s snapshot rules."""
+def _snapshot_profile_tree_metadata(
+    source: Path,
+) -> tuple[tuple[int, int] | None, dict[str, tuple[int, int, int, int]]]:
+    """Strict, no-follow metadata snapshot matching backup_and_apply()'s traversal rules."""
     from ..profile.transfer import is_widevine_cdm_dir_name
 
     if source.is_symlink():
@@ -1174,22 +1176,63 @@ def _compute_profile_tree_digest(source: Path) -> str:
         p = source / lock
         if p.exists() or p.is_symlink():
             raise CoreError("Browser lock artifact present; close and verify the profile first")
+    if not source.exists():
+        return None, {}
+    try:
+        root_st = os.lstat(source)
+    except OSError as exc:
+        raise CoreError(
+            f"Profile data became unavailable during verification: {exc.strerror or exc}"
+        ) from exc
+    if stat.S_ISLNK(root_st.st_mode) or not stat.S_ISDIR(root_st.st_mode):
+        raise CoreError("Cannot inspect a symlinked or non-directory profile path")
+    root_id = (root_st.st_dev, root_st.st_ino)
+
+    def _raise_walk_error(exc: OSError) -> None:
+        raise CoreError(f"Profile data traversal failed: {exc.strerror or exc}") from exc
+
+    files: dict[str, tuple[int, int, int, int]] = {}
+    for base, dirs, names in os.walk(source, followlinks=False, onerror=_raise_walk_error):
+        base_path = Path(base)
+        item_stats: dict[str, os.stat_result] = {}
+        for item in dirs + names:
+            item_path = base_path / item
+            try:
+                st = os.lstat(item_path)
+            except OSError as exc:
+                raise CoreError(
+                    f"Profile data became unavailable during verification: {exc.strerror or exc}"
+                ) from exc
+            if stat.S_ISLNK(st.st_mode):
+                raise CoreError("Profile contains symbolic links; verification refused")
+            item_stats[item] = st
+        if base_path == source:
+            dirs[:] = [d for d in dirs if not is_widevine_cdm_dir_name(d)]
+        for item in names:
+            if base_path == source and item in _PERSISTENT_LOCKFILES:
+                continue
+            st = item_stats[item]
+            if not stat.S_ISREG(st.st_mode):
+                raise CoreError("Profile contains non-regular files")
+            rel = str((base_path / item).relative_to(source))
+            files[rel] = (st.st_dev, st.st_size, st.st_mtime_ns, st.st_ino)
+    return root_id, files
+
+
+def _compute_profile_tree_digest(source: Path) -> str:
+    """Compute deterministic SHA-256 matching backup_and_apply()'s snapshot rules."""
+    before_root, before_files = _snapshot_profile_tree_metadata(source)
     file_hashes: dict[str, str] = {}
-    if source.exists():
-        for base, dirs, names in os.walk(source, followlinks=False):
-            for item in dirs + names:
-                if (Path(base) / item).is_symlink():
-                    raise CoreError("Profile contains symbolic links; verification refused")
-            if Path(base) == source:
-                dirs[:] = [d for d in dirs if not is_widevine_cdm_dir_name(d)]
-            for item in names:
-                if Path(base) == source and item in _PERSISTENT_LOCKFILES:
-                    continue
-                p = Path(base) / item
-                if not p.is_file():
-                    raise CoreError("Profile contains non-regular files")
-                rel = str(p.relative_to(source))
-                file_hashes[rel] = _file_sha256(p)
+    for rel in before_files:
+        try:
+            file_hashes[rel] = _file_sha256(source / rel)
+        except OSError as exc:
+            raise CoreError(
+                f"Profile data became unavailable during verification: {exc.strerror or exc}"
+            ) from exc
+    after_root, after_files = _snapshot_profile_tree_metadata(source)
+    if (after_root, after_files) != (before_root, before_files):
+        raise CoreError("Profile data changed during migration verification; refusing launch")
     return _tree_digest_from_hashes(file_hashes)
 
 

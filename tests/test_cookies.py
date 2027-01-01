@@ -2782,7 +2782,8 @@ def test_runner_rechecks_identity_after_dpr_and_before_readiness_without_deferre
             pass
 
         async def __aenter__(self):
-            return SimpleNamespace(pages=[], on=lambda *_a: None)
+            page = SimpleNamespace(on=lambda *_a: None, is_closed=lambda: False, url="about:blank")
+            return SimpleNamespace(pages=[page], on=lambda *_a: None)
 
         async def __aexit__(self, *_a):
             return False
@@ -2797,9 +2798,12 @@ def test_runner_rechecks_identity_after_dpr_and_before_readiness_without_deferre
     repl_a = tmp_path / "ready_dpr_repl"
     repl_a.mkdir()
     real_write_dpr = runner._write_pinned_dpr
+    dpr_swaps = 0
 
     def dpr_then_swap(profile_dir, value):
+        nonlocal dpr_swaps
         real_write_dpr(profile_dir, value)
+        dpr_swaps += 1
         pdir_a.rename(moved_a)
         repl_a.rename(pdir_a)
 
@@ -2809,7 +2813,8 @@ def test_runner_rechecks_identity_after_dpr_and_before_readiness_without_deferre
     with profile_lease(pdir_a):
         rc = asyncio.run(runner.run_browser("ready_dpr", "", "linux", "", "en-US", ver))
     assert rc == 1
-    assert any(line.startswith("LAUNCH_FAILED:") for line in emitted)
+    assert dpr_swaps == 1
+    assert any(line.startswith("LAUNCH_FAILED:") and "identity" in line.lower() for line in emitted)
     assert "BROWSER_STARTED" not in emitted
     assert published == []
 
@@ -2819,8 +2824,11 @@ def test_runner_rechecks_identity_after_dpr_and_before_readiness_without_deferre
     moved_b = tmp_path / "ready_ctrl_moved"
     repl_b = tmp_path / "ready_ctrl_repl"
     repl_b.mkdir()
+    serve_calls = 0
 
     async def serve_then_swap(_ctx):
+        nonlocal serve_calls
+        serve_calls += 1
         pdir_b.rename(moved_b)
         repl_b.rename(pdir_b)
         return None, 4321, "tok"
@@ -2830,7 +2838,8 @@ def test_runner_rechecks_identity_after_dpr_and_before_readiness_without_deferre
     with profile_lease(pdir_b):
         rc = asyncio.run(runner.run_browser("ready_ctrl", "", "linux", "", "en-US", ver))
     assert rc == 1
-    assert any(line.startswith("LAUNCH_FAILED:") for line in emitted)
+    assert serve_calls == 1
+    assert any(line.startswith("LAUNCH_FAILED:") and "identity" in line.lower() for line in emitted)
     assert "BROWSER_STARTED" not in emitted
     assert published == []
 
@@ -2877,3 +2886,419 @@ def test_runner_async_main_lease_permission_error_not_reported_as_contention(
     assert len(failures) == 1
     assert "Permission denied" in failures[0]
     assert "already running or busy" not in failures[0]
+
+
+@pytest.mark.parametrize("use_dir_fd", [True, False])
+def test_restored_fingerprint_preserved_during_migration_and_regeneration(
+    monkeypatch, tmp_path, use_dir_fd
+):
+    """R9 #1: late in-place restore after temp close survives migration save & regeneration."""
+    import sys
+
+    from chrome_engine import geo
+    from src.core import config
+    from src.models.profile import Profile
+    from src.services.browser import control, cookie_tool, cores, fingerprint, runner
+    from src.services.browser.lease import profile_lease
+    from src.services.profile.manager import ProfileManager
+
+    if use_dir_fd and not fingerprint._SUPPORTS_LEASED_DIR_FD_WRITE:
+        pytest.skip("dir_fd fingerprint write not supported on this platform")
+    if not use_dir_fd:
+        monkeypatch.setattr(fingerprint, "_supports_leased_dir_fd_write", lambda: False)
+
+    monkeypatch.chdir(tmp_path)
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    ver = cores.CAMOUFOX_VERSION
+    legacy_ver = cores.CAMOUFOX_LEGACY_VERSION
+    exe = tmp_path / "camoucat"
+    exe.write_bytes(b"bin")
+    store = tmp_path / "profiles.json"
+
+    monkeypatch.setattr(config, "DATA_DIR", str(data_dir))
+    monkeypatch.setattr(config, "PROFILES_FILE", str(store))
+    monkeypatch.setattr(cookie_tool, "DATA_DIR", str(data_dir))
+    monkeypatch.setattr(runner, "DATA_DIR", str(data_dir))
+    monkeypatch.setattr(runner, "PROFILES_FILE", str(store))
+    monkeypatch.setattr(
+        cores,
+        "verify_pending_camoufox_migration",
+        lambda _name, pdir, *_a, **_kw: cores._compute_profile_tree_digest(pdir),
+    )
+    monkeypatch.setattr(cores, "bound_executable", lambda _eng, _ver: exe)
+    monkeypatch.setattr(fingerprint, "ensure_camoucat_ready", lambda: None)
+    monkeypatch.setitem(
+        sys.modules,
+        "camoucat.fingerprints",
+        type(
+            "FakeFp",
+            (),
+            {"generate_fingerprint": staticmethod(lambda *, os: {"gen_os": os, "id": 99})},
+        )(),
+    )
+    monkeypatch.setattr(runner, "HEADLESS", True)
+    monkeypatch.setattr(runner, "exit_ip", lambda _p: "203.0.113.10")
+    monkeypatch.setattr(runner, "_stable_locale_with_region", lambda *_a, **_kw: ("en-US", None))
+    monkeypatch.setattr(runner, "ensure_google_search", lambda _e: None)
+    monkeypatch.setattr(runner, "publish_ready_lease_owner", lambda _p: None)
+    monkeypatch.setattr(geo, "remembered_locale", lambda *_a, **_kw: None)
+
+    restored_bytes = json.dumps({"os": "linux", "fingerprint": {"restored": True, "id": 7}}).encode(
+        "utf-8"
+    )
+    win_bytes = json.dumps({"os": "windows", "fingerprint": {"old_win": True, "id": 1}}).encode(
+        "utf-8"
+    )
+
+    pm = ProfileManager()
+    mig_names = ("r9_mig_exp", "r9_mig_imp", "r9_mig_run")
+    regen_names = ("r9_reg_c", "r9_reg_r", "r9_reg_ok")
+    for name in mig_names:
+        p = data_dir / name
+        p.mkdir()
+        (p / "compatibility.ini").write_text(f"[Compatibility]\nLastVersion={legacy_ver}_1/1\n")
+        pm.profiles[name] = Profile(name, os_type="linux", engine="camoufox", core_version=ver)
+    for name in regen_names:
+        p = data_dir / name
+        p.mkdir()
+        (p / "compatibility.ini").write_text(f"[Compatibility]\nLastVersion={ver}_1/1\n")
+        (p / "fingerprint.json").write_bytes(win_bytes)
+        pm.profiles[name] = Profile(name, os_type="linux", engine="camoufox", core_version=ver)
+    pm.save_profiles(strict=True)
+
+    cookie_ops = 0
+    browser_enters = 0
+
+    class FakeContext:
+        def __init__(self):
+            self.pages = [
+                SimpleNamespace(on=lambda *_a: None, is_closed=lambda: False, url="about:blank")
+            ]
+
+        async def cookies(self):
+            nonlocal cookie_ops
+            cookie_ops += 1
+            return [{"name": "ok"}]
+
+        async def add_cookies(self, _items):
+            nonlocal cookie_ops
+            cookie_ops += 1
+
+        def on(self, *_a):
+            return None
+
+    class FakeAsyncCamoucat:
+        def __init__(self, **_kw):
+            self._ctx = FakeContext()
+
+        async def __aenter__(self):
+            nonlocal browser_enters
+            browser_enters += 1
+            return self._ctx
+
+        async def __aexit__(self, *_a):
+            return False
+
+    monkeypatch.setattr(cookie_tool, "_async_camoucat", FakeAsyncCamoucat)
+    monkeypatch.setattr(runner, "_async_camoucat", FakeAsyncCamoucat)
+
+    async def fake_serve(_ctx):
+        return None, 1234, "tok"
+
+    monkeypatch.setattr(control, "serve", fake_serve)
+
+    real_open = fingerprint.os.open
+    real_close = fingerprint.os.close
+    tmp_fds: set[int] = set()
+    active_hook = [None]
+    hook_hits = 0
+
+    def spy_open(path, flags, *args, **kwargs):
+        fd = real_open(path, flags, *args, **kwargs)
+        base = os.path.basename(os.fsdecode(path))
+        if base.startswith(f".{fingerprint.FINGERPRINT_FILE}.tmp.") and (flags & os.O_CREAT):
+            tmp_fds.add(fd)
+        return fd
+
+    def spy_close(fd):
+        nonlocal hook_hits
+        real_close(fd)
+        if fd in tmp_fds:
+            tmp_fds.discard(fd)
+            cb = active_hook[0]
+            if cb is not None:
+                active_hook[0] = None
+                hook_hits += 1
+                cb()
+
+    monkeypatch.setattr(fingerprint.os, "open", spy_open)
+    monkeypatch.setattr(fingerprint.os, "close", spy_close)
+
+    def _restore_to(pdir):
+        def _cb():
+            (pdir / "fingerprint.json").write_bytes(restored_bytes)
+
+        return _cb
+
+    def _assert_no_tmp(pdir):
+        assert not [
+            p.name
+            for p in pdir.iterdir()
+            if p.name.startswith(f".{fingerprint.FINGERPRINT_FILE}.tmp.")
+        ]
+
+    # Subcase A: deferred migration save (export, import, runner).
+    for name, mode in (
+        ("r9_mig_exp", "export"),
+        ("r9_mig_imp", "import"),
+        ("r9_mig_run", "runner"),
+    ):
+        pdir = data_dir / name
+        active_hook[0] = _restore_to(pdir)
+        prev_hits = hook_hits
+        if mode == "runner":
+            emitted: list[str] = []
+            monkeypatch.setattr(runner, "_safe_print", emitted.append)
+            with profile_lease(pdir):
+                rc = asyncio.run(runner.run_browser(name, "", "linux", "", "en-US", ver))
+            assert rc == 1
+            assert any(line.startswith("LAUNCH_FAILED:") for line in emitted)
+            assert "BROWSER_STARTED" not in emitted
+        else:
+            prev_ops = cookie_ops
+            payload = [{"name": "c", "value": "v", "url": "https://example.com"}]
+            with pytest.raises(RuntimeError, match="appeared unexpectedly"):
+                asyncio.run(cookie_tool._run(mode, name, "linux", payload, "camoufox"))
+            assert cookie_ops == prev_ops
+        assert hook_hits == prev_hits + 1
+        assert (pdir / "fingerprint.json").read_bytes() == restored_bytes
+        _assert_no_tmp(pdir)
+
+    # Subcase B: ordinary Linux regeneration of an existing Windows fingerprint.
+    for name, is_runner in (("r9_reg_c", False), ("r9_reg_r", True)):
+        pdir = data_dir / name
+        prev_enters = browser_enters
+        prev_hits = hook_hits
+        active_hook[0] = _restore_to(pdir)
+        if is_runner:
+            emitted = []
+            monkeypatch.setattr(runner, "_safe_print", emitted.append)
+            with profile_lease(pdir):
+                rc = asyncio.run(runner.run_browser(name, "", "linux", "", "en-US", ver))
+            assert rc == 1
+            assert any(line.startswith("LAUNCH_FAILED:") for line in emitted)
+            assert "BROWSER_STARTED" not in emitted
+        else:
+            with pytest.raises(RuntimeError, match="changed before write"):
+                asyncio.run(cookie_tool._run("export", name, "linux", [], "camoufox"))
+        assert hook_hits == prev_hits + 1
+        assert browser_enters == prev_enters
+        assert (pdir / "fingerprint.json").read_bytes() == restored_bytes
+        _assert_no_tmp(pdir)
+
+    # Positive control: unchanged Windows fingerprint is intentionally replaced.
+    pdir_ok = data_dir / "r9_reg_ok"
+    active_hook[0] = None
+    res = asyncio.run(cookie_tool._run("export", "r9_reg_ok", "linux", [], "camoufox"))
+    assert res == {"cookies": [{"name": "ok"}]}
+    saved = json.loads((pdir_ok / "fingerprint.json").read_text(encoding="utf-8"))
+    assert saved == {"os": "linux", "fingerprint": {"gen_os": "linux", "id": 99}}
+    _assert_no_tmp(pdir_ok)
+
+
+def test_final_migration_digest_blocks_concurrent_addition_and_walk_error(monkeypatch, tmp_path):
+    """R9 #2: final pre-entry digest rejects concurrent additions and os.walk errors."""
+    import contextlib
+    import errno
+    import sys
+    import zipfile
+    from pathlib import Path
+
+    from chrome_engine import geo
+    from src.core import config
+    from src.models.profile import Profile
+    from src.services.browser import cookie_tool, cores, fingerprint, lease, runner
+    from src.services.browser.lease import profile_lease
+    from src.services.profile.manager import ProfileManager
+
+    monkeypatch.chdir(tmp_path)
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    bkp_root = tmp_path / "backups"
+    bkp_root.mkdir(mode=0o700)
+    ver = cores.CAMOUFOX_VERSION
+    legacy_ver = cores.CAMOUFOX_LEGACY_VERSION
+    exe = tmp_path / "camoucat"
+    exe.write_bytes(b"bin")
+    store = tmp_path / "profiles.json"
+
+    monkeypatch.setattr(config, "DATA_DIR", str(data_dir))
+    monkeypatch.setattr(config, "PROFILES_FILE", str(store))
+    monkeypatch.setattr(cookie_tool, "DATA_DIR", str(data_dir))
+    monkeypatch.setattr(runner, "DATA_DIR", str(data_dir))
+    monkeypatch.setattr(runner, "PROFILES_FILE", str(store))
+    monkeypatch.setattr(cores, "backup_home", lambda: bkp_root)
+    monkeypatch.setattr(cores, "bound_executable", lambda _eng, _ver: exe)
+    monkeypatch.setattr(fingerprint, "ensure_camoucat_ready", lambda: None)
+    monkeypatch.setattr(runner, "HEADLESS", True)
+    monkeypatch.setattr(runner, "exit_ip", lambda _p: "203.0.113.10")
+    monkeypatch.setattr(runner, "_stable_locale_with_region", lambda *_a, **_kw: ("en-US", None))
+    monkeypatch.setattr(runner, "ensure_google_search", lambda _e: None)
+    monkeypatch.setattr(runner, "publish_ready_lease_owner", lambda _p: None)
+    monkeypatch.setattr(geo, "remembered_locale", lambda *_a, **_kw: None)
+
+    def _make_snapshot(name: str, inst_id: str, pdir: Path) -> None:
+        snap = bkp_root / f"core-{name}"
+        snap.mkdir(mode=0o700)
+        zip_path = snap / "backup.zip"
+        with zipfile.ZipFile(zip_path, "w") as zf:
+            zf.writestr("data/compatibility.ini", (pdir / "compatibility.ini").read_text())
+        zip_path.chmod(0o600)
+        tree_sha = cores._compute_profile_tree_digest(pdir)
+        meta = {
+            "engine": "camoufox",
+            "profile_name": name,
+            "store_path": lease._lease_key(store),
+            "source_dir": lease._lease_key(pdir),
+            "profile_instance_id": inst_id,
+            "previous_core": legacy_ver,
+            "target_core": ver,
+            "data_sha256": tree_sha,
+            "archive_name": zip_path.name,
+            "archive_sha256": cores._file_sha256(zip_path),
+        }
+        (snap / "recovery.json").write_text(json.dumps(meta), encoding="utf-8")
+
+    names = ("dig_add_c", "dig_add_r", "dig_walk_c", "dig_walk_r")
+    pm = ProfileManager()
+    for name in names:
+        p = data_dir / name
+        p.mkdir()
+        (p / "compatibility.ini").write_text(f"[Compatibility]\nLastVersion={legacy_ver}_1/1\n")
+        pm.profiles[name] = Profile(name, os_type="linux", engine="camoufox", core_version=ver)
+        pm._profile_instance_id[name] = f"inst-{name}"
+    pm.save_profiles(strict=True)
+    saved_store = json.loads(store.read_text(encoding="utf-8"))
+    for name in names:
+        _make_snapshot(name, saved_store[name]["_instance_id"], data_dir / name)
+
+    store_lock_depth = 0
+    digest_depths: list[int] = []
+    digest_state = {"calls": 0}
+    real_store_lease = lease.store_lease
+    real_digest = cores._compute_profile_tree_digest
+    real_sha = cores._file_sha256
+    real_walk = cores.os.walk
+
+    @contextlib.contextmanager
+    def spy_store_lease(*args, **kwargs):
+        nonlocal store_lock_depth
+        store_lock_depth += 1
+        try:
+            with real_store_lease(*args, **kwargs):
+                yield
+        finally:
+            store_lock_depth -= 1
+
+    def spy_digest(source):
+        digest_state["calls"] += 1
+        digest_depths.append(store_lock_depth)
+        return real_digest(source)
+
+    monkeypatch.setattr(lease, "store_lease", spy_store_lease)
+    monkeypatch.setattr(cores, "_compute_profile_tree_digest", spy_digest)
+
+    browser_calls = 0
+
+    class RecordingCamoucat:
+        def __init__(self, **_kw):
+            nonlocal browser_calls
+            browser_calls += 1
+
+        async def __aenter__(self):
+            return SimpleNamespace(cookies=lambda: asyncio.sleep(0, result=[]))
+
+        async def __aexit__(self, *_a):
+            return False
+
+    monkeypatch.setattr(cookie_tool, "_async_camoucat", RecordingCamoucat)
+    monkeypatch.setattr(runner, "_async_camoucat", RecordingCamoucat)
+    monkeypatch.setitem(
+        sys.modules,
+        "camoucat.fingerprints",
+        type("FakeFp", (), {"generate_fingerprint": staticmethod(lambda *, os: {"os": os})})(),
+    )
+
+    # Subcase A: add places.sqlite while hashing compatibility.ini on final digest pass.
+    for name, is_runner in (("dig_add_c", False), ("dig_add_r", True)):
+        pdir = data_dir / name
+        digest_state["calls"] = 0
+        injected = False
+
+        def sha_then_add(path, _pdir=pdir):
+            nonlocal injected
+            out = real_sha(path)
+            if (
+                not injected
+                and digest_state["calls"] == 2
+                and Path(path).name == "compatibility.ini"
+                and Path(path).parent == _pdir
+            ):
+                injected = True
+                (_pdir / "places.sqlite").write_bytes(b"sqlite")
+            return out
+
+        monkeypatch.setattr(cores, "_file_sha256", sha_then_add)
+        monkeypatch.setattr(cores.os, "walk", real_walk)
+        if is_runner:
+            emitted: list[str] = []
+            monkeypatch.setattr(runner, "_safe_print", emitted.append)
+            with profile_lease(pdir):
+                rc = asyncio.run(runner.run_browser(name, "", "linux", "", "en-US", ver))
+            assert rc == 1
+            assert any("changed during migration verification" in line for line in emitted)
+        else:
+            with pytest.raises(cores.CoreError, match="changed during migration verification"):
+                asyncio.run(cookie_tool._run("export", name, "linux", [], "camoufox"))
+        assert injected is True
+        assert browser_calls == 0
+
+    # Subcase B: inject os.walk PermissionError on a new subtree during final digest pass.
+    monkeypatch.setattr(cores, "_file_sha256", real_sha)
+    for name, is_runner in (("dig_walk_c", False), ("dig_walk_r", True)):
+        pdir = data_dir / name
+        subdir = pdir / "unreadable_sub"
+        subdir.mkdir()
+        manifest_path = bkp_root / f"core-{name}" / "recovery.json"
+        meta = json.loads(manifest_path.read_text(encoding="utf-8"))
+        meta["data_sha256"] = real_digest(pdir)
+        manifest_path.write_text(json.dumps(meta), encoding="utf-8")
+
+        digest_state["calls"] = 0
+        walk_onerror_called = False
+
+        def walk_with_perm_err(top, *args, _pdir=pdir, _sub=subdir, **kwargs):
+            nonlocal walk_onerror_called
+            if digest_state["calls"] == 2 and Path(top) == _pdir:
+                onerror = kwargs.get("onerror")
+                assert onerror is not None
+                walk_onerror_called = True
+                onerror(PermissionError(errno.EACCES, "Permission denied", str(_sub)))
+            return real_walk(top, *args, **kwargs)
+
+        monkeypatch.setattr(cores.os, "walk", walk_with_perm_err)
+        if is_runner:
+            emitted = []
+            monkeypatch.setattr(runner, "_safe_print", emitted.append)
+            with profile_lease(pdir):
+                rc = asyncio.run(runner.run_browser(name, "", "linux", "", "en-US", ver))
+            assert rc == 1
+            assert any("traversal failed" in line for line in emitted)
+        else:
+            with pytest.raises(cores.CoreError, match="traversal failed"):
+                asyncio.run(cookie_tool._run("export", name, "linux", [], "camoufox"))
+        assert walk_onerror_called is True
+        assert browser_calls == 0
+
+    assert digest_depths and all(d == 0 for d in digest_depths)
