@@ -47,7 +47,12 @@ from src.services.browser.fingerprint import (
     load_or_create,
     save_fingerprint,
 )
-from src.services.browser.lease import has_profile_lease, profile_lease, publish_ready_lease_owner
+from src.services.browser.lease import (
+    has_profile_lease,
+    pin_profile_lease_dir,
+    profile_lease,
+    publish_ready_lease_owner,
+)
 from src.services.browser.process import (
     DOWNLOAD_DRAIN_SECONDS,
     raise_open_file_limit,
@@ -842,6 +847,7 @@ async def run_browser(
     had_fp = pathlib.Path(fingerprint_path(profile_dir)).exists()
     with launch_stage("fingerprint"):
         fp = load_or_create(profile_dir, os_type, persist=not pending_migration)
+    pin_profile_lease_dir(profile_dir)
 
     launch_config = {
         "headless": HEADLESS,
@@ -942,6 +948,7 @@ async def run_browser(
     # record lets the launcher stop it if this process is killed instead.
     display = None
     pending_locale_region: str | None = None
+    browser_launch_attempted = False
     try:
         launch_config["executable_path"] = str(executable)
         # Blocking (up to ~30 s over a slow proxy), so off the event loop; inside
@@ -977,7 +984,9 @@ async def run_browser(
         async with contextlib.AsyncExitStack() as stack:
             # Time entry only: the browser context stays open for the session.
             with launch_stage("browser_start"):
+                browser_launch_attempted = True
                 context = await stack.enter_async_context(_async_camoucat(**launch_config))
+                pin_profile_lease_dir(profile_dir)
             if dpr_pin_action is not None:
                 _write_pinned_dpr(profile_dir, dpr_pin_action or None)
             if pending_migration:
@@ -1114,7 +1123,7 @@ async def run_browser(
         if display:
             display.kill()
             xvfb.clear()
-        if has_profile_lease(profile_dir):
+        if browser_launch_attempted and has_profile_lease(profile_dir):
             from src.services.browser.cores import CoreError, cleanup_stale_transient_lockfiles
 
             with contextlib.suppress(OSError, CoreError):

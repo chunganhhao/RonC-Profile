@@ -575,3 +575,221 @@ def test_reserved_names_and_posix_dir_fd_unchanged(tmp_path: pathlib.Path) -> No
             assert pinned.fd is not None
         else:
             assert pinned.fd is None
+
+
+# ---------------------------------------------------------------------------
+# Slice 4: long-root (>=260 char) rename & import journal fences (Round 2 #139)
+# ---------------------------------------------------------------------------
+
+
+def _make_long_win_data_root() -> pathlib.Path:
+    base = r"C:\synthetic"
+    while (
+        len(base + "\\" + config.STAGING_DIR_NAME + "\\.pending_rename_" + "a" * 32 + ".json") < 268
+    ):
+        base += r"\long_root_segment_0123456789"
+    return pathlib.Path(base)
+
+
+def test_long_root_interrupted_rename_keeps_both_names_fenced(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import io
+    import json
+
+    data_root = _make_long_win_data_root()
+    stage_dir = data_root / config.STAGING_DIR_NAME
+    files: dict[str, bytes] = {}
+    dirs: dict[str, int] = {
+        config._to_win_extended_path(str(data_root)): 100,
+        config._to_win_extended_path(str(stage_dir)): 101,
+        config._to_win_extended_path(str(data_root / "ProfA")): 555,
+    }
+    inodes: dict[str, int] = dict(dirs)
+    next_ino = 1000
+
+    def _check_len(raw: object) -> str:
+        s = os.fspath(raw)
+        if not s.startswith("\\\\?\\") and len(s) >= 260:
+            raise FileNotFoundError(2, f"MAX_PATH exceeded without prefix: {len(s)}", s)
+        return s
+
+    def _norm(raw: object) -> str:
+        return config._to_win_extended_path(_check_len(raw))
+
+    def fake_lstat(path, dir_fd=None):
+        norm = _norm(path)
+        if norm in dirs:
+            return os.stat_result((stat.S_IFDIR | 0o700, dirs[norm], 1, 1, 0, 0, 0, 0, 0, 0))
+        if norm in files:
+            return os.stat_result(
+                (stat.S_IFREG | 0o600, inodes[norm], 1, 1, 0, 0, len(files[norm]), 0, 0, 0)
+            )
+        raise FileNotFoundError(2, "No such file", norm)
+
+    class _ScanEntry:
+        def __init__(self, name: str):
+            self.name = name
+
+    class _ScanCtx:
+        def __init__(self, entries: list[_ScanEntry]):
+            self._entries = entries
+
+        def __enter__(self):
+            return iter(self._entries)
+
+        def __exit__(self, *_exc):
+            return False
+
+    def fake_scandir(path):
+        norm = _norm(path)
+        prefix = norm.rstrip("\\") + "\\"
+        names: set[str] = set()
+        for key in (*dirs, *files):
+            if key.startswith(prefix):
+                rest = key[len(prefix) :]
+                if rest and "\\" not in rest:
+                    names.add(rest)
+        return _ScanCtx([_ScanEntry(n) for n in sorted(names)])
+
+    def fake_rename(src, dst):
+        s_norm, d_norm = _norm(src), _norm(dst)
+        if s_norm in dirs:
+            dirs[d_norm] = dirs.pop(s_norm)
+            inodes[d_norm] = inodes.pop(s_norm)
+        elif s_norm in files:
+            files[d_norm] = files.pop(s_norm)
+            inodes[d_norm] = inodes.pop(s_norm)
+        else:
+            raise FileNotFoundError(2, "Missing rename source", s_norm)
+
+    def fake_unlink(self, missing_ok=False):
+        norm = _norm(self)
+        if norm in files:
+            del files[norm]
+            inodes.pop(norm, None)
+        elif not missing_ok:
+            raise FileNotFoundError(2, "Missing unlink target", norm)
+
+    monkeypatch.setattr(
+        config,
+        "os",
+        _fake_os(
+            name="nt",
+            lstat=fake_lstat,
+            stat=fake_lstat,
+            scandir=fake_scandir,
+            rename=fake_rename,
+        ),
+    )
+    monkeypatch.setattr(config.pathlib.Path, "is_symlink", lambda self: False)
+    monkeypatch.setattr(config.pathlib.Path, "is_dir", lambda self: _norm(self) in dirs)
+    monkeypatch.setattr(config.pathlib.Path, "is_file", lambda self: _norm(self) in files)
+    monkeypatch.setattr(
+        config.pathlib.Path,
+        "mkdir",
+        lambda self, *args, **kwargs: dirs.setdefault(_norm(self), 200),
+    )
+    monkeypatch.setattr(config.pathlib.Path, "unlink", fake_unlink)
+
+    def fake_write_bytes(self, data: bytes) -> int:
+        nonlocal next_ino
+        norm = _norm(self)
+        files[norm] = bytes(data)
+        next_ino += 1
+        inodes[norm] = next_ino
+        return len(data)
+
+    def fake_replace(self, target):
+        s_norm, t_norm = _norm(self), _norm(target)
+        files[t_norm] = files.pop(s_norm)
+        inodes[t_norm] = inodes.pop(s_norm)
+        return target
+
+    def fake_read_text(self, encoding="utf-8"):
+        norm = _norm(self)
+        if norm not in files:
+            raise FileNotFoundError(2, "Missing read target", norm)
+        return files[norm].decode(encoding)
+
+    def fake_open(path, *args, **kwargs):
+        norm = _norm(path)
+        if norm not in files:
+            raise FileNotFoundError(2, "Missing open target", norm)
+        return io.BytesIO(files[norm])
+
+    monkeypatch.setattr(config.pathlib.Path, "write_bytes", fake_write_bytes)
+    monkeypatch.setattr(config.pathlib.Path, "replace", fake_replace)
+    monkeypatch.setattr(config.pathlib.Path, "read_text", fake_read_text)
+    monkeypatch.setattr("builtins.open", fake_open)
+
+    with config.PinnedStorageRoot(
+        data_root,
+        mount_check=lambda p: pathlib.Path(p),
+        identity_fn=lambda p: _fake_identity(os.fspath(p)),
+    ) as pinned:
+        assert pinned.fd is None
+        journal_name = pinned.record_pending_rename("ProfA", "ProfB")
+        assert journal_name is not None
+        assert len(str(stage_dir / journal_name)) >= 260
+        pinned.rename_child("ProfA", "ProfB")
+
+    # Simulate crash before store commit: store still claims ProfA only.
+    scanned = config.scan_pending_deletes(data_root, known_profiles=("ProfA",))
+    assert "profa" in scanned and "profb" in scanned
+    for key in ("profa", "profb"):
+        assert scanned[key][0].kind == "rename"
+        assert not os.fspath(scanned[key][0].path).startswith("\\\\?\\")
+    assert config.find_pending_delete_entries(data_root, "ProfA", known_profiles=("ProfA",))
+    assert config.find_pending_delete_entries(data_root, "ProfB", known_profiles=("ProfA",))
+
+    # Import journal record/scan/clear also work at >=260-char root with clean returned paths.
+    tmp_name = ".import_" + "b" * 32
+    incoming_dir = data_root / tmp_name / "incoming" / "ProfC"
+    dirs[config._to_win_extended_path(str(data_root / tmp_name))] = 600
+    dirs[config._to_win_extended_path(str(data_root / tmp_name / "incoming"))] = 601
+    dirs[config._to_win_extended_path(str(incoming_dir))] = 777
+    with config.PinnedStorageRoot(
+        data_root,
+        mount_check=lambda p: pathlib.Path(p),
+        identity_fn=lambda p: _fake_identity(os.fspath(p)),
+    ) as pinned:
+        imp_journal = pinned.record_pending_import("ProfA", "ProfC", tmp_name)
+        assert len(str(stage_dir / imp_journal)) >= 260
+        imp_key = config._to_win_extended_path(str(stage_dir / imp_journal))
+        parsed_imp = json.loads(files[imp_key].decode("utf-8"))
+        assert parsed_imp["prev_ino"] is None
+        assert parsed_imp["incoming_ino"] == 777
+        # Remove ProfA from store and place committed ProfC dir to make journal resolved.
+        dirs[config._to_win_extended_path(str(data_root / "ProfC"))] = 777
+        store_path = data_root.parent / "profiles.json"
+        files[config._to_win_extended_path(str(store_path))] = json.dumps(
+            {"ProfC": {"_import_tx": parsed_imp["tx_id"]}}
+        ).encode("utf-8")
+        # While uncommitted (ProfA still in known_profiles, ProfC missing), scan fences it.
+        monkeypatch.setattr(config.pathlib.Path, "exists", lambda self: _norm(self) in files)
+        # Clear resolved import journal under long root succeeds without MAX_PATH failure.
+        pinned.clear_resolved_import_journals(("ProfC",), profiles_file=store_path, strict=True)
+        assert imp_key not in files
+
+        # Re-add unresolved import journal and confirm scan_pending_deletes reads & fences it.
+        unresolved_name = f"{config._PENDING_IMPORT_PREFIX}{'c' * 32}.json"
+        unresolved_path = stage_dir / unresolved_name
+        files[config._to_win_extended_path(str(unresolved_path))] = json.dumps(
+            {
+                "ronc_pending_import": 1,
+                "tx_id": "c" * 32,
+                "existing_name": None,
+                "target_name": "ProfD",
+                "temp_name": ".import_" + "d" * 32,
+                "prev_ino": None,
+                "incoming_ino": 888,
+            }
+        ).encode("utf-8")
+        dirs[config._to_win_extended_path(str(data_root / "ProfD"))] = 888
+        imp_scan = config.scan_pending_deletes(
+            data_root, known_profiles=(), profiles_file=store_path
+        )
+        assert "profd" in imp_scan
+        assert imp_scan["profd"][0].kind == "import"
+        assert not os.fspath(imp_scan["profd"][0].path).startswith("\\\\?\\")

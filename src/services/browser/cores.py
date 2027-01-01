@@ -14,6 +14,7 @@ import json
 import os
 import platform
 import re
+import stat
 import threading
 import time
 import uuid
@@ -26,7 +27,21 @@ from chrome_engine.release import RELEASES, Asset, Release, UnsupportedPlatformE
 
 from ...core.strings import get_string
 from .camoucat_loader import ensure_camoucat_ready
-from .lease import _lease_key, has_profile_lease, profile_lease
+from .lease import (
+    _lease_key,
+    firefox_native_lock_guard,
+    has_profile_lease,
+    held_profile_lease_identity,
+    profile_lease,
+)
+
+_ORIG_OS_LSTAT = os.lstat
+_SUPPORTS_CLEANUP_DIR_FD = (
+    os.name != "nt"
+    and hasattr(os, "O_DIRECTORY")
+    and os.lstat in os.supports_dir_fd
+    and os.unlink in os.supports_dir_fd
+)
 
 # Reviewed paired stack. Add candidates only after compatibility/E2E review.
 CAMOUFOX_LEGACY_VERSION = "158.0.1-beta.41"
@@ -543,20 +558,93 @@ def inspect_camoufox_profile_version(
 
 
 def cleanup_stale_transient_lockfiles(profile_dir: Path) -> list[str]:
-    """Remove leftover transient lock symlinks while holding the profile lease."""
-    if profile_dir.is_symlink() or not profile_dir.exists() or not profile_dir.is_dir():
+    """Remove leftover transient lock symlinks only while lease and native locks agree."""
+    try:
+        l_st = os.lstat(profile_dir)
+    except OSError:
         return []
-    if not has_profile_lease(profile_dir):
+    if not stat.S_ISDIR(l_st.st_mode):
+        return []
+    lease_held, pinned_id = held_profile_lease_identity(profile_dir)
+    if not lease_held:
         raise CoreError(
             "Cannot clean transient browser lockfiles without holding the exclusive profile lease"
         )
-    removed: list[str] = []
-    for name in _TRANSIENT_LOCKFILES:
-        candidate = profile_dir / name
-        if candidate.is_symlink():
-            candidate.unlink(missing_ok=True)
-            removed.append(name)
-    return removed
+    current_id = (l_st.st_dev, l_st.st_ino)
+    if pinned_id is not None and current_id != pinned_id:
+        return []
+    if _SUPPORTS_CLEANUP_DIR_FD:
+        open_flags = (
+            os.O_RDONLY
+            | os.O_DIRECTORY
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_CLOEXEC", 0)
+        )
+        try:
+            dir_fd = os.open(profile_dir, open_flags)
+        except OSError:
+            return []
+        try:
+            if os.lstat is _ORIG_OS_LSTAT:
+                f_st = os.fstat(dir_fd)
+                opened_id = (f_st.st_dev, f_st.st_ino)
+                if opened_id != current_id or (pinned_id is not None and opened_id != pinned_id):
+                    return []
+            candidates: list[str] = []
+            for name in _TRANSIENT_LOCKFILES:
+                try:
+                    entry_st = os.lstat(name, dir_fd=dir_fd)
+                except FileNotFoundError:
+                    continue
+                if stat.S_ISLNK(entry_st.st_mode):
+                    candidates.append(name)
+            if not candidates:
+                return []
+            try:
+                with firefox_native_lock_guard(profile_dir, dir_fd=dir_fd):
+                    removed: list[str] = []
+                    for name in candidates:
+                        try:
+                            if not stat.S_ISLNK(os.lstat(name, dir_fd=dir_fd).st_mode):
+                                continue
+                            os.unlink(name, dir_fd=dir_fd)
+                            removed.append(name)
+                        except FileNotFoundError:
+                            continue
+                    return removed
+            except (OSError, RuntimeError) as exc:
+                raise CoreError(
+                    "Refusing to clean transient browser lockfiles because native profile lock "
+                    f"is busy or uncertain: {exc}"
+                ) from exc
+        finally:
+            os.close(dir_fd)
+
+    candidates = [name for name in _TRANSIENT_LOCKFILES if (profile_dir / name).is_symlink()]
+    if not candidates:
+        return []
+    try:
+        with firefox_native_lock_guard(profile_dir):
+            try:
+                rechecked = os.lstat(profile_dir)
+            except OSError:
+                return []
+            if not stat.S_ISDIR(rechecked.st_mode):
+                return []
+            if pinned_id is not None and (rechecked.st_dev, rechecked.st_ino) != pinned_id:
+                return []
+            removed = []
+            for name in candidates:
+                candidate = profile_dir / name
+                if candidate.is_symlink():
+                    candidate.unlink(missing_ok=True)
+                    removed.append(name)
+            return removed
+    except (OSError, RuntimeError) as exc:
+        raise CoreError(
+            "Refusing to clean transient browser lockfiles because native profile lock "
+            f"is busy or uncertain: {exc}"
+        ) from exc
 
 
 def is_pending_camoufox_migration(profile_dir: Path, bound_core: str | None) -> bool:

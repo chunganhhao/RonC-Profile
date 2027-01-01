@@ -488,10 +488,11 @@ def _read_verified_stage_name(slot_path: pathlib.Path) -> str | None:
 
 
 def _read_pending_rename(journal_path: pathlib.Path) -> tuple[str, str, int] | None:
-    if journal_path.is_symlink() or not journal_path.is_file():
+    journal_lp = _win_long_path(journal_path)
+    if journal_lp.is_symlink() or not journal_lp.is_file():
         return None
     try:
-        meta = json.loads(journal_path.read_text(encoding="utf-8"))
+        meta = json.loads(journal_lp.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
     if not isinstance(meta, dict) or meta.get("ronc_pending_rename") != 1:
@@ -536,10 +537,11 @@ def _parse_pending_import(
 def _read_pending_import(
     journal_path: pathlib.Path,
 ) -> tuple[str | None, str | None, str, str, int | None, int] | None:
-    if journal_path.is_symlink() or not journal_path.is_file():
+    journal_lp = _win_long_path(journal_path)
+    if journal_lp.is_symlink() or not journal_lp.is_file():
         return None
     try:
-        meta = json.loads(journal_path.read_text(encoding="utf-8"))
+        meta = json.loads(journal_lp.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
     return _parse_pending_import(meta)
@@ -547,7 +549,7 @@ def _read_pending_import(
 
 def _lstat_ino(path: pathlib.Path) -> int | None:
     try:
-        return os.lstat(path).st_ino
+        return os.lstat(_win_long_path_str(path)).st_ino
     except OSError:
         return None
 
@@ -1359,7 +1361,7 @@ class PinnedStorageRoot:
     def _subdir_fd(self, rel_parts: tuple[str, ...], *, create: bool = False, mode: int = 0o755):
         self._validate_rel_parts(rel_parts)
         if self.fd is None:
-            target = self.data_dir.joinpath(*rel_parts)
+            target = _win_long_path(self.data_dir.joinpath(*rel_parts))
             if create:
                 target.mkdir(mode=mode, parents=True, exist_ok=True)
             yield None
@@ -1614,7 +1616,7 @@ class PinnedStorageRoot:
         self.verify()
         try:
             src_ino = os.lstat(
-                old_name if self.fd is not None else str(self.data_dir / old_name),
+                old_name if self.fd is not None else _win_long_path_str(self.data_dir / old_name),
                 dir_fd=self.fd,
             ).st_ino
         except OSError:
@@ -1646,7 +1648,9 @@ class PinnedStorageRoot:
         if existing_name is not None:
             try:
                 prev_ino = os.lstat(
-                    existing_name if self.fd is not None else str(self.data_dir / existing_name),
+                    existing_name
+                    if self.fd is not None
+                    else _win_long_path_str(self.data_dir / existing_name),
                     dir_fd=self.fd,
                 ).st_ino
             except FileNotFoundError:
@@ -1659,7 +1663,9 @@ class PinnedStorageRoot:
                 with self._subdir_fd((temp_name, "incoming"), create=False) as inc_fd:
                     incoming_ino = os.lstat(target_name, dir_fd=inc_fd).st_ino
             else:
-                incoming_ino = os.lstat(self.data_dir / temp_name / "incoming" / target_name).st_ino
+                incoming_ino = os.lstat(
+                    _win_long_path_str(self.data_dir / temp_name / "incoming" / target_name)
+                ).st_ino
         except OSError:
             self.verify()
             raise
@@ -1752,10 +1758,11 @@ class PinnedStorageRoot:
                 return
         else:
             stage_root = self.data_dir / STAGING_DIR_NAME
-            if not stage_root.is_dir() or stage_root.is_symlink():
+            stage_root_lp = _win_long_path(stage_root)
+            if not stage_root_lp.is_dir() or stage_root_lp.is_symlink():
                 return
             try:
-                with os.scandir(stage_root) as entries:
+                with os.scandir(stage_root_lp) as entries:
                     for entry in entries:
                         if not _PENDING_IMPORT_RE.fullmatch(entry.name):
                             continue

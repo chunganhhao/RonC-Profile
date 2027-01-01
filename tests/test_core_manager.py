@@ -1,6 +1,7 @@
 import errno
 import hashlib
 import json
+import os
 import sys
 import zipfile
 from contextlib import contextmanager
@@ -3035,3 +3036,135 @@ def test_camoufox_prune_tolerates_stale_transient_lock_symlink(tmp_path, monkeyp
     res = cores.prune_unused(pm, bl, confirm_prune=True)
     assert res["pruned"] is True
     assert exe_158.is_file()
+
+
+def _hold_native_lock_subprocess(lock_path: Path):
+    """Spawn a child process holding Firefox's native lock until stdin closes."""
+    import subprocess
+
+    script = (
+        "import os, sys, time\n"
+        "p = sys.argv[1]\n"
+        "if os.name == 'nt':\n"
+        "    import ctypes\n"
+        "    from ctypes import wintypes\n"
+        "    api = ctypes.WinDLL('kernel32', use_last_error=True)\n"
+        "    api.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, "
+        "ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]\n"
+        "    api.CreateFileW.restype = wintypes.HANDLE\n"
+        "    api.CloseHandle.argtypes = [wintypes.HANDLE]\n"
+        "    h = api.CreateFileW(p, 0, 0, None, 3, 0, None)\n"
+        "    assert h != ctypes.c_void_p(-1).value, 'lock failed'\n"
+        "    print('LOCKED', flush=True)\n"
+        "    sys.stdin.read()\n"
+        "    api.CloseHandle(h)\n"
+        "else:\n"
+        "    import fcntl\n"
+        "    fd = os.open(p, os.O_RDWR | os.O_CREAT, 0o600)\n"
+        "    fcntl.lockf(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)\n"
+        "    print('LOCKED', flush=True)\n"
+        "    sys.stdin.read()\n"
+        "    os.close(fd)\n"
+    )
+    proc = subprocess.Popen(
+        [sys.executable, "-c", script, str(lock_path)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    ready = proc.stdout.readline().strip() if proc.stdout else ""
+    if ready != "LOCKED":
+        err = proc.stderr.read() if proc.stderr else ""
+        proc.kill()
+        proc.wait(timeout=5)
+        raise AssertionError(f"Helper failed to acquire native lock: ready={ready!r} err={err!r}")
+    return proc
+
+
+def test_cleanup_skips_same_path_replacement_directory(tmp_path):
+    from src.services.browser.lease import has_profile_lease, pin_profile_lease_dir, profile_lease
+
+    pdir = tmp_path / "profile_replace"
+    pdir.mkdir()
+    _make_symlink(pdir / "lock", "127.0.0.1:+10001")
+    moved = tmp_path / "profile_orig_moved"
+    replacement = tmp_path / "profile_replacement_src"
+    replacement.mkdir()
+    _make_symlink(replacement / "lock", "127.0.0.1:+10002")
+
+    with profile_lease(pdir):
+        assert has_profile_lease(pdir) is True
+        pdir.rename(moved)
+        replacement.rename(pdir)
+        assert has_profile_lease(pdir) is False
+        assert cores.cleanup_stale_transient_lockfiles(pdir) == []
+        assert (pdir / "lock").is_symlink()
+        assert os.readlink(pdir / "lock") == "127.0.0.1:+10002"
+
+    # Brand-new profile created after entering lease gets pinned via pin_profile_lease_dir.
+    new_pdir = tmp_path / "profile_brand_new"
+    new_moved = tmp_path / "profile_new_moved"
+    new_repl = tmp_path / "profile_new_repl"
+    new_repl.mkdir()
+    _make_symlink(new_repl / "lock", "127.0.0.1:+10003")
+    with profile_lease(new_pdir):
+        new_pdir.mkdir()
+        assert pin_profile_lease_dir(new_pdir) is not None
+        assert has_profile_lease(new_pdir) is True
+        new_pdir.rename(new_moved)
+        new_repl.rename(new_pdir)
+        assert has_profile_lease(new_pdir) is False
+        assert cores.cleanup_stale_transient_lockfiles(new_pdir) == []
+        assert (new_pdir / "lock").is_symlink()
+
+
+def test_cleanup_respects_live_native_lock_and_recovers_after_release(tmp_path, monkeypatch):
+    from src.models.profile import Profile
+    from src.services.browser.lease import native_profile_guard, profile_lease
+
+    pm, _bl, data, _, _, _, _, exe_159 = _camoufox_test_env(tmp_path, monkeypatch)
+    pdir = data / "native_busy"
+    pdir.mkdir()
+    (pdir / "compatibility.ini").write_text(
+        f"[Compatibility]\nLastVersion={cores.CAMOUFOX_VERSION}_1/1\n"
+    )
+    lock_name = "parent.lock" if os.name == "nt" else ".parentlock"
+    native_lock = pdir / lock_name
+    native_lock.write_bytes(b"")
+    pm.profiles["native_busy"] = Profile(
+        "native_busy", os_type="linux", engine="camoufox", core_version=cores.CAMOUFOX_VERSION
+    )
+    pm.save_profiles(strict=True)
+
+    proc = _hold_native_lock_subprocess(native_lock)
+    try:
+        _make_symlink(pdir / "lock", f"127.0.0.1:+{proc.pid}")
+        with profile_lease(pdir):
+            with pytest.raises(cores.CoreError, match="native profile lock"):
+                cores.cleanup_stale_transient_lockfiles(pdir)
+            with pytest.raises(cores.CoreError, match="native profile lock"):
+                cores.resolve_camoufox_launch_target("native_busy", pdir, cores.CAMOUFOX_VERSION)
+        assert (pdir / "lock").is_symlink()
+    finally:
+        if proc.stdin:
+            proc.stdin.close()
+        proc.wait(timeout=5)
+
+    # Once native lock is released, stale transient lock symlink recovers cleanly.
+    with profile_lease(pdir):
+        exe, pending = cores.resolve_camoufox_launch_target(
+            "native_busy", pdir, cores.CAMOUFOX_VERSION
+        )
+    assert exe == exe_159
+    assert pending is False
+    assert not (pdir / "lock").is_symlink()
+
+    # native_profile_guard itself remains strictly fail-closed on transient lock symlinks.
+    _make_symlink(pdir / "lock", "127.0.0.1:+99999")
+    with (
+        pytest.raises(RuntimeError, match="Browser lock artifact present"),
+        native_profile_guard(pdir, "camoufox"),
+    ):
+        pass
+    assert (pdir / "lock").is_symlink()

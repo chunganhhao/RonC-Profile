@@ -44,7 +44,7 @@ from src.services.browser.fingerprint import (
     load_or_create,
     save_fingerprint,
 )
-from src.services.browser.lease import profile_lease
+from src.services.browser.lease import has_profile_lease, pin_profile_lease_dir, profile_lease
 from src.utils.validation import validate_profile_name
 
 
@@ -124,6 +124,7 @@ async def _run(
         pending_migration = False
         had_fp = False
         fp: dict[str, Any] | None = None
+        browser_launch_attempted = False
         if engine == "chrome":
             ctx_mgr = _open(profile_dir, os_type, engine)
             if hasattr(ctx_mgr, "_before_profile_access"):
@@ -140,9 +141,12 @@ async def _run(
             had_fp = Path(fingerprint_path(profile_dir)).exists()
             _prepare_storage()
             fp = load_or_create(profile_dir, os_type, persist=not pending_migration)
+            pin_profile_lease_dir(profile_dir)
             ctx_mgr = _open(profile_dir, os_type, engine, executable=executable, fp=fp)
         try:
+            browser_launch_attempted = True
             async with ctx_mgr as context:
+                pin_profile_lease_dir(profile_dir)
                 if pending_migration and not had_fp and isinstance(fp, dict):
                     save_fingerprint(profile_dir, os_type, fp)
                 if action == "export":
@@ -150,7 +154,7 @@ async def _run(
                 await context.add_cookies(payload)
                 return {"imported": len(payload)}
         finally:
-            if engine == "camoufox":
+            if engine == "camoufox" and browser_launch_attempted and has_profile_lease(profile_dir):
                 with contextlib.suppress(OSError, CoreError):
                     cleanup_stale_transient_lockfiles(Path(profile_dir))
 

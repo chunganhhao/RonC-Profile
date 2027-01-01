@@ -482,9 +482,7 @@ def _is_linux_sandbox_crash(exc: BaseException) -> bool:
     if not sys.platform.startswith("linux"):
         return False
     text = str(exc).lower()
-    if any(marker in text for marker in _LINUX_SANDBOX_CRASH_MARKERS):
-        return True
-    return "sigabrt" in text and linux_userns_sandbox_restricted()
+    return any(marker in text for marker in _LINUX_SANDBOX_CRASH_MARKERS)
 
 
 def default_sandbox() -> bool:
@@ -1390,22 +1388,30 @@ class ChromeEngine:
                         accept_downloads=True,
                     )
                 except Exception as exc:
-                    if self.sandbox and _is_linux_sandbox_crash(exc):
+                    if self.sandbox and sys.platform.startswith("linux"):
                         reason = _linux_userns_restriction_reason()
-                        if reason is not None:
+                        if _is_linux_sandbox_crash(exc):
+                            if reason is not None:
+                                raise EngineError(
+                                    "Chromium failed to start because Linux restricts unprivileged "
+                                    f"user namespaces ({reason}). "
+                                    "Launch with sandbox=False (or set FOXPROFILE_CHROME_SANDBOX=0), "
+                                    "or configure an AppArmor userns profile for the Chrome binary. "
+                                    f"Details: {exc}"
+                                ) from exc
                             raise EngineError(
-                                "Chromium failed to start because Linux restricts unprivileged "
-                                f"user namespaces ({reason}). "
+                                "Chromium failed to start due to a Linux sandbox error. "
                                 "Launch with sandbox=False (or set FOXPROFILE_CHROME_SANDBOX=0), "
-                                "or configure an AppArmor userns profile for the Chrome binary. "
+                                "or configure your environment to support Chromium sandboxing. "
                                 f"Details: {exc}"
                             ) from exc
-                        raise EngineError(
-                            "Chromium failed to start due to a Linux sandbox error. "
-                            "Launch with sandbox=False (or set FOXPROFILE_CHROME_SANDBOX=0), "
-                            "or configure your environment to support Chromium sandboxing. "
-                            f"Details: {exc}"
-                        ) from exc
+                        if reason is not None and "sigabrt" in str(exc).lower():
+                            raise EngineError(
+                                f"{exc} (Hint: Linux restricts unprivileged user namespaces "
+                                f"({reason}); if this abort is sandbox-related, launch with "
+                                "sandbox=False or set FOXPROFILE_CHROME_SANDBOX=0, or configure "
+                                "an AppArmor userns profile.)"
+                            ) from exc
                     raise
                 finally:
                     self._cleanup_fury_launch()

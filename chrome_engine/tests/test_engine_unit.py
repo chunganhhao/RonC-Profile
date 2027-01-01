@@ -2029,16 +2029,54 @@ def test_linux_sandbox_crash_raises_actionable_apparmor_error(tmp_path, monkeypa
     assert "apparmor_restrict_unprivileged_userns=1" not in clone_msg
     assert "FOXPROFILE_CHROME_SANDBOX=0" in clone_msg
 
-    # SIGABRT raises actionable EngineError when AppArmor userns sandbox is restricted.
+    # Classifier requires a sandbox-specific marker rather than host sysctl alone.
     apparmor_path.write_text("1\n", encoding="ascii")
     unpriv_path.write_text("1\n", encoding="ascii")
+    assert (
+        engine_mod._is_linux_sandbox_crash(RuntimeError("FATAL: Out of memory. signal=SIGABRT"))
+        is False
+    )
+    assert (
+        engine_mod._is_linux_sandbox_crash(
+            RuntimeError("zygote_host_impl_linux.cc:128 No usable sandbox!")
+        )
+        is True
+    )
+
+    # Unrelated SIGABRT preserves the original error first and adds only a conditional hint.
+    from chrome_engine import runner as chrome_runner
+
+    oom_err = "FATAL: Out of memory. signal=SIGABRT"
     monkeypatch.setattr(
         pw,
         "async_playwright",
-        lambda: _make_fake_playwright(
-            captured,
-            error=RuntimeError("Target page, context or browser has been closed (signal=SIGABRT)"),
-        )(),
+        lambda: _make_fake_playwright(captured, error=RuntimeError(oom_err))(),
+    )
+    eng_oom = ChromeEngine(
+        prof,
+        platform="linux",
+        executable=exe,
+        version="148.0.7778.215",
+        sandbox=True,
+        geoip=False,
+        stealth_js=False,
+    )
+    with pytest.raises(EngineError) as exc_oom_info:
+        asyncio.run(eng_oom.start())
+    oom_msg = str(exc_oom_info.value)
+    assert oom_msg.startswith(oom_err)
+    assert "failed to start because Linux restricts" not in oom_msg
+    assert "if this abort is sandbox-related" in oom_msg
+    assert "kernel.apparmor_restrict_unprivileged_userns=1" in oom_msg
+    assert "FOXPROFILE_CHROME_SANDBOX=0" in oom_msg
+    assert oom_err in chrome_runner._compact(exc_oom_info.value, 220)
+
+    # Ambiguous SIGABRT preserves original error first and includes conditional AppArmor hint.
+    ambig_err = "Target page, context or browser has been closed (signal=SIGABRT)"
+    monkeypatch.setattr(
+        pw,
+        "async_playwright",
+        lambda: _make_fake_playwright(captured, error=RuntimeError(ambig_err))(),
     )
     eng_sigabrt = ChromeEngine(
         prof,
@@ -2052,6 +2090,8 @@ def test_linux_sandbox_crash_raises_actionable_apparmor_error(tmp_path, monkeypa
     with pytest.raises(EngineError) as exc_sigabrt_info:
         asyncio.run(eng_sigabrt.start())
     sigabrt_msg = str(exc_sigabrt_info.value)
+    assert sigabrt_msg.startswith(ambig_err)
+    assert "if this abort is sandbox-related" in sigabrt_msg
     assert "kernel.apparmor_restrict_unprivileged_userns=1" in sigabrt_msg
     assert "FOXPROFILE_CHROME_SANDBOX=0" in sigabrt_msg
     assert "AppArmor" in sigabrt_msg and "userns" in sigabrt_msg
