@@ -52,6 +52,28 @@ def test_corrupt_file_regenerates(tmp_path, fake_generator):
     assert fake_generator == ["linux"]
 
 
+def test_read_error_propagates_without_regenerating(monkeypatch, tmp_path, fake_generator):
+    fp_path = tmp_path / "fingerprint.json"
+    original = json.dumps({"os": "linux", "fingerprint": {"kept": True}}).encode("utf-8")
+    fp_path.write_bytes(original)
+    real_open = fingerprint.os.open
+    denied = False
+
+    def deny_first_open(path, flags, *args, **kwargs):
+        nonlocal denied
+        if not denied and str(path) == str(fp_path):
+            denied = True
+            raise PermissionError("temporary read denial")
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(fingerprint.os, "open", deny_first_open)
+    with pytest.raises(PermissionError, match="temporary read denial"):
+        fingerprint.load_or_create(str(tmp_path), "linux")
+    assert denied is True
+    assert fake_generator == []
+    assert fp_path.read_bytes() == original
+
+
 def test_non_object_fingerprint_json_rejected_without_overwrite(tmp_path, fake_generator):
     fp_path = tmp_path / "fingerprint.json"
     fp_path.write_text("[]", encoding="utf-8")

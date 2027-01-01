@@ -345,6 +345,7 @@ _SUPPORTS_LEASED_DIR_FD_WRITE = (
     and os.stat in os.supports_dir_fd
     and os.stat in os.supports_follow_symlinks
     and os.rename in os.supports_dir_fd
+    and os.link in os.supports_dir_fd
     and os.unlink in os.supports_dir_fd
 )
 
@@ -365,7 +366,7 @@ def _verify_fingerprint_target(
     *,
     dir_fd: int | None,
     expect_absent: bool,
-    expected_existing: tuple[int, int, int, int, bytes | None] | None,
+    expected_existing: tuple[int, int, int, int, int, bytes] | None,
 ) -> None:
     target_path = pdir / FINGERPRINT_FILE
     try:
@@ -393,15 +394,13 @@ def _verify_fingerprint_target(
         )
     if expected_existing is None:
         return
-    expected_stat = expected_existing[:4]
-    expected_bytes = expected_existing[4]
+    expected_stat = expected_existing[:5]
+    expected_bytes = expected_existing[5]
     if (
         not stat.S_ISREG(st.st_mode)
-        or (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns) != expected_stat
+        or (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns) != expected_stat
     ):
         raise RuntimeError("Profile fingerprint changed before write; refusing overwrite")
-    if expected_bytes is None:
-        return
     open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
     try:
         if dir_fd is not None:
@@ -412,7 +411,8 @@ def _verify_fingerprint_target(
             f_st = os.fstat(cur_fd)
             if (
                 not stat.S_ISREG(f_st.st_mode)
-                or (f_st.st_dev, f_st.st_ino, f_st.st_size, f_st.st_mtime_ns) != expected_stat
+                or (f_st.st_dev, f_st.st_ino, f_st.st_size, f_st.st_mtime_ns, f_st.st_ctime_ns)
+                != expected_stat
             ):
                 raise RuntimeError("Profile fingerprint changed before write; refusing overwrite")
             stream = os.fdopen(cur_fd, "rb")
@@ -425,6 +425,27 @@ def _verify_fingerprint_target(
         raise RuntimeError("Profile fingerprint changed before write; refusing overwrite") from exc
     if cur_bytes != expected_bytes:
         raise RuntimeError("Profile fingerprint changed before write; refusing overwrite")
+    try:
+        post_st = (
+            os.stat(FINGERPRINT_FILE, dir_fd=dir_fd, follow_symlinks=False)
+            if dir_fd is not None
+            else os.lstat(target_path)
+        )
+    except OSError as exc:
+        raise RuntimeError("Profile fingerprint changed before write; refusing overwrite") from exc
+    if (
+        stat.S_ISLNK(post_st.st_mode)
+        or not stat.S_ISREG(post_st.st_mode)
+        or (
+            post_st.st_dev,
+            post_st.st_ino,
+            post_st.st_size,
+            post_st.st_mtime_ns,
+            post_st.st_ctime_ns,
+        )
+        != expected_stat
+    ):
+        raise RuntimeError("Profile fingerprint changed before write; refusing overwrite")
 
 
 def _write_fingerprint_leased(
@@ -434,7 +455,7 @@ def _write_fingerprint_leased(
     dir_fd: int | None,
     check_version: bool = True,
     expect_absent: bool = False,
-    expected_existing: tuple[int, int, int, int, bytes | None] | None = None,
+    expected_existing: tuple[int, int, int, int, int, bytes] | None = None,
 ) -> None:
     from .cores import verify_pinned_camoufox_version
     from .lease import held_profile_lease_identity, verify_profile_lease_dir
@@ -482,8 +503,23 @@ def _write_fingerprint_leased(
                 expect_absent=expect_absent,
                 expected_existing=expected_existing,
             )
-            os.rename(tmp_name, FINGERPRINT_FILE, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
-            tmp_created = False
+            if expect_absent:
+                link_kwargs: dict[str, Any] = {"src_dir_fd": dir_fd, "dst_dir_fd": dir_fd}
+                if os.link in os.supports_follow_symlinks:
+                    link_kwargs["follow_symlinks"] = False
+                try:
+                    os.link(tmp_name, FINGERPRINT_FILE, **link_kwargs)
+                except FileExistsError as exc:
+                    raise RuntimeError(
+                        "Profile fingerprint appeared unexpectedly before write; refusing overwrite"
+                    ) from exc
+                except (OSError, NotImplementedError) as exc:
+                    raise RuntimeError(
+                        f"Cannot atomically publish fingerprint without overwrite: {exc}"
+                    ) from exc
+            else:
+                os.rename(tmp_name, FINGERPRINT_FILE, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+                tmp_created = False
         finally:
             if tmp_created:
                 with contextlib.suppress(OSError):
@@ -531,8 +567,23 @@ def _write_fingerprint_leased(
             expected_existing=expected_existing,
         )
         verify_profile_lease_dir(pdir, require_lease=True)
-        os.replace(tmp_path, target_path)
-        tmp_created = False
+        if expect_absent:
+            try:
+                if os.link in os.supports_follow_symlinks:
+                    os.link(tmp_path, target_path, follow_symlinks=False)
+                else:
+                    os.link(tmp_path, target_path)
+            except FileExistsError as exc:
+                raise RuntimeError(
+                    "Profile fingerprint appeared unexpectedly before write; refusing overwrite"
+                ) from exc
+            except (OSError, NotImplementedError) as exc:
+                raise RuntimeError(
+                    f"Cannot atomically publish fingerprint without overwrite: {exc}"
+                ) from exc
+        else:
+            os.replace(tmp_path, target_path)
+            tmp_created = False
     finally:
         if tmp_created:
             try:
@@ -548,57 +599,47 @@ def _write_fingerprint_leased(
 def load_or_create(profile_dir: str, os_type: str, *, persist: bool = True) -> dict[str, Any]:
     """Return the profile's saved fingerprint, generating it on first use."""
     path = pathlib.Path(fingerprint_path(profile_dir))
-    expected_existing: tuple[int, int, int, int, bytes | None] | None = None
+    expected_existing: tuple[int, int, int, int, int, bytes] | None = None
     try:
         lstat_res = os.lstat(path)
     except FileNotFoundError:
         existed_before = False
     else:
         existed_before = True
-        expected_existing = (
-            lstat_res.st_dev,
-            lstat_res.st_ino,
-            lstat_res.st_size,
-            lstat_res.st_mtime_ns,
-            None,
+        if stat.S_ISLNK(lstat_res.st_mode):
+            raise RuntimeError("Refusing to read symbolic link fingerprint.json")
+        if not stat.S_ISREG(lstat_res.st_mode):
+            raise RuntimeError("Refusing to read non-regular fingerprint.json")
+        fd = os.open(
+            path,
+            os.O_RDONLY
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_BINARY", 0)
+            | getattr(os, "O_CLOEXEC", 0),
         )
-        raw_loaded: Any = None
-        readable = False
-        if stat.S_ISREG(lstat_res.st_mode):
-            try:
-                fd = os.open(
-                    path,
-                    os.O_RDONLY
-                    | getattr(os, "O_NOFOLLOW", 0)
-                    | getattr(os, "O_BINARY", 0)
-                    | getattr(os, "O_CLOEXEC", 0),
-                )
-                try:
-                    f_st = os.fstat(fd)
-                    stream = os.fdopen(fd, "rb")
-                except BaseException:
-                    os.close(fd)
-                    raise
-                with stream:
-                    raw_bytes = stream.read()
-                expected_existing = (
-                    f_st.st_dev,
-                    f_st.st_ino,
-                    f_st.st_size,
-                    f_st.st_mtime_ns,
-                    raw_bytes,
-                )
-                raw_loaded = json.loads(raw_bytes.decode("utf-8"))
-                readable = True
-            except (OSError, ValueError) as e:
-                logger.warning("Unreadable fingerprint in %s (%s), regenerating", path, e)
-        elif path.exists():
-            try:
-                raw_loaded = json.loads(path.read_text(encoding="utf-8"))
-                readable = True
-            except (OSError, ValueError) as e:
-                logger.warning("Unreadable fingerprint in %s (%s), regenerating", path, e)
-        if readable:
+        try:
+            f_st = os.fstat(fd)
+            if not stat.S_ISREG(f_st.st_mode):
+                raise RuntimeError("Refusing to read non-regular fingerprint.json")
+            stream = os.fdopen(fd, "rb")
+        except BaseException:
+            os.close(fd)
+            raise
+        with stream:
+            raw_bytes = stream.read()
+        expected_existing = (
+            f_st.st_dev,
+            f_st.st_ino,
+            f_st.st_size,
+            f_st.st_mtime_ns,
+            f_st.st_ctime_ns,
+            raw_bytes,
+        )
+        try:
+            raw_loaded = json.loads(raw_bytes.decode("utf-8"))
+        except ValueError as e:
+            logger.warning("Unreadable fingerprint in %s (%s), regenerating", path, e)
+        else:
             if not isinstance(raw_loaded, dict):
                 raise ValueError(
                     f"Invalid fingerprint JSON in {path}: expected object, got "
