@@ -168,6 +168,10 @@ async def _run(
                     raise CoreError(str(exc)) from exc
                 if pending_migration and not had_fp and isinstance(fp, dict):
                     save_fingerprint(profile_dir, os_type, fp)
+                try:
+                    verify_profile_lease_dir(profile_dir, require_lease=True)
+                except RuntimeError as exc:
+                    raise CoreError(str(exc)) from exc
                 if action == "export":
                     return {"cookies": await context.cookies()}
                 await context.add_cookies(payload)

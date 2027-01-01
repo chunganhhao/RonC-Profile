@@ -33,6 +33,7 @@ from .lease import (
     firefox_native_lock_guard,
     has_profile_lease,
     held_profile_lease_identity,
+    held_profile_lease_migration_digest,
     held_profile_lease_version,
     pin_profile_lease_dir,
     pin_profile_lease_version,
@@ -512,7 +513,11 @@ def _parse_camoufox_compat_ini(content: str) -> str:
 
 
 def inspect_camoufox_profile_version(
-    profile_dir: Path, *, allow_transient_lockfiles: bool = False, dir_fd: int | None = None
+    profile_dir: Path,
+    *,
+    allow_transient_lockfiles: bool = False,
+    dir_fd: int | None = None,
+    ignore_names: frozenset[str] = frozenset(),
 ) -> str | None:
     """Stateless, fail-closed Camoufox on-disk version check via compatibility.ini.
 
@@ -571,7 +576,9 @@ def inspect_camoufox_profile_version(
             return _parse_camoufox_compat_ini(content)
 
         for name, st in stats.items():
-            if not stat.S_ISREG(st.st_mode) or name not in allowed_new_files:
+            if not stat.S_ISREG(st.st_mode) or (
+                name not in allowed_new_files and name not in ignore_names
+            ):
                 raise ValueError(
                     f"Profile contains browser data without a valid compatibility.ini ({name})"
                 )
@@ -608,7 +615,9 @@ def inspect_camoufox_profile_version(
             and entry.name in _TRANSIENT_LOCKFILES_SET
         ):
             continue
-        if not entry.is_file() or entry.name not in allowed_new_files:
+        if not entry.is_file() or (
+            entry.name not in allowed_new_files and entry.name not in ignore_names
+        ):
             raise ValueError(
                 f"Profile contains browser data without a valid compatibility.ini ({entry.name})"
             )
@@ -837,23 +846,68 @@ def _verify_expected_camoufox_version(
     dir_fd: int | None,
     expected_id: tuple[int, int],
     pinned_id: tuple[int, int] | None,
+    ignore_names: frozenset[str] = frozenset(),
 ) -> None:
     has_expected, expected_ver = held_profile_lease_version(profile_dir)
-    if not has_expected:
+    expected_digest = held_profile_lease_migration_digest(profile_dir)
+    if not has_expected and expected_digest is None:
         return
-    try:
-        current_ver = inspect_camoufox_profile_version(
-            profile_dir, allow_transient_lockfiles=False, dir_fd=dir_fd
-        )
-    except (ValueError, OSError) as exc:
-        raise CoreError(f"Profile data changed unexpectedly during launch: {exc}") from exc
-    if current_ver != expected_ver:
-        raise CoreError(
-            f"Profile data version changed during launch ({expected_ver!r} -> {current_ver!r}); "
-            "refusing launch"
-        )
+    if has_expected:
+        try:
+            current_ver = inspect_camoufox_profile_version(
+                profile_dir,
+                allow_transient_lockfiles=False,
+                dir_fd=dir_fd,
+                ignore_names=ignore_names,
+            )
+        except (ValueError, OSError) as exc:
+            raise CoreError(f"Profile data changed unexpectedly during launch: {exc}") from exc
+        if current_ver != expected_ver:
+            raise CoreError(
+                f"Profile data version changed during launch ({expected_ver!r} -> {current_ver!r}); "
+                "refusing launch"
+            )
+    if expected_digest is not None:
+        try:
+            current_digest = _compute_profile_tree_digest(profile_dir)
+        except (ValueError, OSError) as exc:
+            raise CoreError(f"Profile data changed unexpectedly during launch: {exc}") from exc
+        if current_digest != expected_digest:
+            raise CoreError(
+                "Profile data changed after pending migration backup verification; refusing launch"
+            )
     if not _verify_dir_identity_matches(profile_dir, expected_id, pinned_id):
         raise CoreError("Profile directory identity changed before launch")
+
+
+def verify_pinned_camoufox_version(
+    profile_dir: Path,
+    *,
+    dir_fd: int | None = None,
+    ignore_names: frozenset[str] = frozenset(),
+) -> None:
+    """Re-verify the pinned Camoufox version/digest on an already-leased directory."""
+    try:
+        verify_profile_lease_dir(profile_dir, require_lease=True)
+    except RuntimeError as exc:
+        raise CoreError(str(exc)) from exc
+    _, pinned_id = held_profile_lease_identity(profile_dir)
+    try:
+        st = os.fstat(dir_fd) if dir_fd is not None else os.lstat(profile_dir)
+    except OSError as exc:
+        raise CoreError(f"Cannot inspect profile directory before publication: {exc}") from exc
+    if not stat.S_ISDIR(st.st_mode):
+        raise CoreError("Profile path is not a valid directory before publication")
+    expected_id = (st.st_dev, st.st_ino)
+    if pinned_id is not None and expected_id != pinned_id:
+        raise CoreError("Profile directory identity changed before launch")
+    _verify_expected_camoufox_version(
+        profile_dir,
+        dir_fd=dir_fd,
+        expected_id=expected_id,
+        pinned_id=pinned_id,
+        ignore_names=ignore_names,
+    )
 
 
 @contextlib.contextmanager
@@ -1168,7 +1222,7 @@ def _validate_archive_in_snapshot(entry: Path, meta: dict) -> Path | None:
 
 def verify_pending_camoufox_migration(
     name: str, profile_dir: Path, data_ver: str, target_ver: str
-) -> None:
+) -> str:
     """Authorize a one-time 158->159 launch via split store_lease acquisitions.
 
     Caller MUST hold `profile_lease(profile_dir)`. Holds `store_lease` only for
@@ -1243,6 +1297,7 @@ def verify_pending_camoufox_migration(
     _, rechecked_inst_id = _read_store_row()
     if rechecked_inst_id != initial_inst_id:
         raise CoreError("Profile identity changed during migration verification; refusing launch")
+    return current_tree_sha
 
 
 def resolve_camoufox_launch_target(
@@ -1305,13 +1360,19 @@ def resolve_camoufox_launch_target(
                     f"Refusing unbacked upgrade from {data_ver} to {target_ver}; "
                     "use backed-up Core Manager activation"
                 )
-            verify_pending_camoufox_migration(name, profile_dir, data_ver, target_ver)
+            approved_digest = verify_pending_camoufox_migration(
+                name, profile_dir, data_ver, target_ver
+            )
             try:
                 verify_profile_lease_dir(profile_dir)
             except RuntimeError as exc:
                 raise CoreError(str(exc)) from exc
             if lease_held:
-                pin_profile_lease_version(profile_dir, data_ver)
+                pin_profile_lease_version(
+                    profile_dir,
+                    data_ver,
+                    migration_digest=approved_digest if isinstance(approved_digest, str) else None,
+                )
             return exe, True
     if lease_held:
         cleanup_stale_transient_lockfiles(profile_dir, strict=True)
@@ -1319,7 +1380,7 @@ def resolve_camoufox_launch_target(
             verify_profile_lease_dir(profile_dir)
         except RuntimeError as exc:
             raise CoreError(str(exc)) from exc
-        pin_profile_lease_version(profile_dir, data_ver)
+        pin_profile_lease_version(profile_dir, data_ver, migration_digest=None)
     return exe, False
 
 

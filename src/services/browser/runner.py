@@ -1011,9 +1011,9 @@ async def run_browser(
                 verify_profile_lease_dir(profile_dir, require_lease=had_lease)
             if dpr_pin_action is not None:
                 _write_pinned_dpr(profile_dir, dpr_pin_action or None)
+            verify_profile_lease_dir(profile_dir, require_lease=had_lease)
             if pending_migration:
                 if not had_fp and isinstance(fp, dict):
-                    verify_profile_lease_dir(profile_dir, require_lease=had_lease)
                     save_fingerprint(profile_dir, os_type, fp)
                 if not locale and pending_locale_region:
                     from chrome_engine.geo import remembered_locale
@@ -1088,6 +1088,7 @@ async def run_browser(
 
                 with launch_stage("control_ready"):
                     control_runner, port, token = await control.serve(context)
+                verify_profile_lease_dir(profile_dir, require_lease=had_lease)
                 publish_ready_lease_owner(profile_dir)
                 # CONTROL must precede BROWSER_STARTED: the launcher reports the
                 # profile ready on BROWSER_STARTED and callers may control it at once.
@@ -1173,7 +1174,7 @@ async def _async_main() -> int:
             lease_stack.enter_context(
                 profile_lease(os.path.join(os.getcwd(), DATA_DIR, sys.argv[1]), session_owner="")
             )
-        except (BlockingIOError, PermissionError):
+        except BlockingIOError:
             _safe_print("LAUNCH_FAILED: Profile is already running or busy in another process")
             return 1
         except (OSError, RuntimeError) as exc:
