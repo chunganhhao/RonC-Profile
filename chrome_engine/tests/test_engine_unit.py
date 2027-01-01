@@ -204,6 +204,7 @@ def test_explicit_cross_os_persona_is_also_refused(tmp_path, monkeypatch):
 
 
 def test_platform_defaults_to_host(tmp_path, monkeypatch):
+    monkeypatch.setattr(engine_mod, "linux_userns_sandbox_restricted", lambda: False)
     eng, persona = _resolve(tmp_path, monkeypatch, "linux")
     assert persona.platform == "linux"
     assert eng.warnings == []
@@ -421,6 +422,7 @@ def test_start_aborts_without_writing_on_unreadable_preferences(tmp_path, monkey
     from chrome_engine import persona as personas
 
     monkeypatch.setattr(engine_mod, "host_os", lambda: "windows")
+    monkeypatch.setattr(engine_mod, "linux_userns_sandbox_restricted", lambda: False)
     exe = tmp_path / "chrome.exe"
     exe.write_bytes(b"")
 
@@ -1209,6 +1211,7 @@ def test_restore_default_downloads_sends_cdp_and_detaches(tmp_path, monkeypatch)
     from chrome_engine import search
 
     monkeypatch.setattr(engine_mod, "host_os", lambda: "windows")
+    monkeypatch.setattr(engine_mod, "linux_userns_sandbox_restricted", lambda: False)
     exe = tmp_path / "chrome.exe"
     exe.write_bytes(b"")
 
