@@ -3576,10 +3576,15 @@ def test_fingerprint_publish_races_and_read_error_fail_closed(monkeypatch, tmp_p
 
         def read(self, *args, **kwargs):
             data = self._inner.read(*args, **kwargs)
-            self._state["reads"] += 1
-            if self._state["reads"] == 3 and not self._state["done"]:
-                self._state["done"] = True
-                (self._pdir / "fingerprint.json").write_bytes(restored_bytes)
+            if data == win_bytes:
+                self._state["reads"] += 1
+                if self._state["reads"] == 3 and not self._state["done"]:
+                    assert any(
+                        p.name.startswith(f".{fingerprint.FINGERPRINT_FILE}.tmp.")
+                        for p in self._pdir.iterdir()
+                    )
+                    self._state["done"] = True
+                    (self._pdir / "fingerprint.json").write_bytes(restored_bytes)
             return data
 
         def __enter__(self):
@@ -3595,7 +3600,10 @@ def test_fingerprint_publish_races_and_read_error_fail_closed(monkeypatch, tmp_p
         prev_enters = browser_enters
 
         def spy_fdopen(fd, mode, *args, _state=swap_armed, _pdir=pdir, **kwargs):
-            return SwappingStream(real_fdopen(fd, mode, *args, **kwargs), _state, _pdir)
+            stream = real_fdopen(fd, mode, *args, **kwargs)
+            if mode == "rb":
+                return SwappingStream(stream, _state, _pdir)
+            return stream
 
         monkeypatch.setattr(fingerprint.os, "fdopen", spy_fdopen)
         if is_runner:
@@ -3609,7 +3617,7 @@ def test_fingerprint_publish_races_and_read_error_fail_closed(monkeypatch, tmp_p
         else:
             with pytest.raises(RuntimeError, match="changed before write"):
                 asyncio.run(cookie_tool._run("export", name, "linux", [], "camoufox"))
-        assert swap_armed["done"] is True
+        assert swap_armed["done"] is True, f"swap_armed={swap_armed}"
         assert browser_enters == prev_enters
         assert (pdir / "fingerprint.json").read_bytes() == restored_bytes
         _assert_no_tmp(pdir)
