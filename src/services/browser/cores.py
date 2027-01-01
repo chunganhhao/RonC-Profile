@@ -25,7 +25,7 @@ from chrome_engine import fetch
 from chrome_engine.release import RELEASES, Asset, Release, UnsupportedPlatformError, host_platform
 
 from ...core.strings import get_string
-from .lease import _lease_key, profile_lease
+from .lease import _lease_key, has_profile_lease, profile_lease
 
 # Reviewed paired stack. Add candidates only after compatibility/E2E review.
 CAMOUFOX_LEGACY_VERSION = "158.0.1-beta.41"
@@ -99,6 +99,7 @@ _STAGE_CANCEL: threading.Event | None = None
 _LAUNCH_BINDING_WAIT_SECONDS = 5.0
 _PERSISTENT_LOCKFILES = frozenset({".parentlock", "parent.lock"})
 _TRANSIENT_LOCKFILES = ("lock", "SingletonLock", "SingletonCookie", "SingletonSocket")
+_TRANSIENT_LOCKFILES_SET = frozenset(_TRANSIENT_LOCKFILES)
 _CAMOUFOX_SNAPSHOT_FIELDS = (
     "archive_name",
     "archive_sha256",
@@ -465,7 +466,9 @@ def resolve_camoufox_executable(
     return None, None
 
 
-def inspect_camoufox_profile_version(profile_dir: Path) -> str | None:
+def inspect_camoufox_profile_version(
+    profile_dir: Path, *, allow_transient_lockfiles: bool = False
+) -> str | None:
     """Stateless, fail-closed Camoufox on-disk version check via compatibility.ini.
 
     Returns:
@@ -476,6 +479,10 @@ def inspect_camoufox_profile_version(profile_dir: Path) -> str | None:
         a regular non-symlink `compatibility.ini` carries a recognized `LastVersion`.
     Raises ValueError for symlinks, browser data without a valid INI, unexpected files,
     corrupt INIs, or unrecognized versions.
+    When `allow_transient_lockfiles=True`, symlinks whose names are in
+    `_TRANSIENT_LOCKFILES` are ignored; symlinked profile roots, non-allowlisted
+    symlinks, and regular files/dirs named like transient lockfiles without a valid
+    `compatibility.ini` remain rejected fail-closed.
     """
     from .fingerprint import IDENTITY_FILES
     from .session import LAUNCHER_DPR_FILE, TABS_FILE
@@ -491,6 +498,8 @@ def inspect_camoufox_profile_version(profile_dir: Path) -> str | None:
     entries = list(profile_dir.iterdir())
     for entry in entries:
         if entry.is_symlink():
+            if allow_transient_lockfiles and entry.name in _TRANSIENT_LOCKFILES_SET:
+                continue
             raise ValueError(f"Profile contains symbolic link: {entry.name}")
 
     ini = profile_dir / "compatibility.ini"
@@ -512,6 +521,12 @@ def inspect_camoufox_profile_version(profile_dir: Path) -> str | None:
         return ver
 
     for entry in entries:
+        if (
+            allow_transient_lockfiles
+            and entry.is_symlink()
+            and entry.name in _TRANSIENT_LOCKFILES_SET
+        ):
+            continue
         if not entry.is_file() or entry.name not in allowed_new_files:
             raise ValueError(
                 f"Profile contains browser data without a valid compatibility.ini ({entry.name})"
@@ -519,12 +534,29 @@ def inspect_camoufox_profile_version(profile_dir: Path) -> str | None:
     return None
 
 
+def cleanup_stale_transient_lockfiles(profile_dir: Path) -> list[str]:
+    """Remove leftover transient lock symlinks while holding the profile lease."""
+    if profile_dir.is_symlink() or not profile_dir.exists() or not profile_dir.is_dir():
+        return []
+    if not has_profile_lease(profile_dir):
+        raise CoreError(
+            "Cannot clean transient browser lockfiles without holding the exclusive profile lease"
+        )
+    removed: list[str] = []
+    for name in _TRANSIENT_LOCKFILES:
+        candidate = profile_dir / name
+        if candidate.is_symlink():
+            candidate.unlink(missing_ok=True)
+            removed.append(name)
+    return removed
+
+
 def is_pending_camoufox_migration(profile_dir: Path, bound_core: str | None) -> bool:
     """True iff `bound_core` is set and on-disk data is a recognized older version."""
     if not bound_core:
         return False
     try:
-        data_ver = inspect_camoufox_profile_version(profile_dir)
+        data_ver = inspect_camoufox_profile_version(profile_dir, allow_transient_lockfiles=True)
     except ValueError:
         return False
     if data_ver is None:
@@ -711,8 +743,11 @@ def resolve_camoufox_launch_target(
 
     Returns `(executable_path, pending_migration)`. Caller MUST hold `profile_lease`.
     """
+    lease_held = has_profile_lease(profile_dir)
     try:
-        data_ver = inspect_camoufox_profile_version(profile_dir)
+        data_ver = inspect_camoufox_profile_version(
+            profile_dir, allow_transient_lockfiles=lease_held
+        )
     except ValueError as exc:
         raise CoreError(f"Unknown or corrupt Camoufox profile version: {exc}") from exc
 
@@ -757,6 +792,8 @@ def resolve_camoufox_launch_target(
                 )
             verify_pending_camoufox_migration(name, profile_dir, data_ver, target_ver)
             return exe, True
+    if lease_held:
+        cleanup_stale_transient_lockfiles(profile_dir)
     return exe, False
 
 
@@ -1707,7 +1744,9 @@ def prune_unused(pm, bl, *, confirm_prune: bool = False) -> dict:
                     raise CoreError(str(exc)) from exc
                 for p in unbound_camoufox:
                     try:
-                        eff_ver = inspect_camoufox_profile_version(Path(pm._data_path(p.name)))
+                        eff_ver = inspect_camoufox_profile_version(
+                            Path(pm._data_path(p.name)), allow_transient_lockfiles=True
+                        )
                     except ValueError as exc:
                         raise CoreError(
                             f"Cannot determine effective core for unbound profile {p.name!r}: {exc}; inspect before pruning"

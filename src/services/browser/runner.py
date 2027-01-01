@@ -46,7 +46,7 @@ from src.services.browser.fingerprint import (
     load_or_create,
     save_fingerprint,
 )
-from src.services.browser.lease import profile_lease, publish_ready_lease_owner
+from src.services.browser.lease import has_profile_lease, profile_lease, publish_ready_lease_owner
 from src.services.browser.process import (
     DOWNLOAD_DRAIN_SECONDS,
     raise_open_file_limit,
@@ -1107,6 +1107,11 @@ async def run_browser(
         if display:
             display.kill()
             xvfb.clear()
+        if has_profile_lease(profile_dir):
+            from src.services.browser.cores import CoreError, cleanup_stale_transient_lockfiles
+
+            with contextlib.suppress(OSError, CoreError):
+                cleanup_stale_transient_lockfiles(pathlib.Path(profile_dir))
 
 
 async def _async_main() -> int:
