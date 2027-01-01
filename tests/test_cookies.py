@@ -573,6 +573,8 @@ def test_cookie_text_with_byte_order_mark(text):
 def _make_symlink(link, target):
     try:
         link.symlink_to(target)
+    except FileExistsError:
+        raise
     except OSError as exc:
         pytest.skip(f"Symlinks unavailable on this platform: {exc}")
 
@@ -746,6 +748,9 @@ def test_cookie_and_runner_preserve_lock_when_native_lock_busy_or_prelaunch_fail
             pass
 
         async def __aenter__(self):
+            lock_p = pdir / "lock"
+            if not lock_p.is_symlink():
+                _make_symlink(lock_p, f"127.0.0.1:+{proc.pid}")
             raise RuntimeError("boom during enter")
 
         async def __aexit__(self, *_):
@@ -753,17 +758,29 @@ def test_cookie_and_runner_preserve_lock_when_native_lock_busy_or_prelaunch_fail
 
     proc = _hold_native_lock_subprocess(native_lock)
     try:
-        _make_symlink(pdir / "lock", f"127.0.0.1:+{proc.pid}")
+        # Busy native lock blocks pre-entry writes/entry without needing a companion symlink.
         monkeypatch.setattr(cookie_tool, "_async_camoucat", CrashingCamoucat)
-        with pytest.raises(RuntimeError, match="boom during enter"):
+        with pytest.raises(cores.CoreError, match="native profile lock"):
             asyncio.run(cookie_tool._run("export", "busy_p", "linux", [], "camoufox"))
-        assert (pdir / "lock").is_symlink()
 
         monkeypatch.setattr(runner, "exit_ip", lambda _p: "203.0.113.10")
         monkeypatch.setattr(runner, "stable_locale", lambda *_a, **_kw: "en-US")
         monkeypatch.setattr(runner, "pin_geoip_locale", lambda *_a, **_kw: None)
         monkeypatch.setattr(runner, "ensure_google_search", lambda *_a, **_kw: None)
         monkeypatch.setattr(runner, "_async_camoucat", CrashingCamoucat)
+        with profile_lease(pdir):
+            rc = asyncio.run(runner.run_browser("busy_p", "", "linux", "", "en-US", ver))
+        assert rc == 1
+
+        # Exit cleanup preserves a companion lock symlink while the native lock is held.
+        monkeypatch.setattr(
+            cookie_tool, "verify_profile_ready_for_camoufox", lambda *_a, **_kw: None
+        )
+        monkeypatch.setattr(cores, "verify_profile_ready_for_camoufox", lambda *_a, **_kw: None)
+        with pytest.raises(RuntimeError, match="boom during enter"):
+            asyncio.run(cookie_tool._run("export", "busy_p", "linux", [], "camoufox"))
+        assert (pdir / "lock").is_symlink()
+
         with profile_lease(pdir):
             rc = asyncio.run(runner.run_browser("busy_p", "", "linux", "", "en-US", ver))
         assert rc == 1
@@ -822,11 +839,17 @@ def test_cookie_and_runner_preserve_live_symlink_only_lock_and_clean_stale_on_ex
     monkeypatch.setattr(runner, "pin_geoip_locale", lambda *_a, **_kw: None)
     monkeypatch.setattr(runner, "ensure_google_search", lambda *_a, **_kw: None)
 
+    lock_path = pdir / "lock"
+    current_target = {"val": ""}
+
     class CrashingCamoucat:
         def __init__(self, **_kwargs):
             pass
 
         async def __aenter__(self):
+            if lock_path.is_symlink():
+                lock_path.unlink()
+            _make_symlink(lock_path, current_target["val"])
             raise RuntimeError("boom during enter")
 
         async def __aexit__(self, *_):
@@ -835,7 +858,6 @@ def test_cookie_and_runner_preserve_live_symlink_only_lock_and_clean_stale_on_ex
     monkeypatch.setattr(cookie_tool, "_async_camoucat", CrashingCamoucat)
     monkeypatch.setattr(runner, "_async_camoucat", CrashingCamoucat)
 
-    lock_path = pdir / "lock"
     proc = subprocess.Popen(
         [sys.executable, "-c", "import sys; sys.stdin.read()"],
         stdin=subprocess.PIPE,
@@ -845,13 +867,14 @@ def test_cookie_and_runner_preserve_live_symlink_only_lock_and_clean_stale_on_ex
     )
     try:
         for target in (f"127.0.0.1:{proc.pid}", "198.51.100.99:4242"):
+            current_target["val"] = target
             if lock_path.is_symlink():
                 lock_path.unlink()
-            _make_symlink(lock_path, target)
             with pytest.raises(RuntimeError, match="boom during enter"):
                 asyncio.run(cookie_tool._run("export", "sym_p", "linux", [], "camoufox"))
             assert lock_path.is_symlink()
 
+            lock_path.unlink()
             with profile_lease(pdir):
                 rc = asyncio.run(runner.run_browser("sym_p", "", "linux", "", "en-US", ver))
             assert rc == 1
@@ -862,14 +885,13 @@ def test_cookie_and_runner_preserve_live_symlink_only_lock_and_clean_stale_on_ex
         proc.wait(timeout=5)
 
     # Dead local PID fallback symlink is confirmed stale and cleaned up on exit for both paths.
+    current_target["val"] = f"127.0.0.1:{proc.pid}"
     if lock_path.is_symlink():
         lock_path.unlink()
-    _make_symlink(lock_path, f"127.0.0.1:{proc.pid}")
     with pytest.raises(RuntimeError, match="boom during enter"):
         asyncio.run(cookie_tool._run("export", "sym_p", "linux", [], "camoufox"))
     assert not lock_path.is_symlink()
 
-    _make_symlink(lock_path, f"127.0.0.1:{proc.pid}")
     with profile_lease(pdir):
         rc = asyncio.run(runner.run_browser("sym_p", "", "linux", "", "en-US", ver))
     assert rc == 1
@@ -1055,3 +1077,212 @@ def test_cookie_prelaunch_strict_verification_blocks_writes_and_browser_on_error
     res = asyncio.run(cookie_tool._run("export", "NoDirProf", "linux", [], "camoufox"))
     assert res == {"cookies": []}
     assert fp_writes == 1 and open_calls == 1
+
+
+def test_cookie_symlink_replacement_and_busy_or_late_locks_block_writes_and_entry(
+    monkeypatch, tmp_path
+):
+    import sys
+    from pathlib import Path
+
+    from src.core import config
+    from src.models.profile import Profile
+    from src.services.browser import cookie_tool, cores, fingerprint
+    from src.services.profile.manager import ProfileManager
+    from tests.test_core_manager import _hold_native_lock_subprocess
+
+    monkeypatch.chdir(tmp_path)
+    data_dir = tmp_path / "data"
+    pdir = data_dir / "sym_repl_p"
+    pdir.mkdir(parents=True)
+    ver = cores.CAMOUFOX_VERSION
+    (pdir / "compatibility.ini").write_text(f"[Compatibility]\nLastVersion={ver}_1/1\n")
+    exe = tmp_path / "camoucat"
+    exe.write_bytes(b"bin")
+    store = tmp_path / "profiles.json"
+
+    monkeypatch.setattr(config, "DATA_DIR", str(data_dir))
+    monkeypatch.setattr(config, "PROFILES_FILE", str(store))
+    monkeypatch.setattr(cookie_tool, "DATA_DIR", str(data_dir))
+    pm = ProfileManager()
+    pm.profiles["sym_repl_p"] = Profile(
+        "sym_repl_p", os_type="linux", engine="camoufox", core_version=ver
+    )
+    pm.save_profiles(strict=True)
+    monkeypatch.setattr(cores, "bound_executable", lambda _eng, _ver: exe)
+
+    fp_writes = 0
+    open_calls = 0
+
+    def spy_load_or_create(profile_dir, os_type, *, persist=True):
+        nonlocal fp_writes
+        if persist:
+            fp_writes += 1
+        return fingerprint.load_or_create(profile_dir, os_type, persist=persist)
+
+    def spy_open(*_a, **_kw):
+        nonlocal open_calls
+        open_calls += 1
+
+        class _Ctx:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_):
+                return False
+
+            async def cookies(self):
+                return []
+
+        return _Ctx()
+
+    monkeypatch.setattr(cookie_tool, "load_or_create", spy_load_or_create)
+    monkeypatch.setattr(cookie_tool, "_open", spy_open)
+    monkeypatch.setattr(fingerprint, "ensure_camoucat_ready", lambda: None)
+    fake_fp_mod = type(
+        "FakeFp", (), {"generate_fingerprint": staticmethod(lambda os: {"os": os})}
+    )()
+    monkeypatch.setitem(sys.modules, "camoucat.fingerprints", fake_fp_mod)
+
+    # 1. Symlink replacement after resolve blocks writes and browser entry.
+    other_102 = tmp_path / "other_102"
+    other_102.mkdir()
+    moved_orig = tmp_path / "moved_orig_101"
+    orig_resolve = cookie_tool.resolve_camoufox_launch_target
+
+    def symlink_swap_resolve(name: str, profile_dir: Path, bound_core: str):
+        res = orig_resolve(name, profile_dir, bound_core)
+        profile_dir.rename(moved_orig)
+        _make_symlink(profile_dir, other_102)
+        return res
+
+    monkeypatch.setattr(cookie_tool, "resolve_camoufox_launch_target", symlink_swap_resolve)
+    with pytest.raises(cores.CoreError, match="symbolic link"):
+        asyncio.run(cookie_tool._run("export", "sym_repl_p", "linux", [], "camoufox"))
+    assert fp_writes == 0 and open_calls == 0
+    assert not (other_102 / "fingerprint.json").exists()
+    monkeypatch.setattr(cookie_tool, "resolve_camoufox_launch_target", orig_resolve)
+    pdir.unlink()
+    moved_orig.rename(pdir)
+
+    # 1b. Symlink replacement during generate_fingerprint blocks persistence in fingerprint.py.
+    def symlink_swap_gen(*, os: str):
+        pdir.rename(moved_orig)
+        _make_symlink(pdir, other_102)
+        return {"os": os}
+
+    fake_fp_mod_swap = type(
+        "FakeFp", (), {"generate_fingerprint": staticmethod(symlink_swap_gen)}
+    )()
+    monkeypatch.setitem(sys.modules, "camoucat.fingerprints", fake_fp_mod_swap)
+    with pytest.raises(RuntimeError, match="symbolic link"):
+        asyncio.run(cookie_tool._run("export", "sym_repl_p", "linux", [], "camoufox"))
+    assert open_calls == 0
+    assert not (other_102 / "fingerprint.json").exists()
+    monkeypatch.setitem(sys.modules, "camoucat.fingerprints", fake_fp_mod)
+    pdir.unlink()
+    moved_orig.rename(pdir)
+
+    # 2a. Busy regular .parentlock/parent.lock alone (zero symlinks) blocks writes and entry.
+    lock_name = "parent.lock" if os.name == "nt" else ".parentlock"
+    native_lock = pdir / lock_name
+    native_lock.write_bytes(b"")
+    proc = _hold_native_lock_subprocess(native_lock)
+    try:
+        fp_writes = 0
+        with pytest.raises(cores.CoreError, match="native profile lock"):
+            asyncio.run(cookie_tool._run("export", "sym_repl_p", "linux", [], "camoufox"))
+        assert fp_writes == 0 and open_calls == 0
+        assert not (pdir / "fingerprint.json").exists()
+    finally:
+        if proc.stdin:
+            proc.stdin.close()
+        proc.wait(timeout=5)
+
+    # 2b. Live lock symlink appearing after resolve blocks writes/entry and is NOT deleted.
+    orig_pinned = cookie_tool.PinnedStorageRoot
+
+    class LateLockPinned(orig_pinned):
+        def clear_resolved_import_journals(self, names, *args, **kwargs):
+            res = super().clear_resolved_import_journals(names, *args, **kwargs)
+            _make_symlink(pdir / "lock", f"127.0.0.1:{os.getpid()}")
+            return res
+
+    monkeypatch.setattr(cookie_tool, "PinnedStorageRoot", LateLockPinned)
+    with pytest.raises(cores.CoreError, match="browser lock artifact is present"):
+        asyncio.run(cookie_tool._run("export", "sym_repl_p", "linux", [], "camoufox"))
+    assert fp_writes == 0 and open_calls == 0
+    assert (pdir / "lock").is_symlink()
+    assert not (pdir / "fingerprint.json").exists()
+    monkeypatch.setattr(cookie_tool, "PinnedStorageRoot", orig_pinned)
+    (pdir / "lock").unlink()
+
+    # Once released/clean, cookie_tool._run succeeds (proving guard released native lock).
+    res = asyncio.run(cookie_tool._run("export", "sym_repl_p", "linux", [], "camoufox"))
+    assert res == {"cookies": []}
+    assert fp_writes == 1 and open_calls == 1
+
+
+def test_runner_swap_during_exit_ip_blocks_geo_locale_write_and_launch(monkeypatch, tmp_path):
+    from src.core import config
+    from src.services.browser import cores, runner
+    from src.services.browser.lease import profile_lease
+
+    monkeypatch.chdir(tmp_path)
+    data_dir = tmp_path / "data"
+    pdir = data_dir / "geo_p"
+    pdir.mkdir(parents=True)
+    moved = tmp_path / "geo_moved_101"
+    replacement = tmp_path / "geo_repl_102"
+    replacement.mkdir()
+    ver = cores.CAMOUFOX_VERSION
+    (pdir / "compatibility.ini").write_text(f"[Compatibility]\nLastVersion={ver}_1/1\n")
+    exe = tmp_path / "camoucat"
+    exe.write_bytes(b"bin")
+    store = tmp_path / "profiles.json"
+    store.write_text(json.dumps({"geo_p": {"engine": "camoufox", "core_version": ver}}))
+
+    monkeypatch.setattr(runner, "DATA_DIR", str(data_dir))
+    monkeypatch.setattr(runner, "PROFILES_FILE", str(store))
+    monkeypatch.setattr(config, "DATA_DIR", str(data_dir))
+    monkeypatch.setattr(config, "PROFILES_FILE", str(store))
+    monkeypatch.setattr(cores, "resolve_camoufox_launch_target", lambda *_a, **_kw: (exe, False))
+    monkeypatch.setattr(runner, "load_or_create", lambda *_a, **_kw: {"navigator": {}})
+    monkeypatch.setattr(runner, "HEADLESS", True)
+    monkeypatch.setattr(runner, "pin_geoip_locale", lambda *_a, **_kw: None)
+    monkeypatch.setattr(runner, "ensure_google_search", lambda *_a, **_kw: None)
+
+    browser_calls = 0
+
+    class ForbiddenCamoucat:
+        def __init__(self, **_kwargs):
+            nonlocal browser_calls
+            browser_calls += 1
+
+        async def __aenter__(self):
+            raise AssertionError("browser must not launch after replacement")
+
+        async def __aexit__(self, *_):
+            return False
+
+    monkeypatch.setattr(runner, "_async_camoucat", ForbiddenCamoucat)
+
+    def swap_exit_ip(_p):
+        pdir.rename(moved)
+        replacement.rename(pdir)
+        return "203.0.113.10"
+
+    monkeypatch.setattr(runner, "exit_ip", swap_exit_ip)
+
+    from chrome_engine.geo import remembered_locale
+
+    def fake_locale(profile_dir_arg, _ip, *, persist=True):
+        return remembered_locale(profile_dir_arg, "US", "en-US", persist=persist), "US"
+
+    monkeypatch.setattr(runner, "_stable_locale_with_region", fake_locale)
+
+    with profile_lease(pdir):
+        rc = asyncio.run(runner.run_browser("geo_p", "", "linux", "", "", ver))
+    assert rc == 1
+    assert not (pdir / "geo_locale.json").exists()
+    assert browser_calls == 0

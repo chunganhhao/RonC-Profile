@@ -305,6 +305,10 @@ def load_or_create(profile_dir: str, os_type: str, *, persist: bool = True) -> d
     if persist:
         from .lease import verify_profile_lease_dir
 
+        if os.path.islink(profile_dir):
+            raise RuntimeError(
+                "Refusing to persist fingerprint into symbolic link profile directory"
+            )
         verify_profile_lease_dir(profile_dir)
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(

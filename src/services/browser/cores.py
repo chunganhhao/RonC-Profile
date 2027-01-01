@@ -640,11 +640,20 @@ def cleanup_stale_transient_lockfiles(profile_dir: Path, *, strict: bool = False
                 if stat.S_ISLNK(entry_st.st_mode):
                     candidates.append(name)
             if not candidates:
-                if strict and not _verify_dir_identity_matches(profile_dir, opened_id, pinned_id):
-                    raise CoreError(
-                        "Profile directory identity changed during lock verification; "
-                        "refusing launch"
-                    )
+                if strict:
+                    try:
+                        with firefox_native_lock_guard(profile_dir, dir_fd=dir_fd):
+                            pass
+                    except (OSError, RuntimeError) as exc:
+                        raise CoreError(
+                            "Refusing launch because native profile lock is busy or uncertain: "
+                            f"{exc}"
+                        ) from exc
+                    if not _verify_dir_identity_matches(profile_dir, opened_id, pinned_id):
+                        raise CoreError(
+                            "Profile directory identity changed during lock verification; "
+                            "refusing launch"
+                        )
                 return []
             try:
                 with firefox_native_lock_guard(profile_dir, dir_fd=dir_fd) as verified_lock:
@@ -696,10 +705,18 @@ def cleanup_stale_transient_lockfiles(profile_dir: Path, *, strict: bool = False
         if stat.S_ISLNK(entry_st.st_mode):
             candidates.append(name)
     if not candidates:
-        if strict and not _verify_dir_identity_matches(profile_dir, current_id, pinned_id):
-            raise CoreError(
-                "Profile directory identity changed during lock verification; refusing launch"
-            )
+        if strict:
+            try:
+                with firefox_native_lock_guard(profile_dir):
+                    pass
+            except (OSError, RuntimeError) as exc:
+                raise CoreError(
+                    f"Refusing launch because native profile lock is busy or uncertain: {exc}"
+                ) from exc
+            if not _verify_dir_identity_matches(profile_dir, current_id, pinned_id):
+                raise CoreError(
+                    "Profile directory identity changed during lock verification; refusing launch"
+                )
         return []
     try:
         with firefox_native_lock_guard(profile_dir) as verified_lock:
@@ -749,6 +766,91 @@ def cleanup_stale_transient_lockfiles(profile_dir: Path, *, strict: bool = False
     if strict and not _verify_dir_identity_matches(profile_dir, current_id, pinned_id):
         raise CoreError("Profile directory identity changed during lock cleanup; refusing launch")
     return removed
+
+
+def verify_profile_ready_for_camoufox(profile_dir: Path, *, require_lease: bool = False) -> None:
+    """Non-deleting pre-write/pre-entry check for lease identity, new locks, and native locks."""
+    try:
+        verify_profile_lease_dir(profile_dir, require_lease=require_lease)
+    except RuntimeError as exc:
+        raise CoreError(str(exc)) from exc
+    try:
+        l_st = os.lstat(profile_dir)
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        raise CoreError(f"Cannot inspect profile directory before launch: {exc}") from exc
+    if not stat.S_ISDIR(l_st.st_mode):
+        raise CoreError("Profile path is not a valid directory before launch")
+    _, pinned_id = held_profile_lease_identity(profile_dir)
+    current_id = (l_st.st_dev, l_st.st_ino)
+    if pinned_id is not None and current_id != pinned_id:
+        raise CoreError("Profile directory identity changed before launch")
+    if _SUPPORTS_CLEANUP_DIR_FD:
+        open_flags = (
+            os.O_RDONLY
+            | os.O_DIRECTORY
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_CLOEXEC", 0)
+        )
+        try:
+            dir_fd = os.open(profile_dir, open_flags)
+        except OSError as exc:
+            raise CoreError(f"Cannot open profile directory before launch: {exc}") from exc
+        try:
+            f_st = os.fstat(dir_fd)
+            opened_id = (f_st.st_dev, f_st.st_ino)
+            if opened_id != current_id or (pinned_id is not None and opened_id != pinned_id):
+                raise CoreError("Profile directory identity changed before launch")
+            for name in _TRANSIENT_LOCKFILES:
+                try:
+                    os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+                except FileNotFoundError:
+                    continue
+                except OSError as exc:
+                    raise CoreError(
+                        f"Cannot inspect transient lockfile {name} before launch: {exc}"
+                    ) from exc
+                raise CoreError(
+                    f"Refusing launch because browser lock artifact is present ({name}); "
+                    "close and verify the profile first"
+                )
+            try:
+                with firefox_native_lock_guard(profile_dir, dir_fd=dir_fd):
+                    pass
+            except (OSError, RuntimeError) as exc:
+                raise CoreError(
+                    f"Refusing launch because native profile lock is busy or uncertain: {exc}"
+                ) from exc
+        finally:
+            os.close(dir_fd)
+    else:
+        for name in _TRANSIENT_LOCKFILES:
+            try:
+                os.lstat(profile_dir / name)
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                raise CoreError(
+                    f"Cannot inspect transient lockfile {name} before launch: {exc}"
+                ) from exc
+            raise CoreError(
+                f"Refusing launch because browser lock artifact is present ({name}); "
+                "close and verify the profile first"
+            )
+        try:
+            with firefox_native_lock_guard(profile_dir):
+                pass
+        except (OSError, RuntimeError) as exc:
+            raise CoreError(
+                f"Refusing launch because native profile lock is busy or uncertain: {exc}"
+            ) from exc
+    try:
+        verify_profile_lease_dir(profile_dir, require_lease=require_lease)
+    except RuntimeError as exc:
+        raise CoreError(str(exc)) from exc
+    if not _verify_dir_identity_matches(profile_dir, current_id, pinned_id):
+        raise CoreError("Profile directory identity changed before launch")
 
 
 def is_pending_camoufox_migration(profile_dir: Path, bound_core: str | None) -> bool:
@@ -995,6 +1097,10 @@ def resolve_camoufox_launch_target(
                     "use backed-up Core Manager activation"
                 )
             verify_pending_camoufox_migration(name, profile_dir, data_ver, target_ver)
+            try:
+                verify_profile_lease_dir(profile_dir)
+            except RuntimeError as exc:
+                raise CoreError(str(exc)) from exc
             return exe, True
     if lease_held:
         cleanup_stale_transient_lockfiles(profile_dir, strict=True)

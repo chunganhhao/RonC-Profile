@@ -38,6 +38,7 @@ from src.services.browser.cores import (
     ProfileStoreBusyError,
     cleanup_stale_transient_lockfiles,
     resolve_camoufox_launch_target,
+    verify_profile_ready_for_camoufox,
 )
 from src.services.browser.fingerprint import (
     fingerprint_path,
@@ -140,21 +141,19 @@ async def _run(
             from src.services.browser.cores import launch_binding
 
             version = launch_binding(profile_name, "camoufox", require_store=True)
+            try:
+                verify_profile_lease_dir(profile_dir, require_lease=True)
+            except RuntimeError as exc:
+                raise CoreError(str(exc)) from exc
             executable, pending_migration = resolve_camoufox_launch_target(
                 profile_name, Path(profile_dir), version
             )
             had_fp = Path(fingerprint_path(profile_dir)).exists()
             _prepare_storage()
-            try:
-                verify_profile_lease_dir(profile_dir)
-            except RuntimeError as exc:
-                raise CoreError(str(exc)) from exc
+            verify_profile_ready_for_camoufox(Path(profile_dir), require_lease=True)
             fp = load_or_create(profile_dir, os_type, persist=not pending_migration)
             pin_profile_lease_dir(profile_dir)
-            try:
-                verify_profile_lease_dir(profile_dir)
-            except RuntimeError as exc:
-                raise CoreError(str(exc)) from exc
+            verify_profile_ready_for_camoufox(Path(profile_dir), require_lease=True)
             ctx_mgr = _open(profile_dir, os_type, engine, executable=executable, fp=fp)
         try:
             browser_launch_attempted = True

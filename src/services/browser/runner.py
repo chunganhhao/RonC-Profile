@@ -49,6 +49,7 @@ from src.services.browser.fingerprint import (
 )
 from src.services.browser.lease import (
     has_profile_lease,
+    is_profile_lease_held,
     pin_profile_lease_dir,
     profile_lease,
     publish_ready_lease_owner,
@@ -821,8 +822,12 @@ async def run_browser(
         extra = _read_profile_extra(profile_name)
     executable = None
     pending_migration = False
+    had_lease = is_profile_lease_held(profile_dir)
     try:
-        from src.services.browser.cores import resolve_camoufox_launch_target
+        from src.services.browser.cores import (
+            resolve_camoufox_launch_target,
+            verify_profile_ready_for_camoufox,
+        )
 
         with launch_stage("core_resolve"):
             executable, pending_migration = resolve_camoufox_launch_target(
@@ -846,8 +851,8 @@ async def run_browser(
         _safe_print(f"LAUNCH_FAILED: {_compact_error(exc, 220)}")
         return 1
     try:
-        verify_profile_lease_dir(profile_dir)
-    except (OSError, RuntimeError) as exc:
+        verify_profile_ready_for_camoufox(pathlib.Path(profile_dir), require_lease=had_lease)
+    except (ValueError, OSError, RuntimeError) as exc:
         _safe_print(f"LAUNCH_FAILED: {_compact_error(exc, 220)}")
         return 1
     had_fp = pathlib.Path(fingerprint_path(profile_dir)).exists()
@@ -964,14 +969,18 @@ async def run_browser(
         launch_config["geoip"] = ip
         with launch_stage("geo_locale"):
             if not locale:
-                if pending_migration:
-                    chosen_locale, pending_locale_region = await asyncio.to_thread(
-                        _stable_locale_with_region, profile_dir, ip, persist=False
+                chosen_locale, pending_locale_region = await asyncio.to_thread(
+                    _stable_locale_with_region, profile_dir, ip, persist=False
+                )
+                launch_config["locale"] = chosen_locale
+                if not pending_migration and pending_locale_region:
+                    from chrome_engine.geo import remembered_locale
+
+                    verify_profile_ready_for_camoufox(
+                        pathlib.Path(profile_dir), require_lease=had_lease
                     )
-                    launch_config["locale"] = chosen_locale
-                else:
-                    launch_config["locale"] = await asyncio.to_thread(
-                        stable_locale, profile_dir, ip, persist=True
+                    remembered_locale(
+                        profile_dir, pending_locale_region, chosen_locale, persist=True
                     )
             pin_geoip_locale(launch_config["locale"])
         with launch_stage("search_policy"):
@@ -990,13 +999,16 @@ async def run_browser(
         async with contextlib.AsyncExitStack() as stack:
             # Time entry only: the browser context stays open for the session.
             with launch_stage("browser_start"):
-                verify_profile_lease_dir(profile_dir)
+                verify_profile_ready_for_camoufox(
+                    pathlib.Path(profile_dir), require_lease=had_lease
+                )
                 browser_launch_attempted = True
                 context = await stack.enter_async_context(_async_camoucat(**launch_config))
                 pin_profile_lease_dir(profile_dir)
             if dpr_pin_action is not None:
                 _write_pinned_dpr(profile_dir, dpr_pin_action or None)
             if pending_migration:
+                verify_profile_lease_dir(profile_dir, require_lease=had_lease)
                 if not had_fp and isinstance(fp, dict):
                     save_fingerprint(profile_dir, os_type, fp)
                 if not locale and pending_locale_region:

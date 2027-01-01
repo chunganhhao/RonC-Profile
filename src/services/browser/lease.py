@@ -66,6 +66,19 @@ def _lease_key(path) -> str:
     return unicodedata.normalize("NFC", str(target.resolve()))
 
 
+def _logical_lease_key(path) -> str:
+    target = path if isinstance(path, Path) else Path(path)
+    abs_target = target if target.is_absolute() else (Path.cwd() / target)
+    if abs_target.parent == abs_target:
+        return unicodedata.normalize("NFC", str(abs_target))
+    return unicodedata.normalize("NFC", str(abs_target.parent.resolve() / abs_target.name))
+
+
+def _raw_lease_key(path) -> str:
+    target = path if isinstance(path, Path) else Path(path)
+    return unicodedata.normalize("NFC", os.path.abspath(target))
+
+
 def _lease_file(profile_dir) -> Path:
     override = os.environ.get("FOXPROFILE_LEASE_DIR")
     if override:
@@ -145,17 +158,52 @@ def has_profile_lease(profile_dir) -> bool:
     return True
 
 
-def verify_profile_lease_dir(profile_dir) -> None:
+def _lookup_held_lease_entry(target: Path) -> tuple[str, list[object]] | None:
+    tid = threading.get_ident()
+    is_sym = target.is_symlink()
+    logical = _logical_lease_key(target)
+    raw = _raw_lease_key(target)
+    resolved = None if is_sym else _lease_key(target)
+    with _HELD_LEASE_LOCK:
+        entry = _HELD_PROFILE_LEASES.get((tid, logical))
+        if entry is not None and int(entry[0]) > 0:  # type: ignore[arg-type]
+            return logical, entry
+        if resolved is not None:
+            entry = _HELD_PROFILE_LEASES.get((tid, resolved))
+            if entry is not None and int(entry[0]) > 0:  # type: ignore[arg-type]
+                return resolved, entry
+        for (k_tid, k_path), candidate in _HELD_PROFILE_LEASES.items():
+            if (
+                k_tid == tid
+                and int(candidate[0]) > 0  # type: ignore[arg-type]
+                and len(candidate) >= 3
+                and candidate[2] == raw
+            ):
+                return k_path, candidate
+    return None
+
+
+def is_profile_lease_held(profile_dir) -> bool:
+    """Return True iff this thread holds an active lease matching `profile_dir`."""
+    target = profile_dir if isinstance(profile_dir, Path) else Path(profile_dir)
+    return _lookup_held_lease_entry(target) is not None
+
+
+def verify_profile_lease_dir(profile_dir, *, require_lease: bool = False) -> None:
     """Raise RuntimeError if this thread holds a lease whose directory changed or turned symlink."""
     target = profile_dir if isinstance(profile_dir, Path) else Path(profile_dir)
-    key = (threading.get_ident(), _lease_key(target))
-    with _HELD_LEASE_LOCK:
-        entry = _HELD_PROFILE_LEASES.get(key)
-        if entry is None or int(entry[0]) <= 0:  # type: ignore[arg-type]
-            return
-        pinned_id = entry[1]
-    if target.is_symlink():
+    is_sym = target.is_symlink()
+    found = _lookup_held_lease_entry(target)
+    if found is None:
+        if require_lease:
+            raise RuntimeError("Profile lease is not held or profile path changed")
+        return
+    matched_key, entry = found
+    pinned_id = entry[1]
+    if is_sym:
         raise RuntimeError("Profile directory became a symbolic link under active lease")
+    if _logical_lease_key(target) != matched_key:
+        raise RuntimeError("Profile directory path changed under active lease")
     if pinned_id is not None and _dir_identity(target) != pinned_id:
         raise RuntimeError("Profile directory identity changed under active lease")
 
@@ -186,15 +234,18 @@ def profile_lease(profile_dir, *, session_owner: str | None = None):
         locked = True
         target = profile_dir if isinstance(profile_dir, Path) else Path(profile_dir)
         initial_id = _dir_identity(target)
+        raw_key = _raw_lease_key(target)
         held_key = (threading.get_ident(), _lease_key(target))
         with _HELD_LEASE_LOCK:
             entry = _HELD_PROFILE_LEASES.get(held_key)
             if entry is None:
-                _HELD_PROFILE_LEASES[held_key] = [1, initial_id]
+                _HELD_PROFILE_LEASES[held_key] = [1, initial_id, raw_key]
             else:
                 entry[0] = int(entry[0]) + 1  # type: ignore[arg-type]
                 if entry[1] is None and initial_id is not None:
                     entry[1] = initial_id
+                if len(entry) < 3:
+                    entry.append(raw_key)
         owner = session_owner if session_owner is not None else os.environ.get(LEASE_OWNER_ENV)
         if owner:
             write_lease_owner(profile_dir, owner)

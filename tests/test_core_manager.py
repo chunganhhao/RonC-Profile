@@ -2800,6 +2800,8 @@ def test_chrome_unbound_staged_stack_drift_retains_on_prune(tmp_path, monkeypatc
 def _make_symlink(link: Path, target: str | Path) -> None:
     try:
         link.symlink_to(target)
+    except FileExistsError:
+        raise
     except OSError as exc:
         pytest.skip(f"Symlinks unavailable on this platform: {exc}")
 
@@ -3436,6 +3438,8 @@ def test_cleanup_rejects_out_of_range_pids_without_unlink(tmp_path, monkeypatch)
         return False
 
     monkeypatch.setattr(lease, "_is_local_pid_alive", fake_probe)
+    if lock_path.is_symlink():
+        lock_path.unlink()
     _make_symlink(lock_path, "127.0.0.1:4294967296")
     with (
         profile_lease(pdir),
@@ -3451,3 +3455,44 @@ def test_cleanup_rejects_out_of_range_pids_without_unlink(tmp_path, monkeypatch)
         assert cores.cleanup_stale_transient_lockfiles(pdir) == ["lock"]
     assert probed == [4294967295]
     assert not lock_path.is_symlink()
+
+
+def test_strict_cleanup_probes_busy_parentlock_without_transient_symlinks(tmp_path, monkeypatch):
+    from src.models.profile import Profile
+    from src.services.browser.lease import profile_lease
+
+    pm, _bl, data, _, _, _, _, exe_159 = _camoufox_test_env(tmp_path, monkeypatch)
+    pdir = data / "busy_parent_only"
+    pdir.mkdir()
+    (pdir / "compatibility.ini").write_text(
+        f"[Compatibility]\nLastVersion={cores.CAMOUFOX_VERSION}_1/1\n"
+    )
+    lock_name = "parent.lock" if os.name == "nt" else ".parentlock"
+    native_lock = pdir / lock_name
+    native_lock.write_bytes(b"")
+    pm.profiles["busy_parent_only"] = Profile(
+        "busy_parent_only",
+        os_type="linux",
+        engine="camoufox",
+        core_version=cores.CAMOUFOX_VERSION,
+    )
+    pm.save_profiles(strict=True)
+
+    proc = _hold_native_lock_subprocess(native_lock)
+    try:
+        with (
+            profile_lease(pdir),
+            pytest.raises(cores.CoreError, match="native profile lock"),
+        ):
+            cores.resolve_camoufox_launch_target("busy_parent_only", pdir, cores.CAMOUFOX_VERSION)
+    finally:
+        if proc.stdin:
+            proc.stdin.close()
+        proc.wait(timeout=5)
+
+    with profile_lease(pdir):
+        exe, pending = cores.resolve_camoufox_launch_target(
+            "busy_parent_only", pdir, cores.CAMOUFOX_VERSION
+        )
+    assert exe == exe_159
+    assert pending is False
