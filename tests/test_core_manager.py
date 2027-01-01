@@ -3053,7 +3053,7 @@ def _hold_native_lock_subprocess(lock_path: Path):
         "ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]\n"
         "    api.CreateFileW.restype = wintypes.HANDLE\n"
         "    api.CloseHandle.argtypes = [wintypes.HANDLE]\n"
-        "    h = api.CreateFileW(p, 0, 0, None, 3, 0, None)\n"
+        "    h = api.CreateFileW(p, 0xC0000000, 0, None, 3, 0, None)\n"
         "    assert h != ctypes.c_void_p(-1).value, 'lock failed'\n"
         "    print('LOCKED', flush=True)\n"
         "    sys.stdin.read()\n"

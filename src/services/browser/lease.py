@@ -256,7 +256,8 @@ def _acquire_firefox_native_locks(
             ]
             api.CreateFileW.restype = wintypes.HANDLE
             api.CloseHandle.argtypes = [wintypes.HANDLE]
-            handle = api.CreateFileW(str(p), 0, 0, None, 3, 0, None)
+            # dwDesiredAccess=0 bypasses Win32 share-mode checks; request read/write without truncating.
+            handle = api.CreateFileW(str(p), 0xC0000000, 0, None, 3, 0, None)
             if handle == ctypes.c_void_p(-1).value:
                 raise OSError("Firefox native lock is held or cannot be inspected")
             stack.callback(api.CloseHandle, handle)
