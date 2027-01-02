@@ -207,6 +207,8 @@ e2e-output/
 .omc/
 artifacts/
 HANDOFF_CODEX_*.md
+docs/handoffs/
+.engram/
 
 # Impeccable design run artifacts (screenshots, decision payloads)
 .impeccable/review/

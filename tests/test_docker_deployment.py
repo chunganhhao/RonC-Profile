@@ -611,6 +611,75 @@ def test_compose_limits_exposure_and_does_not_forward_host_github_token():
 
 
 @_SKIP_POSIX
+def test_compose_expressions_evaluate_dual_prefix_matrix_in_posix_sh():
+    import re
+
+    raw = (ROOT / "docker-compose.example.yml").read_text(encoding="utf-8")
+    svc = yaml.safe_load(raw)["services"]["ronc-profile"]
+    port_expr = svc["ports"][0]
+    token_expr = svc["environment"]["RONCPROFILE_API_TOKEN"]
+    headless_expr = svc["environment"]["RONCPROFILE_HEADLESS"]
+    update_expr = svc["environment"]["RONCPROFILE_UPDATE_CHECK"]
+
+    safe_expr = re.compile(r"^[A-Za-z0-9_:${}\-?. ()/]+$")
+    for expr in (port_expr, token_expr, headless_expr, update_expr):
+        assert safe_expr.fullmatch(expr) and "$(" not in expr, (
+            f"Unexpected shell metacharacters in: {expr!r}"
+        )
+
+    def eval_expr(expr: str, **vars_map: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            ["sh", "-c", f'printf "%s" "{expr}"'],
+            env={"PATH": os.environ.get("PATH", "/usr/bin:/bin"), **vars_map},
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+
+    # RONCPROFILE_API_TOKEN: blank primary stays blank; unset primary falls back to non-empty legacy.
+    res = eval_expr(token_expr, RONCPROFILE_API_TOKEN="prim-tok", FOXPROFILE_API_TOKEN="leg-tok")
+    assert res.returncode == 0 and res.stdout == "prim-tok"
+    res = eval_expr(token_expr, RONCPROFILE_API_TOKEN="", FOXPROFILE_API_TOKEN="leg-tok")
+    assert res.returncode == 0 and res.stdout == ""
+    res = eval_expr(token_expr, FOXPROFILE_API_TOKEN="leg-tok")
+    assert res.returncode == 0 and res.stdout == "leg-tok"
+    res = eval_expr(token_expr, FOXPROFILE_API_TOKEN="")
+    assert res.returncode != 0 and "Set RONCPROFILE_API_TOKEN" in res.stderr
+    res = eval_expr(token_expr)
+    assert res.returncode != 0 and "Set RONCPROFILE_API_TOKEN" in res.stderr
+
+    # RONCPROFILE_HEADLESS: blank primary stays blank instead of resurrecting legacy.
+    res = eval_expr(headless_expr, RONCPROFILE_HEADLESS="false", FOXPROFILE_HEADLESS="true")
+    assert res.returncode == 0 and res.stdout == "false"
+    res = eval_expr(headless_expr, RONCPROFILE_HEADLESS="", FOXPROFILE_HEADLESS="true")
+    assert res.returncode == 0 and res.stdout == ""
+    res = eval_expr(headless_expr, FOXPROFILE_HEADLESS="true")
+    assert res.returncode == 0 and res.stdout == "true"
+    res = eval_expr(headless_expr)
+    assert res.returncode == 0 and res.stdout == "virtual"
+
+    # RONCPROFILE_UPDATE_CHECK: blank primary stays blank instead of resurrecting legacy.
+    res = eval_expr(update_expr, RONCPROFILE_UPDATE_CHECK="false", FOXPROFILE_UPDATE_CHECK="true")
+    assert res.returncode == 0 and res.stdout == "false"
+    res = eval_expr(update_expr, RONCPROFILE_UPDATE_CHECK="", FOXPROFILE_UPDATE_CHECK="true")
+    assert res.returncode == 0 and res.stdout == ""
+    res = eval_expr(update_expr, FOXPROFILE_UPDATE_CHECK="false")
+    assert res.returncode == 0 and res.stdout == "false"
+    res = eval_expr(update_expr)
+    assert res.returncode == 0 and res.stdout == "true"
+
+    # ports[0]: blank primary intentionally falls back to legacy/8000 to avoid ephemeral binding.
+    res = eval_expr(port_expr, RONCPROFILE_PORT="9000", FOXPROFILE_PORT="7000")
+    assert res.returncode == 0 and res.stdout == "127.0.0.1:9000:8000"
+    res = eval_expr(port_expr, RONCPROFILE_PORT="", FOXPROFILE_PORT="7000")
+    assert res.returncode == 0 and res.stdout == "127.0.0.1:7000:8000"
+    res = eval_expr(port_expr, RONCPROFILE_PORT="", FOXPROFILE_PORT="")
+    assert res.returncode == 0 and res.stdout == "127.0.0.1:8000:8000"
+    res = eval_expr(port_expr)
+    assert res.returncode == 0 and res.stdout == "127.0.0.1:8000:8000"
+
+
+@_SKIP_POSIX
 def test_entrypoint_prefers_roncprofile_data_dir_with_legacy_fallback(tmp_path):
     """Entrypoint resolves RONCPROFILE_DATA_DIR first, falls back to FOXPROFILE_DATA_DIR, and rejects empty explicit values."""
     home = tmp_path / "home"

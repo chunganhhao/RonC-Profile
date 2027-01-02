@@ -25,13 +25,13 @@ python -m src.main                      # desktop app (pywebview + browser fallb
 python -m src.server [--port N] [--headed]   # API + web panel at /, no desktop window, browsers hidden
 python ronc_profile_mcp.py                # MCP over stdio (client of a running API; RONCPROFILE_URL / RONCPROFILE_API_TOKEN)
 
-ruff check src tests chrome_engine
-ruff format --check src tests chrome_engine
+ruff check conftest.py src tests chrome_engine native
+ruff format --check conftest.py src tests chrome_engine native
 pytest                                  # tests + chrome_engine/tests; real-browser tests skip unless fetched
 pytest tests/test_validation.py::test_parse_proxy_with_auth   # single test
 ```
 
-CI (`.github/workflows/ci.yml`) runs lint plus pytest on Windows/macOS/Linux × Python 3.10/3.12. `tests/e2e/*.py` are manual scripts against a real RonC Profile (browser + network) and are not part of pytest; see `tests/e2e/README.md`, and point them at a scratch `RONCPROFILE_DATA_DIR` / `RONCPROFILE_PROFILES_FILE`.
+CI (`.github/workflows/ci.yml`) is the source of truth for the lint targets and OS/Python test matrix. Wait for PR CI with `scripts/ci_watch.sh <pr> [full-40-char-sha]` instead of `gh pr checks --watch`. `tests/e2e/*.py` are manual scripts against a real RonC Profile (browser + network) and are not part of pytest; see `tests/e2e/README.md`, and point them at a scratch `RONCPROFILE_DATA_DIR` / `RONCPROFILE_PROFILES_FILE`.
 
 Run everything from the repo root: `profiles.json`, `camoufox_data/`, `logs/` and `.env` are resolved relative to the working directory.
 
@@ -62,6 +62,28 @@ Run everything from the repo root: `profiles.json`, `camoufox_data/`, `logs/` an
 - In Vietnamese copy, keep industry terms in English: profile, proxy, cookie, fingerprint, engine, timezone, locale, headless, API, MCP.
 - Profile names become directory names: always pass them through `validate_profile_name`.
 - Proxies go through `utils/proxy_parser.parse_proxy` (accepts `[scheme://][user:pass@]host:port` and `host:port:user:pass`); validation is `utils/validation.validate_proxy_format`.
-- `README.md` (English, primary) and `README.vi.md` (Vietnamese) must stay in sync. `CONTRIBUTING.md`, `SECURITY.md` and `docs/DEPLOY.md` are in Vietnamese.
-- Release: bump `version` in `pyproject.toml`, `VERSION` in `src/api/app.py`, and `CHANGELOG.md` in one PR, then tag `vX.Y.Z`.
-- `main` is protected: changes go through a PR with all CI checks green. Commits follow Conventional Commits.
+- Keep bilingual docs in sync: `README.md` / `README.vi.md`, `docs/DEPLOY.md` / `docs/DEPLOY.vi.md`, and the EN/VI sections of `CONTRIBUTING.md` and `SECURITY.md`.
+- Release: bump `version` in `pyproject.toml`, `APP_VERSION` in `src/core/version.py`, and both `CHANGELOG.md` + `CHANGELOG.vi.md` in one PR (verified by `python3 scripts/release_notes.py --tag vX.Y.Z --verify-version`), then push tag `vX.Y.Z`.
+- `main` is protected on `chunganhhao/RonC-Profile`: changes go through a PR with all CI checks green and Conventional Commits. When working in a `git worktree`, reuse `.venv/bin/python3` from the primary checkout.
+
+## Agent skills
+
+### Issue tracker
+
+GitHub Issues on `chunganhhao/RonC-Profile` (remote `ronc`) via the `gh` CLI. See `docs/agents/issue-tracker.md`.
+
+### Triage labels
+
+Default five canonical triage labels (`needs-triage`, `needs-info`, `ready-for-agent`, `ready-for-human`, `wontfix`). See `docs/agents/triage-labels.md`.
+
+### Domain docs
+
+Single-context (`GLOSSARY.md` and `docs/adr/` at the repo root, created lazily). See `docs/agents/domain.md`.
+
+### Review standards & ADRs
+
+Review-time judgement calls live in `CODING_STANDARDS.md`; architectural boundaries live in `docs/adr/` (read before editing concurrency, lease, or cross-OS file I/O paths).
+
+### Engram memory
+
+Pass `project="roncprofile"` on Engram MCP calls (`mem_context`, `mem_search`, `mem_save`) so observations stay scoped to this repository instead of the MCP server's default cwd.
