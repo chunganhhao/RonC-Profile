@@ -338,8 +338,10 @@ def save_fingerprint(
     _summary_cache.pop(str(path), None)
 
 
+_IS_WINDOWS = os.name == "nt"
+
 _SUPPORTS_LEASED_DIR_FD_WRITE = (
-    os.name != "nt"
+    not _IS_WINDOWS
     and hasattr(os, "O_DIRECTORY")
     and os.open in os.supports_dir_fd
     and os.stat in os.supports_dir_fd
@@ -361,12 +363,19 @@ def _write_all(fd: int, payload: bytes) -> None:
         written += os.write(fd, view[written:])
 
 
+def _fp_stat_sig(st: os.stat_result) -> tuple[int, ...]:
+    if _IS_WINDOWS:
+        # CPython 3.12 Windows: os.fstat().st_ctime_ns is ChangeTime while os.lstat().st_ctime_ns is CreationTime.
+        return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
 def _verify_fingerprint_target(
     pdir: pathlib.Path,
     *,
     dir_fd: int | None,
     expect_absent: bool,
-    expected_existing: tuple[int, int, int, int, int, bytes] | None,
+    expected_existing: tuple[tuple[int, ...], bytes] | None,
 ) -> None:
     target_path = pdir / FINGERPRINT_FILE
     try:
@@ -394,12 +403,8 @@ def _verify_fingerprint_target(
         )
     if expected_existing is None:
         return
-    expected_stat = expected_existing[:5]
-    expected_bytes = expected_existing[5]
-    if (
-        not stat.S_ISREG(st.st_mode)
-        or (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns) != expected_stat
-    ):
+    expected_stat, expected_bytes = expected_existing
+    if not stat.S_ISREG(st.st_mode) or _fp_stat_sig(st) != expected_stat:
         raise RuntimeError("Profile fingerprint changed before write; refusing overwrite")
     open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
     try:
@@ -409,11 +414,7 @@ def _verify_fingerprint_target(
             cur_fd = os.open(target_path, open_flags | getattr(os, "O_BINARY", 0))
         try:
             f_st = os.fstat(cur_fd)
-            if (
-                not stat.S_ISREG(f_st.st_mode)
-                or (f_st.st_dev, f_st.st_ino, f_st.st_size, f_st.st_mtime_ns, f_st.st_ctime_ns)
-                != expected_stat
-            ):
+            if not stat.S_ISREG(f_st.st_mode) or _fp_stat_sig(f_st) != expected_stat:
                 raise RuntimeError("Profile fingerprint changed before write; refusing overwrite")
             stream = os.fdopen(cur_fd, "rb")
         except BaseException:
@@ -436,14 +437,7 @@ def _verify_fingerprint_target(
     if (
         stat.S_ISLNK(post_st.st_mode)
         or not stat.S_ISREG(post_st.st_mode)
-        or (
-            post_st.st_dev,
-            post_st.st_ino,
-            post_st.st_size,
-            post_st.st_mtime_ns,
-            post_st.st_ctime_ns,
-        )
-        != expected_stat
+        or _fp_stat_sig(post_st) != expected_stat
     ):
         raise RuntimeError("Profile fingerprint changed before write; refusing overwrite")
 
@@ -455,7 +449,7 @@ def _write_fingerprint_leased(
     dir_fd: int | None,
     check_version: bool = True,
     expect_absent: bool = False,
-    expected_existing: tuple[int, int, int, int, int, bytes] | None = None,
+    expected_existing: tuple[tuple[int, ...], bytes] | None = None,
 ) -> None:
     from .cores import verify_pinned_camoufox_version
     from .lease import held_profile_lease_identity, verify_profile_lease_dir
@@ -599,7 +593,7 @@ def _write_fingerprint_leased(
 def load_or_create(profile_dir: str, os_type: str, *, persist: bool = True) -> dict[str, Any]:
     """Return the profile's saved fingerprint, generating it on first use."""
     path = pathlib.Path(fingerprint_path(profile_dir))
-    expected_existing: tuple[int, int, int, int, int, bytes] | None = None
+    expected_existing: tuple[tuple[int, ...], bytes] | None = None
     try:
         lstat_res = os.lstat(path)
     except FileNotFoundError:
@@ -627,14 +621,7 @@ def load_or_create(profile_dir: str, os_type: str, *, persist: bool = True) -> d
             raise
         with stream:
             raw_bytes = stream.read()
-        expected_existing = (
-            f_st.st_dev,
-            f_st.st_ino,
-            f_st.st_size,
-            f_st.st_mtime_ns,
-            f_st.st_ctime_ns,
-            raw_bytes,
-        )
+        expected_existing = (_fp_stat_sig(f_st), raw_bytes)
         try:
             raw_loaded = json.loads(raw_bytes.decode("utf-8"))
         except ValueError as e:

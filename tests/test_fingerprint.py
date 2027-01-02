@@ -1,5 +1,7 @@
 import json
+import os
 import sys
+import time
 import types
 
 import pytest
@@ -101,3 +103,68 @@ def test_reset_forgets_the_kept_locale(tmp_path):
     (tmp_path / fingerprint.GEO_LOCALE_FILE).write_text("{}", encoding="utf-8")
     assert fingerprint.reset(str(tmp_path)) is True
     assert not (tmp_path / fingerprint.GEO_LOCALE_FILE).exists()
+
+
+def test_windows_fstat_lstat_ctime_divergence_still_regenerates(
+    monkeypatch, tmp_path, fake_generator
+):
+    from src.services.browser.lease import profile_lease
+
+    pdir = tmp_path / "profile"
+    pdir.mkdir()
+    fp_path = pdir / fingerprint.FINGERPRINT_FILE
+    payload = json.dumps({"os": "windows", "fingerprint": {"old": True}}).encode("utf-8")
+    fp_path.write_bytes(payload)
+    # Separate NTFS CreationTime and ChangeTime on Windows.
+    time.sleep(0.02)
+    fp_path.write_bytes(payload)
+
+    st = os.lstat(fp_path)
+    monkeypatch.setattr(fingerprint, "_IS_WINDOWS", False)
+    assert fingerprint._fp_stat_sig(st) == (
+        st.st_dev,
+        st.st_ino,
+        st.st_size,
+        st.st_mtime_ns,
+        st.st_ctime_ns,
+    )
+    monkeypatch.setattr(fingerprint, "_IS_WINDOWS", True)
+    assert fingerprint._fp_stat_sig(st) == (
+        st.st_dev,
+        st.st_ino,
+        st.st_size,
+        st.st_mtime_ns,
+    )
+
+    if os.name == "nt":
+        with profile_lease(pdir):
+            fingerprint.load_or_create(str(pdir), "linux")
+    else:
+        monkeypatch.setattr(fingerprint, "_supports_leased_dir_fd_write", lambda: False)
+        real_lstat = fingerprint.os.lstat
+
+        def divergent_lstat(path, *args, **kwargs):
+            res = real_lstat(path, *args, **kwargs)
+            if str(path) == str(fp_path):
+                return types.SimpleNamespace(
+                    st_mode=res.st_mode,
+                    st_dev=res.st_dev,
+                    st_ino=res.st_ino,
+                    st_size=res.st_size,
+                    st_mtime_ns=res.st_mtime_ns,
+                    st_ctime_ns=res.st_ctime_ns - 5_000_000,
+                )
+            return res
+
+        monkeypatch.setattr(fingerprint.os, "lstat", divergent_lstat)
+        monkeypatch.setattr(fingerprint, "_IS_WINDOWS", False)
+        with profile_lease(pdir), pytest.raises(RuntimeError, match="changed before write"):
+            fingerprint.load_or_create(str(pdir), "linux")
+
+        monkeypatch.setattr(fingerprint, "_IS_WINDOWS", True)
+        with profile_lease(pdir):
+            fingerprint.load_or_create(str(pdir), "linux")
+
+    saved = json.loads(fp_path.read_text(encoding="utf-8"))
+    assert saved["os"] == "linux"
+    assert fake_generator == (["linux"] if os.name == "nt" else ["linux", "linux"])
