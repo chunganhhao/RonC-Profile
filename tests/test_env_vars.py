@@ -592,15 +592,29 @@ def _const_str_or_none(node: ast.AST) -> str | None:
     return node.value if isinstance(node, ast.Constant) and isinstance(node.value, str) else None
 
 
-def _extract_dict_ignore_dotenv(dict_node: ast.Dict) -> dict[str, str | None]:
+def _extract_literal_mapping_ignore_dotenv(node: ast.AST) -> dict[str, str | None]:
     state: dict[str, str | None] = {}
-    for k, v in zip(dict_node.keys, dict_node.values, strict=True):
-        if k is None:
-            continue
-        key_name = _ignore_dotenv_key_name(k)
-        if key_name is not None:
-            state[key_name] = _const_str_or_none(v)
+    if isinstance(node, ast.Dict):
+        for k, v in zip(node.keys, node.values, strict=True):
+            if k is None:
+                state.update(_extract_literal_mapping_ignore_dotenv(v))
+            else:
+                key_name = _ignore_dotenv_key_name(k)
+                if key_name is not None:
+                    state[key_name] = _const_str_or_none(v)
+    elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "dict":
+        if node.args:
+            state.update(_extract_literal_mapping_ignore_dotenv(node.args[0]))
+        for kw in node.keywords:
+            if kw.arg is None:
+                state.update(_extract_literal_mapping_ignore_dotenv(kw.value))
+            elif kw.arg in _IGNORE_DOTENV_KEYS:
+                state[kw.arg] = _const_str_or_none(kw.value)
     return state
+
+
+def _extract_dict_ignore_dotenv(dict_node: ast.Dict) -> dict[str, str | None]:
+    return _extract_literal_mapping_ignore_dotenv(dict_node)
 
 
 def _has_effective_ignore_dotenv(state: dict[str, str | None]) -> bool:
@@ -668,39 +682,46 @@ def _is_subprocess_spawn(call: ast.Call) -> bool:
 def _eval_env_expr_state(
     expr: ast.AST,
     tracked: dict[str, tuple[int, dict[str, str | None]]],
+    consumed_names: list[ast.Name] | None = None,
 ) -> dict[str, str | None] | None:
     key = _mapping_key(expr)
     if key is not None:
         entry = tracked.get(key)
-        return dict(entry[1]) if entry is not None else None
+        if entry is None:
+            return None
+        if consumed_names is not None and isinstance(expr, ast.Name):
+            consumed_names.append(expr)
+        return dict(entry[1])
     if isinstance(expr, ast.Dict):
         used = False
         merged: dict[str, str | None] = {}
         for k, v in zip(expr.keys, expr.values, strict=True):
             if k is None:
-                sub = _eval_env_expr_state(v, tracked)
+                sub = _eval_env_expr_state(v, tracked, consumed_names)
                 if sub is not None:
                     used = True
                     merged.update(sub)
+                else:
+                    merged.update(_extract_literal_mapping_ignore_dotenv(v))
             else:
                 key_name = _ignore_dotenv_key_name(k)
                 if key_name is not None:
                     merged[key_name] = _const_str_or_none(v)
         return merged if used else None
     if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.BitOr):
-        left_state = _eval_env_expr_state(expr.left, tracked)
-        right_state = _eval_env_expr_state(expr.right, tracked)
+        left_state = _eval_env_expr_state(expr.left, tracked, consumed_names)
+        right_state = _eval_env_expr_state(expr.right, tracked, consumed_names)
         if left_state is None and right_state is None:
             return None
         merged = (
             dict(left_state)
             if left_state is not None
-            else (_extract_dict_ignore_dotenv(expr.left) if isinstance(expr.left, ast.Dict) else {})
+            else _extract_literal_mapping_ignore_dotenv(expr.left)
         )
         if right_state is not None:
             merged.update(right_state)
-        elif isinstance(expr.right, ast.Dict):
-            merged.update(_extract_dict_ignore_dotenv(expr.right))
+        else:
+            merged.update(_extract_literal_mapping_ignore_dotenv(expr.right))
         return merged
     if isinstance(expr, ast.Call):
         if (
@@ -709,15 +730,54 @@ def _eval_env_expr_state(
             and not expr.args
             and not expr.keywords
         ):
-            return _eval_env_expr_state(expr.func.value, tracked)
-        if isinstance(expr.func, ast.Name) and expr.func.id == "dict" and expr.args:
-            base = _eval_env_expr_state(expr.args[0], tracked)
-            if base is not None:
-                for kw in expr.keywords:
-                    if kw.arg in _IGNORE_DOTENV_KEYS:
-                        base[kw.arg] = _const_str_or_none(kw.value)
-                return base
+            return _eval_env_expr_state(expr.func.value, tracked, consumed_names)
+        if isinstance(expr.func, ast.Name) and expr.func.id == "dict":
+            used = False
+            merged = {}
+            if expr.args:
+                base = _eval_env_expr_state(expr.args[0], tracked, consumed_names)
+                if base is not None:
+                    used = True
+                    merged.update(base)
+                else:
+                    merged.update(_extract_literal_mapping_ignore_dotenv(expr.args[0]))
+            for kw in expr.keywords:
+                if kw.arg is None:
+                    sub = _eval_env_expr_state(kw.value, tracked, consumed_names)
+                    if sub is not None:
+                        used = True
+                        merged.update(sub)
+                    else:
+                        merged.update(_extract_literal_mapping_ignore_dotenv(kw.value))
+                elif kw.arg in _IGNORE_DOTENV_KEYS:
+                    merged[kw.arg] = _const_str_or_none(kw.value)
+            return merged if used else None
     return None
+
+
+def _mutation_receiver_ids(
+    stmt: ast.stmt,
+    tracked: dict[str, tuple[int, dict[str, str | None]]],
+) -> set[int]:
+    ids: set[int] = set()
+    if isinstance(stmt, (ast.Assign, ast.Delete)):
+        for tgt in stmt.targets:
+            if (
+                isinstance(tgt, ast.Subscript)
+                and isinstance(tgt.value, ast.Name)
+                and tgt.value.id in tracked
+            ):
+                ids.add(id(tgt.value))
+    elif (
+        isinstance(stmt, ast.Expr)
+        and isinstance(stmt.value, ast.Call)
+        and isinstance(stmt.value.func, ast.Attribute)
+        and stmt.value.func.attr in {"setdefault", "update", "pop", "clear"}
+        and isinstance(stmt.value.func.value, ast.Name)
+        and stmt.value.func.value.id in tracked
+    ):
+        ids.add(id(stmt.value.func.value))
+    return ids
 
 
 def _for_loop_scrub_target(node: ast.For, source: str) -> str | None:
@@ -798,9 +858,11 @@ def _apply_mapping_mutation(
                     entry[1][key_name] = _const_str_or_none(call.args[1])
             elif call.func.attr == "update":
                 if call.args and isinstance(call.args[0], ast.Dict):
-                    entry[1].update(_extract_dict_ignore_dotenv(call.args[0]))
+                    entry[1].update(_extract_literal_mapping_ignore_dotenv(call.args[0]))
                 for kw in call.keywords:
-                    if kw.arg in _IGNORE_DOTENV_KEYS:
+                    if kw.arg is None:
+                        entry[1].update(_extract_literal_mapping_ignore_dotenv(kw.value))
+                    elif kw.arg in _IGNORE_DOTENV_KEYS:
                         entry[1][kw.arg] = _const_str_or_none(kw.value)
             elif call.func.attr == "pop" and call.args:
                 key_name = _ignore_dotenv_key_name(call.args[0])
@@ -827,6 +889,9 @@ def _find_missing_ignore_dotenv_scrubs(source: str, relpath: str) -> list[str]:
         inline_failures: list[int] = []
         launch_failures: list[int] = []
         owned_scrub_ids: set[int] = set()
+        used_in_env_kw: set[str] = set()
+        escaped_vars: set[str] = set()
+        checked_env_name_ids: set[int] = set()
 
         for stmt in _iter_scope_stmts(stmts):
             if isinstance(stmt, ast.For):
@@ -862,6 +927,7 @@ def _find_missing_ignore_dotenv_scrubs(source: str, relpath: str) -> list[str]:
 
             # Track mutations on already-scrubbed named mappings.
             _apply_mapping_mutation(stmt, tracked)
+            checked_env_name_ids.update(_mutation_receiver_ids(stmt, tracked))
 
             # Check inline/anonymous scrubs inside this statement's own expressions only
             # (compound bodies are yielded separately by _iter_scope_stmts; never enter defs).
@@ -911,7 +977,12 @@ def _find_missing_ignore_dotenv_scrubs(source: str, relpath: str) -> list[str]:
                     env_kws = [kw for kw in cur.keywords if kw.arg == "env"]
                     if env_kws:
                         for kw in env_kws:
-                            env_state = _eval_env_expr_state(kw.value, tracked)
+                            consumed: list[ast.Name] = []
+                            env_state = _eval_env_expr_state(kw.value, tracked, consumed)
+                            if env_state is not None:
+                                for name_node in consumed:
+                                    checked_env_name_ids.add(id(name_node))
+                                    used_in_env_kw.add(name_node.id)
                             if (
                                 env_state is not None
                                 and not _has_effective_ignore_dotenv(env_state)
@@ -929,13 +1000,26 @@ def _find_missing_ignore_dotenv_scrubs(source: str, relpath: str) -> list[str]:
                         and not _has_effective_ignore_dotenv(tracked["os.environ"][1])
                     ):
                         launch_failures.append(cur.lineno)
+                if (
+                    isinstance(cur, ast.Name)
+                    and isinstance(cur.ctx, ast.Load)
+                    and cur.id in tracked
+                    and id(cur) not in checked_env_name_ids
+                ):
+                    escaped_vars.add(cur.id)
                 if _is_prefix_scrub_dictcomp(cur, source):
                     inline_failures.append(cur.lineno)
                     continue
                 queue.extend(ast.iter_child_nodes(cur))
 
         bad_lines = [*inline_failures, *launch_failures]
-        for lineno, state in tracked.values():
+        for var_name, (lineno, state) in tracked.items():
+            if (
+                var_name != "os.environ"
+                and var_name in used_in_env_kw
+                and var_name not in escaped_vars
+            ):
+                continue
             if not _has_effective_ignore_dotenv(state):
                 bad_lines.append(lineno)
         for lineno in sorted(set(bad_lines)):
@@ -1094,6 +1178,40 @@ def test_prefix_scrubbing_subprocesses_restore_ignore_dotenv():
             "    return workers\n",
             ["synthetic.py:4 (bad_set_after_launch_comp)"],
         ),
+        (
+            "bad_unpacked_literal_override",
+            "import os, subprocess\n"
+            "def bad_unpacked_literal_override():\n"
+            "    env = {**{k: v for k, v in os.environ.items() if not k.startswith(('RONCPROFILE_', 'FOXPROFILE_'))}, 'FOXPROFILE_IGNORE_DOTENV': '1'}\n"
+            "    return subprocess.Popen(['x'], env={**env, **{'RONCPROFILE_IGNORE_DOTENV': '0'}})\n",
+            ["synthetic.py:4 (bad_unpacked_literal_override)"],
+        ),
+        (
+            "bad_dict_unpacked_literal_override",
+            "import os, subprocess\n"
+            "def bad_dict_unpacked_literal_override():\n"
+            "    env = {**{k: v for k, v in os.environ.items() if not k.startswith(('RONCPROFILE_', 'FOXPROFILE_'))}, 'FOXPROFILE_IGNORE_DOTENV': '1'}\n"
+            "    return subprocess.Popen(['x'], env=dict(env, **{'RONCPROFILE_IGNORE_DOTENV': '0'}))\n",
+            ["synthetic.py:4 (bad_dict_unpacked_literal_override)"],
+        ),
+        (
+            "bad_first_launch_then_guarded_derived",
+            "import os, subprocess\n"
+            "def bad_first_launch_then_guarded_derived():\n"
+            "    env = {**{k: v for k, v in os.environ.items() if not k.startswith(('RONCPROFILE_', 'FOXPROFILE_'))}}\n"
+            "    subprocess.Popen(['x'], env={**env, **{'RONCPROFILE_IGNORE_DOTENV': '0'}})\n"
+            "    subprocess.Popen(['y'], env={**env, 'RONCPROFILE_IGNORE_DOTENV': '1'})\n",
+            ["synthetic.py:4 (bad_first_launch_then_guarded_derived)"],
+        ),
+        (
+            "bad_derived_launch_plus_return",
+            "import os, subprocess\n"
+            "def bad_derived_launch_plus_return():\n"
+            "    env = {**{k: v for k, v in os.environ.items() if not k.startswith(('RONCPROFILE_', 'FOXPROFILE_'))}}\n"
+            "    subprocess.Popen(['x'], env={**env, 'RONCPROFILE_IGNORE_DOTENV': '1'})\n"
+            "    return env\n",
+            ["synthetic.py:3 (bad_derived_launch_plus_return)"],
+        ),
     ]
     for label, snippet, expected in cases_flagged:
         assert _find_missing_ignore_dotenv_scrubs(snippet, "synthetic.py") == expected, label
@@ -1139,6 +1257,16 @@ def test_prefix_scrubbing_subprocesses_restore_ignore_dotenv():
             "    env['FOXPROFILE_IGNORE_DOTENV'] = '1'\n"
             "    workers = [subprocess.Popen(['x'], env=env) for _ in range(2)]\n"
             "    return workers\n",
+        ),
+        (
+            "good_base_used_only_for_guarded_derived_launches",
+            "import os, subprocess\n"
+            "def good_base_used_only_for_guarded_derived_launches():\n"
+            "    env = {**{k: v for k, v in os.environ.items() if not k.startswith(('RONCPROFILE_', 'FOXPROFILE_'))}}\n"
+            "    env['PYTHONPATH'] = '/x'\n"
+            "    workers = [subprocess.Popen(['x'], env={**env, 'RONCPROFILE_IGNORE_DOTENV': '1'}) for _ in range(2)]\n"
+            "    other = subprocess.Popen(['y'], env=dict(env, **{'RONCPROFILE_IGNORE_DOTENV': '1'}))\n"
+            "    return workers, other\n",
         ),
     ]
     for label, snippet in cases_ok:

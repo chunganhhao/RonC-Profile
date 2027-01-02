@@ -104,9 +104,27 @@ def classify_check(item: dict) -> str:
     return "fail"
 
 
+def resolve_conflicting_rows(label: str, candidates: list[dict]) -> dict:
+    kinds = {r["kind"] for r in candidates}
+    if len(kinds) == 1:
+        return candidates[-1]
+    if "pending" in kinds:
+        return next(r for r in candidates if r["kind"] == "pending")
+    if "fail" in kinds:
+        return next(r for r in candidates if r["kind"] == "fail")
+    states = ",".join(sorted({r["state"] for r in candidates}))
+    return {
+        "label": label,
+        "state": f"CONFLICT({states})",
+        "kind": "fail",
+        "link": "",
+        "run_id": 0,
+    }
+
+
 def resolve_current_checks(raw_checks: list[dict]) -> dict[str, dict]:
-    current: dict[str, tuple[tuple[str, str, int, int, int], dict]] = {}
-    for idx, item in enumerate(raw_checks):
+    grouped: dict[str, list[dict]] = {}
+    for item in raw_checks:
         if not isinstance(item, dict):
             continue
         event = str(item.get("event") or "").strip()
@@ -119,27 +137,40 @@ def resolve_current_checks(raw_checks: list[dict]) -> dict[str, dict]:
         label = f"{wf}/{name}" if wf else name
         link = str(item.get("link") or "")
         run_id, job_id = extract_run_job_ids(link)
-        sort_key = (
-            str(item.get("startedAt") or ""),
-            str(item.get("completedAt") or ""),
-            run_id,
-            job_id,
-            idx,
+        state = str(item.get("state") or item.get("bucket") or "UNKNOWN").strip()
+        grouped.setdefault(label, []).append(
+            {
+                "label": label,
+                "state": state,
+                "kind": classify_check(item),
+                "link": link,
+                "run_id": run_id,
+                "job_id": job_id,
+            }
         )
-        prev = current.get(label)
-        if prev is None or sort_key >= prev[0]:
-            state = str(item.get("state") or item.get("bucket") or "UNKNOWN").strip()
-            current[label] = (
-                sort_key,
-                {
-                    "label": label,
-                    "state": state,
-                    "kind": classify_check(item),
-                    "link": link,
-                    "run_id": run_id,
-                },
+
+    current: dict[str, dict] = {}
+    for label, rows in grouped.items():
+        if len(rows) == 1:
+            chosen = rows[0]
+        elif all(r["run_id"] > 0 for r in rows):
+            max_id = max((r["run_id"], r["job_id"]) for r in rows)
+            candidates = [r for r in rows if (r["run_id"], r["job_id"]) == max_id]
+            chosen = (
+                candidates[0]
+                if len(candidates) == 1
+                else resolve_conflicting_rows(label, candidates)
             )
-    return {label: entry[1] for label, entry in current.items()}
+        else:
+            chosen = resolve_conflicting_rows(label, rows)
+        current[label] = {
+            "label": chosen["label"],
+            "state": chosen["state"],
+            "kind": chosen["kind"],
+            "link": chosen["link"],
+            "run_id": chosen["run_id"],
+        }
+    return current
 
 
 def format_sleep_arg(seconds: float) -> str:
@@ -222,7 +253,7 @@ def main() -> int:
             sys.exit(1)
         return actual
 
-    def fetch_pr_checks() -> list[dict]:
+    def fetch_pr_checks() -> tuple[list[dict], int]:
         proc = run_gh(
             [
                 "pr",
@@ -236,8 +267,17 @@ def main() -> int:
         )
         combined = f"{proc.stdout}\n{proc.stderr}"
         if proc.returncode != 0 and "no checks reported" in combined.lower():
-            return []
+            return ([], 0)
         if proc.returncode not in (0, 8):
+            if proc.returncode == 1:
+                raw_fail = proc.stdout.strip()
+                if raw_fail:
+                    try:
+                        parsed_fail = json.loads(raw_fail)
+                    except json.JSONDecodeError:
+                        parsed_fail = None
+                    if isinstance(parsed_fail, list):
+                        return (parsed_fail, 1)
             if proc.stderr.strip():
                 print(proc.stderr.strip(), file=sys.stderr)
             elif proc.stdout.strip():
@@ -261,10 +301,10 @@ def main() -> int:
         if not isinstance(data, list):
             print(f"gh pr checks returned non-list JSON for PR #{pr}", file=sys.stderr)
             sys.exit(1)
-        return data
+        return (data, proc.returncode)
 
     def print_outstanding(
-        missing_list: list[str], checks_map: dict[str, dict]
+        missing_list: list[str], checks_map: dict[str, dict], checks_rc: int
     ) -> None:
         if missing_list:
             print(f"Missing expected PR checks: {', '.join(missing_list)}", file=sys.stderr)
@@ -276,9 +316,12 @@ def main() -> int:
             print("Pending PR checks:", file=sys.stderr)
             for c in pending_items:
                 print(f"- {c['label']}: {c['state']}", file=sys.stderr)
+        elif checks_rc == 8:
+            print("gh pr checks reported pending checks (exit 8)", file=sys.stderr)
 
     sha = expected_sha
     last_checks: dict[str, dict] = {}
+    last_checks_rc = 0
     last_missing: list[str] = list(expected_checks)
 
     try:
@@ -288,7 +331,8 @@ def main() -> int:
         reg_start = clock_elapsed()
         while True:
             verify_pr_head(sha)
-            last_checks = resolve_current_checks(fetch_pr_checks())
+            raw_checks, last_checks_rc = fetch_pr_checks()
+            last_checks = resolve_current_checks(raw_checks)
             last_missing = [name for name in expected_checks if name not in last_checks]
             if not last_missing:
                 break
@@ -311,10 +355,11 @@ def main() -> int:
 
         while True:
             verify_pr_head(sha)
-            last_checks = resolve_current_checks(fetch_pr_checks())
+            raw_checks, last_checks_rc = fetch_pr_checks()
+            last_checks = resolve_current_checks(raw_checks)
             last_missing = [name for name in expected_checks if name not in last_checks]
             pending = [c for c in last_checks.values() if c["kind"] == "pending"]
-            if not last_missing and not pending:
+            if not last_missing and not pending and last_checks_rc != 8:
                 break
             if remaining() <= 0 or not bounded_sleep(poll_interval, remaining()):
                 raise BudgetExceeded()
@@ -323,7 +368,7 @@ def main() -> int:
     except BudgetExceeded:
         target = sha[:12] if sha else (expected_sha[:12] or "unknown")
         print(f"Timed out after {max_wait}s waiting for CI on PR #{pr} ({target})", file=sys.stderr)
-        print_outstanding(last_missing, last_checks)
+        print_outstanding(last_missing, last_checks, last_checks_rc)
         return 1
 
     for label in sorted(last_checks):
@@ -343,6 +388,12 @@ def main() -> int:
     failures = failed_expected + failed_extra
 
     if not failures:
+        if last_checks_rc != 0:
+            print(
+                f"gh pr checks exited {last_checks_rc} for PR #{pr} ({sha[:12]})",
+                file=sys.stderr,
+            )
+            return last_checks_rc
         return 0
 
     print("PR checks failed or did not pass:", file=sys.stderr)

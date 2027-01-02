@@ -384,3 +384,171 @@ def test_ci_watch_times_out_hung_gh_cli_within_budget(tmp_path: Path):
     assert proc.returncode == 1
     assert "Timed out after 1s" in proc.stderr
     assert elapsed < 3.0
+
+
+@_SKIP_POSIX
+def test_ci_watch_waits_when_newer_rerun_job_is_queued_with_unset_timestamps(tmp_path: Path):
+    unset_rerun = [
+        *_all_checks(),
+        _check_entry(
+            "CI",
+            "lint",
+            bucket="pending",
+            state="QUEUED",
+            run_id=101,
+            job_id=1008,
+            started_at="",
+            completed_at="",
+        ),
+    ]
+    proc_timeout, _ = _run_watcher(
+        tmp_path,
+        {"heads": [SHA_A], "checks": [{"rc": 8, "json": unset_rerun}]},
+        ["144", SHA_A],
+        extra_env={"CI_WATCH_TIMEOUT": "2"},
+    )
+    assert proc_timeout.returncode == 1
+    assert "CI/lint: QUEUED" in proc_timeout.stderr
+
+    zero_ts_rerun = [
+        *_all_checks(),
+        _check_entry(
+            "CI",
+            "lint",
+            bucket="pending",
+            state="QUEUED",
+            run_id=101,
+            job_id=1008,
+            started_at="0001-01-01T00:00:00Z",
+            completed_at="0001-01-01T00:00:00Z",
+        ),
+    ]
+    settled_rerun = [
+        *_all_checks(),
+        _check_entry(
+            "CI",
+            "lint",
+            bucket="pass",
+            state="SUCCESS",
+            run_id=101,
+            job_id=1008,
+            started_at="2027-01-02T09:13:00Z",
+            completed_at="2027-01-02T09:13:10Z",
+        ),
+    ]
+    proc_ok, _ = _run_watcher(
+        tmp_path,
+        {
+            "heads": [SHA_A],
+            "checks": [
+                {"rc": 8, "json": zero_ts_rerun},
+                {"rc": 0, "json": settled_rerun},
+            ],
+        },
+        ["144", SHA_A],
+    )
+    assert proc_ok.returncode == 0, proc_ok.stderr
+    assert "- CI/lint: SUCCESS" in proc_ok.stdout
+
+
+@_SKIP_POSIX
+def test_ci_watch_prefers_newer_run_failure_even_with_earlier_finish_in_either_order(
+    tmp_path: Path,
+):
+    newer_fail = _check_entry(
+        "CI",
+        "lint",
+        bucket="fail",
+        state="FAILURE",
+        run_id=110,
+        job_id=1101,
+        started_at="2027-01-02T09:11:01Z",
+        completed_at="2027-01-02T09:11:15Z",
+    )
+    for name, checks in (
+        ("old_first", [*_all_checks(), newer_fail]),
+        ("new_first", [newer_fail, *_all_checks()]),
+    ):
+        case_dir = tmp_path / name
+        case_dir.mkdir()
+        proc, _ = _run_watcher(
+            case_dir,
+            {
+                "heads": [SHA_A],
+                "checks": [{"rc": 1, "json": checks}],
+                "failed_log": "rerun 110 failure detail",
+            },
+            ["144", SHA_A],
+        )
+        assert proc.returncode == 1, name
+        assert "CI/lint: FAILURE" in proc.stderr, name
+        assert "Failed log tail (run 110)" in proc.stderr, name
+
+
+@_SKIP_POSIX
+def test_ci_watch_fails_closed_on_unorderable_conflicting_rows_and_pending_exit_code(
+    tmp_path: Path,
+):
+    def _unlinked(state: str, bucket: str) -> dict:
+        row = _check_entry("CI", "lint", bucket=bucket, state=state)
+        row["link"] = ""
+        return row
+
+    base_no_lint = [c for c in _all_checks() if c["name"] != "lint"]
+
+    dir_pend = tmp_path / "unlinked_pending"
+    dir_pend.mkdir()
+    proc_pend, _ = _run_watcher(
+        dir_pend,
+        {
+            "heads": [SHA_A],
+            "checks": [
+                {
+                    "rc": 8,
+                    "json": [
+                        *base_no_lint,
+                        _unlinked("SUCCESS", "pass"),
+                        _unlinked("QUEUED", "pending"),
+                    ],
+                }
+            ],
+        },
+        ["144", SHA_A],
+        extra_env={"CI_WATCH_TIMEOUT": "2"},
+    )
+    assert proc_pend.returncode == 1
+    assert "CI/lint: QUEUED" in proc_pend.stderr
+
+    dir_fail = tmp_path / "unlinked_fail"
+    dir_fail.mkdir()
+    proc_fail, _ = _run_watcher(
+        dir_fail,
+        {
+            "heads": [SHA_A],
+            "checks": [
+                {
+                    "rc": 1,
+                    "json": [
+                        *base_no_lint,
+                        _unlinked("SUCCESS", "pass"),
+                        _unlinked("FAILURE", "fail"),
+                    ],
+                }
+            ],
+        },
+        ["144", SHA_A],
+    )
+    assert proc_fail.returncode == 1
+    assert "CI/lint: FAILURE" in proc_fail.stderr
+
+    dir_rc8 = tmp_path / "green_rows_rc8"
+    dir_rc8.mkdir()
+    proc_rc8, _ = _run_watcher(
+        dir_rc8,
+        {"heads": [SHA_A], "checks": [{"rc": 8, "json": _all_checks()}]},
+        ["144", SHA_A],
+        extra_env={"CI_WATCH_TIMEOUT": "2"},
+    )
+    assert proc_rc8.returncode == 1
+    assert "Timed out after 2s" in proc_rc8.stderr
+    assert "exit 8" in proc_rc8.stderr
