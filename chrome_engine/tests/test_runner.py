@@ -23,14 +23,20 @@ ROOT = Path(__file__).resolve().parents[2]
 
 class Runner:
     def __init__(self, data_dir: Path, *args: str, restore_tabs: bool = True) -> None:
-        env = {
-            **os.environ,
-            "FOXPROFILE_PROFILES_FILE": str(data_dir / "profiles.json"),
-            "FOXPROFILE_DATA_DIR": str(data_dir),
-            "FOXPROFILE_HEADLESS": "true",
-            "FOXPROFILE_RESTORE_TABS": "true" if restore_tabs else "false",
-            "PYTHONPATH": str(ROOT),
-        }
+        env = dict(os.environ)
+        for key in ("PROFILES_FILE", "DATA_DIR", "HEADLESS", "RESTORE_TABS"):
+            env.pop(f"RONCPROFILE_{key}", None)
+        env.update(
+            {
+                "RONCPROFILE_IGNORE_DOTENV": "1",
+                "FOXPROFILE_IGNORE_DOTENV": "1",
+                "FOXPROFILE_PROFILES_FILE": str(data_dir / "profiles.json"),
+                "FOXPROFILE_DATA_DIR": str(data_dir),
+                "FOXPROFILE_HEADLESS": "true",
+                "FOXPROFILE_RESTORE_TABS": "true" if restore_tabs else "false",
+                "PYTHONPATH": str(ROOT),
+            }
+        )
         self.proc = subprocess.Popen(
             [sys.executable, "-m", "chrome_engine.runner", *args],
             cwd=ROOT,

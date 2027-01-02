@@ -14,6 +14,11 @@ from src.services.browser.process import runner_command
 from src.services.profile.manager import ProfileManager
 
 
+@pytest.fixture(autouse=True)
+def _isolate_primary_chrome_exe(monkeypatch):
+    monkeypatch.delenv("RONCPROFILE_CHROME_EXECUTABLE", raising=False)
+
+
 @pytest.fixture
 def workdir(tmp_path, monkeypatch):
     # profiles.json, camoufox_data/ and logs/ are relative to the working directory.

@@ -712,6 +712,7 @@ def test_mid_operation_disconnect_hooks_delete_export_and_core_backup(tmp_path, 
     backup_root.mkdir(mode=0o700)
     monkeypatch.setenv("FOXPROFILE_CORE_BACKUP_HOME", str(backup_root))
     monkeypatch.setenv("FOXPROFILE_CORE_HOME", str(tmp_path / "core_staging"))
+    monkeypatch.delenv("RONCPROFILE_CHROME_HOME", raising=False)
     monkeypatch.setenv("FOXPROFILE_CHROME_HOME", str(tmp_path / "chrome_cache"))
     fake_bin = tmp_path / "chrome_bin"
     fake_bin.write_bytes(b"bin")
@@ -1114,6 +1115,7 @@ def test_r2_1_pending_staged_delete_fences_ops_and_cleans_on_retry(tmp_path, mon
     backup_root.mkdir(mode=0o700)
     monkeypatch.setenv("FOXPROFILE_CORE_BACKUP_HOME", str(backup_root))
     monkeypatch.setenv("FOXPROFILE_CORE_HOME", str(tmp_path / "core_staging"))
+    monkeypatch.delenv("RONCPROFILE_CHROME_HOME", raising=False)
     monkeypatch.setenv("FOXPROFILE_CHROME_HOME", str(tmp_path / "chrome_cache"))
     fake_bin = tmp_path / "chrome_bin"
     fake_bin.write_bytes(b"bin")
@@ -1199,6 +1201,7 @@ def test_r2_2_volume_root_identity_swap_aborts_core_backup_export_and_delete(tmp
     backup_root.mkdir(mode=0o700)
     monkeypatch.setenv("FOXPROFILE_CORE_BACKUP_HOME", str(backup_root))
     monkeypatch.setenv("FOXPROFILE_CORE_HOME", str(tmp_path / "core_staging"))
+    monkeypatch.delenv("RONCPROFILE_CHROME_HOME", raising=False)
     monkeypatch.setenv("FOXPROFILE_CHROME_HOME", str(tmp_path / "chrome_cache"))
     fake_bin = tmp_path / "chrome_bin"
     fake_bin.write_bytes(b"bin")

@@ -29,6 +29,14 @@ from chrome_engine.release import FURY_158_VERSION
 from chrome_engine.tests.servers import Origin
 
 
+def _isolated_fury_env(**overrides: str) -> dict[str, str]:
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("RONCPROFILE_", "FOXPROFILE_"))}
+    env["RONCPROFILE_IGNORE_DOTENV"] = "1"
+    env["FOXPROFILE_IGNORE_DOTENV"] = "1"
+    env.update(overrides)
+    return env
+
+
 def _mac_persona(seed: int = 15) -> Persona:
     return Persona(
         seed=seed,
@@ -1069,20 +1077,17 @@ sys.exit(runner_mod.main())
 """,
         encoding="utf-8",
     )
-    env = {
-        **{
-            k: v for k, v in os.environ.items() if not k.startswith(("RONCPROFILE_", "FOXPROFILE_"))
-        },
-        "FOXPROFILE_PROFILES_FILE": str(data_dir / "profiles.json"),
-        "FOXPROFILE_DATA_DIR": str(data_dir),
-        "FOXPROFILE_CHROME_HOME": str(tmp_path / "chrome_home"),
-        "FOXPROFILE_HEADLESS": "false",
-        "FOXPROFILE_RESTORE_TABS": "false",
-        "RONC_NO_CDP": "1",
-        "FOXPROFILE_CHROME_EXECUTABLE": str(stub),
-        LEASE_OWNER_ENV: "ready-owner",
-        "PYTHONPATH": str(root),
-    }
+    env = _isolated_fury_env(
+        FOXPROFILE_PROFILES_FILE=str(data_dir / "profiles.json"),
+        FOXPROFILE_DATA_DIR=str(data_dir),
+        FOXPROFILE_CHROME_HOME=str(tmp_path / "chrome_home"),
+        FOXPROFILE_HEADLESS="false",
+        FOXPROFILE_RESTORE_TABS="false",
+        RONC_NO_CDP="1",
+        FOXPROFILE_CHROME_EXECUTABLE=str(stub),
+        PYTHONPATH=str(root),
+        **{LEASE_OWNER_ENV: "ready-owner"},
+    )
     proc = subprocess.Popen(
         [
             sys.executable,
@@ -1265,22 +1270,16 @@ sys.exit(runner_mod.main())
 """,
             encoding="utf-8",
         )
-        env = {
-            **{
-                k: v
-                for k, v in os.environ.items()
-                if not k.startswith(("RONCPROFILE_", "FOXPROFILE_"))
-            },
-            "FOXPROFILE_PROFILES_FILE": str(data_dir / "profiles.json"),
-            "FOXPROFILE_DATA_DIR": str(data_dir),
-            "FOXPROFILE_CHROME_HOME": str(chrome_home),
-            "FOXPROFILE_HEADLESS": "false",
-            "FOXPROFILE_RESTORE_TABS": "false",
-            proc_mod._LAUNCHER_PIPE: "1",
-            "RONC_NO_CDP": "1",
-            "PYTHONPATH": str(root),
-        }
-        env.pop("FOXPROFILE_CHROME_EXECUTABLE", None)
+        env = _isolated_fury_env(
+            FOXPROFILE_PROFILES_FILE=str(data_dir / "profiles.json"),
+            FOXPROFILE_DATA_DIR=str(data_dir),
+            FOXPROFILE_CHROME_HOME=str(chrome_home),
+            FOXPROFILE_HEADLESS="false",
+            FOXPROFILE_RESTORE_TABS="false",
+            RONC_NO_CDP="1",
+            PYTHONPATH=str(root),
+            **{proc_mod._LAUNCHER_PIPE: "1"},
+        )
         proc = subprocess.Popen(
             [sys.executable, str(driver), "alice", "None", "macos", "America/New_York", "en-US"],
             cwd=root,
@@ -1411,22 +1410,16 @@ sys.exit(runner_mod.main())
 """,
             encoding="utf-8",
         )
-        env = {
-            **{
-                k: v
-                for k, v in os.environ.items()
-                if not k.startswith(("RONCPROFILE_", "FOXPROFILE_"))
-            },
-            "FOXPROFILE_PROFILES_FILE": str(data_dir / "profiles.json"),
-            "FOXPROFILE_DATA_DIR": str(data_dir),
-            "FOXPROFILE_CHROME_HOME": str(chrome_home),
-            "FOXPROFILE_HEADLESS": "false",
-            "FOXPROFILE_RESTORE_TABS": "false",
-            proc_mod._LAUNCHER_PIPE: "1",
-            "RONC_NO_CDP": "1",
-            "PYTHONPATH": str(root),
-        }
-        env.pop("FOXPROFILE_CHROME_EXECUTABLE", None)
+        env = _isolated_fury_env(
+            FOXPROFILE_PROFILES_FILE=str(data_dir / "profiles.json"),
+            FOXPROFILE_DATA_DIR=str(data_dir),
+            FOXPROFILE_CHROME_HOME=str(chrome_home),
+            FOXPROFILE_HEADLESS="false",
+            FOXPROFILE_RESTORE_TABS="false",
+            RONC_NO_CDP="1",
+            PYTHONPATH=str(root),
+            **{proc_mod._LAUNCHER_PIPE: "1"},
+        )
         proc = subprocess.Popen(
             [sys.executable, str(driver), "alice", "None", "macos", "America/New_York", "en-US"],
             cwd=root,
@@ -1533,20 +1526,16 @@ sys.exit(runner_mod.main())
 """,
         encoding="utf-8",
     )
-    env = {
-        **{
-            k: v for k, v in os.environ.items() if not k.startswith(("RONCPROFILE_", "FOXPROFILE_"))
-        },
-        "FOXPROFILE_PROFILES_FILE": str(data_dir / "profiles.json"),
-        "FOXPROFILE_DATA_DIR": str(data_dir),
-        "FOXPROFILE_CHROME_HOME": str(chrome_home),
-        "FOXPROFILE_HEADLESS": "false",
-        "FOXPROFILE_RESTORE_TABS": "false",
-        proc_mod._LAUNCHER_PIPE: "1",
-        "RONC_NO_CDP": "1",
-        "PYTHONPATH": str(root),
-    }
-    env.pop("FOXPROFILE_CHROME_EXECUTABLE", None)
+    env = _isolated_fury_env(
+        FOXPROFILE_PROFILES_FILE=str(data_dir / "profiles.json"),
+        FOXPROFILE_DATA_DIR=str(data_dir),
+        FOXPROFILE_CHROME_HOME=str(chrome_home),
+        FOXPROFILE_HEADLESS="false",
+        FOXPROFILE_RESTORE_TABS="false",
+        RONC_NO_CDP="1",
+        PYTHONPATH=str(root),
+        **{proc_mod._LAUNCHER_PIPE: "1"},
+    )
     proc = subprocess.Popen(
         [sys.executable, str(driver), "alice", "None", "macos", "America/New_York", "en-US"],
         cwd=root,
@@ -2248,6 +2237,7 @@ sys.exit({exit_code})
         stub = tmp_path / f"FuryTrigger_{name}"
         trigger = tmp_path / f"trigger_{name}"
         _write_trigger_stub(stub, trigger, exit_code)
+        monkeypatch.delenv("RONCPROFILE_CHROME_EXECUTABLE", raising=False)
         monkeypatch.setenv("FOXPROFILE_CHROME_EXECUTABLE", str(stub))
         monkeypatch.setattr(cores_mod, "bound_executable", lambda *_a, **_k: stub)
 
@@ -2651,19 +2641,16 @@ def test_live_fury_runner_nocdp_protocol_and_clean_exit(chrome_exe, tmp_path):
         json.dumps({"alice": {"name": "alice", "engine": "chrome", "os_type": "macos"}}),
         encoding="utf-8",
     )
-    env = {
-        **{
-            k: v for k, v in os.environ.items() if not k.startswith(("RONCPROFILE_", "FOXPROFILE_"))
-        },
-        "FOXPROFILE_PROFILES_FILE": str(data_dir / "profiles.json"),
-        "FOXPROFILE_DATA_DIR": str(data_dir),
-        "FOXPROFILE_HEADLESS": "false",
-        "FOXPROFILE_RESTORE_TABS": "false",
-        "RONC_NO_CDP": "1",
-        "FOXPROFILE_CHROME_EXECUTABLE": str(chrome_exe),
-        "FOXPROFILE_CHROME_HOME": str(chrome_exe.parents[4]),
-        "PYTHONPATH": str(root),
-    }
+    env = _isolated_fury_env(
+        FOXPROFILE_PROFILES_FILE=str(data_dir / "profiles.json"),
+        FOXPROFILE_DATA_DIR=str(data_dir),
+        FOXPROFILE_HEADLESS="false",
+        FOXPROFILE_RESTORE_TABS="false",
+        RONC_NO_CDP="1",
+        FOXPROFILE_CHROME_EXECUTABLE=str(chrome_exe),
+        FOXPROFILE_CHROME_HOME=str(chrome_exe.parents[4]),
+        PYTHONPATH=str(root),
+    )
     proc = subprocess.Popen(
         [
             sys.executable,
@@ -3112,17 +3099,16 @@ def test_live_fury_runner_nocdp_stop_persists_new_cookie_and_cleans_up(chrome_ex
     srv_thread = threading.Thread(target=server.serve_forever, daemon=True)
     srv_thread.start()
 
-    env = {
-        **os.environ,
-        "FOXPROFILE_PROFILES_FILE": str(profiles_file),
-        "FOXPROFILE_DATA_DIR": str(data_dir),
-        "FOXPROFILE_HEADLESS": "false",
-        "FOXPROFILE_RESTORE_TABS": "false",
-        "RONC_NO_CDP": "1",
-        "FOXPROFILE_CHROME_EXECUTABLE": str(chrome_exe),
-        "FOXPROFILE_CHROME_HOME": str(chrome_exe.parents[4]),
-        "PYTHONPATH": str(root),
-    }
+    env = _isolated_fury_env(
+        FOXPROFILE_PROFILES_FILE=str(profiles_file),
+        FOXPROFILE_DATA_DIR=str(data_dir),
+        FOXPROFILE_HEADLESS="false",
+        FOXPROFILE_RESTORE_TABS="false",
+        RONC_NO_CDP="1",
+        FOXPROFILE_CHROME_EXECUTABLE=str(chrome_exe),
+        FOXPROFILE_CHROME_HOME=str(chrome_exe.parents[4]),
+        PYTHONPATH=str(root),
+    )
 
     def _spawn(start_url: str) -> subprocess.Popen[bytes]:
         profiles_file.write_text(
@@ -3557,17 +3543,16 @@ def test_live_fury_immediate_stop_after_ready_exits_cleanly(chrome_exe, tmp_path
         encoding="utf-8",
     )
 
-    env = {
-        **os.environ,
-        "FOXPROFILE_PROFILES_FILE": str(profiles_file),
-        "FOXPROFILE_DATA_DIR": str(data_dir),
-        "FOXPROFILE_HEADLESS": "false",
-        "FOXPROFILE_RESTORE_TABS": "false",
-        "RONC_NO_CDP": "1",
-        "FOXPROFILE_CHROME_EXECUTABLE": str(chrome_exe),
-        "FOXPROFILE_CHROME_HOME": str(chrome_exe.parents[4]),
-        "PYTHONPATH": str(root),
-    }
+    env = _isolated_fury_env(
+        FOXPROFILE_PROFILES_FILE=str(profiles_file),
+        FOXPROFILE_DATA_DIR=str(data_dir),
+        FOXPROFILE_HEADLESS="false",
+        FOXPROFILE_RESTORE_TABS="false",
+        RONC_NO_CDP="1",
+        FOXPROFILE_CHROME_EXECUTABLE=str(chrome_exe),
+        FOXPROFILE_CHROME_HOME=str(chrome_exe.parents[4]),
+        PYTHONPATH=str(root),
+    )
 
     lock_path = data_dir / "alice" / "SingletonLock"
     rcv_path = data_dir / "alice" / "RunningChromeVersion"
@@ -3737,3 +3722,107 @@ def test_find_system_widevine_cdm_windows_prefers_newer_component_update(tmp_pat
     assert src is not None
     assert src.version == "4.10.2900.0"
     assert src.library_path == ud_lib / "widevinecdm.dll"
+
+
+def test_isolated_fury_env_blocks_primary_dotenv_and_host_overrides(tmp_path, monkeypatch):
+    """All 7 Fury subprocess envs must block both primary .env files and poisoned host RONCPROFILE_* vars."""
+    repo_root = Path(__file__).resolve().parents[2]
+    cwd = tmp_path / "repo_cwd"
+    cwd.mkdir()
+    dotenv_profiles = tmp_path / "dotenv_profiles.json"
+    dotenv_data = tmp_path / "dotenv_data"
+    dotenv_home = tmp_path / "dotenv_chrome_home"
+    dotenv_exe = tmp_path / "dotenv_chrome"
+    host_profiles = tmp_path / "host_profiles.json"
+    host_data = tmp_path / "host_data"
+    host_home = tmp_path / "host_chrome_home"
+    host_exe = tmp_path / "host_chrome"
+    fixture_profiles = tmp_path / "fixture_profiles.json"
+    fixture_data = tmp_path / "fixture_data"
+    fixture_home = tmp_path / "fixture_chrome_home"
+    fixture_exe = tmp_path / "fixture_chrome"
+    (cwd / ".env").write_text(
+        "\n".join(
+            [
+                f"RONCPROFILE_PROFILES_FILE={dotenv_profiles}",
+                f"RONCPROFILE_DATA_DIR={dotenv_data}",
+                f"RONCPROFILE_CHROME_HOME={dotenv_home}",
+                f"RONCPROFILE_CHROME_EXECUTABLE={dotenv_exe}",
+                "RONCPROFILE_HEADLESS=virtual",
+                "RONCPROFILE_RESTORE_TABS=true",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("RONCPROFILE_IGNORE_DOTENV", "0")
+    monkeypatch.setenv("RONCPROFILE_PROFILES_FILE", str(host_profiles))
+    monkeypatch.setenv("RONCPROFILE_DATA_DIR", str(host_data))
+    monkeypatch.setenv("RONCPROFILE_CHROME_HOME", str(host_home))
+    monkeypatch.setenv("RONCPROFILE_CHROME_EXECUTABLE", str(host_exe))
+    monkeypatch.setenv("RONCPROFILE_HEADLESS", "virtual")
+    monkeypatch.setenv("RONCPROFILE_RESTORE_TABS", "true")
+
+    env = _isolated_fury_env(
+        FOXPROFILE_PROFILES_FILE=str(fixture_profiles),
+        FOXPROFILE_DATA_DIR=str(fixture_data),
+        FOXPROFILE_CHROME_HOME=str(fixture_home),
+        FOXPROFILE_CHROME_EXECUTABLE=str(fixture_exe),
+        FOXPROFILE_HEADLESS="false",
+        FOXPROFILE_RESTORE_TABS="false",
+        PYTHONPATH=str(repo_root),
+    )
+    assert env["RONCPROFILE_IGNORE_DOTENV"] == "1"
+    assert env["FOXPROFILE_IGNORE_DOTENV"] == "1"
+
+    probe = (
+        "import json; from chrome_engine import fetch; from src.core import config; "
+        "from src.core.env import env_get; "
+        "print(json.dumps({"
+        "'profiles': config.PROFILES_FILE, "
+        "'data': config.DATA_DIR, "
+        "'headless': config.HEADLESS, "
+        "'restore_tabs': config.RESTORE_TABS, "
+        "'chrome_home': str(fetch.engine_home()), "
+        "'env_headless': env_get('HEADLESS'), "
+        "'env_exe': env_get('CHROME_EXECUTABLE')"
+        "}))"
+    )
+    res = subprocess.run(
+        [sys.executable, "-c", probe],
+        cwd=cwd,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    got = json.loads(res.stdout.strip())
+    assert got == {
+        "profiles": str(fixture_profiles),
+        "data": str(fixture_data),
+        "headless": False,
+        "restore_tabs": False,
+        "chrome_home": str(fixture_home),
+        "env_headless": "false",
+        "env_exe": str(fixture_exe),
+    }
+
+    env_no_exe = _isolated_fury_env(
+        FOXPROFILE_PROFILES_FILE=str(fixture_profiles),
+        FOXPROFILE_DATA_DIR=str(fixture_data),
+        FOXPROFILE_CHROME_HOME=str(fixture_home),
+        FOXPROFILE_HEADLESS="false",
+        FOXPROFILE_RESTORE_TABS="false",
+        PYTHONPATH=str(repo_root),
+    )
+    res_no_exe = subprocess.run(
+        [sys.executable, "-c", probe],
+        cwd=cwd,
+        env=env_no_exe,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert json.loads(res_no_exe.stdout.strip())["env_exe"] == ""
+    for forbidden in (dotenv_data, host_data, dotenv_home, host_home):
+        assert not forbidden.exists()

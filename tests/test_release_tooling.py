@@ -129,7 +129,7 @@ def test_release_workflow_policy_and_privilege_separation():
     assert '--repo "$GITHUB_REPOSITORY"' in create_step["run"]
     assert (
         COMPOSE["services"]["ronc-profile"]["environment"]["RONCPROFILE_UPDATE_CHECK"]
-        == "${RONCPROFILE_UPDATE_CHECK:-${FOXPROFILE_UPDATE_CHECK:-true}}"
+        == "${RONCPROFILE_UPDATE_CHECK-${FOXPROFILE_UPDATE_CHECK:-true}}"
     )
 
 
