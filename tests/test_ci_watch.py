@@ -7,6 +7,7 @@ import os
 import shutil
 import stat
 import subprocess
+import time
 from pathlib import Path
 
 import pytest
@@ -16,23 +17,65 @@ SCRIPT = ROOT / "scripts" / "ci_watch.sh"
 SHA_A = "a" * 40
 SHA_B = "b" * 40
 
+EXPECTED_CHECKS = (
+    ("CI", "lint", 101, 1001),
+    ("CI", "test (ubuntu-latest, 3.12)", 101, 1002),
+    ("CI", "test (macos-latest, 3.12)", 101, 1003),
+    ("CI", "test (windows-latest, 3.12)", 101, 1004),
+    ("Docker image", "build-and-smoke", 102, 2001),
+    ("Web E2E", "web-e2e", 103, 3001),
+)
+
 _SKIP_POSIX = pytest.mark.skipif(
     os.name == "nt" or shutil.which("bash") is None,
     reason="scripts/ci_watch.sh runs under POSIX bash",
 )
 
 
-def _all_runs(status: str = "completed", conclusion: str = "success") -> list[dict]:
-    return [
-        {"databaseId": 101, "workflowName": "CI", "status": status, "conclusion": conclusion},
-        {
-            "databaseId": 102,
-            "workflowName": "Docker image",
-            "status": status,
-            "conclusion": conclusion,
-        },
-        {"databaseId": 103, "workflowName": "Web E2E", "status": status, "conclusion": conclusion},
+def _check_entry(
+    workflow: str,
+    name: str,
+    bucket: str = "pass",
+    state: str = "SUCCESS",
+    event: str = "pull_request",
+    run_id: int = 101,
+    job_id: int = 1001,
+    started_at: str = "2027-01-02T09:11:01Z",
+    completed_at: str = "2027-01-02T09:12:01Z",
+) -> dict:
+    return {
+        "workflow": workflow,
+        "name": name,
+        "bucket": bucket,
+        "state": state,
+        "event": event,
+        "link": f"https://github.com/chunganhhao/RonC-Profile/actions/runs/{run_id}/job/{job_id}",
+        "startedAt": started_at,
+        "completedAt": completed_at,
+    }
+
+
+def _all_checks(
+    bucket: str = "pass",
+    state: str = "SUCCESS",
+    include_skipped_publish: bool = True,
+) -> list[dict]:
+    items = [
+        _check_entry(wf, name, bucket=bucket, state=state, run_id=rid, job_id=jid)
+        for wf, name, rid, jid in EXPECTED_CHECKS
     ]
+    if include_skipped_publish:
+        items.append(
+            _check_entry(
+                "Docker image",
+                "publish",
+                bucket="skipping",
+                state="SKIPPED",
+                run_id=102,
+                job_id=2002,
+            )
+        )
+    return items
 
 
 def _run_watcher(
@@ -40,22 +83,28 @@ def _run_watcher(
     scenario: dict,
     args: list[str],
     extra_env: dict[str, str] | None = None,
+    subprocess_timeout: float = 10.0,
 ) -> tuple[subprocess.CompletedProcess[str], dict]:
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir(exist_ok=True)
     state_file = tmp_path / "state.json"
-    state_file.write_text(json.dumps({**scenario, "calls": []}), encoding="utf-8")
+    state_file.write_text(json.dumps({**scenario, "calls": [], "sleeps": []}), encoding="utf-8")
 
     fake_gh = bin_dir / "gh"
     fake_gh.write_text(
         """#!/usr/bin/env python3
-import json, os, sys
+import json, os, sys, time
 from pathlib import Path
 
 state_path = Path(os.environ["MOCK_GH_STATE"])
 state = json.loads(state_path.read_text(encoding="utf-8"))
 args = sys.argv[1:]
 state["calls"].append(args)
+state_path.write_text(json.dumps(state), encoding="utf-8")
+
+gh_sleep = float(state.get("gh_sleep", 0) or 0)
+if gh_sleep > 0:
+    time.sleep(gh_sleep)
 
 def next_item(key, default):
     items = state.get(key)
@@ -70,11 +119,14 @@ def next_item(key, default):
 rc = 0
 if args[:2] == ["pr", "view"]:
     print(next_item("heads", ""))
-elif args[:2] == ["run", "list"]:
-    print(json.dumps(next_item("runs", [])))
 elif args[:2] == ["pr", "checks"]:
-    item = next_item("checks", {"rc": 0, "out": "All checks were successful"})
-    print(item.get("out", ""))
+    item = next_item("checks", {"rc": 0, "json": []})
+    if "json" in item:
+        print(json.dumps(item["json"]))
+    else:
+        print(item.get("out", ""))
+    if item.get("err"):
+        print(item["err"], file=sys.stderr)
     rc = int(item.get("rc", 0))
 elif args[:2] == ["run", "view"]:
     print(state.get("failed_log", "boom log line"))
@@ -90,7 +142,18 @@ sys.exit(rc)
     fake_gh.chmod(fake_gh.stat().st_mode | stat.S_IXUSR)
 
     fake_sleep = bin_dir / "sleep"
-    fake_sleep.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fake_sleep.write_text(
+        """#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+
+state_path = Path(os.environ["MOCK_GH_STATE"])
+state = json.loads(state_path.read_text(encoding="utf-8"))
+state["sleeps"].append(float(sys.argv[1]) if len(sys.argv) > 1 else 0.0)
+state_path.write_text(json.dumps(state), encoding="utf-8")
+""",
+        encoding="utf-8",
+    )
     fake_sleep.chmod(fake_sleep.stat().st_mode | stat.S_IXUSR)
 
     env = {
@@ -107,25 +170,21 @@ sys.exit(rc)
         env=env,
         capture_output=True,
         text=True,
-        timeout=10,
+        timeout=subprocess_timeout,
     )
     return proc, json.loads(state_file.read_text(encoding="utf-8"))
 
 
 @_SKIP_POSIX
-def test_ci_watch_succeeds_when_all_workflows_and_checks_pass(tmp_path: Path):
+def test_ci_watch_succeeds_when_all_expected_checks_pass_and_publish_skipped(tmp_path: Path):
     proc, _ = _run_watcher(
         tmp_path,
-        {
-            "heads": [SHA_A],
-            "runs": [_all_runs()],
-            "checks": [{"rc": 0, "out": "All checks were successful"}],
-        },
+        {"heads": [SHA_A], "checks": [{"json": _all_checks()}]},
         ["144", SHA_A],
     )
     assert proc.returncode == 0, proc.stderr
-    assert "- CI (run 101): success" in proc.stdout
-    assert "All checks were successful" in proc.stdout
+    assert "- CI/lint: SUCCESS" in proc.stdout
+    assert "- Docker image/publish: SKIPPED" in proc.stdout
 
 
 @_SKIP_POSIX
@@ -141,94 +200,134 @@ def test_ci_watch_fails_on_stale_expected_sha_before_polling(tmp_path: Path):
     proc, state = _run_watcher(tmp_path, {"heads": [SHA_B]}, ["144", SHA_A])
     assert proc.returncode == 1
     assert "head SHA mismatch" in proc.stderr
-    assert all(c[:2] != ["run", "list"] for c in state["calls"])
+    assert all(c[:2] != ["pr", "checks"] for c in state["calls"])
 
 
 @_SKIP_POSIX
-def test_ci_watch_fails_when_expected_workflows_missing(tmp_path: Path):
-    partial = [
-        {"databaseId": 101, "workflowName": "CI", "status": "completed", "conclusion": "success"}
+def test_ci_watch_rejects_incomplete_or_non_pr_checks(tmp_path: Path):
+    missing_smoke = [c for c in _all_checks() if c["name"] != "build-and-smoke"]
+    proc_5, _ = _run_watcher(
+        tmp_path,
+        {"heads": [SHA_A], "checks": [{"json": missing_smoke}]},
+        ["144", SHA_A],
+    )
+    assert proc_5.returncode == 1
+    assert "Docker image/build-and-smoke" in proc_5.stderr
+
+    lint_only = [_check_entry("CI", "lint")]
+    proc_1, _ = _run_watcher(
+        tmp_path,
+        {"heads": [SHA_A], "checks": [{"json": lint_only}]},
+        ["144", SHA_A],
+    )
+    assert proc_1.returncode == 1
+    assert "Web E2E/web-e2e" in proc_1.stderr
+
+    # Manual workflow_dispatch Docker run must not satisfy PR check coverage.
+    with_dispatch = [
+        *missing_smoke,
+        _check_entry(
+            "Docker image",
+            "build-and-smoke",
+            event="workflow_dispatch",
+            run_id=999,
+            job_id=9999,
+        ),
     ]
+    proc_dispatch, _ = _run_watcher(
+        tmp_path,
+        {"heads": [SHA_A], "checks": [{"json": with_dispatch}]},
+        ["144", SHA_A],
+    )
+    assert proc_dispatch.returncode == 1
+    assert "Docker image/build-and-smoke" in proc_dispatch.stderr
+
+
+@_SKIP_POSIX
+def test_ci_watch_fails_when_expected_check_is_skipped(tmp_path: Path):
+    checks = _all_checks()
+    for item in checks:
+        if item["name"] == "build-and-smoke":
+            item["bucket"] = "skipping"
+            item["state"] = "SKIPPED"
     proc, _ = _run_watcher(
         tmp_path,
-        {"heads": [SHA_A], "runs": [partial]},
+        {"heads": [SHA_A], "checks": [{"json": checks}]},
         ["144", SHA_A],
     )
     assert proc.returncode == 1
-    assert "Docker image" in proc.stderr
-    assert "Web E2E" in proc.stderr
+    assert "Docker image/build-and-smoke: SKIPPED" in proc.stderr
 
 
 @_SKIP_POSIX
-def test_ci_watch_waits_on_pending_pr_checks_and_propagates_failure(tmp_path: Path):
+def test_ci_watch_ignores_superseded_cancelled_run_when_newer_run_passed(tmp_path: Path):
+    checks = [
+        _check_entry(
+            "CI",
+            "lint",
+            bucket="cancel",
+            state="CANCELLED",
+            run_id=90,
+            job_id=900,
+            started_at="2027-01-02T09:00:00Z",
+            completed_at="2027-01-02T09:00:10Z",
+        ),
+        *_all_checks(),
+    ]
+    proc, _ = _run_watcher(
+        tmp_path,
+        {"heads": [SHA_A], "checks": [{"json": checks}]},
+        ["144", SHA_A],
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert "- CI/lint: SUCCESS" in proc.stdout
+
+
+@_SKIP_POSIX
+def test_ci_watch_waits_on_pending_and_reports_failures_with_log_tail(tmp_path: Path):
+    pending = _all_checks(bucket="pending", state="IN_PROGRESS")
     proc_ok, _ = _run_watcher(
         tmp_path,
-        {
-            "heads": [SHA_A],
-            "runs": [_all_runs()],
-            "checks": [
-                {"rc": 8, "out": "Some checks are still pending"},
-                {"rc": 0, "out": "All checks were successful"},
-            ],
-        },
+        {"heads": [SHA_A], "checks": [{"json": pending}, {"json": _all_checks()}]},
         ["144", SHA_A],
     )
     assert proc_ok.returncode == 0, proc_ok.stderr
 
+    failed = _all_checks()
+    failed[0]["bucket"] = "fail"
+    failed[0]["state"] = "FAILURE"
     proc_fail, _ = _run_watcher(
         tmp_path,
         {
             "heads": [SHA_A],
-            "runs": [_all_runs()],
-            "checks": [{"rc": 1, "out": "X CI/lint failed"}],
-        },
-        ["144", SHA_A],
-    )
-    assert proc_fail.returncode == 1
-    assert "X CI/lint failed" in proc_fail.stdout
-
-    proc_pending_timeout, _ = _run_watcher(
-        tmp_path,
-        {
-            "heads": [SHA_A],
-            "runs": [_all_runs()],
-            "checks": [{"rc": 8, "out": "Still pending check"}],
-        },
-        ["144", SHA_A],
-    )
-    assert proc_pending_timeout.returncode == 1
-    assert "Timed out" in proc_pending_timeout.stderr
-    assert "Still pending check" in proc_pending_timeout.stderr
-
-
-@_SKIP_POSIX
-def test_ci_watch_prints_failed_run_log_tail_and_fails(tmp_path: Path):
-    runs = _all_runs()
-    runs[0]["conclusion"] = "failure"
-    proc, _ = _run_watcher(
-        tmp_path,
-        {
-            "heads": [SHA_A],
-            "runs": [runs],
-            "checks": [{"rc": 1, "out": "CI failed"}],
+            "checks": [{"json": failed}],
             "failed_log": "pytest assertion failure detail",
         },
         ["144", SHA_A],
     )
-    assert proc.returncode == 1
-    assert "Failed log tail (run 101)" in proc.stderr
-    assert "pytest assertion failure detail" in proc.stderr
+    assert proc_fail.returncode == 1
+    assert "Failed log tail (run 101)" in proc_fail.stderr
+    assert "pytest assertion failure detail" in proc_fail.stderr
+
+    extra_fail = [
+        *_all_checks(),
+        _check_entry("Extra", "audit", bucket="fail", state="FAILURE", run_id=205, job_id=2050),
+    ]
+    proc_extra, _ = _run_watcher(
+        tmp_path,
+        {"heads": [SHA_A], "checks": [{"json": extra_fail}], "failed_log": "extra audit boom"},
+        ["144", SHA_A],
+    )
+    assert proc_extra.returncode == 1
+    assert "Extra/audit: FAILURE" in proc_extra.stderr
+    assert "Failed log tail (run 205)" in proc_extra.stderr
 
 
 @_SKIP_POSIX
 def test_ci_watch_fails_when_head_moves_mid_or_post_poll(tmp_path: Path):
     proc_mid, _ = _run_watcher(
         tmp_path,
-        {
-            "heads": [SHA_A, SHA_A, SHA_B],
-            "runs": [_all_runs()],
-            "checks": [{"rc": 0, "out": "All checks were successful"}],
-        },
+        {"heads": [SHA_A, SHA_A, SHA_B], "checks": [{"json": _all_checks()}]},
         ["144", SHA_A],
     )
     assert proc_mid.returncode == 1
@@ -236,11 +335,7 @@ def test_ci_watch_fails_when_head_moves_mid_or_post_poll(tmp_path: Path):
 
     proc_post, _ = _run_watcher(
         tmp_path,
-        {
-            "heads": [SHA_A, SHA_A, SHA_A, SHA_B],
-            "runs": [_all_runs()],
-            "checks": [{"rc": 0, "out": "All checks were successful"}],
-        },
+        {"heads": [SHA_A, SHA_A, SHA_A, SHA_B], "checks": [{"json": _all_checks()}]},
         ["144", SHA_A],
     )
     assert proc_post.returncode == 1
@@ -248,17 +343,44 @@ def test_ci_watch_fails_when_head_moves_mid_or_post_poll(tmp_path: Path):
 
 
 @_SKIP_POSIX
-def test_ci_watch_times_out_on_queued_run(tmp_path: Path):
+def test_ci_watch_normalizes_zero_padded_timeout_and_caps_sleeps(tmp_path: Path):
+    queued = _all_checks(bucket="pending", state="QUEUED")
+    proc_octal, state_octal = _run_watcher(
+        tmp_path,
+        {"heads": [SHA_A], "checks": [{"json": queued}]},
+        ["144", SHA_A],
+        extra_env={"CI_WATCH_TIMEOUT": "08", "CI_WATCH_POLL_INTERVAL": "4"},
+    )
+    assert proc_octal.returncode == 1
+    assert "octal" not in proc_octal.stderr.lower()
+    assert "Timed out after 8s" in proc_octal.stderr
+    assert "CI/lint: QUEUED" in proc_octal.stderr
+    assert sum(state_octal["sleeps"]) <= 8.0
+    assert len(state_octal["sleeps"]) <= 3
+
+    proc_cap, state_cap = _run_watcher(
+        tmp_path,
+        {"heads": [SHA_A], "checks": [{"json": queued}]},
+        ["144", SHA_A],
+        extra_env={"CI_WATCH_TIMEOUT": "1", "CI_WATCH_POLL_INTERVAL": "30"},
+    )
+    assert proc_cap.returncode == 1
+    assert "Timed out after 1s" in proc_cap.stderr
+    assert all(s <= 1.0 for s in state_cap["sleeps"])
+    assert sum(state_cap["sleeps"]) <= 1.0
+
+
+@_SKIP_POSIX
+def test_ci_watch_times_out_hung_gh_cli_within_budget(tmp_path: Path):
+    started = time.monotonic()
     proc, _ = _run_watcher(
         tmp_path,
-        {
-            "heads": [SHA_A],
-            "runs": [_all_runs(status="queued", conclusion=None)],
-            "checks": [{"rc": 8, "out": "Checks queued"}],
-        },
+        {"heads": [SHA_A], "checks": [{"json": _all_checks()}], "gh_sleep": 3.0},
         ["144", SHA_A],
-        extra_env={"CI_WATCH_TIMEOUT": "2"},
+        extra_env={"CI_WATCH_TIMEOUT": "1", "CI_WATCH_POLL_INTERVAL": "1"},
+        subprocess_timeout=5.0,
     )
+    elapsed = time.monotonic() - started
     assert proc.returncode == 1
-    assert "Timed out after 2s" in proc.stderr
-    assert "CI (run 101): queued" in proc.stderr
+    assert "Timed out after 1s" in proc.stderr
+    assert elapsed < 3.0

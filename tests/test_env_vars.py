@@ -621,17 +621,124 @@ def _is_prefix_scrub_dictcomp(node: ast.AST, source: str) -> bool:
     )
 
 
+_SUBPROCESS_SPAWN_ATTRS = frozenset(
+    {
+        "Popen",
+        "run",
+        "call",
+        "check_call",
+        "check_output",
+        "create_subprocess_exec",
+        "create_subprocess_shell",
+    }
+)
+_SUBPROCESS_SPAWN_BARE_NAMES = frozenset(
+    {
+        "Popen",
+        "check_call",
+        "check_output",
+        "create_subprocess_exec",
+        "create_subprocess_shell",
+    }
+)
+
+
+def _mapping_key(node: ast.AST) -> str | None:
+    if isinstance(node, ast.Name):
+        return node.id
+    if (
+        isinstance(node, ast.Attribute)
+        and node.attr == "environ"
+        and isinstance(node.value, ast.Name)
+        and node.value.id == "os"
+    ):
+        return "os.environ"
+    return None
+
+
+def _is_subprocess_spawn(call: ast.Call) -> bool:
+    if isinstance(call.func, ast.Attribute) and isinstance(call.func.value, ast.Name):
+        return (
+            call.func.value.id in {"subprocess", "asyncio"}
+            and call.func.attr in _SUBPROCESS_SPAWN_ATTRS
+        )
+    return isinstance(call.func, ast.Name) and call.func.id in _SUBPROCESS_SPAWN_BARE_NAMES
+
+
+def _eval_env_expr_state(
+    expr: ast.AST,
+    tracked: dict[str, tuple[int, dict[str, str | None]]],
+) -> dict[str, str | None] | None:
+    key = _mapping_key(expr)
+    if key is not None:
+        entry = tracked.get(key)
+        return dict(entry[1]) if entry is not None else None
+    if isinstance(expr, ast.Dict):
+        used = False
+        merged: dict[str, str | None] = {}
+        for k, v in zip(expr.keys, expr.values, strict=True):
+            if k is None:
+                sub = _eval_env_expr_state(v, tracked)
+                if sub is not None:
+                    used = True
+                    merged.update(sub)
+            else:
+                key_name = _ignore_dotenv_key_name(k)
+                if key_name is not None:
+                    merged[key_name] = _const_str_or_none(v)
+        return merged if used else None
+    if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.BitOr):
+        left_state = _eval_env_expr_state(expr.left, tracked)
+        right_state = _eval_env_expr_state(expr.right, tracked)
+        if left_state is None and right_state is None:
+            return None
+        merged = (
+            dict(left_state)
+            if left_state is not None
+            else (_extract_dict_ignore_dotenv(expr.left) if isinstance(expr.left, ast.Dict) else {})
+        )
+        if right_state is not None:
+            merged.update(right_state)
+        elif isinstance(expr.right, ast.Dict):
+            merged.update(_extract_dict_ignore_dotenv(expr.right))
+        return merged
+    if isinstance(expr, ast.Call):
+        if (
+            isinstance(expr.func, ast.Attribute)
+            and expr.func.attr == "copy"
+            and not expr.args
+            and not expr.keywords
+        ):
+            return _eval_env_expr_state(expr.func.value, tracked)
+        if isinstance(expr.func, ast.Name) and expr.func.id == "dict" and expr.args:
+            base = _eval_env_expr_state(expr.args[0], tracked)
+            if base is not None:
+                for kw in expr.keywords:
+                    if kw.arg in _IGNORE_DOTENV_KEYS:
+                        base[kw.arg] = _const_str_or_none(kw.value)
+                return base
+    return None
+
+
 def _for_loop_scrub_target(node: ast.For, source: str) -> str | None:
+    seg = ast.get_source_segment(source, node) or ""
+    if "startswith" not in seg or ("RONCPROFILE_" not in seg and "FOXPROFILE_" not in seg):
+        return None
     for sub in ast.walk(node):
         if (
             isinstance(sub, ast.Call)
             and isinstance(sub.func, ast.Attribute)
             and sub.func.attr == "pop"
-            and isinstance(sub.func.value, ast.Name)
         ):
-            seg = ast.get_source_segment(source, node) or ""
-            if "startswith" in seg and ("RONCPROFILE_" in seg or "FOXPROFILE_" in seg):
-                return sub.func.value.id
+            target = _mapping_key(sub.func.value)
+            if target is not None:
+                return target
+        elif isinstance(sub, ast.Delete):
+            for tgt in sub.targets:
+                if isinstance(tgt, ast.Subscript):
+                    target = _mapping_key(tgt.value)
+                    if target is not None:
+                        return target
     return None
 
 
@@ -664,22 +771,25 @@ def _apply_mapping_mutation(
 ) -> None:
     if isinstance(stmt, ast.Assign):
         for tgt in stmt.targets:
-            if isinstance(tgt, ast.Subscript) and isinstance(tgt.value, ast.Name):
-                entry = tracked.get(tgt.value.id)
+            if isinstance(tgt, ast.Subscript):
+                mapping = _mapping_key(tgt.value)
+                entry = tracked.get(mapping) if mapping is not None else None
                 key_name = _ignore_dotenv_key_name(tgt.slice)
                 if entry is not None and key_name is not None:
                     entry[1][key_name] = _const_str_or_none(stmt.value)
     elif isinstance(stmt, ast.Delete):
         for tgt in stmt.targets:
-            if isinstance(tgt, ast.Subscript) and isinstance(tgt.value, ast.Name):
-                entry = tracked.get(tgt.value.id)
+            if isinstance(tgt, ast.Subscript):
+                mapping = _mapping_key(tgt.value)
+                entry = tracked.get(mapping) if mapping is not None else None
                 key_name = _ignore_dotenv_key_name(tgt.slice)
                 if entry is not None and key_name is not None:
                     entry[1].pop(key_name, None)
     elif isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call):
         call = stmt.value
-        if isinstance(call.func, ast.Attribute) and isinstance(call.func.value, ast.Name):
-            entry = tracked.get(call.func.value.id)
+        if isinstance(call.func, ast.Attribute):
+            mapping = _mapping_key(call.func.value)
+            entry = tracked.get(mapping) if mapping is not None else None
             if entry is None:
                 return
             if call.func.attr == "setdefault" and len(call.args) >= 2:
@@ -715,6 +825,7 @@ def _find_missing_ignore_dotenv_scrubs(source: str, relpath: str) -> list[str]:
             return
         tracked: dict[str, tuple[int, dict[str, str | None]]] = {}
         inline_failures: list[int] = []
+        launch_failures: list[int] = []
         owned_scrub_ids: set[int] = set()
 
         for stmt in _iter_scope_stmts(stmts):
@@ -796,12 +907,34 @@ def _find_missing_ignore_dotenv_scrubs(source: str, relpath: str) -> list[str]:
                         if not _has_effective_ignore_dotenv(_extract_dict_ignore_dotenv(cur)):
                             inline_failures.append(cur.lineno)
                         continue
+                if isinstance(cur, ast.Call):
+                    env_kws = [kw for kw in cur.keywords if kw.arg == "env"]
+                    if env_kws:
+                        for kw in env_kws:
+                            env_state = _eval_env_expr_state(kw.value, tracked)
+                            if (
+                                env_state is not None
+                                and not _has_effective_ignore_dotenv(env_state)
+                            ) or (
+                                isinstance(kw.value, ast.Constant)
+                                and kw.value.value is None
+                                and _is_subprocess_spawn(cur)
+                                and "os.environ" in tracked
+                                and not _has_effective_ignore_dotenv(tracked["os.environ"][1])
+                            ):
+                                launch_failures.append(cur.lineno)
+                    elif (
+                        _is_subprocess_spawn(cur)
+                        and "os.environ" in tracked
+                        and not _has_effective_ignore_dotenv(tracked["os.environ"][1])
+                    ):
+                        launch_failures.append(cur.lineno)
                 if _is_prefix_scrub_dictcomp(cur, source):
                     inline_failures.append(cur.lineno)
                     continue
                 queue.extend(ast.iter_child_nodes(cur))
 
-        bad_lines = list(inline_failures)
+        bad_lines = [*inline_failures, *launch_failures]
         for lineno, state in tracked.values():
             if not _has_effective_ignore_dotenv(state):
                 bad_lines.append(lineno)
@@ -932,6 +1065,35 @@ def test_prefix_scrubbing_subprocesses_restore_ignore_dotenv():
             "    return env\n",
             ["synthetic.py:5 (bad_set_before_scrub)"],
         ),
+        (
+            "bad_os_environ_loop_missing",
+            "import os\n"
+            "def bad_os_environ_loop_missing():\n"
+            "    for k in list(os.environ):\n"
+            "        if k.startswith(('RONCPROFILE_', 'FOXPROFILE_')):\n"
+            "            os.environ.pop(k, None)\n",
+            ["synthetic.py:3 (bad_os_environ_loop_missing)"],
+        ),
+        (
+            "bad_os_environ_loop_zero",
+            "import os\n"
+            "def bad_os_environ_loop_zero():\n"
+            "    for k in list(os.environ):\n"
+            "        if k.startswith(('RONCPROFILE_', 'FOXPROFILE_')):\n"
+            "            os.environ.pop(k, None)\n"
+            "    os.environ['RONCPROFILE_IGNORE_DOTENV'] = '0'\n",
+            ["synthetic.py:3 (bad_os_environ_loop_zero)"],
+        ),
+        (
+            "bad_set_after_launch_comp",
+            "import os, subprocess\n"
+            "def bad_set_after_launch_comp():\n"
+            "    env = {**{k: v for k, v in os.environ.items() if not k.startswith(('RONCPROFILE_', 'FOXPROFILE_'))}}\n"
+            "    workers = [subprocess.Popen(['x'], env=env) for _ in range(2)]\n"
+            "    env['FOXPROFILE_IGNORE_DOTENV'] = '1'\n"
+            "    return workers\n",
+            ["synthetic.py:4 (bad_set_after_launch_comp)"],
+        ),
     ]
     for label, snippet, expected in cases_flagged:
         assert _find_missing_ignore_dotenv_scrubs(snippet, "synthetic.py") == expected, label
@@ -959,6 +1121,24 @@ def test_prefix_scrubbing_subprocesses_restore_ignore_dotenv():
             "def good_inline():\n"
             "    env = {**{k: v for k, v in os.environ.items() if not k.startswith(('RONCPROFILE_', 'FOXPROFILE_'))}, 'FOXPROFILE_IGNORE_DOTENV': '1'}\n"
             "    return env\n",
+        ),
+        (
+            "good_os_environ_loop",
+            "import os\n"
+            "def good_os_environ_loop():\n"
+            "    for k in list(os.environ):\n"
+            "        if k.startswith(('RONCPROFILE_', 'FOXPROFILE_')):\n"
+            "            os.environ.pop(k, None)\n"
+            "    os.environ['RONCPROFILE_IGNORE_DOTENV'] = '1'\n",
+        ),
+        (
+            "good_set_before_launch_comp",
+            "import os, subprocess\n"
+            "def good_set_before_launch_comp():\n"
+            "    env = {**{k: v for k, v in os.environ.items() if not k.startswith(('RONCPROFILE_', 'FOXPROFILE_'))}}\n"
+            "    env['FOXPROFILE_IGNORE_DOTENV'] = '1'\n"
+            "    workers = [subprocess.Popen(['x'], env=env) for _ in range(2)]\n"
+            "    return workers\n",
         ),
     ]
     for label, snippet in cases_ok:
