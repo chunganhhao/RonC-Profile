@@ -15,7 +15,7 @@ python -m chrome_engine probe data/alice --timezone Asia/Ho_Chi_Minh --locale vi
 python -m chrome_engine open  data/alice --proxy "socks5://user:pass@host:1080" --url https://example.com
 ```
 
-Thư mục cache mặc định là `%LOCALAPPDATA%\foxprofile\chrome`, `~/Library/Caches/foxprofile/chrome` hoặc `~/.cache/foxprofile/chrome`. Đặt `FOXPROFILE_CHROME_HOME` để đổi.
+Thư mục cache mặc định là `%LOCALAPPDATA%\foxprofile\chrome`, `~/Library/Caches/foxprofile/chrome` hoặc `~/.cache/foxprofile/chrome`. Đặt `RONCPROFILE_CHROME_HOME` (hoặc biến cũ `FOXPROFILE_CHROME_HOME`) để đổi.
 
 ```python
 from chrome_engine import ChromeEngine

@@ -281,6 +281,7 @@ def test_wireguard_parser_rejects_dangerous_or_invalid_configs(bad_conf, match):
 
 @pytest.mark.skipif(os.name == "nt", reason="Uses POSIX #!/bin/sh stub binaries")
 def test_tunnel_manager_lifecycle_with_stub_binaries(tmp_path, monkeypatch):
+    monkeypatch.delenv("RONCPROFILE_ALLOW_UNMANAGED_TUNNEL_BINARIES", raising=False)
     monkeypatch.setenv("FOXPROFILE_ALLOW_UNMANAGED_TUNNEL_BINARIES", "1")
     tm = TunnelManager(home=tmp_path)
     wp_status = binary_status("wireproxy", home=tmp_path)
@@ -3287,6 +3288,7 @@ def test_p1_4_binary_verification_pins_executable_sha256_and_unmanaged_opt_in(
     """P1-4: Missing receipt, tampered binary, or mismatched extracted exe digest fail closed unless explicitly opted in."""
     from src.services.tunnels import binaries as bin_mod
 
+    monkeypatch.delenv("RONCPROFILE_ALLOW_UNMANAGED_TUNNEL_BINARIES", raising=False)
     monkeypatch.delenv("FOXPROFILE_ALLOW_UNMANAGED_TUNNEL_BINARIES", raising=False)
 
     # 1. Catalog integrity: every asset pins a valid 64-hex binary_sha256

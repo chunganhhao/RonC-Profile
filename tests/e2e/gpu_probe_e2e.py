@@ -14,17 +14,23 @@ OUT = ROOT / "artifacts/headless-probe-adapter-2026-11-09"
 def main():
     OUT.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="ronc-probe-adapter-") as directory:
+        for key in list(os.environ):
+            if key.startswith(("RONCPROFILE_", "FOXPROFILE_")):
+                os.environ.pop(key, None)
+        os.environ["RONCPROFILE_IGNORE_DOTENV"] = "1"
         for key in (
             "DATA_DIR",
             "PROFILES_FILE",
             "LOG_DIR",
+            "TUNNEL_HOME",
+            "LEASE_DIR",
             "CHROME_HOME",
             "CORE_HOME",
             "CORE_BACKUP_HOME",
         ):
-            os.environ["FOXPROFILE_" + key] = str(Path(directory) / key.lower())
-        os.environ["FOXPROFILE_HEADLESS"] = "false"
-        os.environ["FOXPROFILE_RESTORE_TABS"] = "false"
+            os.environ["RONCPROFILE_" + key] = str(Path(directory) / key.lower())
+        os.environ["RONCPROFILE_HEADLESS"] = "false"
+        os.environ["RONCPROFILE_RESTORE_TABS"] = "false"
         sys.path.insert(0, str(ROOT))
         from playwright.async_api import BrowserType as AsyncBrowserType
         from playwright.sync_api import BrowserType as SyncBrowserType

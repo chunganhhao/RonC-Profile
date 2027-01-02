@@ -453,8 +453,10 @@ def _create_connection_cancellable(
 
 
 def engine_home() -> Path:
-    """Where browser builds are kept. FOXPROFILE_CHROME_HOME overrides it."""
-    override = os.getenv("FOXPROFILE_CHROME_HOME")
+    """Where browser builds are kept. RONCPROFILE_CHROME_HOME overrides it."""
+    from src.core.env import env_get
+
+    override = env_get("CHROME_HOME")
     if override:
         return Path(override)
     if sys.platform.startswith("win"):

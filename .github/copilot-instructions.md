@@ -7,7 +7,7 @@ RonC Profile is a public MIT-licensed Python 3.10+ manager for anti-detect brows
 - Flag any secrets, API tokens, real proxies or credentials, real IPs outside RFC 5737 (`192.0.2.0/24`, `198.51.100.0/24`, `203.0.113.0/24`), personal emails, or local filesystem paths (`/Users/...`, `C:\Users\...`) in code, tests, fixtures, docs, or logs.
 - Profile names map directly to filesystem directories: always validate them through `validate_profile_name`.
 - Proxies must pass through `utils/proxy_parser.parse_proxy` and `utils/validation.validate_proxy_format`.
-- Preserve `FOXPROFILE_API_TOKEN` enforcement, `check_bind_safety`, `LocalOnlyGuard`, and the URL scheme allow-list in `src/services/browser/control.py` (`http`, `https`, `about` only).
+- Preserve `RONCPROFILE_API_TOKEN` (legacy `FOXPROFILE_API_TOKEN` fallback) enforcement, `check_bind_safety`, `LocalOnlyGuard`, and the URL scheme allow-list in `src/services/browser/control.py` (`http`, `https`, `about` only).
 - Anything leaving the user's machine must remain opt-in and documented (no hidden telemetry or unpinned downloads).
 - Do not add features, docs, or tests aimed at evading bans for abuse; keep the responsible-use framing.
 
@@ -19,7 +19,7 @@ RonC Profile is a public MIT-licensed Python 3.10+ manager for anti-detect brows
 - Cross-OS launches:
   - `chrome_engine` (Fury/Chromium) cross-OS launches must fail closed with `EngineError`.
   - Camoucat cross-OS DPR overrides must follow the `launcher_dpr.json` lifecycle and never clobber user-set `layout.css.devPixelsPerPx`.
-- Read `FOXPROFILE_*` env vars carefully: `src/core/config.py` evaluates them at import time, so overrides must be set before importing `src.core.config`.
+- Read `RONCPROFILE_*` env vars via `src/core/env.py` (which falls back to legacy `FOXPROFILE_*`): `src/core/config.py` evaluates them at import time, so overrides must be set before importing `src.core.config`.
 - Do not change MCP to add destructive delete tools; MCP stays a REST client of the running API.
 
 ## UI, i18n & Docs Conventions

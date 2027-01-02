@@ -10712,7 +10712,7 @@ def test_core_manager_async_races_cancel_prune_and_adoption():
           const foreignBuildErrs = await cardErrsFor(baseCores({{
             candidates: [
               {{ engine: 'chrome', version: '148.0.7778.215', size_bytes: 1, staged: false, can_stage: true, can_activate: true, blocked_reason: null, activation_blocked_reason: null }},
-              {{ engine: 'chrome', version: '999.0.0.1', size_bytes: 1, staged: false, can_stage: false, can_activate: false, blocked_reason: 'Staged chrome 999.0.0.1 belongs to another operating system; FOXPROFILE_CORE_HOME', activation_blocked_reason: null }},
+              {{ engine: 'chrome', version: '999.0.0.1', size_bytes: 1, staged: false, can_stage: false, can_activate: false, blocked_reason: 'Staged chrome 999.0.0.1 belongs to another operating system; RONCPROFILE_CORE_HOME', activation_blocked_reason: null }},
             ],
           }}));
           const stackDriftReason = 'Runtime libraries differ from the reviewed stack; re-review required';
@@ -11017,7 +11017,7 @@ def test_core_manager_async_races_cancel_prune_and_adoption():
     assert len(result["intelMacAllBlockedErrs"]) == 1
     assert "Unsupported platform" in result["intelMacAllBlockedErrs"][0]
     assert result["foreignBuildErrs"] == [
-        "999.0.0.1: Staged chrome 999.0.0.1 belongs to another operating system; FOXPROFILE_CORE_HOME"
+        "999.0.0.1: Staged chrome 999.0.0.1 belongs to another operating system; RONCPROFILE_CORE_HOME"
     ]
     assert result["stackDriftErrs"] == [
         "Runtime libraries differ from the reviewed stack; re-review required"

@@ -23,6 +23,7 @@ from ...core.config import (
     require_data_dir_mounted,
     require_no_pending_delete,
 )
+from ...core.env import env_get
 from ...core.logging import get_logger
 from .camoucat_loader import ensure_camoucat_ready
 
@@ -906,7 +907,7 @@ def _selected_chrome_supports_026(
             with contextlib.suppress(Exception):
                 exe = resolve_legacy_unbound_chrome_executable(effective_version)
         else:
-            env_exe = os.environ.get("FOXPROFILE_CHROME_EXECUTABLE")
+            env_exe = env_get("CHROME_EXECUTABLE")
             exe = pathlib.Path(env_exe) if env_exe else fetch.installed_executable()
     if exe is None or not exe.is_file():
         return False

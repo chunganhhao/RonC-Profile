@@ -25,6 +25,7 @@ from pathlib import Path
 from chrome_engine import fetch
 from chrome_engine.release import RELEASES, Asset, Release, UnsupportedPlatformError, host_platform
 
+from ...core.env import env_get
 from ...core.strings import get_string
 from .camoucat_loader import ensure_camoucat_ready
 from .lease import (
@@ -145,7 +146,7 @@ class ProfileStoreBusyError(CoreError):
 
 
 def _default_storage_root() -> Path:
-    if not os.environ.get("FOXPROFILE_CHROME_HOME"):
+    if not env_get("CHROME_HOME"):
         volume = EXTERNAL_STORAGE_ROOT.parent
         with contextlib.suppress(OSError):
             if volume.is_dir() and os.access(volume, os.W_OK):
@@ -154,15 +155,11 @@ def _default_storage_root() -> Path:
 
 
 def staging_home() -> Path:
-    return Path(
-        os.environ.get("FOXPROFILE_CORE_HOME", str(_default_storage_root() / "core-staging"))
-    )
+    return Path(env_get("CORE_HOME", str(_default_storage_root() / "core-staging")))
 
 
 def backup_home() -> Path:
-    return Path(
-        os.environ.get("FOXPROFILE_CORE_BACKUP_HOME", str(_default_storage_root() / "core-backups"))
-    )
+    return Path(env_get("CORE_BACKUP_HOME", str(_default_storage_root() / "core-backups")))
 
 
 def _disk_free_bytes(path: Path) -> int | None:
@@ -227,7 +224,7 @@ def _foreign_staged_error(
         return (
             f"Staged {engine} {release.version} belongs to another operating system; "
             f"remove '{stage_root / release.version}' or set a host-specific "
-            "FOXPROFILE_CORE_HOME before staging again"
+            "RONCPROFILE_CORE_HOME before staging again"
         )
     return None
 

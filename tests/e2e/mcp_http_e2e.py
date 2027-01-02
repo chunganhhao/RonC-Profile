@@ -3,6 +3,7 @@
 import asyncio
 import base64
 import os
+import pathlib
 import sys
 import time
 import urllib.error
@@ -12,8 +13,11 @@ import httpx2
 from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 
-URL = os.getenv("FOXPROFILE_URL", "http://127.0.0.1:8000").rstrip("/") + "/mcp"
-TOKEN = os.environ.get("FOXPROFILE_API_TOKEN", "")
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2]))
+from src.core.env import env_get
+
+URL = env_get("URL", "http://127.0.0.1:8000").rstrip("/") + "/mcp"
+TOKEN = env_get("API_TOKEN", "")
 ENGINE = os.getenv("E2E_ENGINE", "chrome")
 HOST_OS = {"win32": "windows", "darwin": "macos"}.get(sys.platform, "linux")
 OS_TYPE = os.getenv("E2E_OS_TYPE", HOST_OS)
@@ -28,7 +32,7 @@ def check(name, cond, detail=""):
 for _ in range(60):
     try:
         urllib.request.urlopen(
-            os.getenv("FOXPROFILE_URL", "http://127.0.0.1:8000").rstrip("/") + "/api/v1/health",
+            env_get("URL", "http://127.0.0.1:8000").rstrip("/") + "/api/v1/health",
             timeout=2,
         )
         break

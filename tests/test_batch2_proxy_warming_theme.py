@@ -3687,7 +3687,7 @@ def test_warming_interactive_social_gmail_texts_headless_and_pre_action_timeout(
     assert sum(1 for act, _ in controls if act == "back") == 0
     assert sum(1 for act, _ in controls if act == "scroll") >= 6
 
-    # 3. spawn_browser & BrowserLauncher forward headless flag to FOXPROFILE_HEADLESS cleanly
+    # 3. spawn_browser & BrowserLauncher forward headless flag to RONCPROFILE_HEADLESS cleanly
     captured_envs: list[dict[str, str]] = []
     monkeypatch.setattr(
         process.subprocess,
@@ -3695,9 +3695,11 @@ def test_warming_interactive_social_gmail_texts_headless_and_pre_action_timeout(
         lambda _cmd, **kw: captured_envs.append(kw["env"]) or SimpleNamespace(poll=lambda: None),
     )
     process.spawn_browser(Profile("p-hid", engine="chrome"), headless=True)
-    assert captured_envs[-1]["FOXPROFILE_HEADLESS"] == "true"
+    assert captured_envs[-1]["RONCPROFILE_HEADLESS"] == "true"
+    assert "FOXPROFILE_HEADLESS" not in captured_envs[-1]
     process.spawn_browser(Profile("p-vis", engine="chrome"), headless=False)
-    assert captured_envs[-1]["FOXPROFILE_HEADLESS"] == "false"
+    assert captured_envs[-1]["RONCPROFILE_HEADLESS"] == "false"
+    assert "FOXPROFILE_HEADLESS" not in captured_envs[-1]
 
     spawn_calls: list[tuple[str, bool | None]] = []
     monkeypatch.setattr(
@@ -4798,7 +4800,8 @@ def test_warming_interactive_social_gmail_texts_headless_and_pre_action_timeout(
         monkeypatch.setattr(sched_mod, "threading", orig_threading)
 
     # 6c. Codex §7 #4: Scheduler -> BrowserLauncher -> spawn_browser child env for explicit True, explicit False (headed & display-less), legacy None, and already-running reuse
-    monkeypatch.setenv("FOXPROFILE_HEADLESS", "true")
+    monkeypatch.setenv("RONCPROFILE_HEADLESS", "true")
+    monkeypatch.delenv("FOXPROFILE_HEADLESS", raising=False)
     popen_envs: list[dict[str, str]] = []
     monkeypatch.setattr(
         process.subprocess,
@@ -4849,31 +4852,41 @@ def test_warming_interactive_social_gmail_texts_headless_and_pre_action_timeout(
     assert t_legacy.headless is None
 
     envs_true, _ = _run_launch_case(t_exp_true, headed_host=True)
-    assert envs_true[-1]["FOXPROFILE_HEADLESS"] == "true"
+    assert envs_true[-1]["RONCPROFILE_HEADLESS"] == "true"
+    assert "FOXPROFILE_HEADLESS" not in envs_true[-1]
 
     envs_false_headed, _ = _run_launch_case(t_exp_false, headed_host=True)
-    assert envs_false_headed[-1]["FOXPROFILE_HEADLESS"] == "false"
+    assert envs_false_headed[-1]["RONCPROFILE_HEADLESS"] == "false"
+    assert "FOXPROFILE_HEADLESS" not in envs_false_headed[-1]
 
     envs_false_nodisp, logs_nodisp = _run_launch_case(t_exp_false, headed_host=False)
-    assert envs_false_nodisp[-1]["FOXPROFILE_HEADLESS"] == "true"
+    assert envs_false_nodisp[-1]["RONCPROFILE_HEADLESS"] == "true"
+    assert "FOXPROFILE_HEADLESS" not in envs_false_nodisp[-1]
     assert any("no display" in line.lower() for line in logs_nodisp)
 
-    # Display-less host with parent FOXPROFILE_HEADLESS unset/false forces "true"; "virtual" is preserved
+    # Display-less host with parent headless unset/false forces "true"; "virtual" is preserved (primary & legacy)
+    monkeypatch.delenv("RONCPROFILE_HEADLESS", raising=False)
     monkeypatch.delenv("FOXPROFILE_HEADLESS", raising=False)
     envs_false_nodisp_unset, _ = _run_launch_case(t_exp_false, headed_host=False)
-    assert envs_false_nodisp_unset[-1]["FOXPROFILE_HEADLESS"] == "true"
+    assert envs_false_nodisp_unset[-1]["RONCPROFILE_HEADLESS"] == "true"
 
-    monkeypatch.setenv("FOXPROFILE_HEADLESS", "false")
+    monkeypatch.setenv("RONCPROFILE_HEADLESS", "false")
     envs_false_nodisp_false, _ = _run_launch_case(t_exp_false, headed_host=False)
-    assert envs_false_nodisp_false[-1]["FOXPROFILE_HEADLESS"] == "true"
+    assert envs_false_nodisp_false[-1]["RONCPROFILE_HEADLESS"] == "true"
 
-    monkeypatch.setenv("FOXPROFILE_HEADLESS", "virtual")
+    monkeypatch.setenv("RONCPROFILE_HEADLESS", "virtual")
     envs_false_nodisp_virt, _ = _run_launch_case(t_exp_false, headed_host=False)
-    assert envs_false_nodisp_virt[-1]["FOXPROFILE_HEADLESS"] == "virtual"
+    assert envs_false_nodisp_virt[-1]["RONCPROFILE_HEADLESS"] == "virtual"
 
-    monkeypatch.setenv("FOXPROFILE_HEADLESS", "true")
+    monkeypatch.delenv("RONCPROFILE_HEADLESS", raising=False)
+    monkeypatch.setenv("FOXPROFILE_HEADLESS", "virtual")
+    envs_false_nodisp_legacy_virt, _ = _run_launch_case(t_exp_false, headed_host=False)
+    assert envs_false_nodisp_legacy_virt[-1]["FOXPROFILE_HEADLESS"] == "virtual"
+    assert "RONCPROFILE_HEADLESS" not in envs_false_nodisp_legacy_virt[-1]
+
+    monkeypatch.setenv("RONCPROFILE_HEADLESS", "true")
     envs_legacy, _ = _run_launch_case(t_legacy, headed_host=True)
-    assert envs_legacy[-1]["FOXPROFILE_HEADLESS"] == "true"
+    assert envs_legacy[-1]["RONCPROFILE_HEADLESS"] == "true"
 
     envs_reuse, logs_reuse = _run_launch_case(t_exp_false, headed_host=True, already_open=True)
     assert envs_reuse == []

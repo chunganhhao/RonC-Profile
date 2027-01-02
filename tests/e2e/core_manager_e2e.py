@@ -124,9 +124,11 @@ def main(hold=False, out_dir: Path | None = None):
         archive = temp / "fixture.zip"
         with zipfile.ZipFile(archive, "w") as z:
             z.writestr("chrome", b"installer fixture only, not an executable browser")
-        env = os.environ.copy()
+        env = {
+            k: v for k, v in os.environ.items() if not k.startswith(("RONCPROFILE_", "FOXPROFILE_"))
+        }
         env["PYTHONPATH"] = str(ROOT)
-        env["FOXPROFILE_IGNORE_DOTENV"] = "1"
+        env["RONCPROFILE_IGNORE_DOTENV"] = "1"
         for name in [
             "PROFILES_FILE",
             "PROXY_POOL_FILE",
@@ -138,16 +140,18 @@ def main(hold=False, out_dir: Path | None = None):
             "PREFERENCES_FILE",
             "DATA_DIR",
             "LOG_DIR",
+            "TUNNEL_HOME",
+            "LEASE_DIR",
             "CORE_HOME",
             "CHROME_HOME",
             "CORE_BACKUP_HOME",
         ]:
-            env["FOXPROFILE_" + name] = str(temp / name.lower())
+            env["RONCPROFILE_" + name] = str(temp / name.lower())
         env["CORE_QA_ARCHIVE"] = str(archive)
-        env["FOXPROFILE_API_TOKEN"] = "t" * 32
-        env["FOXPROFILE_LANG"] = "en"
-        env["FOXPROFILE_HEADLESS"] = "true"
-        env["FOXPROFILE_RESTORE_TABS"] = "false"
+        env["RONCPROFILE_API_TOKEN"] = "t" * 32
+        env["RONCPROFILE_LANG"] = "en"
+        env["RONCPROFILE_HEADLESS"] = "true"
+        env["RONCPROFILE_RESTORE_TABS"] = "false"
         foreign = temp / "core_home/chrome/999.0.0.1"
         foreign.mkdir(parents=True)
         (foreign / "chrome.exe").write_bytes(b"other host fixture")
@@ -206,7 +210,7 @@ def main(hold=False, out_dir: Path | None = None):
                             has_text="another operating system"
                         )
                         expect(reason).to_be_visible()
-                        expect(reason).to_contain_text("FOXPROFILE_CORE_HOME")
+                        expect(reason).to_contain_text("RONCPROFILE_CORE_HOME")
                         parked = temp / "other-host"
                         foreign.rename(parked)
                         dialog.locator("#core-refresh").click()
@@ -456,7 +460,7 @@ if __name__ == "__main__":
         created = container.profile_manager.add_profile("core-qa", "None", "macos", engine="chrome")
         if not created:
             raise RuntimeError("Failed to create synthetic core-qa profile")
-        sentinel = Path(os.environ["FOXPROFILE_DATA_DIR"]) / "core-qa" / "session.fixture"
+        sentinel = Path(os.environ["RONCPROFILE_DATA_DIR"]) / "core-qa" / "session.fixture"
         sentinel.parent.mkdir(parents=True, exist_ok=True)
         sentinel.write_bytes(SENTINEL_BYTES)
         uvicorn.run(create_app(container), host="127.0.0.1", port=args.serve, log_level="warning")

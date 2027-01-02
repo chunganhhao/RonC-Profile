@@ -40,7 +40,7 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-# Import config first so .env (e.g. FOXPROFILE_CHROME_HOME) is loaded before resolver imports.
+# Import config first so .env (e.g. RONCPROFILE_CHROME_HOME) is loaded before resolver imports.
 from chrome_engine import fetch as chrome_fetch  # noqa: E402
 from chrome_engine import persona as chrome_persona  # noqa: E402
 from chrome_engine import release as chrome_release  # noqa: E402

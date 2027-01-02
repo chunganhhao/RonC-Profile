@@ -19,7 +19,7 @@ python3 - <<'PY' || exit 1
 import os, secrets
 os.umask(0o077)
 with open(".env", "x") as env:
-    print("FOXPROFILE_API_TOKEN=" + secrets.token_urlsafe(32), file=env)
+    print("RONCPROFILE_API_TOKEN=" + secrets.token_urlsafe(32), file=env)
 PY
 cp -n docker-compose.example.yml docker-compose.yml || exit 1
 docker compose build
@@ -29,13 +29,13 @@ curl -fsS "http://$endpoint/api/v1/info"    # "headless":"virtual", "auth_requir
 # Lưu API token trong .env vào trình quản lý mật khẩu.
 ```
 
-Compose mở cổng `127.0.0.1:${FOXPROFILE_PORT:-8000}`; đặt upstream nginx theo cổng đó. Trong mạng bridge, API nghe tại `0.0.0.0:8000`. Health check dành 15 phút cho lần tải đầu. Nếu quá hạn, xem `docker compose logs -f`. API báo healthy chưa chứng minh trình duyệt khởi chạy được.
+Compose mở cổng `127.0.0.1:${RONCPROFILE_PORT:-${FOXPROFILE_PORT:-8000}}`; đặt upstream nginx theo cổng đó. Trong mạng bridge, API nghe tại `0.0.0.0:8000`. Health check dành 15 phút cho lần tải đầu. Nếu quá hạn, xem `docker compose logs -f`. API báo healthy chưa chứng minh trình duyệt khởi chạy được.
 
 Chỉ khi gặp giới hạn GitHub API: dừng service. Trong shell tạm có biến `GITHUB_TOKEN` riêng, ngắn hạn, không cấp quyền repo, chạy `docker compose run --rm --no-deps -e GITHUB_TOKEN ronc-profile /bin/true` để tải cache mà không mở API. Đóng shell đó rồi chạy lại lệnh chờ healthy. Không lưu token này trong dự án hoặc service dài hạn.
 
 Muốn dùng image dựng sẵn, trước khi build hãy đổi dòng `image:` thành `image: ghcr.io/chunganhhao/ronc-profile:latest`, bỏ toàn bộ khối `build:` và thay `docker compose build` bằng `docker compose pull`. Đăng nhập GHCR trước nếu package là private. Chỉ push còn trùng với commit hiện tại của main mới cập nhật `:main` và `:latest`. Tag ổn định `vX.Y.Z` chỉ phát hành `:X.Y.Z`. Nếu đang dùng `:X.Y`, hãy chuyển sang phiên bản đầy đủ vì tag minor không còn được cập nhật. PR và chạy thủ công không phát hành.
 
-Volume `ronc-data:/data` vẫn còn sau `docker compose down`; **`down -v` xóa volume này**. Nếu muốn dùng bind mount mới, tạo thư mục riêng bằng `install -d -m 700 -o 1000 -g 1000 data` rồi gắn `./data:/data`. Không cho bản native hay tiến trình khác ghi chung. Giữ `HOME=/data`, `FOXPROFILE_DATA_DIR=/data/camoufox_data` và cache mặc định. Không chuyển hướng bằng symlink.
+Volume `ronc-data:/data` vẫn còn sau `docker compose down`; **`down -v` xóa volume này**. Nếu muốn dùng bind mount mới, tạo thư mục riêng bằng `install -d -m 700 -o 1000 -g 1000 data` rồi gắn `./data:/data`. Không cho bản native hay tiến trình khác ghi chung. Giữ `HOME=/data`, `RONCPROFILE_DATA_DIR=/data/camoufox_data` và cache mặc định. Không chuyển hướng bằng symlink.
 
 ### Lưu ý bảo mật (sandbox & Vault loopback)
 
@@ -48,7 +48,7 @@ Khi container bị kill hoặc rollout, Chromium có thể để lại `Singleto
 
 Entrypoint Docker tự khắc phục trước khi API chạy:
 
-1. Giữ `flock` độc quyền trên `$FOXPROFILE_DATA_DIR/.ronc-profile-owner.lock` suốt vòng đời container (kế thừa qua `exec`).
+1. Giữ `flock` độc quyền trên `$RONCPROFILE_DATA_DIR/.ronc-profile-owner.lock` suốt vòng đời container (kế thừa qua `exec`).
 2. Khi đã giữ quyền sở hữu duy nhất, chỉ xóa các **symlink** runtime `SingletonLock`, `SingletonCookie`, `SingletonSocket` (Chromium/Fury) và `lock` (Firefox/Camoucat) ở thư mục gốc của từng profile. Không đi theo symlink, giữ nguyên dữ liệu profile, tệp thường trùng tên khóa, `.parentlock` và các thư mục import/xóa/đổi tên đang dở.
 3. Entrypoint kiểm tra cache và thử tải một lần nếu thiếu dữ liệu. Nếu file thực thi bị hỏng hoặc `application.ini` bị thiếu, lỗi hay sai phiên bản, dừng service, sao lưu volume, chuyển riêng thư mục bản lỗi ghi trong log ra ngoài cache trình duyệt rồi khởi động lại khi có mạng. Không xóa volume để sửa cache.
 
@@ -97,11 +97,12 @@ GITHUB_TOKEN=<token> .venv/bin/python -m camoucat fetch
 ```bash
 TOKEN=$(python3 -c "import secrets; print(secrets.token_urlsafe(32))")
 cat > /opt/ronc-profile/app/.env <<EOF
-FOXPROFILE_API_TOKEN=$TOKEN
-FOXPROFILE_HEADLESS=virtual
-FOXPROFILE_API_HOST=127.0.0.1
-FOXPROFILE_API_PORT=8000
+RONCPROFILE_API_TOKEN=$TOKEN
+RONCPROFILE_HEADLESS=virtual
+RONCPROFILE_API_HOST=127.0.0.1
+RONCPROFILE_API_PORT=8000
 EOF
+# Biến cũ FOXPROFILE_* vẫn được hỗ trợ làm fallback.
 chown roncprofile:roncprofile /opt/ronc-profile/app/.env && chmod 600 /opt/ronc-profile/app/.env
 chmod 750 /opt/ronc-profile
 echo "Token: $TOKEN"   # lưu vào trình quản lý mật khẩu

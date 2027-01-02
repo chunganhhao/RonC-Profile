@@ -2,8 +2,8 @@
 
 It is a thin client of the RonC Profile REST API, so RonC Profile (desktop app or
 `python -m src.server`) must be running. Configure with:
-    FOXPROFILE_URL        default http://127.0.0.1:8000
-    FOXPROFILE_API_TOKEN  required when the API has a token
+    RONCPROFILE_URL        default http://127.0.0.1:8000 (legacy: FOXPROFILE_URL)
+    RONCPROFILE_API_TOKEN  required when the API has a token (legacy: FOXPROFILE_API_TOKEN)
 """
 
 from __future__ import annotations
@@ -11,7 +11,6 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
-import os
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -21,8 +20,10 @@ from mcp.server.mcpserver import Image, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
 
-BASE_URL = os.getenv("FOXPROFILE_URL", "http://127.0.0.1:8000").rstrip("/") + "/api/v1"
-TOKEN = os.getenv("FOXPROFILE_API_TOKEN", "")
+from ..core.env import env_get
+
+BASE_URL = env_get("URL", "http://127.0.0.1:8000").rstrip("/") + "/api/v1"
+TOKEN = env_get("API_TOKEN", "")
 TIMEOUT = 150
 
 INSTRUCTIONS = """\

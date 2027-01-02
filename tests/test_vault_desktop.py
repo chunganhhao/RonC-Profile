@@ -25,6 +25,7 @@ def test_desktop_download_policy(monkeypatch, platform):
     monkeypatch.setitem(sys.modules, "webview", view)
     monkeypatch.setattr(webview_app, "sys", SimpleNamespace(platform=platform))
     monkeypatch.setattr(sys, "argv", ["webview_app", "--port", "18080"])
+    monkeypatch.delenv("RONCPROFILE_HEADLESS", raising=False)
     monkeypatch.setenv("FOXPROFILE_IGNORE_DOTENV", "1")
     monkeypatch.setenv("FOXPROFILE_HEADLESS", "true")
     monkeypatch.setattr("src.core.logging.get_logger", Mock())

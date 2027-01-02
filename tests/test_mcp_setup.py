@@ -29,7 +29,7 @@ def test_configs_with_token_are_valid_json_and_carry_header():
     assert vscode["type"] == "http" and vscode["headers"]["Authorization"] == "Bearer tok"
     desktop = json.loads(configs["claude-desktop"].code)["mcpServers"]["ronc-profile"]
     assert desktop["command"] == "npx" and URL in desktop["args"]
-    assert desktop["env"]["FOXPROFILE_AUTH"] == "Bearer tok"
+    assert desktop["env"]["RONCPROFILE_AUTH"] == "Bearer tok"
 
 
 def test_local_desktop_config_uses_stdio_bridge():
@@ -45,7 +45,7 @@ def test_local_desktop_config_uses_stdio_bridge():
     desktop = json.loads(configs["claude-desktop"].code)["mcpServers"]["ronc-profile"]
     assert desktop["command"] == "py"
     assert desktop["args"] == [str(mcp_setup.MCP_SCRIPT)]
-    assert desktop["env"] == {"FOXPROFILE_URL": "http://127.0.0.1:8000"}
+    assert desktop["env"] == {"RONCPROFILE_URL": "http://127.0.0.1:8000"}
     assert mcp_setup.MCP_SCRIPT.exists()
 
 

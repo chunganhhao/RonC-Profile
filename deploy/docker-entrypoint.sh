@@ -9,8 +9,15 @@
 set -eu
 
 PYTHON_BIN="${RONC_PROFILE_PYTHON:-/app/.venv/bin/python}"
-PROFILE_ROOT="${FOXPROFILE_DATA_DIR-$HOME/camoufox_data}"
-export FOXPROFILE_DATA_DIR="$PROFILE_ROOT"
+if [ "${RONCPROFILE_DATA_DIR+set}" = "set" ]; then
+    PROFILE_ROOT="$RONCPROFILE_DATA_DIR"
+elif [ "${FOXPROFILE_DATA_DIR+set}" = "set" ]; then
+    PROFILE_ROOT="$FOXPROFILE_DATA_DIR"
+else
+    PROFILE_ROOT="$HOME/camoufox_data"
+fi
+export RONCPROFILE_DATA_DIR="$PROFILE_ROOT"
+unset FOXPROFILE_DATA_DIR
 SCRIPT_DIR=$(CDPATH= cd "$(dirname "$0")" && pwd -P)
 CLEAN_LOCKS="$SCRIPT_DIR/clean-profile-locks.sh"
 

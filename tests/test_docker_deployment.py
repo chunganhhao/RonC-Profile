@@ -520,6 +520,7 @@ def test_dockerfile_persists_vault_cores_and_fpgen_and_keeps_tini_entrypoint():
     ):
         assert required in dockerfile, f"missing in Dockerfile: {required!r}"
     assert dockerfile.index("chmod -R a+rX") < dockerfile.index("USER ronc")
+    assert "RONCPROFILE_LEASE_DIR" not in dockerfile
     assert "FOXPROFILE_LEASE_DIR" not in dockerfile
     for guide_name in ("docs/DEPLOY.md", "docs/DEPLOY.vi.md"):
         guide = (ROOT / guide_name).read_text(encoding="utf-8")
@@ -537,7 +538,7 @@ def test_first_install_preserves_existing_env(tmp_path, guide_name):
     subprocess.run(["sh", "-c", script], cwd=tmp_path, check=True)
     assert env.stat().st_mode & 0o777 == 0o600
     key, token = env.read_text().strip().split("=", 1)
-    assert key == "FOXPROFILE_API_TOKEN" and len(token) >= 24
+    assert key == "RONCPROFILE_API_TOKEN" and len(token) >= 24
     env.write_text("keep me")
     env.chmod(0o644)
     assert subprocess.run(["sh", "-c", script], cwd=tmp_path).returncode != 0
@@ -576,10 +577,169 @@ def test_docker_context_is_allowlisted():
 
 
 def test_compose_limits_exposure_and_does_not_forward_host_github_token():
-    compose = yaml.safe_load((ROOT / "docker-compose.example.yml").read_text(encoding="utf-8"))
+    raw = (ROOT / "docker-compose.example.yml").read_text(encoding="utf-8")
+    compose = yaml.safe_load(raw)
     svc = compose["services"]["ronc-profile"]
     assert svc["security_opt"] == ["no-new-privileges:true"]
     assert "ronc-data:/data" in svc["volumes"]
     assert all(p.startswith("127.0.0.1:") for p in svc["ports"])
     assert "GITHUB_TOKEN" not in str(svc)
+    assert (
+        'RONCPROFILE_API_TOKEN: "${RONCPROFILE_API_TOKEN-${FOXPROFILE_API_TOKEN:?Set RONCPROFILE_API_TOKEN in .env (at least 24 characters)}}"'
+        in raw
+    )
+    assert 'RONCPROFILE_HEADLESS: "${RONCPROFILE_HEADLESS-${FOXPROFILE_HEADLESS:-virtual}}"' in raw
+    assert (
+        'RONCPROFILE_UPDATE_CHECK: "${RONCPROFILE_UPDATE_CHECK-${FOXPROFILE_UPDATE_CHECK:-true}}"'
+        in raw
+    )
+    from src.api.auth import check_bind_safety
+    from src.core.env import env_get
+
+    blank_primary = env_get(
+        "API_TOKEN",
+        "",
+        environ={
+            "RONCPROFILE_API_TOKEN": "",
+            "FOXPROFILE_API_TOKEN": "legacy-valid-token-at-least-24-chars",
+        },
+    )
+    assert blank_primary == ""
+    with pytest.raises(SystemExit):
+        check_bind_safety("0.0.0.0", blank_primary)
     assert "env_file" not in svc
+
+
+@_SKIP_POSIX
+def test_entrypoint_prefers_roncprofile_data_dir_with_legacy_fallback(tmp_path):
+    """Entrypoint resolves RONCPROFILE_DATA_DIR first, falls back to FOXPROFILE_DATA_DIR, and rejects empty explicit values."""
+    home = tmp_path / "home"
+    data_dir = home / "camoufox_data"
+    cache = home / ".cache"
+    data_dir.mkdir(parents=True)
+    (cache / "fpgen").mkdir(parents=True)
+    print_env = tmp_path / "print_env.sh"
+    print_env.write_text(
+        '#!/bin/sh\nprintf "PRIMARY=%s\\nLEGACY_SET=%s\\n" "$RONCPROFILE_DATA_DIR" "${FOXPROFILE_DATA_DIR+yes}"\n',
+        encoding="utf-8",
+    )
+    print_env.chmod(0o755)
+    base = {
+        **{
+            k: v
+            for k, v in os.environ.items()
+            if k not in ("RONCPROFILE_DATA_DIR", "FOXPROFILE_DATA_DIR")
+        },
+        "HOME": str(home),
+        "XDG_CACHE_HOME": str(cache),
+        "RONC_PROFILE_PYTHON": shutil.which("true"),
+    }
+
+    if shutil.which("flock") is not None:
+        # 1. Primary RONCPROFILE_DATA_DIR works and unsets legacy key.
+        res_primary = subprocess.run(
+            ["sh", str(ENTRYPOINT), str(print_env)],
+            env={
+                **base,
+                "RONCPROFILE_DATA_DIR": str(data_dir),
+                "FOXPROFILE_DATA_DIR": str(tmp_path / "ignored"),
+            },
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=True,
+        )
+        assert f"PRIMARY={data_dir}" in res_primary.stdout
+        assert "LEGACY_SET=\n" in res_primary.stdout
+
+        # 2. Legacy FOXPROFILE_DATA_DIR falls back cleanly and exports RONCPROFILE_DATA_DIR.
+        res_legacy = subprocess.run(
+            ["sh", str(ENTRYPOINT), str(print_env)],
+            env={**base, "FOXPROFILE_DATA_DIR": str(data_dir)},
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=True,
+        )
+        assert f"PRIMARY={data_dir}" in res_legacy.stdout
+        assert "LEGACY_SET=\n" in res_legacy.stdout
+
+    # 3. Explicit empty RONCPROFILE_DATA_DIR wins over valid legacy path and fails closed.
+    res_empty_primary = subprocess.run(
+        ["sh", str(ENTRYPOINT), shutil.which("true")],
+        env={**base, "RONCPROFILE_DATA_DIR": "", "FOXPROFILE_DATA_DIR": str(data_dir)},
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert res_empty_primary.returncode == 1
+    assert "unsafe profile root" in res_empty_primary.stdout
+
+    # 4. Explicit empty legacy FOXPROFILE_DATA_DIR fails closed when primary is unset.
+    res_empty_legacy = subprocess.run(
+        ["sh", str(ENTRYPOINT), shutil.which("true")],
+        env={**base, "FOXPROFILE_DATA_DIR": ""},
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert res_empty_legacy.returncode == 1
+    assert "unsafe profile root" in res_empty_legacy.stdout
+
+
+@_SKIP_POSIX
+def test_dockerfile_legacy_defaults_remain_overridable_by_both_prefixes(tmp_path):
+    """Baked FOXPROFILE_* defaults in Dockerfile must not shadow -e RONCPROFILE_* or -e FOXPROFILE_* overrides."""
+    from src.core.env import env_get
+
+    # Both primary and legacy overrides beat the image's baked FOXPROFILE_HEADLESS=virtual default.
+    assert (
+        env_get(
+            "HEADLESS",
+            "true",
+            environ={"FOXPROFILE_HEADLESS": "virtual", "RONCPROFILE_HEADLESS": "false"},
+        )
+        == "false"
+    )
+    assert env_get("HEADLESS", "true", environ={"FOXPROFILE_HEADLESS": "false"}) == "false"
+
+    home = tmp_path / "home"
+    home.mkdir()
+    cache = home / ".cache"
+    cache.mkdir()
+    base = {
+        **{
+            k: v
+            for k, v in os.environ.items()
+            if k not in ("RONCPROFILE_DATA_DIR", "FOXPROFILE_DATA_DIR")
+        },
+        "HOME": str(home),
+        "XDG_CACHE_HOME": str(cache),
+        "RONC_PROFILE_PYTHON": shutil.which("true"),
+    }
+
+    # Replacing the image's FOXPROFILE_DATA_DIR with an unexpected path still fails closed.
+    res_legacy_redirect = subprocess.run(
+        ["sh", str(ENTRYPOINT), shutil.which("true")],
+        env={**base, "FOXPROFILE_DATA_DIR": str(tmp_path / "unexpected")},
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert res_legacy_redirect.returncode == 1
+    assert "unsafe profile root" in res_legacy_redirect.stdout
+
+    # Passing RONCPROFILE_DATA_DIR=/unexpected alongside baked FOXPROFILE_DATA_DIR still fails closed.
+    res_primary_redirect = subprocess.run(
+        ["sh", str(ENTRYPOINT), shutil.which("true")],
+        env={
+            **base,
+            "FOXPROFILE_DATA_DIR": str(home / "camoufox_data"),
+            "RONCPROFILE_DATA_DIR": str(tmp_path / "unexpected"),
+        },
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert res_primary_redirect.returncode == 1
+    assert "unsafe profile root" in res_primary_redirect.stdout

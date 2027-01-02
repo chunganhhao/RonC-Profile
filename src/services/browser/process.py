@@ -12,6 +12,7 @@ from collections.abc import Callable
 from contextlib import suppress
 from typing import Any
 
+from ...core.env import env_set
 from ...core.logging import get_logger
 from ...models.profile import Profile
 from ...utils.proxy_parser import PROXY_IPC_MAX_BYTES, encode_proxy_ipc_payload, parse_proxy
@@ -193,7 +194,7 @@ def spawn_browser(
     lease_owner = uuid.uuid4().hex
     env[LEASE_OWNER_ENV] = lease_owner
     if headless is not None:
-        env["FOXPROFILE_HEADLESS"] = "true" if headless else "false"
+        env_set("HEADLESS", "true" if headless else "false", environ=env)
     if control is False:
         env["RONC_NO_CDP"] = "1"
     else:

@@ -1,0 +1,511 @@
+"""Tests for dual-prefix RONCPROFILE_* env vars with legacy FOXPROFILE_* fallback."""
+
+from __future__ import annotations
+
+import os
+import socket
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+import pytest
+import uvicorn
+
+from src.api.app import create_app
+from src.core import config as app_config
+from src.core.container import Container
+from src.core.env import env_get, env_get_optional, env_has, env_set, env_setdefault
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+def _clean_env(extra: dict[str, str] | None = None) -> dict[str, str]:
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("RONCPROFILE_", "FOXPROFILE_"))}
+    env["PYTHONPATH"] = str(REPO_ROOT)
+    if extra:
+        env.update(extra)
+    return env
+
+
+def test_env_helpers_precedence_and_mutation():
+    # Primary only
+    d = {"RONCPROFILE_FOO": "new"}
+    assert env_get("FOO", "default", environ=d) == "new"
+    assert env_get_optional("FOO", environ=d) == "new"
+    assert env_has("FOO", environ=d) is True
+
+    # Legacy fallback only
+    d = {"FOXPROFILE_FOO": "old"}
+    assert env_get("FOO", "default", environ=d) == "old"
+    assert env_get_optional("FOO", environ=d) == "old"
+    assert env_has("FOO", environ=d) is True
+
+    # Both set -> primary wins, including explicit empty string
+    d = {"RONCPROFILE_FOO": "new", "FOXPROFILE_FOO": "old"}
+    assert env_get("FOO", "default", environ=d) == "new"
+    assert env_get_optional("FOO", environ=d) == "new"
+    d = {"RONCPROFILE_FOO": "", "FOXPROFILE_FOO": "old"}
+    assert env_get("FOO", "default", environ=d) == ""
+    assert env_get_optional("FOO", environ=d) == ""
+
+    # Neither set
+    d = {}
+    assert env_get("FOO", "default", environ=d) == "default"
+    assert env_get_optional("FOO", environ=d) is None
+    assert env_has("FOO", environ=d) is False
+
+    # env_set writes primary and clears conflicting legacy
+    d = {"FOXPROFILE_FOO": "old"}
+    env_set("FOO", "new", environ=d)
+    assert d == {"RONCPROFILE_FOO": "new"}
+
+    # env_setdefault preserves primary or legacy, otherwise sets primary
+    d = {"RONCPROFILE_FOO": "new", "FOXPROFILE_FOO": "old"}
+    assert env_setdefault("FOO", "fallback", environ=d) == "new"
+    d = {"FOXPROFILE_FOO": "virtual"}
+    assert env_setdefault("FOO", "true", environ=d) == "virtual"
+    assert d == {"FOXPROFILE_FOO": "virtual"}
+    d = {}
+    assert env_setdefault("FOO", "true", environ=d) == "true"
+    assert d == {"RONCPROFILE_FOO": "true"}
+
+
+@pytest.mark.parametrize(
+    "extra,expected",
+    [
+        (
+            {"RONCPROFILE_DATA_DIR": "primary_data", "RONCPROFILE_API_PORT": "9101"},
+            "primary_data|9101",
+        ),
+        ({"FOXPROFILE_DATA_DIR": "legacy_data", "FOXPROFILE_API_PORT": "9102"}, "legacy_data|9102"),
+        (
+            {
+                "RONCPROFILE_DATA_DIR": "primary_wins",
+                "FOXPROFILE_DATA_DIR": "legacy_loses",
+                "RONCPROFILE_API_PORT": "9103",
+                "FOXPROFILE_API_PORT": "9999",
+            },
+            "primary_wins|9103",
+        ),
+    ],
+)
+def test_config_import_respects_dual_prefix(tmp_path: Path, extra: dict[str, str], expected: str):
+    probe = "from src.core import config; print(f'{config.DATA_DIR}|{config.API_PORT}')"
+    res = subprocess.run(
+        [sys.executable, "-c", probe],
+        cwd=tmp_path,
+        env=_clean_env({"RONCPROFILE_IGNORE_DOTENV": "1", **extra}),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert res.stdout.strip() == expected
+
+
+def test_config_ignores_dotenv_for_either_prefix(tmp_path: Path):
+    (tmp_path / ".env").write_text("RONCPROFILE_DATA_DIR=from_dotenv\n", encoding="utf-8")
+    probe = "from src.core import config; print(config.DATA_DIR)"
+
+    for flag in ("RONCPROFILE_IGNORE_DOTENV", "FOXPROFILE_IGNORE_DOTENV"):
+        res = subprocess.run(
+            [sys.executable, "-c", probe],
+            cwd=tmp_path,
+            env=_clean_env({flag: "1"}),
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert res.stdout.strip() == "camoufox_data"
+
+    res_loaded = subprocess.run(
+        [sys.executable, "-c", probe],
+        cwd=tmp_path,
+        env=_clean_env(),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert res_loaded.stdout.strip() == "from_dotenv"
+
+
+def test_server_and_webview_headless_precedence(tmp_path: Path):
+    srv_probe = (
+        "import os, sys, uvicorn, src.server as srv\n"
+        "sys.argv = ['server']\n"
+        "def _fake_run(*a, **k):\n"
+        "    from src.core import config\n"
+        '    print(f\'{config.HEADLESS}|{os.environ.get("RONCPROFILE_HEADLESS")}|{os.environ.get("FOXPROFILE_HEADLESS")}\')\n'
+        "uvicorn.run = _fake_run\n"
+        "srv.main()\n"
+    )
+    # Default server mode sets RONCPROFILE_HEADLESS=true.
+    res_def = subprocess.run(
+        [sys.executable, "-c", srv_probe],
+        cwd=tmp_path,
+        env=_clean_env({"RONCPROFILE_IGNORE_DOTENV": "1"}),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert res_def.stdout.strip().endswith("True|true|None")
+
+    # Legacy FOXPROFILE_HEADLESS=virtual is preserved.
+    res_legacy_virt = subprocess.run(
+        [sys.executable, "-c", srv_probe],
+        cwd=tmp_path,
+        env=_clean_env({"RONCPROFILE_IGNORE_DOTENV": "1", "FOXPROFILE_HEADLESS": "virtual"}),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert res_legacy_virt.stdout.strip().endswith("virtual|None|virtual")
+
+    # --headed clears conflicting legacy FOXPROFILE_HEADLESS.
+    headed_probe = srv_probe.replace("sys.argv = ['server']", "sys.argv = ['server', '--headed']")
+    res_headed = subprocess.run(
+        [sys.executable, "-c", headed_probe],
+        cwd=tmp_path,
+        env=_clean_env({"RONCPROFILE_IGNORE_DOTENV": "1", "FOXPROFILE_HEADLESS": "virtual"}),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert res_headed.stdout.strip().endswith("False|false|None")
+
+    # Desktop webview_app.main() preserves legacy FOXPROFILE_HEADLESS=virtual and honors IGNORE_DOTENV.
+    wv_probe = (
+        "import os, sys, types, src.webview_app as wv\n"
+        "sys.argv = ['webview_app', '--browser']\n"
+        "def _stop(*a, **k):\n"
+        "    from src.core import config\n"
+        '    print(f\'{config.HEADLESS}|{os.environ.get("RONCPROFILE_HEADLESS")}|{os.environ.get("FOXPROFILE_HEADLESS")}\')\n'
+        "    raise SystemExit(0)\n"
+        "sys.modules['src.api.app'] = types.SimpleNamespace(create_app=_stop)\n"
+        "wv.main()\n"
+    )
+    res_wv_default = subprocess.run(
+        [sys.executable, "-c", wv_probe],
+        cwd=tmp_path,
+        env=_clean_env({"RONCPROFILE_IGNORE_DOTENV": "1"}),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert res_wv_default.stdout.strip() == "False|false|None"
+
+    res_wv_legacy = subprocess.run(
+        [sys.executable, "-c", wv_probe],
+        cwd=tmp_path,
+        env=_clean_env({"RONCPROFILE_IGNORE_DOTENV": "1", "FOXPROFILE_HEADLESS": "virtual"}),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert res_wv_legacy.stdout.strip() == "virtual|None|virtual"
+
+    (tmp_path / ".env").write_text("RONCPROFILE_HEADLESS=virtual\n", encoding="utf-8")
+    res_wv_dotenv = subprocess.run(
+        [sys.executable, "-c", wv_probe],
+        cwd=tmp_path,
+        env=_clean_env(),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert res_wv_dotenv.stdout.strip() == "virtual|virtual|None"
+
+    for ignore_flag in ("RONCPROFILE_IGNORE_DOTENV", "FOXPROFILE_IGNORE_DOTENV"):
+        res_wv_ignored = subprocess.run(
+            [sys.executable, "-c", wv_probe],
+            cwd=tmp_path,
+            env=_clean_env({ignore_flag: "1"}),
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert res_wv_ignored.stdout.strip() == "False|false|None"
+
+
+def test_mcp_server_dual_prefix(tmp_path: Path):
+    probe = "from src.mcp_server import server as s; print(f'{s.BASE_URL}|{s.TOKEN}')"
+    res_primary = subprocess.run(
+        [sys.executable, "-c", probe],
+        cwd=tmp_path,
+        env=_clean_env(
+            {
+                "RONCPROFILE_URL": "http://127.0.0.1:9001",
+                "FOXPROFILE_URL": "http://127.0.0.1:9002",
+                "RONCPROFILE_API_TOKEN": "tok-primary",
+                "FOXPROFILE_API_TOKEN": "tok-legacy",
+            }
+        ),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert res_primary.stdout.strip() == "http://127.0.0.1:9001/api/v1|tok-primary"
+
+    res_legacy = subprocess.run(
+        [sys.executable, "-c", probe],
+        cwd=tmp_path,
+        env=_clean_env(
+            {
+                "FOXPROFILE_URL": "http://127.0.0.1:9002",
+                "FOXPROFILE_API_TOKEN": "tok-legacy",
+            }
+        ),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert res_legacy.stdout.strip() == "http://127.0.0.1:9002/api/v1|tok-legacy"
+
+
+def test_runtime_env_readers_support_primary_and_legacy(tmp_path: Path, monkeypatch):
+    from chrome_engine import engine as engine_mod
+    from chrome_engine import fetch as fetch_mod
+    from chrome_engine import fury as fury_mod
+    from src.services.browser import cores, lease
+    from src.services.tunnels import binaries as tunnel_bins
+
+    for key in (
+        "CHROME_HOME",
+        "CORE_HOME",
+        "CORE_BACKUP_HOME",
+        "WINDOW_SCALE",
+        "CHROME_SANDBOX",
+        "LEASE_DIR",
+        "TUNNEL_HOME",
+        "ALLOW_UNMANAGED_TUNNEL_BINARIES",
+    ):
+        monkeypatch.delenv(f"RONCPROFILE_{key}", raising=False)
+        monkeypatch.delenv(f"FOXPROFILE_{key}", raising=False)
+
+    # Legacy fallback works
+    legacy_chrome = tmp_path / "legacy_chrome"
+    legacy_core = tmp_path / "legacy_core"
+    legacy_backup = tmp_path / "legacy_backup"
+    legacy_lease = tmp_path / "legacy_lease"
+    legacy_tunnel = tmp_path / "legacy_tunnel"
+    monkeypatch.setenv("FOXPROFILE_CHROME_HOME", str(legacy_chrome))
+    monkeypatch.setenv("FOXPROFILE_CORE_HOME", str(legacy_core))
+    monkeypatch.setenv("FOXPROFILE_CORE_BACKUP_HOME", str(legacy_backup))
+    monkeypatch.setenv("FOXPROFILE_WINDOW_SCALE", "0.75")
+    monkeypatch.setenv("FOXPROFILE_CHROME_SANDBOX", "0")
+    monkeypatch.setenv("FOXPROFILE_LEASE_DIR", str(legacy_lease))
+    monkeypatch.setenv("FOXPROFILE_TUNNEL_HOME", str(legacy_tunnel))
+    monkeypatch.setenv("FOXPROFILE_ALLOW_UNMANAGED_TUNNEL_BINARIES", "1")
+
+    assert fetch_mod.engine_home() == legacy_chrome
+    assert cores.staging_home() == legacy_core
+    assert cores.backup_home() == legacy_backup
+    assert fury_mod.headed_window_scale() == pytest.approx(0.75)
+    assert engine_mod._sandbox_env_override() is False
+    assert lease._lease_file(tmp_path / "p").parent == legacy_lease
+    assert tunnel_bins.tunnel_home() == legacy_tunnel.resolve()
+    assert tunnel_bins.allow_unmanaged_binaries() is True
+
+    # Primary overrides legacy
+    primary_chrome = tmp_path / "primary_chrome"
+    primary_core = tmp_path / "primary_core"
+    primary_backup = tmp_path / "primary_backup"
+    primary_lease = tmp_path / "primary_lease"
+    primary_tunnel = tmp_path / "primary_tunnel"
+    monkeypatch.setenv("RONCPROFILE_CHROME_HOME", str(primary_chrome))
+    monkeypatch.setenv("RONCPROFILE_CORE_HOME", str(primary_core))
+    monkeypatch.setenv("RONCPROFILE_CORE_BACKUP_HOME", str(primary_backup))
+    monkeypatch.setenv("RONCPROFILE_WINDOW_SCALE", "0.90")
+    monkeypatch.setenv("RONCPROFILE_CHROME_SANDBOX", "1")
+    monkeypatch.setenv("RONCPROFILE_LEASE_DIR", str(primary_lease))
+    monkeypatch.setenv("RONCPROFILE_TUNNEL_HOME", str(primary_tunnel))
+    monkeypatch.setenv("RONCPROFILE_ALLOW_UNMANAGED_TUNNEL_BINARIES", "0")
+
+    assert fetch_mod.engine_home() == primary_chrome
+    assert cores.staging_home() == primary_core
+    assert cores.backup_home() == primary_backup
+    assert fury_mod.headed_window_scale() == pytest.approx(0.90)
+    assert engine_mod._sandbox_env_override() is True
+    assert lease._lease_file(tmp_path / "p").parent == primary_lease
+    assert tunnel_bins.tunnel_home() == primary_tunnel.resolve()
+    assert tunnel_bins.allow_unmanaged_binaries() is False
+
+
+def test_web_ui_login_hint_and_mcp_modal_live_chromium(tmp_path: Path, monkeypatch):
+    pw_mod = pytest.importorskip("playwright.sync_api")
+    from tests.test_vault_live_e2e import _find_chromium_binary
+
+    chromium_bin = _find_chromium_binary()
+    if chromium_bin is None:
+        pytest.skip("No Playwright Chromium binary found locally")
+
+    token = "synthetic-ui-token-at-least-24-chars"
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(app_config, "PROFILES_FILE", str(tmp_path / "profiles.json"))
+    monkeypatch.setattr(app_config, "DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setattr(app_config, "PROXY_POOL_FILE", str(tmp_path / "proxies.json"))
+    monkeypatch.setattr(app_config, "EXTENSIONS_FILE", str(tmp_path / "extensions.json"))
+    monkeypatch.setattr(app_config, "EXTENSIONS_DIR", str(tmp_path / "extensions_data"))
+    monkeypatch.setattr(app_config, "WARMING_FILE", str(tmp_path / "warming.json"))
+    monkeypatch.setattr(app_config, "TOTP_VAULT_FILE", str(tmp_path / "totp_vault.json"))
+    monkeypatch.setattr(app_config, "SECRETS_VAULT_FILE", str(tmp_path / "secrets_vault.json"))
+    monkeypatch.setattr(app_config, "PREFERENCES_FILE", str(tmp_path / "preferences.json"))
+    monkeypatch.setattr(app_config, "LOG_DIR", str(tmp_path / "logs"))
+    monkeypatch.setattr(app_config, "API_TOKEN", token)
+    import src.api.app as app_mod
+    import src.api.auth as auth_mod
+    import src.api.routes.mcp_setup as mcp_setup_route
+    import src.core.container as container_mod
+    import src.services.profile.manager as pm_mod
+    from src.services.tunnels import binaries as tunnel_bins
+
+    monkeypatch.setattr(container_mod, "LOG_DIR", str(tmp_path / "logs"))
+    monkeypatch.setattr(pm_mod, "PROFILES_FILE", str(tmp_path / "profiles.json"))
+    monkeypatch.setattr(pm_mod, "DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setattr(app_mod, "API_TOKEN", token)
+    monkeypatch.setattr(auth_mod, "API_TOKEN", token)
+    monkeypatch.setattr(mcp_setup_route, "API_TOKEN", token)
+
+    container = Container()
+    assert (
+        Path(container.profile_manager.profiles_file).resolve().is_relative_to(tmp_path.resolve())
+    )
+    assert Path(pm_mod.DATA_DIR).resolve().is_relative_to(tmp_path.resolve())
+    assert tunnel_bins.tunnel_home().resolve().is_relative_to(tmp_path.resolve())
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        port = int(s.getsockname()[1])
+    base_url = f"http://127.0.0.1:{port}"
+    app = create_app(container, self_url=base_url)
+    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error"))
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    deadline = time.monotonic() + 10
+    while not server.started and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert server.started
+
+    errors: list[str] = []
+    try:
+        with pw_mod.sync_playwright() as p:
+            browser = p.chromium.launch(headless=True, executable_path=chromium_bin)
+            page = browser.new_page()
+            page.on("pageerror", lambda e: errors.append(f"pageerror: {e}"))
+            page.on(
+                "console",
+                lambda m: (
+                    errors.append(f"console.{m.type}: {m.text}") if m.type == "error" else None
+                ),
+            )
+
+            page.goto(base_url, wait_until="domcontentloaded")
+            page.locator("#login").wait_for(state="visible", timeout=10000)
+            login_text = page.locator("#login").inner_text()
+            assert "RONCPROFILE_API_TOKEN" in login_text
+            assert "FOXPROFILE_API_TOKEN" not in login_text
+
+            # Switch to Vietnamese and confirm the login hint stays aligned.
+            page.evaluate("() => { localStorage.setItem('foxprofile.lang', 'vi'); }")
+            page.reload(wait_until="domcontentloaded")
+            page.locator("#login").wait_for(state="visible", timeout=10000)
+            login_text_vi = page.locator("#login").inner_text()
+            assert "RONCPROFILE_API_TOKEN" in login_text_vi
+            assert "FOXPROFILE_API_TOKEN" not in login_text_vi
+
+            # Log in and confirm MCP setup modal shows <RONCPROFILE_API_TOKEN> placeholder.
+            page.locator("#token").fill(token)
+            page.locator("#login-form button").click()
+            page.locator("#mcp-btn").wait_for(state="visible", timeout=10000)
+            page.locator("#mcp-btn").click()
+            page.locator("pre.code").wait_for(state="visible", timeout=5000)
+            code_text = page.locator("pre.code").inner_text()
+            assert "<RONCPROFILE_API_TOKEN>" in code_text
+            assert "<FOXPROFILE_API_TOKEN>" not in code_text
+            browser.close()
+    finally:
+        server.should_exit = True
+        thread.join(timeout=5)
+    assert errors == [], errors
+
+
+def test_isolated_child_blocks_inherited_and_dotenv_tunnel_sentinels(tmp_path: Path):
+    inherited_sentinel = tmp_path / "inherited_tunnel_sentinel"
+    dotenv_sentinel = tmp_path / "dotenv_tunnel_sentinel"
+    legacy_dotenv_sentinel = tmp_path / "legacy_dotenv_tunnel_sentinel"
+    isolated_tunnel = tmp_path / "isolated_tunnels"
+    cwd = tmp_path / "work"
+    cwd.mkdir()
+    (cwd / ".env").write_text(
+        f"RONCPROFILE_TUNNEL_HOME={dotenv_sentinel}\n"
+        f"FOXPROFILE_TUNNEL_HOME={legacy_dotenv_sentinel}\n",
+        encoding="utf-8",
+    )
+    env = _clean_env(
+        {
+            "RONCPROFILE_TUNNEL_HOME": str(inherited_sentinel),
+            "FOXPROFILE_TUNNEL_HOME": str(legacy_dotenv_sentinel),
+        }
+    )
+    # Mirror the scrub + IGNORE_DOTENV + temp TUNNEL_HOME pattern used by owned scripts/E2E fixtures.
+    for key in list(env):
+        if key.startswith(("RONCPROFILE_", "FOXPROFILE_")):
+            env.pop(key, None)
+    env["RONCPROFILE_IGNORE_DOTENV"] = "1"
+    env["RONCPROFILE_TUNNEL_HOME"] = str(isolated_tunnel)
+    probe = (
+        "from src.core import config; from src.services.tunnels import binaries as b; "
+        "print(f'{config.TUNNEL_HOME}|{b.tunnel_home().resolve()}')"
+    )
+    res = subprocess.run(
+        [sys.executable, "-c", probe],
+        cwd=cwd,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    cfg_val, resolved_val = res.stdout.strip().split("|", 1)
+    assert cfg_val == str(isolated_tunnel)
+    assert Path(resolved_val) == isolated_tunnel.resolve()
+    assert not inherited_sentinel.exists()
+    assert not dotenv_sentinel.exists()
+    assert not legacy_dotenv_sentinel.exists()
+
+
+def test_live_browser_resolvers_use_dual_prefix(tmp_path: Path, monkeypatch):
+    from chrome_engine import fetch as fetch_mod
+    from tests import test_totp_vault as totp_mod
+    from tests import test_warming_live_chromium as warm_mod
+
+    primary_exe = tmp_path / "primary-chrome"
+    legacy_exe = tmp_path / "legacy-chrome"
+    primary_exe.write_bytes(b"p")
+    legacy_exe.write_bytes(b"l")
+    home_dir = tmp_path / "chrome-home"
+    home_exe = home_dir / "chrome-bin"
+    home_dir.mkdir()
+    home_exe.write_bytes(b"h")
+
+    for resolver in (warm_mod._resolve_live_chrome_exe, totp_mod._resolve_headless_chromium):
+        monkeypatch.delenv("RONCPROFILE_CHROME_EXECUTABLE", raising=False)
+        monkeypatch.delenv("FOXPROFILE_CHROME_EXECUTABLE", raising=False)
+        monkeypatch.delenv("RONCPROFILE_CHROME_HOME", raising=False)
+        monkeypatch.delenv("FOXPROFILE_CHROME_HOME", raising=False)
+
+        monkeypatch.setenv("RONCPROFILE_CHROME_EXECUTABLE", str(primary_exe))
+        assert resolver() == str(primary_exe)
+
+        monkeypatch.setenv("FOXPROFILE_CHROME_EXECUTABLE", str(legacy_exe))
+        assert resolver() == str(primary_exe)
+
+        monkeypatch.delenv("RONCPROFILE_CHROME_EXECUTABLE", raising=False)
+        assert resolver() == str(legacy_exe)
+
+    monkeypatch.delenv("RONCPROFILE_CHROME_EXECUTABLE", raising=False)
+    monkeypatch.delenv("FOXPROFILE_CHROME_EXECUTABLE", raising=False)
+    monkeypatch.setenv("RONCPROFILE_CHROME_HOME", str(home_dir))
+    monkeypatch.delenv("FOXPROFILE_CHROME_HOME", raising=False)
+    monkeypatch.setattr(fetch_mod, "installed_executable", lambda: home_exe)
+    assert warm_mod._resolve_live_chrome_exe() == str(home_exe)

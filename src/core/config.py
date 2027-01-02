@@ -18,7 +18,9 @@ import uuid
 from collections.abc import Callable, Collection
 from dataclasses import dataclass
 
-if os.getenv("FOXPROFILE_IGNORE_DOTENV") != "1":
+from .env import env_get
+
+if env_get("IGNORE_DOTENV") != "1":
     try:
         from dotenv import load_dotenv
 
@@ -1820,8 +1822,8 @@ def ensure_data_dir(data_dir: str | os.PathLike[str]) -> pathlib.Path:
 
 
 def _env(key: str, default: str) -> str:
-    """Read the FOXPROFILE_<key> environment variable."""
-    return os.getenv(f"FOXPROFILE_{key}", default)
+    """Read the RONCPROFILE_<key> environment variable (falling back to FOXPROFILE_<key>)."""
+    return env_get(key, default)
 
 
 PROFILES_FILE = _env("PROFILES_FILE", "profiles.json")

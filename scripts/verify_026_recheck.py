@@ -1,6 +1,6 @@
 """Isolated verification script for Codex 026 recheck fixes & save-contract audit.
 
-Spawns an isolated child process with all 10 `FOXPROFILE_*` env vars rooted in one
+Spawns an isolated child process with all 10 `RONCPROFILE_*` env vars rooted in one
 `TemporaryDirectory`, verifies real `profiles.json` is never modified before/after,
 executes live Run #19 headless Chromium launches, Playwright HTTP-500 & two-editor
 stale-seed Web DOM E2E, platform-less API PATCH
@@ -68,22 +68,30 @@ def _run_parent(out_path: pathlib.Path | None = None) -> int:
 
     with tempfile.TemporaryDirectory(prefix="foxprofile_026_recheck_") as tmpdir:
         tmp = pathlib.Path(tmpdir)
-        env = {k: v for k, v in os.environ.items() if not k.startswith("FOXPROFILE_")}
+        env = {
+            k: v for k, v in os.environ.items() if not k.startswith(("RONCPROFILE_", "FOXPROFILE_"))
+        }
         env.update(
             {
-                "FOXPROFILE_API_TOKEN": "",
-                "FOXPROFILE_PROFILES_FILE": str(tmp / "profiles.json"),
-                "FOXPROFILE_DATA_DIR": str(tmp / "camoufox_data"),
-                "FOXPROFILE_EXTENSIONS_FILE": str(tmp / "extensions.json"),
-                "FOXPROFILE_EXTENSIONS_DIR": str(tmp / "extensions"),
-                "FOXPROFILE_LOG_DIR": str(tmp / "logs"),
-                "FOXPROFILE_PROXY_POOL_FILE": str(tmp / "proxies.json"),
-                "FOXPROFILE_WARMING_FILE": str(tmp / "warming.json"),
-                "FOXPROFILE_CORE_HOME": str(tmp / "core-staging"),
-                "FOXPROFILE_CORE_BACKUP_HOME": str(tmp / "core-backups"),
-                "FOXPROFILE_CHROME_HOME": str(tmp / "chrome-home"),
-                "FOXPROFILE_CHROME_EXECUTABLE": str(RUN19_EXE),
-                "FOXPROFILE_HEADLESS": "true",
+                "RONCPROFILE_IGNORE_DOTENV": "1",
+                "RONCPROFILE_API_TOKEN": "",
+                "RONCPROFILE_PROFILES_FILE": str(tmp / "profiles.json"),
+                "RONCPROFILE_DATA_DIR": str(tmp / "camoufox_data"),
+                "RONCPROFILE_EXTENSIONS_FILE": str(tmp / "extensions.json"),
+                "RONCPROFILE_EXTENSIONS_DIR": str(tmp / "extensions"),
+                "RONCPROFILE_LOG_DIR": str(tmp / "logs"),
+                "RONCPROFILE_PROXY_POOL_FILE": str(tmp / "proxies.json"),
+                "RONCPROFILE_WARMING_FILE": str(tmp / "warming.json"),
+                "RONCPROFILE_TUNNEL_HOME": str(tmp / "tunnels"),
+                "RONCPROFILE_TOTP_VAULT_FILE": str(tmp / "totp_vault.json"),
+                "RONCPROFILE_SECRETS_VAULT_FILE": str(tmp / "secrets_vault.json"),
+                "RONCPROFILE_PREFERENCES_FILE": str(tmp / "preferences.json"),
+                "RONCPROFILE_LEASE_DIR": str(tmp / "leases"),
+                "RONCPROFILE_CORE_HOME": str(tmp / "core-staging"),
+                "RONCPROFILE_CORE_BACKUP_HOME": str(tmp / "core-backups"),
+                "RONCPROFILE_CHROME_HOME": str(tmp / "chrome-home"),
+                "RONCPROFILE_CHROME_EXECUTABLE": str(RUN19_EXE),
+                "RONCPROFILE_HEADLESS": "true",
                 "PYTHONPATH": str(REPO),
             }
         )
@@ -129,7 +137,7 @@ def _run_parent(out_path: pathlib.Path | None = None) -> int:
             "source_unit + save_contract + persistence_validation + live_run19 + "
             "fault_injected_web_dom_e2e (live_026_candidate=NOT_RUN)"
         ),
-        "isolated_temp_env_vars": sorted(k for k in env if k.startswith("FOXPROFILE_")),
+        "isolated_temp_env_vars": sorted(k for k in env if k.startswith("RONCPROFILE_")),
         "tracked_file_sha256": tracked_before,
         "real_profiles_guard": {
             "path": str(REAL_PROFILES),
@@ -174,6 +182,7 @@ async def _run_child_async(tmp: pathlib.Path) -> dict:
     from src.core import config as cfg
     from src.core.container import Container
     from src.services.browser import chrome_prefetch, cores, fingerprint
+    from src.services.tunnels import binaries as tunnel_bins
 
     for name in (
         "PROFILES_FILE",
@@ -183,9 +192,14 @@ async def _run_child_async(tmp: pathlib.Path) -> dict:
         "LOG_DIR",
         "PROXY_POOL_FILE",
         "WARMING_FILE",
+        "TUNNEL_HOME",
+        "TOTP_VAULT_FILE",
+        "SECRETS_VAULT_FILE",
+        "PREFERENCES_FILE",
     ):
         val = pathlib.Path(getattr(cfg, name)).resolve()
         assert val.is_relative_to(tmp.resolve()), f"{name}={val} escaped {tmp}"
+    assert tunnel_bins.tunnel_home().resolve().is_relative_to(tmp.resolve())
 
     chrome_prefetch.start = lambda log=None: False
     app = create_app(Container())
@@ -492,7 +506,8 @@ async def _run_child_async(tmp: pathlib.Path) -> dict:
         orig_realms = engine_mod.NATIVE_REALM_BUNDLES
         orig_026 = engine_mod.APPLE_SILICON_COHERENCE_BUNDLES
         orig_installed = _fetch.installed_executable
-        orig_env_exe = os.environ.pop("FOXPROFILE_CHROME_EXECUTABLE", None)
+        orig_env_exe = os.environ.pop("RONCPROFILE_CHROME_EXECUTABLE", None)
+        orig_legacy_env_exe = os.environ.pop("FOXPROFILE_CHROME_EXECUTABLE", None)
         try:
             engine_mod.NATIVE_REALM_BUNDLES = orig_realms | {fix_b_sha}
             engine_mod.APPLE_SILICON_COHERENCE_BUNDLES = orig_026 | {fix_b_sha}
@@ -548,7 +563,9 @@ async def _run_child_async(tmp: pathlib.Path) -> dict:
             engine_mod.APPLE_SILICON_COHERENCE_BUNDLES = orig_026
             _fetch.installed_executable = orig_installed
             if orig_env_exe is not None:
-                os.environ["FOXPROFILE_CHROME_EXECUTABLE"] = orig_env_exe
+                os.environ["RONCPROFILE_CHROME_EXECUTABLE"] = orig_env_exe
+            if orig_legacy_env_exe is not None:
+                os.environ["FOXPROFILE_CHROME_EXECUTABLE"] = orig_legacy_env_exe
 
         # 7. Save-contract checks (platformless API PATCH, bound Run #19 atomic refusal).
         pm_sc = app.state.container.profile_manager
@@ -774,7 +791,8 @@ async def _run_child_async(tmp: pathlib.Path) -> dict:
                 hardware_concurrency=16,
             ),
         )
-        fb_orig_env_exe = os.environ.pop("FOXPROFILE_CHROME_EXECUTABLE", None)
+        fb_orig_env_exe = os.environ.pop("RONCPROFILE_CHROME_EXECUTABLE", None)
+        fb_orig_legacy_env_exe = os.environ.pop("FOXPROFILE_CHROME_EXECUTABLE", None)
         try:
             engine_mod.NATIVE_REALM_BUNDLES = orig_realms | {fix_b_sha}
             engine_mod.APPLE_SILICON_COHERENCE_BUNDLES = orig_026 | {fix_b_sha}
@@ -817,7 +835,9 @@ async def _run_child_async(tmp: pathlib.Path) -> dict:
             engine_mod.APPLE_SILICON_COHERENCE_BUNDLES = orig_026
             _fetch.installed_executable = orig_installed
             if fb_orig_env_exe is not None:
-                os.environ["FOXPROFILE_CHROME_EXECUTABLE"] = fb_orig_env_exe
+                os.environ["RONCPROFILE_CHROME_EXECUTABLE"] = fb_orig_env_exe
+            if fb_orig_legacy_env_exe is not None:
+                os.environ["FOXPROFILE_CHROME_EXECUTABLE"] = fb_orig_legacy_env_exe
     finally:
         server.should_exit = True
         await server_task

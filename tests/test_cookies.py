@@ -74,7 +74,8 @@ def test_cookie_tool_reports_store_busy_without_internal_metadata(monkeypatch, t
     assert result == {"error": "Kho profile đang bận. Hãy thử lại sau giây lát."}
 
     def run(*args, env, **kwargs):
-        assert env["FOXPROFILE_LANG"] == "vi"
+        assert env["RONCPROFILE_LANG"] == "vi"
+        assert "FOXPROFILE_LANG" not in env
         return SimpleNamespace(stdout=f"RESULT:{json.dumps(result)}")
 
     monkeypatch.setattr(cookies.subprocess, "run", run)

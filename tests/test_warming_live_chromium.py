@@ -23,10 +23,12 @@ _CHROME_CANDIDATES = (
 
 
 def _resolve_live_chrome_exe() -> str | None:
-    explicit = os.getenv("FOXPROFILE_CHROME_EXECUTABLE")
+    from src.core.env import env_get
+
+    explicit = env_get("CHROME_EXECUTABLE")
     if explicit and os.path.exists(explicit):
         return explicit
-    if os.getenv("FOXPROFILE_CHROME_HOME"):
+    if env_get("CHROME_HOME"):
         from chrome_engine import fetch
 
         exe = fetch.installed_executable()
@@ -922,16 +924,14 @@ def test_codex_s8_gmail_multipass_cutoff_and_wait_drift_real_chromium(tmp_path, 
 
     from playwright.async_api import async_playwright
 
+    from src.core.env import env_get
     from src.services.warming import scheduler as sched_mod
 
     chrome_exe = _resolve_live_chrome_exe()
-    if os.getenv("FOXPROFILE_CHROME_HOME"):
+    chrome_home = env_get("CHROME_HOME")
+    if chrome_home:
         assert chrome_exe is not None
-        assert (
-            Path(chrome_exe)
-            .resolve()
-            .is_relative_to(Path(os.environ["FOXPROFILE_CHROME_HOME"]).resolve())
-        )
+        assert Path(chrome_exe).resolve().is_relative_to(Path(chrome_home).resolve())
     server, site_thread, requests_seen, _keydowns, _inbox_scrolls = _start_fixture_site()
     base_url = f"http://127.0.0.1:{server.server_address[1]}"
 
@@ -1240,8 +1240,10 @@ def test_gmail_trust_humanized_bezier_scroll_random_rows_and_spa_back_real_chrom
     site_thread = threading.Thread(target=server.serve_forever, daemon=True)
     site_thread.start()
     base_url = f"http://127.0.0.1:{server.server_address[1]}"
+    from src.core.env import env_get
+
     chrome_exe = _resolve_live_chrome_exe()
-    if os.getenv("FOXPROFILE_CHROME_HOME"):
+    if env_get("CHROME_HOME"):
         assert chrome_exe is not None
 
     monkeypatch.setattr(pm_mod, "PROFILES_FILE", str(tmp_path / "profiles.json"))

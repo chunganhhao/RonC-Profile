@@ -43,7 +43,7 @@
 RonC Profile manages isolated anti-detect browser profiles on your own machine or VPS—a self-hosted alternative to paid tools such as GoLogin, GPM, or MoreLogin. Each profile keeps its own device fingerprint, cookies, proxy, timezone, locale, and Chromium extensions. The default engine runs on **Camoufox / Camoucat** ([camoucat](https://github.com/daijro/camoucat) + [camoucore](https://github.com/CamouBrowser/camoucore), Firefox 159) with engine-level spoofing; a **Chrome** engine powered by [Fury](https://github.com/furyteamtop/fury-antidetect-browser) (Chromium 158 default on macOS Apple Silicon, 159 staged for macOS &amp; Windows) and [fingerprint-chromium](https://github.com/adryfish/fingerprint-chromium) (Chromium 148, default on Windows/Linux and legacy) is built in.
 
 > [!NOTE]
-> RonC Profile is forked from [FoxProfile](https://github.com/chienbm98/foxprofile) by [chienbm98](https://github.com/chienbm98) (MIT License). Original authorship, copyright notices, and MIT license terms are preserved; see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for all upstream sources and third-party licenses. Configuration keys (`FOXPROFILE_*`), data paths, and the `origin` remote remain compatible.
+> RonC Profile is forked from [FoxProfile](https://github.com/chienbm98/foxprofile) by [chienbm98](https://github.com/chienbm98) (MIT License). Original authorship, copyright notices, and MIT license terms are preserved; see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for all upstream sources and third-party licenses. Legacy configuration keys (`FOXPROFILE_*` fallback) and data paths remain compatible.
 
 ## Contents
 
@@ -119,7 +119,7 @@ python -m camoucat fetch
 | **App icon & shortcut installer** | `python -m src.desktop_shortcut` — installs **RonC Profile** + RC icon to macOS Applications (native Mach-O launcher), Windows Start Menu/Desktop, or Linux app menu (X11 &amp; Wayland) |
 | **Server mode (VPS / headless)** | `python -m src.server` — defaults to `http://127.0.0.1:8000` (Swagger docs at `/docs`) |
 
-The desktop app serves the API on a random free loopback port (override with `--port`). Set `FOXPROFILE_LANG=vi` for Vietnamese UI.
+The desktop app serves the API on a random free loopback port (override with `--port`). Set `RONCPROFILE_LANG=vi` for Vietnamese UI.
 
 ## Unified Vault & 2FA Authenticator
 
@@ -153,20 +153,20 @@ Run headless on a VPS without any desktop window:
 
 ```bash
 python -m src.server                     # http://127.0.0.1:8000
-python -m src.server --host 0.0.0.0      # exposed: FOXPROFILE_API_TOKEN is required
+python -m src.server --host 0.0.0.0      # exposed: RONCPROFILE_API_TOKEN is required
 ```
 
 Open `http://<host>:8000/` for the full Obra Nova web panel—create, edit, launch, stop, manage cookies/vault/proxies, and **control a hidden browser's screen remotely** (click, type, scroll, switch tabs, solve captchas).
 
 ![Live remote screen viewer](docs/images/en/panel-viewer.png)
 
-**Security:** when bound to anything other than `127.0.0.1`, the server **refuses to start** without `FOXPROFILE_API_TOKEN` (24+ characters). The panel, REST API, and MCP share that token:
+**Security:** when bound to anything other than `127.0.0.1`, the server **refuses to start** without `RONCPROFILE_API_TOKEN` (24+ characters). The panel, REST API, and MCP share that token:
 
 ```bash
 python -c "import secrets; print(secrets.token_urlsafe(32))"
 ```
 
-Put the server behind an HTTPS reverse proxy (Caddy, Nginx) on any VPS so tokens never travel in plain text. On display-less Linux hosts, `FOXPROFILE_HEADLESS=virtual` (with `xvfb`) runs browsers on a virtual display instead of plain headless. Full guide (Docker Compose, Ubuntu, systemd, nginx, HTTPS, Linux GTK/token notes): [docs/DEPLOY.md](docs/DEPLOY.md).
+Put the server behind an HTTPS reverse proxy (Caddy, Nginx) on any VPS so tokens never travel in plain text. On display-less Linux hosts, `RONCPROFILE_HEADLESS=virtual` (with `xvfb`) runs browsers on a virtual display instead of plain headless. Full guide (Docker Compose, Ubuntu, systemd, nginx, HTTPS, Linux GTK/token notes): [docs/DEPLOY.md](docs/DEPLOY.md).
 
 ## MCP: let AI agents drive the browser
 
@@ -228,7 +228,7 @@ Open **VPN Tunnels** in the sidebar to run userspace tunnels (no root/TUN requir
 - **Quick Free VPN (Cloudflare WARP · `usque` v5.0.0, MIT):** Free, no account required. Uses Cloudflare Anycast nearest PoP (cannot pick a country; shared datacenter IP). First enrollment requires explicit ToS acceptance. Intended for single-user hosts or isolated containers: upstream `usque` v5.0.0 accepts loopback proxy auth strictly via `-u`/`-w` CLI flags (WireGuard `wireproxy` reads auth solely from `0600` config files).
 - **Per-Profile WireGuard `.conf` (`wireproxy` v1.1.3, ISC):** Import `.conf` files from Proton VPN Free (1 active connection per free account), Mullvad / Proton Plus / Surfshark / IVPN, or a self-hosted VPS (e.g. `wg-easy` / Golden VPN). Each profile runs its own isolated authenticated `127.0.0.1:<port>` loopback proxy.
 
-Binaries are downloaded **only on explicit confirmation**, strictly pinned by SHA-256 (`FOXPROFILE_TUNNEL_HOME`, defaulting to `/data/tunnels` in Docker; keep custom homes outside source control). WireGuard configs reject shell hooks (`PreUp`/`PostUp`/`PreDown`/`PostDown`), `$ENV` expansion, and non-WireGuard sections. Private keys are stored locally (`0600` on POSIX), never echoed by the API, and stripped from profile ZIP exports.
+Binaries are downloaded **only on explicit confirmation**, strictly pinned by SHA-256 (`RONCPROFILE_TUNNEL_HOME`, defaulting to `/data/tunnels` in Docker; keep custom homes outside source control). WireGuard configs reject shell hooks (`PreUp`/`PostUp`/`PreDown`/`PostDown`), `$ENV` expansion, and non-WireGuard sections. Private keys are stored locally (`0600` on POSIX), never echoed by the API, and stripped from profile ZIP exports.
 
 ## Safe core management
 
@@ -236,13 +236,13 @@ Open **Browser cores** in the sidebar. Inventory is read-only. Explicit download
 
 Applying requires a **stopped profile**, a staged core of the **same engine**, and separate **local backup** and **apply** confirmations. RonC Profile verifies the private backup before updating only the profile's future `core_version` binding; it never launches the browser or resets its fingerprint. Busy profiles, lock artifacts, concurrent store changes and downgrades are refused.
 
-Camoufox/Camoucat staging supports macOS arm64, Linux x64 and Windows x64. Use a separate `FOXPROFILE_CORE_HOME` per host. With no active cache, a new unbound profile can use a verified staged default. A bound profile never falls back if its pinned runtime is missing. **Windows supports inventory and staging only** until private backup permissions can be verified.
+Camoufox/Camoucat staging supports macOS arm64, Linux x64 and Windows x64. Use a separate `RONCPROFILE_CORE_HOME` per host. With no active cache, a new unbound profile can use a verified staged default. A bound profile never falls back if its pinned runtime is missing. **Windows supports inventory and staging only** until private backup permissions can be verified.
 
 **Missing Camoufox 158:** On macOS/Linux, an **unbound** profile whose `compatibility.ini` identifies `158.0.1-beta.41` can use **Back up and apply** to move to staged `159.0-beta.48` even if the old executable is gone. Staging alone does not migrate old data. Keep the data unchanged until first launch. This exception does not let you restore without the **old snapshot plus matching old runtime**.
 
 Backups contain account/session data—never commit or upload them. Keep backups separate from staging, active caches and profile data. On POSIX, backup directories use `0700` and files use `0600`. Restore is manual.
 
-`FOXPROFILE_CORE_HOME` and `FOXPROFILE_CORE_BACKUP_HOME` override staging and backup locations independently. Without an override, `core-staging` and `core-backups` go under `/Volumes/KINGSTON/RonC-Profile-Storage/` when `FOXPROFILE_CHROME_HOME` is unset and `/Volumes/KINGSTON` is writable. Otherwise they sit beside the Chrome engine cache. Check `GET /api/v1/cores` for the actual paths (`storage_home` and `backup_home`).
+`RONCPROFILE_CORE_HOME` and `RONCPROFILE_CORE_BACKUP_HOME` override staging and backup locations independently. Without an override, `core-staging` and `core-backups` go under `/Volumes/KINGSTON/RonC-Profile-Storage/` when `RONCPROFILE_CHROME_HOME` is unset and `/Volumes/KINGSTON` is writable. Otherwise they sit beside the Chrome engine cache. Check `GET /api/v1/cores` for the actual paths (`storage_home` and `backup_home`).
 
 ## Cookies and fingerprints
 
@@ -256,24 +256,24 @@ Click the cookie button on any stopped profile to open **Cookies & fingerprint**
 
 ## Configuration
 
-All settings are optional. Copy `.env.example` to `.env` to override defaults:
+All settings are optional. Copy `.env.example` to `.env` to override defaults (legacy `FOXPROFILE_*` variable names remain supported as fallback):
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `FOXPROFILE_LANG` | `en` | UI language: `en` or `vi` |
-| `FOXPROFILE_PROFILES_FILE` | `profiles.json` | Profile registry file |
-| `FOXPROFILE_PREFERENCES_FILE` | `preferences.json` | Persisted UI choices (language, theme, accent, rows per page, window geometry) |
-| `FOXPROFILE_DATA_DIR` | `camoufox_data` | Root directory for per-profile browser data |
-| `FOXPROFILE_LOG_DIR` | `logs` | Daily log directory |
-| `FOXPROFILE_LOG_LEVEL` | `INFO` | Log verbosity (`DEBUG`, `INFO`, `WARNING`, `ERROR`) |
-| `FOXPROFILE_PROXY_TIMEOUT` | `10` | Proxy check timeout (seconds) |
-| `FOXPROFILE_LAUNCH_TIMEOUT` | `90` | Launch readiness wait timeout (seconds) |
-| `FOXPROFILE_HEADLESS` | `false` (`true` in server mode) | `true`, `false`, or `virtual` (Linux + Xvfb) |
-| `FOXPROFILE_WINDOW_SCALE` | `0.60` | Visible browser window scale factor (`0.45`–`1.0`) |
-| `FOXPROFILE_RESTORE_TABS` | `true` | Reopen tabs from the previous session |
-| `FOXPROFILE_API_TOKEN` | *(empty)* | Shared token for API, web panel, and MCP (required outside `127.0.0.1`) |
-| `FOXPROFILE_API_HOST` / `FOXPROFILE_API_PORT` | `127.0.0.1` / `8000` | API bind address and port |
-| `FOXPROFILE_CORE_HOME` / `FOXPROFILE_CORE_BACKUP_HOME` | *(KINGSTON or beside engine cache)* | Relocate core staging and private backup directories |
+| `RONCPROFILE_LANG` | `en` | UI language: `en` or `vi` |
+| `RONCPROFILE_PROFILES_FILE` | `profiles.json` | Profile registry file |
+| `RONCPROFILE_PREFERENCES_FILE` | `preferences.json` | Persisted UI choices (language, theme, accent, rows per page, window geometry) |
+| `RONCPROFILE_DATA_DIR` | `camoufox_data` | Root directory for per-profile browser data |
+| `RONCPROFILE_LOG_DIR` | `logs` | Daily log directory |
+| `RONCPROFILE_LOG_LEVEL` | `INFO` | Log verbosity (`DEBUG`, `INFO`, `WARNING`, `ERROR`) |
+| `RONCPROFILE_PROXY_TIMEOUT` | `10` | Proxy check timeout (seconds) |
+| `RONCPROFILE_LAUNCH_TIMEOUT` | `90` | Launch readiness wait timeout (seconds) |
+| `RONCPROFILE_HEADLESS` | `false` (`true` in server mode) | `true`, `false`, or `virtual` (Linux + Xvfb) |
+| `RONCPROFILE_WINDOW_SCALE` | `0.60` | Visible browser window scale factor (`0.45`–`1.0`) |
+| `RONCPROFILE_RESTORE_TABS` | `true` | Reopen tabs from the previous session |
+| `RONCPROFILE_API_TOKEN` | *(empty)* | Shared token for API, web panel, and MCP (required outside `127.0.0.1`) |
+| `RONCPROFILE_API_HOST` / `RONCPROFILE_API_PORT` | `127.0.0.1` / `8000` | API bind address and port |
+| `RONCPROFILE_CORE_HOME` / `RONCPROFILE_CORE_BACKUP_HOME` | *(KINGSTON or beside engine cache)* | Relocate core staging and private backup directories |
 
 **Proxy formats:** `host:port`, `http://`, `https://`, `socks4://`, `socks5://` (with optional `user:pass@`), or `host:port:user:pass`. Blank means direct connection.
 
@@ -294,7 +294,7 @@ logs/foxprofile_YYYYMMDD.log                   daily logs
 
 ## REST API
 
-Base prefix: `/api/v1` (interactive OpenAPI / Swagger docs live at `/docs`). When `FOXPROFILE_API_TOKEN` is set, every endpoint except `/health` and `/info` requires `Authorization: Bearer <token>`.
+Base prefix: `/api/v1` (interactive OpenAPI / Swagger docs live at `/docs`). When `RONCPROFILE_API_TOKEN` is set, every endpoint except `/health` and `/info` requires `Authorization: Bearer <token>`.
 
 ```bash
 # Create a macOS profile with a proxy (add "engine": "chrome" for Chromium; default is "camoufox").
@@ -340,7 +340,7 @@ curl "http://127.0.0.1:8000/api/v1/profiles/tiktok-us-02/cookies?format=netscape
 | **Cores** | `GET /cores`, `POST /cores/{stage,activate,prune}` | Inventory, synchronous staging, backed-up activation and cleanup |
 | **Background staging** | `POST /cores/stage/start`, `GET /cores/stage/status`, `POST /cores/stage/cancel` | Start with the same body as Stage. Poll by checking the returned job ID; send `{"job_id":"<id>"}` to cancel only that job. Omitting the body cancels the current job, even one started in another tab. |
 | **MCP** | `GET /mcp/setup?base_url=...` | Ready-to-paste MCP configs for AI clients |
-| **Updates** | `GET /updates?refresh=false` | Read-only GitHub Releases update check (6h cache; `FOXPROFILE_UPDATE_CHECK=false` disables automatic &amp; manual checks) |
+| **Updates** | `GET /updates?refresh=false` | Read-only GitHub Releases update check (6h cache; `RONCPROFILE_UPDATE_CHECK=false` disables automatic &amp; manual checks) |
 
 </details>
 

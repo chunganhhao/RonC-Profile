@@ -9,6 +9,7 @@ from chrome_engine.release import RELEASES, UnsupportedPlatformError, host_platf
 
 from ...core import config
 from ...core.config import LAUNCH_WAIT_TIMEOUT
+from ...core.env import env_get, env_get_optional
 from ...core.logging import get_logger
 from ...services.browser.launcher import (
     ProfileBusyError,
@@ -40,11 +41,8 @@ def _api_log(msg: str) -> None:
 
 
 def _require_no_cdp_launch_supported(profile: Profile) -> None:
-    headless = (
-        config._headless(os.environ["FOXPROFILE_HEADLESS"])
-        if "FOXPROFILE_HEADLESS" in os.environ
-        else config.HEADLESS
-    )
+    raw_headless = env_get_optional("HEADLESS")
+    headless = config._headless(raw_headless) if raw_headless is not None else config.HEADLESS
     if headless:
         raise HTTPException(
             status_code=400,
@@ -58,7 +56,7 @@ def _require_no_cdp_launch_supported(profile: Profile) -> None:
                 f", not '{profile.engine}'"
             ),
         )
-    data_root = os.getenv("FOXPROFILE_DATA_DIR", config.DATA_DIR)
+    data_root = env_get("DATA_DIR", config.DATA_DIR)
     profile_data_dir = os.path.join(os.getcwd(), data_root, profile.name)
     eff = effective_chrome_core_version(profile, profile_data_dir)
     rel = RELEASES.get(eff) if eff else None
@@ -116,7 +114,7 @@ def launch_browser(
         True,
         description=(
             "If true (default), block until the browser is ready or has failed, "
-            f"up to {LAUNCH_WAIT_TIMEOUT}s (FOXPROFILE_LAUNCH_TIMEOUT). "
+            f"up to {LAUNCH_WAIT_TIMEOUT}s (RONCPROFILE_LAUNCH_TIMEOUT). "
             "Pass wait=false to return 202 immediately and poll GET /{name}/status."
         ),
     ),

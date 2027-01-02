@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Any
 from urllib.parse import urlparse
 
 from ...core import config as app_config
+from ...core.env import env_get
 from ...core.logging import get_logger
 from ..browser.control import ControlError, PartialActionError, _check_url
 from ..browser.launcher import (
@@ -2313,9 +2314,7 @@ class WarmingSchedulerService:
                         if need_launch:
                             effective_headless = requested_headless
                             if effective_headless is False and not host_supports_headed():
-                                inherited = (
-                                    os.environ.get("FOXPROFILE_HEADLESS", "").strip().lower()
-                                )
+                                inherited = env_get("HEADLESS", "").strip().lower()
                                 effective_headless = (
                                     None if inherited in ("1", "true", "yes", "virtual") else True
                                 )

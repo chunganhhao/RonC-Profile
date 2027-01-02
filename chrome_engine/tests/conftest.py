@@ -1,7 +1,8 @@
-import os
 from pathlib import Path
 
 import pytest
+
+from src.core.env import env_get
 
 
 def pytest_configure(config):
@@ -13,8 +14,8 @@ def pytest_configure(config):
 
 @pytest.fixture(scope="session")
 def chrome_exe() -> Path:
-    """The installed browser, or skip. FOXPROFILE_CHROME_EXECUTABLE overrides it."""
-    override = os.getenv("FOXPROFILE_CHROME_EXECUTABLE")
+    """The installed browser, or skip. RONCPROFILE_CHROME_EXECUTABLE overrides it."""
+    override = env_get("CHROME_EXECUTABLE")
     if override:
         return Path(override)
     from chrome_engine.fetch import installed_executable

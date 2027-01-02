@@ -19,7 +19,7 @@ python3 - <<'PY' || exit 1
 import os, secrets
 os.umask(0o077)
 with open(".env", "x") as env:
-    print("FOXPROFILE_API_TOKEN=" + secrets.token_urlsafe(32), file=env)
+    print("RONCPROFILE_API_TOKEN=" + secrets.token_urlsafe(32), file=env)
 PY
 cp -n docker-compose.example.yml docker-compose.yml || exit 1
 docker compose build
@@ -29,13 +29,13 @@ curl -fsS "http://$endpoint/api/v1/info"    # "headless":"virtual", "auth_requir
 # Store the API token from .env in your password manager.
 ```
 
-Compose publishes `127.0.0.1:${FOXPROFILE_PORT:-8000}`; match nginx's upstream to that port. Inside the bridge the API listens on `0.0.0.0:8000`. The health check allows 15 minutes for cold startup. Use `docker compose logs -f` if it times out. A healthy API is not a browser launch test.
+Compose publishes `127.0.0.1:${RONCPROFILE_PORT:-${FOXPROFILE_PORT:-8000}}`; match nginx's upstream to that port. Inside the bridge the API listens on `0.0.0.0:8000`. The health check allows 15 minutes for cold startup. Use `docker compose logs -f` if it times out. A healthy API is not a browser launch test.
 
 For a GitHub API rate limit only, stop the service. With a dedicated short-lived, no-repository-scope token supplied securely in a temporary shell as `GITHUB_TOKEN`, run `docker compose run --rm --no-deps -e GITHUB_TOKEN ronc-profile /bin/true` to warm the cache without starting the API. Close that shell, then repeat the wait command. Never store this token in the project or the long-running service.
 
 For a prebuilt image, before building replace `image:` with `image: ghcr.io/chunganhhao/ronc-profile:latest`, remove the entire `build:` block and use `docker compose pull` instead of `docker compose build`. Log in to GHCR first if the package is private. Only pushes still at the main tip update `:main` and `:latest`. Stable `vX.Y.Z` tags publish only `:X.Y.Z`. Switch any `:X.Y` references to exact versions; minor tags are not updated. PRs and manual runs never publish.
 
-The named volume `ronc-data:/data` survives `docker compose down`; **`down -v` destroys it**. For a fresh bind mount instead, create a new private directory with `install -d -m 700 -o 1000 -g 1000 data` and mount `./data:/data`. Never share this directory with a native instance or an external writer. Keep `HOME=/data`, `FOXPROFILE_DATA_DIR=/data/camoufox_data` and the default cache paths. Do not redirect them through symlinks.
+The named volume `ronc-data:/data` survives `docker compose down`; **`down -v` destroys it**. For a fresh bind mount instead, create a new private directory with `install -d -m 700 -o 1000 -g 1000 data` and mount `./data:/data`. Never share this directory with a native instance or an external writer. Keep `HOME=/data`, `RONCPROFILE_DATA_DIR=/data/camoufox_data` and the default cache paths. Do not redirect them through symlinks.
 
 ### Security notes (sandboxing & Vault loopback)
 
@@ -48,7 +48,7 @@ When a container is killed or rolled out, Chromium can leave `SingletonLock -> <
 
 The Docker entrypoint recovers automatically before the API starts:
 
-1. It takes an exclusive `flock` on `$FOXPROFILE_DATA_DIR/.ronc-profile-owner.lock` and keeps it open for the container's lifetime (inherited across `exec`).
+1. It takes an exclusive `flock` on `$RONCPROFILE_DATA_DIR/.ronc-profile-owner.lock` and keeps it open for the container's lifetime (inherited across `exec`).
 2. As the sole owner, it removes only the root-level runtime **symlinks** `SingletonLock`, `SingletonCookie`, `SingletonSocket` (Chromium/Fury) and `lock` (Firefox/Camoucat) in each profile directory. It never follows symlinks and preserves profile data, regular files named like a lock, `.parentlock`, and reserved in-progress import/delete/rename directories.
 3. It checks the persistent assets and retries missing downloads once. If an installed build has a broken executable or missing/invalid pinned `application.ini`, stop the service, back up the volume, move only the reported broken build directory outside the browser cache and restart online. Never delete the volume to repair a cache.
 
@@ -97,11 +97,12 @@ GITHUB_TOKEN=<token> .venv/bin/python -m camoucat fetch
 ```bash
 TOKEN=$(python3 -c "import secrets; print(secrets.token_urlsafe(32))")
 cat > /opt/ronc-profile/app/.env <<EOF
-FOXPROFILE_API_TOKEN=$TOKEN
-FOXPROFILE_HEADLESS=virtual
-FOXPROFILE_API_HOST=127.0.0.1
-FOXPROFILE_API_PORT=8000
+RONCPROFILE_API_TOKEN=$TOKEN
+RONCPROFILE_HEADLESS=virtual
+RONCPROFILE_API_HOST=127.0.0.1
+RONCPROFILE_API_PORT=8000
 EOF
+# Legacy FOXPROFILE_* variable names remain supported as fallback.
 chown roncprofile:roncprofile /opt/ronc-profile/app/.env && chmod 600 /opt/ronc-profile/app/.env
 chmod 750 /opt/ronc-profile
 echo "Token: $TOKEN"   # store in a password manager

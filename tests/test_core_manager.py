@@ -15,6 +15,12 @@ from chrome_engine.release import Asset, Release
 from src.services.browser import cores
 
 
+@pytest.fixture(autouse=True)
+def _isolate_primary_core_env(monkeypatch):
+    for key in ("CORE_HOME", "CORE_BACKUP_HOME", "CHROME_HOME"):
+        monkeypatch.delenv(f"RONCPROFILE_{key}", raising=False)
+
+
 @pytest.fixture
 def fixture_core(tmp_path, monkeypatch):
     archive = tmp_path / "fixture.zip"

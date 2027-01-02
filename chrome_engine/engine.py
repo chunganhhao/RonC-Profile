@@ -34,6 +34,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from src.core.env import env_get
 from src.services.browser.timing import launch_stage
 
 from . import fetch
@@ -456,7 +457,7 @@ _LINUX_SANDBOX_CRASH_MARKERS = (
 
 
 def _sandbox_env_override() -> bool | None:
-    override = os.environ.get("FOXPROFILE_CHROME_SANDBOX", "").strip().lower()
+    override = env_get("CHROME_SANDBOX", "").strip().lower()
     if override in ("0", "false", "no", "off"):
         return False
     if override in ("1", "true", "yes", "on"):
@@ -1044,7 +1045,7 @@ class ChromeEngine:
         ):
             self.warnings.append(
                 "Chromium sandbox disabled automatically because Linux restricts unprivileged "
-                "user namespaces (set FOXPROFILE_CHROME_SANDBOX=1 with an AppArmor userns profile "
+                "user namespaces (set RONCPROFILE_CHROME_SANDBOX=1 with an AppArmor userns profile "
                 "to re-enable)"
             )
         self.crashes: list[str] = []
@@ -1395,13 +1396,13 @@ class ChromeEngine:
                                 raise EngineError(
                                     "Chromium failed to start because Linux restricts unprivileged "
                                     f"user namespaces ({reason}). "
-                                    "Launch with sandbox=False (or set FOXPROFILE_CHROME_SANDBOX=0), "
+                                    "Launch with sandbox=False (or set RONCPROFILE_CHROME_SANDBOX=0), "
                                     "or configure an AppArmor userns profile for the Chrome binary. "
                                     f"Details: {exc}"
                                 ) from exc
                             raise EngineError(
                                 "Chromium failed to start due to a Linux sandbox error. "
-                                "Launch with sandbox=False (or set FOXPROFILE_CHROME_SANDBOX=0), "
+                                "Launch with sandbox=False (or set RONCPROFILE_CHROME_SANDBOX=0), "
                                 "or configure your environment to support Chromium sandboxing. "
                                 f"Details: {exc}"
                             ) from exc
@@ -1409,7 +1410,7 @@ class ChromeEngine:
                             raise EngineError(
                                 f"{exc} (Hint: Linux restricts unprivileged user namespaces "
                                 f"({reason}); if this abort is sandbox-related, launch with "
-                                "sandbox=False or set FOXPROFILE_CHROME_SANDBOX=0, or configure "
+                                "sandbox=False or set RONCPROFILE_CHROME_SANDBOX=0, or configure "
                                 "an AppArmor userns profile.)"
                             ) from exc
                     raise

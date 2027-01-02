@@ -17,6 +17,11 @@ from camoucat.utils import launch_options
 from src.services.browser.runner import _apply_compact_camoufox_window
 
 
+@pytest.fixture(autouse=True)
+def _isolate_primary_window_scale(monkeypatch):
+    monkeypatch.delenv("RONCPROFILE_WINDOW_SCALE", raising=False)
+
+
 @pytest.fixture
 def synthetic_bundle(tmp_path, monkeypatch):
     """Offline synthetic Camoucat bundle so launch_options() never touches GitHub API."""

@@ -85,6 +85,7 @@ def _isolate_env(tmp_path: Path, monkeypatch) -> Path:
     cache_root.mkdir(parents=True, exist_ok=True)
     monkeypatch.setenv("FOXPROFILE_CORE_HOME", str(tmp_path / "staging"))
     monkeypatch.setenv("FOXPROFILE_CORE_BACKUP_HOME", str(tmp_path / "backups"))
+    monkeypatch.delenv("RONCPROFILE_CHROME_HOME", raising=False)
     monkeypatch.setenv("FOXPROFILE_CHROME_HOME", str(tmp_path / "chrome-installed"))
     monkeypatch.delenv("CAMOUCAT_EXECUTABLE_PATH", raising=False)
     monkeypatch.delenv("CAMOUFOX_EXECUTABLE_PATH", raising=False)
