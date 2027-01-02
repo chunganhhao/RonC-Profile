@@ -15,7 +15,7 @@ python -m chrome_engine probe data/alice --timezone Asia/Ho_Chi_Minh --locale vi
 python -m chrome_engine open  data/alice --proxy "socks5://user:pass@host:1080" --url https://example.com
 ```
 
-Default cache directories are `%LOCALAPPDATA%\foxprofile\chrome`, `~/Library/Caches/foxprofile/chrome`, or `~/.cache/foxprofile/chrome`. Set `FOXPROFILE_CHROME_HOME` to override.
+Default cache directories are `%LOCALAPPDATA%\foxprofile\chrome`, `~/Library/Caches/foxprofile/chrome`, or `~/.cache/foxprofile/chrome`. Set `RONCPROFILE_CHROME_HOME` (or legacy `FOXPROFILE_CHROME_HOME`) to override.
 
 ```python
 from chrome_engine import ChromeEngine

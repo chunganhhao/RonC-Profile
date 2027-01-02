@@ -23,7 +23,7 @@ python -m camoucat fetch                # download the browser; needed only to a
 
 python -m src.main                      # desktop app (pywebview + browser fallback) on a free loopback port
 python -m src.server [--port N] [--headed]   # API + web panel at /, no desktop window, browsers hidden
-python ronc_profile_mcp.py                # MCP over stdio (client of a running API; FOXPROFILE_URL / FOXPROFILE_API_TOKEN)
+python ronc_profile_mcp.py                # MCP over stdio (client of a running API; RONCPROFILE_URL / RONCPROFILE_API_TOKEN)
 
 ruff check src tests chrome_engine
 ruff format --check src tests chrome_engine
@@ -31,7 +31,7 @@ pytest                                  # tests + chrome_engine/tests; real-brow
 pytest tests/test_validation.py::test_parse_proxy_with_auth   # single test
 ```
 
-CI (`.github/workflows/ci.yml`) runs lint plus pytest on Windows/macOS/Linux × Python 3.10/3.12. `tests/e2e/*.py` are manual scripts against a real RonC Profile (browser + network) and are not part of pytest; see `tests/e2e/README.md`, and point them at a scratch `FOXPROFILE_DATA_DIR` / `FOXPROFILE_PROFILES_FILE`.
+CI (`.github/workflows/ci.yml`) runs lint plus pytest on Windows/macOS/Linux × Python 3.10/3.12. `tests/e2e/*.py` are manual scripts against a real RonC Profile (browser + network) and are not part of pytest; see `tests/e2e/README.md`, and point them at a scratch `RONCPROFILE_DATA_DIR` / `RONCPROFILE_PROFILES_FILE`.
 
 Run everything from the repo root: `profiles.json`, `camoufox_data/`, `logs/` and `.env` are resolved relative to the working directory.
 
@@ -49,9 +49,9 @@ Run everything from the repo root: `profiles.json`, `camoufox_data/`, `logs/` an
 
 **MCP is a REST client.** `src/mcp_server/server.py` defines the tools with `MCPServer` (mcp 2.x) and calls the REST API over HTTP. The same tools are also served over Streamable HTTP at `/mcp` (`api/mcp_http.py`), calling back into the API through `self_url` on loopback. A new capability therefore usually needs a REST route first, then an MCP tool. MCP deliberately has no delete tool.
 
-**Auth.** `FOXPROFILE_API_TOKEN` protects the REST routers, the web panel and `/mcp` (`/health` and `/info` stay public). `check_bind_safety` refuses to start on a non-loopback host without a 24+ character token. Without a token, `LocalOnlyGuard` blocks CSRF/DNS-rebinding requests from websites.
+**Auth.** `RONCPROFILE_API_TOKEN` (legacy `FOXPROFILE_API_TOKEN` fallback) protects the REST routers, the web panel and `/mcp` (`/health` and `/info` stay public). `check_bind_safety` refuses to start on a non-loopback host without a 24+ character token. Without a token, `LocalOnlyGuard` blocks CSRF/DNS-rebinding requests from websites.
 
-**Config** is read from `FOXPROFILE_*` env vars (and `.env`) at import time in `src/core/config.py`. Anything that must change it, like server mode defaulting `FOXPROFILE_HEADLESS=true`, has to set the env var before `src.core.config` is imported; runner subprocesses inherit it through the environment.
+**Config** is read from `RONCPROFILE_*` env vars (falling back to legacy `FOXPROFILE_*` via `src/core/env.py`) and `.env` at import time in `src/core/config.py`. Anything that must change it, like server mode defaulting `RONCPROFILE_HEADLESS=true`, has to set the env var before `src.core.config` is imported; runner subprocesses inherit it through the environment.
 
 **UI.** The panel is one static file, `src/web/index.html` (no build step, no external requests), served at `/` and rendered in both the browser and the `pywebview` desktop window; its design tokens are the CSS custom properties in `:root` and its strings live in its own `I18N` object (vi + en), not in `strings.py`. Fonts (Be Vietnam Pro, JetBrains Mono, OFL) ship in `src/assets/fonts/` and are served publicly at `/assets/fonts/{name}`.
 

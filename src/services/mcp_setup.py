@@ -7,7 +7,7 @@ import pathlib
 import sys
 from dataclasses import asdict, dataclass
 
-TOKEN_PLACEHOLDER = "<FOXPROFILE_API_TOKEN>"
+TOKEN_PLACEHOLDER = "<RONCPROFILE_API_TOKEN>"
 MCP_SCRIPT = pathlib.Path(__file__).resolve().parents[2] / "ronc_profile_mcp.py"
 
 
@@ -87,9 +87,9 @@ def build_configs(
         else "~/Library/Application Support/Claude/claude_desktop_config.json"
     )
     if local:
-        env = {"FOXPROFILE_URL": api_url or mcp_url.rsplit("/mcp", 1)[0]}
+        env = {"RONCPROFILE_URL": api_url or mcp_url.rsplit("/mcp", 1)[0]}
         if token:
-            env["FOXPROFILE_API_TOKEN"] = token
+            env["RONCPROFILE_API_TOKEN"] = token
         server = {
             "command": python or sys.executable,
             "args": [str(MCP_SCRIPT)],
@@ -101,8 +101,8 @@ def build_configs(
         args = ["-y", "mcp-remote", mcp_url]
         server = {"command": "npx", "args": args}
         if token:
-            args += ["--header", "Authorization:${FOXPROFILE_AUTH}"]
-            server["env"] = {"FOXPROFILE_AUTH": f"Bearer {token}"}
+            args += ["--header", "Authorization:${RONCPROFILE_AUTH}"]
+            server["env"] = {"RONCPROFILE_AUTH": f"Bearer {token}"}
     configs.append(
         ClientConfig(
             id="claude-desktop",

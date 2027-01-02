@@ -25,6 +25,7 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
 from ...core import config as app_config
+from ...core.env import env_get
 from .errors import TunnelError
 
 MAX_ARCHIVE_BYTES = 64 * 1024 * 1024  # 64 MiB
@@ -160,7 +161,7 @@ def _tool_lock(tool: str) -> threading.Lock:
 
 def tunnel_home() -> Path:
     """Return the resolved absolute root directory for tunnel binaries, configs, and runtime files."""
-    env_override = os.getenv("FOXPROFILE_TUNNEL_HOME", "").strip()
+    env_override = env_get("TUNNEL_HOME", "").strip()
     if env_override:
         return Path(env_override).resolve()
     cfg_override = getattr(app_config, "TUNNEL_HOME", "").strip()
@@ -216,7 +217,7 @@ def binary_path(tool: str, home: Path | None = None, *, plat: str | None = None)
 
 def allow_unmanaged_binaries() -> bool:
     """Return True only when the user explicitly opts into unverified pre-staged tunnel binaries."""
-    return os.getenv("FOXPROFILE_ALLOW_UNMANAGED_TUNNEL_BINARIES", "").strip().lower() in (
+    return env_get("ALLOW_UNMANAGED_TUNNEL_BINARIES", "").strip().lower() in (
         "1",
         "true",
         "yes",

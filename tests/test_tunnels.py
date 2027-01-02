@@ -3287,6 +3287,7 @@ def test_p1_4_binary_verification_pins_executable_sha256_and_unmanaged_opt_in(
     """P1-4: Missing receipt, tampered binary, or mismatched extracted exe digest fail closed unless explicitly opted in."""
     from src.services.tunnels import binaries as bin_mod
 
+    monkeypatch.delenv("RONCPROFILE_ALLOW_UNMANAGED_TUNNEL_BINARIES", raising=False)
     monkeypatch.delenv("FOXPROFILE_ALLOW_UNMANAGED_TUNNEL_BINARIES", raising=False)
 
     # 1. Catalog integrity: every asset pins a valid 64-hex binary_sha256

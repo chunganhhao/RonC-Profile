@@ -28,9 +28,9 @@ def main():
             "TOTP_VAULT_FILE": "totp_vault.json",
             "SECRETS_VAULT_FILE": "secrets_vault.json",
         }.items():
-            os.environ["FOXPROFILE_" + key] = str(root / name)
-        os.environ["FOXPROFILE_API_TOKEN"] = "fixture-token-" + "t" * 32
-        os.environ["FOXPROFILE_LANG"] = "en"
+            os.environ["RONCPROFILE_" + key] = str(root / name)
+        os.environ["RONCPROFILE_API_TOKEN"] = "fixture-token-" + "t" * 32
+        os.environ["RONCPROFILE_LANG"] = "en"
         data = {}
         for name, uid, group in [
             ("Studio Gmail", "studio@example.test", "Gmail"),

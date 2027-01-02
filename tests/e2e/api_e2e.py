@@ -2,15 +2,18 @@
 
 import hashlib
 import json
-import os
 import pathlib
+import sys
 import time
 import urllib.error
 import urllib.request
 
-BASE = os.getenv("FOXPROFILE_URL", "http://127.0.0.1:8000").rstrip("/") + "/api/v1"
-DATA = pathlib.Path(os.getenv("FOXPROFILE_DATA_DIR", "camoufox_data"))
-TOKEN = os.getenv("FOXPROFILE_API_TOKEN", "")
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2]))
+from src.core.env import env_get
+
+BASE = env_get("URL", "http://127.0.0.1:8000").rstrip("/") + "/api/v1"
+DATA = pathlib.Path(env_get("DATA_DIR", "camoufox_data"))
+TOKEN = env_get("API_TOKEN", "")
 HEADERS = {
     "Content-Type": "application/json",
     **({"Authorization": f"Bearer {TOKEN}"} if TOKEN else {}),

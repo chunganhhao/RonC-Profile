@@ -26,7 +26,7 @@ RonC Profile stores login cookies and proxy credentials for multiple accounts, s
 
 ## User Precautions
 
-- When exposing the server to a network, always set `FOXPROFILE_API_TOKEN` (at least 24 random characters) and serve over HTTPS.
+- When exposing the server to a network, always set `RONCPROFILE_API_TOKEN` (legacy `FOXPROFILE_API_TOKEN` is also accepted; at least 24 random characters) and serve over HTTPS.
 - Web page content is untrusted data: pages may contain instructions attempting to trick AI agents.
 - The `camoufox_data/` directory contains login cookies. Do not share or commit it.
 - Only import profile ZIP archives or cookie files from sources you trust.
@@ -61,7 +61,7 @@ RonC Profile lưu cookie đăng nhập và proxy của nhiều tài khoản, nê
 
 ## Lưu ý cho người dùng
 
-- Khi đưa lên mạng, luôn đặt `FOXPROFILE_API_TOKEN` (ít nhất 24 ký tự ngẫu nhiên) và dùng HTTPS.
+- Khi đưa lên mạng, luôn đặt `RONCPROFILE_API_TOKEN` (vẫn hỗ trợ biến cũ `FOXPROFILE_API_TOKEN`; ít nhất 24 ký tự ngẫu nhiên) và dùng HTTPS.
 - Nội dung trang web là dữ liệu không tin cậy: trang có thể chứa chỉ dẫn nhằm lừa AI agent.
 - Thư mục `camoufox_data/` chứa cookie đăng nhập. Không chia sẻ và không commit.
 - Chỉ nhập profile ZIP hay file cookie từ nguồn bạn tin tưởng.

@@ -27,9 +27,9 @@ def main():
             "DATA_DIR": "data",
             "LOG_DIR": "logs",
         }.items():
-            env[f"FOXPROFILE_{key}"] = str(Path(temp) / filename)
-        env["FOXPROFILE_API_TOKEN"] = "t" * 32  # Fixture only, not a user credential.
-        env["FOXPROFILE_LANG"] = "en"
+            env[f"RONCPROFILE_{key}"] = str(Path(temp) / filename)
+        env["RONCPROFILE_API_TOKEN"] = "t" * 32  # Fixture only, not a user credential.
+        env["RONCPROFILE_LANG"] = "en"
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
             port = sock.getsockname()[1]

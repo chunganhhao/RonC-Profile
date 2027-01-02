@@ -64,7 +64,9 @@ _MIN_HEADED_WINDOW_HEIGHT = 600
 
 def headed_window_scale() -> float:
     """Return the linear window scale factor for visible browsers (0.60 -> ~36% screen area)."""
-    raw = os.getenv("FOXPROFILE_WINDOW_SCALE", "").strip()
+    from src.core.env import env_get
+
+    raw = env_get("WINDOW_SCALE", "").strip()
     if not raw:
         return DEFAULT_HEADED_WINDOW_SCALE
     try:

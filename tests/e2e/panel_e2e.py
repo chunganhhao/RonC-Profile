@@ -4,14 +4,18 @@ import asyncio
 import contextlib
 import os
 import pathlib
+import sys
 
 from camoucat.async_api import AsyncCamoucat
 
 OUT_DIR = pathlib.Path(os.getenv("E2E_OUT", "e2e-output"))
 OUT_DIR.mkdir(exist_ok=True)
 
-URL = os.getenv("FOXPROFILE_URL", "http://127.0.0.1:8000").rstrip("/") + "/"
-TOKEN = os.environ.get("FOXPROFILE_API_TOKEN", "")
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2]))
+from src.core.env import env_get  # noqa: E402
+
+URL = env_get("URL", "http://127.0.0.1:8000").rstrip("/") + "/"
+TOKEN = env_get("API_TOKEN", "")
 OUT = str(OUT_DIR)
 errors = []
 
@@ -24,7 +28,7 @@ def reset():
         ("DELETE", "/api/v1/profiles/panel-demo"),
     ):
         req = urllib.request.Request(
-            os.getenv("FOXPROFILE_URL", "http://127.0.0.1:8000").rstrip("/") + path,
+            env_get("URL", "http://127.0.0.1:8000").rstrip("/") + path,
             method=method,
             headers={"Authorization": "Bearer " + TOKEN},
         )

@@ -298,7 +298,9 @@ def test_ignore_dotenv_isolates_tests_and_subprocesses(tmp_path):
     )
     code = "from src.core import config; print(config.DATA_DIR)"
 
-    env_base = {k: v for k, v in os.environ.items() if not k.startswith("FOXPROFILE_")}
+    env_base = {
+        k: v for k, v in os.environ.items() if not k.startswith(("RONCPROFILE_", "FOXPROFILE_"))
+    }
     env_base["PYTHONPATH"] = str(repo_root)
 
     loaded = subprocess.run(
@@ -843,8 +845,11 @@ def test_root_conftest_overrides_ignore_dotenv_zero_and_scrubs_inherited_storage
         "import os, subprocess, sys\n"
         "from src.core import config\n"
         "def test_iso():\n"
+        "    assert os.environ.get('RONCPROFILE_IGNORE_DOTENV') == '1'\n"
         "    assert os.environ.get('FOXPROFILE_IGNORE_DOTENV') == '1'\n"
+        "    assert 'RONCPROFILE_DATA_DIR' not in os.environ\n"
         "    assert 'FOXPROFILE_DATA_DIR' not in os.environ\n"
+        "    assert 'RONCPROFILE_PROFILES_FILE' not in os.environ\n"
         "    assert 'FOXPROFILE_PROFILES_FILE' not in os.environ\n"
         "    assert config.DATA_DIR == 'camoufox_data'\n"
         "    assert config.PROFILES_FILE == 'profiles.json'\n"
@@ -857,10 +862,15 @@ def test_root_conftest_overrides_ignore_dotenv_zero_and_scrubs_inherited_storage
     )
 
     poisoned_env = {
-        **{k: v for k, v in os.environ.items() if not k.startswith("FOXPROFILE_")},
+        **{
+            k: v for k, v in os.environ.items() if not k.startswith(("RONCPROFILE_", "FOXPROFILE_"))
+        },
         "PYTHONPATH": str(repo_root),
+        "RONCPROFILE_IGNORE_DOTENV": "0",
         "FOXPROFILE_IGNORE_DOTENV": "0",
+        "RONCPROFILE_DATA_DIR": "/Volumes/FAKE_EXPORTED/data",
         "FOXPROFILE_DATA_DIR": "/Volumes/FAKE_EXPORTED/data",
+        "RONCPROFILE_PROFILES_FILE": "/Volumes/FAKE_EXPORTED/profiles.json",
         "FOXPROFILE_PROFILES_FILE": "/Volumes/FAKE_EXPORTED/profiles.json",
     }
     res = subprocess.run(
@@ -880,7 +890,9 @@ def test_root_conftest_overrides_ignore_dotenv_zero_and_scrubs_inherited_storage
         "srv.main()\n"
     )
     srv_env = {
-        **{k: v for k, v in os.environ.items() if not k.startswith("FOXPROFILE_")},
+        **{
+            k: v for k, v in os.environ.items() if not k.startswith(("RONCPROFILE_", "FOXPROFILE_"))
+        },
         "PYTHONPATH": str(repo_root),
     }
     res_srv_on = subprocess.run(
@@ -910,12 +922,21 @@ def test_root_conftest_overrides_ignore_dotenv_zero_and_scrubs_inherited_storage
     res_srv_off = subprocess.run(
         [sys.executable, "-c", srv_probe],
         cwd=synthetic,
-        env={**srv_env, "FOXPROFILE_IGNORE_DOTENV": "1"},
+        env={**srv_env, "RONCPROFILE_IGNORE_DOTENV": "1"},
         capture_output=True,
         text=True,
         check=True,
     )
     assert "DEFAULT" in res_srv_off.stdout
+    res_srv_off_legacy = subprocess.run(
+        [sys.executable, "-c", srv_probe],
+        cwd=synthetic,
+        env={**srv_env, "FOXPROFILE_IGNORE_DOTENV": "1"},
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "DEFAULT" in res_srv_off_legacy.stdout
 
     # Verify BOTH repo collection orders scrub inherited production storage overrides.
     for order in (["chrome_engine/tests", "tests"], ["tests", "chrome_engine/tests"]):
@@ -924,7 +945,9 @@ def test_root_conftest_overrides_ignore_dotenv_zero_and_scrubs_inherited_storage
             "class Hook:\n"
             "    def pytest_collection_modifyitems(self, items):\n"
             "        from src.core import config\n"
+            "        assert os.environ.get('RONCPROFILE_IGNORE_DOTENV') == '1'\n"
             "        assert os.environ.get('FOXPROFILE_IGNORE_DOTENV') == '1'\n"
+            "        assert 'RONCPROFILE_DATA_DIR' not in os.environ\n"
             "        assert 'FOXPROFILE_DATA_DIR' not in os.environ\n"
             "        assert config.DATA_DIR == 'camoufox_data'\n"
             f"rc = pytest.main(['-o', 'pythonpath=.', '--import-mode=importlib', '--collect-only', '-q', {order[0]!r}, {order[1]!r}], plugins=[Hook()])\n"

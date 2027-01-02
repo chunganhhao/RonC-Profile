@@ -2,7 +2,7 @@
 
     python -m src.server [--host 127.0.0.1] [--port 8000]
 
-Exposing it beyond this machine requires FOXPROFILE_API_TOKEN.
+Exposing it beyond this machine requires RONCPROFILE_API_TOKEN (legacy FOXPROFILE_API_TOKEN is also accepted).
 """
 
 import argparse
@@ -14,8 +14,8 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="RonC Profile server (API + web panel)")
-    parser.add_argument("--host", help="Interface to listen on (default: FOXPROFILE_API_HOST)")
-    parser.add_argument("--port", type=int, help="Port (default: FOXPROFILE_API_PORT)")
+    parser.add_argument("--host", help="Interface to listen on (default: RONCPROFILE_API_HOST)")
+    parser.add_argument("--port", type=int, help="Port (default: RONCPROFILE_API_PORT)")
     parser.add_argument(
         "--headed",
         action="store_true",
@@ -23,17 +23,19 @@ def main() -> None:
     )
     args = parser.parse_args()
 
+    from src.core.env import env_get, env_set, env_setdefault
+
     # Must be decided before src.core.config is imported; runner subprocesses
-    # inherit it through the environment. Load .env first so its
-    # FOXPROFILE_HEADLESS (e.g. "virtual") wins over the server default.
-    if os.getenv("FOXPROFILE_IGNORE_DOTENV") != "1":
+    # inherit it through the environment. Load .env first so an explicit
+    # RONCPROFILE_HEADLESS / legacy FOXPROFILE_HEADLESS (e.g. "virtual") wins.
+    if env_get("IGNORE_DOTENV") != "1":
         from dotenv import load_dotenv
 
         load_dotenv()
     if args.headed:
-        os.environ["FOXPROFILE_HEADLESS"] = "false"
+        env_set("HEADLESS", "false")
     else:
-        os.environ.setdefault("FOXPROFILE_HEADLESS", "true")
+        env_setdefault("HEADLESS", "true")
 
     import uvicorn
 

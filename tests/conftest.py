@@ -31,5 +31,6 @@ def isolate_tunnel_home(monkeypatch, tmp_path):
     # Tunnel configs, binaries, and runtime files must never touch host state.
     from src.core import config
 
+    monkeypatch.delenv("RONCPROFILE_TUNNEL_HOME", raising=False)
     monkeypatch.delenv("FOXPROFILE_TUNNEL_HOME", raising=False)
     monkeypatch.setattr(config, "TUNNEL_HOME", str(tmp_path / "tunnels_data"))

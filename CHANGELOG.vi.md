@@ -11,6 +11,10 @@
 - Thêm Docker Compose cho Linux amd64. Chỉ đưa mã và tài nguyên cần thiết vào image; giữ seccomp/AppArmor mặc định. Một container giữ khóa trên volume riêng, dọn symlink khóa cũ và kiểm tra Camoucat, fpgen, GeoIP trước khi mở API. Xem [hướng dẫn](docs/DEPLOY.vi.md).
 - CI kiểm tra từng layer, chạy thử API và nạp lại image đã lưu trên PR. Chạy thủ công không phát hành. Chỉ commit hiện tại của main cập nhật `:main` và `:latest` trên GHCR; bản ổn định `vX.Y.Z` chỉ phát hành `:X.Y.Z`, không cập nhật tag chung cho cả dòng minor. Đồng tác giả với `@haiphamhoang` (PR #102).
 
+### Thay đổi
+
+- Chuyển tiền tố biến môi trường chính sang `RONCPROFILE_*` trên cấu hình runtime, entrypoint server/desktop, service browser/core/tunnel, cấu hình MCP, Docker/Compose và tài liệu, đồng thời giữ fallback tương thích ngược đầy đủ sang biến cũ `FOXPROFILE_*` qua `src/core/env.py` (đường dẫn dữ liệu/cache và khóa `localStorage` giữ nguyên).
+
 ### Sửa
 
 - Dọn an toàn các transient lock symlink của Camoufox trên Linux (`lock`, `SingletonLock`, `SingletonCookie`, `SingletonSocket`) dưới profile lease độc quyền, đồng thời giữ nguyên cơ chế fail-closed cho symlinked root, symlink ngoài danh sách cho phép và kiểm tra active-lock khi backup/migration (#138).

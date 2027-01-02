@@ -43,7 +43,7 @@
 RonC Profile giúp quản lý các profile trình duyệt chống phát hiện ngay trên máy cá nhân hoặc VPS — giải pháp tự host thay thế các antidetect browser trả phí như GoLogin, GPM hay MoreLogin. Mỗi profile tách biệt hoàn toàn fingerprint thiết bị, cookie, proxy, timezone, locale và extension Chromium. Engine mặc định chạy trên **Camoufox / Camoucat** ([camoucat](https://github.com/daijro/camoucat) + [camoucore](https://github.com/CamouBrowser/camoucore), Firefox 159) giả lập ở tầng mã nguồn; đồng thời tích hợp sẵn engine **Chrome** dùng [Fury](https://github.com/furyteamtop/fury-antidetect-browser) (Chromium 158 mặc định trên macOS Apple Silicon, 159 đã staging cho macOS &amp; Windows) và [fingerprint-chromium](https://github.com/adryfish/fingerprint-chromium) (Chromium 148, mặc định trên Windows/Linux và legacy).
 
 > [!NOTE]
-> RonC Profile được fork từ [FoxProfile](https://github.com/chienbm98/foxprofile) của [chienbm98](https://github.com/chienbm98) (giấy phép MIT). Thông tin tác giả gốc, bản quyền và giấy phép MIT được giữ nguyên; xem [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) để biết đầy đủ các nguồn upstream và license bên thứ ba. Các biến cấu hình (`FOXPROFILE_*`), đường dẫn dữ liệu và remote `origin` vẫn giữ tương thích.
+> RonC Profile được fork từ [FoxProfile](https://github.com/chienbm98/foxprofile) của [chienbm98](https://github.com/chienbm98) (giấy phép MIT). Thông tin tác giả gốc, bản quyền và giấy phép MIT được giữ nguyên; xem [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) để biết đầy đủ các nguồn upstream và license bên thứ ba. Các biến cấu hình cũ (`FOXPROFILE_*` fallback) và đường dẫn dữ liệu vẫn giữ tương thích.
 
 ## Mục lục
 
@@ -119,7 +119,7 @@ python -m camoucat fetch
 | **Cài shortcut & icon 1 lệnh** | `python -m src.desktop_shortcut` — cài **RonC Profile** kèm logo RC vào Applications (launcher Mach-O native trên macOS), Start Menu/Desktop (Windows) hoặc app menu Linux (X11 &amp; Wayland) |
 | **Chế độ server (VPS / ẩn)** | `python -m src.server` — mặc định `http://127.0.0.1:8000` (tài liệu Swagger tại `/docs`) |
 
-App desktop mở API trên cổng loopback trống ngẫu nhiên (đổi bằng `--port`). Đặt `FOXPROFILE_LANG=vi` để mặc định dùng tiếng Việt.
+App desktop mở API trên cổng loopback trống ngẫu nhiên (đổi bằng `--port`). Đặt `RONCPROFILE_LANG=vi` để mặc định dùng tiếng Việt.
 
 ## Kho hợp nhất & 2FA Authenticator
 
@@ -153,20 +153,20 @@ Chạy headless trên VPS, không cần cửa sổ desktop:
 
 ```bash
 python -m src.server                     # http://127.0.0.1:8000
-python -m src.server --host 0.0.0.0      # mở ra mạng: BẮT BUỘC đặt FOXPROFILE_API_TOKEN
+python -m src.server --host 0.0.0.0      # mở ra mạng: BẮT BUỘC đặt RONCPROFILE_API_TOKEN
 ```
 
 Truy cập `http://<địa-chỉ>:8000/` để dùng đầy đủ web panel Obra Nova — tạo, sửa, mở/dừng, quản lý cookie/kho mật khẩu/proxy và **điều khiển màn hình trình duyệt chạy ẩn từ xa** (click, gõ, cuộn trang, chuyển tab, giải captcha).
 
 ![Xem màn hình từ xa](docs/images/panel-viewer.png)
 
-**Bảo mật:** khi lắng nghe ngoài `127.0.0.1`, server **từ chối khởi động** nếu thiếu `FOXPROFILE_API_TOKEN` (tối thiểu 24 ký tự). Web panel, REST API và MCP dùng chung token này:
+**Bảo mật:** khi lắng nghe ngoài `127.0.0.1`, server **từ chối khởi động** nếu thiếu `RONCPROFILE_API_TOKEN` (tối thiểu 24 ký tự). Web panel, REST API và MCP dùng chung token này:
 
 ```bash
 python -c "import secrets; print(secrets.token_urlsafe(32))"
 ```
 
-Khi chạy VPS, hãy đặt sau reverse proxy HTTPS (Caddy, Nginx) để không gửi token dạng chữ thường. Trên Linux không màn hình, đặt `FOXPROFILE_HEADLESS=virtual` (cần `xvfb`) để chạy trên màn hình ảo thay cho headless thường. Hướng dẫn đầy đủ (Docker Compose, Ubuntu, systemd, nginx, HTTPS, lưu ý GTK/token trên Linux): [docs/DEPLOY.vi.md](docs/DEPLOY.vi.md).
+Khi chạy VPS, hãy đặt sau reverse proxy HTTPS (Caddy, Nginx) để không gửi token dạng chữ thường. Trên Linux không màn hình, đặt `RONCPROFILE_HEADLESS=virtual` (cần `xvfb`) để chạy trên màn hình ảo thay cho headless thường. Hướng dẫn đầy đủ (Docker Compose, Ubuntu, systemd, nginx, HTTPS, lưu ý GTK/token trên Linux): [docs/DEPLOY.vi.md](docs/DEPLOY.vi.md).
 
 ## MCP: cho AI điều khiển trình duyệt
 
@@ -228,7 +228,7 @@ Mở **VPN Tunnels** ở thanh bên để chạy tunnel userspace (không cần 
 - **VPN Free nhanh (Cloudflare WARP · `usque` v5.0.0, MIT):** Miễn phí, không cần tài khoản. Đi qua Cloudflare Anycast gần nhất (không chọn được quốc gia; IP datacenter dùng chung). Lần đăng ký đầu yêu cầu xác nhận điều khoản (ToS). Chỉ khuyến nghị trên máy 1 user hoặc container cô lập: upstream `usque` v5.0.0 chỉ nhận xác thực proxy loopback qua cờ CLI `-u`/`-w` (WireGuard `wireproxy` đọc xác thực hoàn toàn từ file cấu hình `0600`).
 - **WireGuard `.conf` riêng từng profile (`wireproxy` v1.1.3, ISC):** Nhập file `.conf` từ Proton VPN Free (1 kết nối đồng thời/tài khoản free), Mullvad / Proton Plus / Surfshark / IVPN, hoặc VPS tự host (VD: `wg-easy` / Golden VPN). Mỗi profile mở 1 cổng proxy loopback `127.0.0.1:<port>` có xác thực riêng.
 
-Binary chỉ tải khi **người dùng bấm xác nhận**, kiểm tra SHA-256 ghim cứng (`FOXPROFILE_TUNNEL_HOME`, mặc định `/data/tunnels` trong Docker; giữ thư mục tùy chỉnh ngoài repo git). Trình đọc `.conf` từ chối shell hook (`PreUp`/`PostUp`/`PreDown`/`PostDown`), biến môi trường `$ENV`, và các section ngoài `[Interface]`/`[Peer]`. `PrivateKey` lưu cục bộ (`0600` trên POSIX), API không bao giờ trả lại và luôn bị loại khỏi ZIP export.
+Binary chỉ tải khi **người dùng bấm xác nhận**, kiểm tra SHA-256 ghim cứng (`RONCPROFILE_TUNNEL_HOME`, mặc định `/data/tunnels` trong Docker; giữ thư mục tùy chỉnh ngoài repo git). Trình đọc `.conf` từ chối shell hook (`PreUp`/`PostUp`/`PreDown`/`PostDown`), biến môi trường `$ENV`, và các section ngoài `[Interface]`/`[Peer]`. `PrivateKey` lưu cục bộ (`0600` trên POSIX), API không bao giờ trả lại và luôn bị loại khỏi ZIP export.
 
 ## Quản lý core an toàn
 
@@ -236,13 +236,13 @@ Mở **Quản lý core** ở thanh bên. Danh sách kiểm kê chỉ đọc. T�
 
 Muốn áp dụng cần **profile đã dừng**, core đã staging **cùng engine** và xác nhận riêng **backup cục bộ** lẫn **áp dụng**. App kiểm tra backup trước rồi chỉ đổi trường `core_version` cho lần mở sau; không khởi chạy browser hay reset fingerprint. App từ chối khi profile đang bận, có file khóa, dữ liệu đổi giữa chừng hoặc bạn chọn hạ phiên bản.
 
-Camoufox/Camoucat hỗ trợ tải core trên macOS arm64, Linux x64 và Windows x64. Dùng thư mục `FOXPROFILE_CORE_HOME` riêng cho từng máy. Khi cache đang dùng trống, profile mới chưa gắn phiên bản có thể dùng core mặc định đã xác minh trong thư mục staging. Profile đã gắn `core_version` sẽ không tự chuyển sang bản khác nếu thiếu runtime. **Windows chỉ hỗ trợ xem và tải core** cho đến khi app kiểm tra được quyền riêng tư của bản backup.
+Camoufox/Camoucat hỗ trợ tải core trên macOS arm64, Linux x64 và Windows x64. Dùng thư mục `RONCPROFILE_CORE_HOME` riêng cho từng máy. Khi cache đang dùng trống, profile mới chưa gắn phiên bản có thể dùng core mặc định đã xác minh trong thư mục staging. Profile đã gắn `core_version` sẽ không tự chuyển sang bản khác nếu thiếu runtime. **Windows chỉ hỗ trợ xem và tải core** cho đến khi app kiểm tra được quyền riêng tư của bản backup.
 
 **Thiếu Camoufox 158:** Trên macOS/Linux, nếu profile **chưa gắn phiên bản** và `compatibility.ini` ghi nhận `158.0.1-beta.41`, bạn có thể chọn **Backup và áp dụng** để chuyển sang `159.0-beta.48` đã tải, ngay cả khi không còn tệp thực thi cũ. Chỉ tải core thì dữ liệu chưa chuyển. Giữ nguyên dữ liệu đến lần mở đầu tiên. Muốn phục hồi thủ công vẫn cần **snapshot cũ và runtime cũ tương ứng**.
 
 Backup chứa cookie và dữ liệu đăng nhập — tuyệt đối không commit hay tải lên cloud. Đặt backup tách biệt với staging, cache đang dùng và dữ liệu profile. Trên POSIX, thư mục backup có quyền `0700`, tệp có quyền `0600`. Bạn cần khôi phục thủ công.
 
-`FOXPROFILE_CORE_HOME` và `FOXPROFILE_CORE_BACKUP_HOME` cho phép đặt riêng đường dẫn staging và backup. Với đường dẫn chưa đặt, ứng dụng dùng thư mục tương ứng (`core-staging` hoặc `core-backups`) trong `/Volumes/KINGSTON/RonC-Profile-Storage/` nếu chưa đặt `FOXPROFILE_CHROME_HOME` và có quyền ghi vào `/Volumes/KINGSTON`. Nếu không, thư mục đó nằm cạnh cache của engine Chrome. Xem đường dẫn thực tế trong `storage_home` và `backup_home` của `GET /api/v1/cores`.
+`RONCPROFILE_CORE_HOME` và `RONCPROFILE_CORE_BACKUP_HOME` cho phép đặt riêng đường dẫn staging và backup. Với đường dẫn chưa đặt, ứng dụng dùng thư mục tương ứng (`core-staging` hoặc `core-backups`) trong `/Volumes/KINGSTON/RonC-Profile-Storage/` nếu chưa đặt `RONCPROFILE_CHROME_HOME` và có quyền ghi vào `/Volumes/KINGSTON`. Nếu không, thư mục đó nằm cạnh cache của engine Chrome. Xem đường dẫn thực tế trong `storage_home` và `backup_home` của `GET /api/v1/cores`.
 
 ## Cookie và fingerprint
 
@@ -256,24 +256,24 @@ Bấm nút cookie trên profile đang dừng để mở **Cookie & fingerprint**
 
 ## Cấu hình
 
-Mọi biến đều tùy chọn. Sao chép `.env.example` thành `.env` để ghi đè:
+Mọi biến đều tùy chọn. Sao chép `.env.example` thành `.env` để ghi đè (biến cũ `FOXPROFILE_*` vẫn được hỗ trợ làm fallback):
 
 | Biến | Mặc định | Ý nghĩa |
 | --- | --- | --- |
-| `FOXPROFILE_LANG` | `en` | Ngôn ngữ giao diện: `en` hoặc `vi` |
-| `FOXPROFILE_PROFILES_FILE` | `profiles.json` | Tệp danh sách profile |
-| `FOXPROFILE_PREFERENCES_FILE` | `preferences.json` | Tùy chọn giao diện lưu lại (ngôn ngữ, theme, màu nhấn, số dòng/trang, kích thước cửa sổ) |
-| `FOXPROFILE_DATA_DIR` | `camoufox_data` | Thư mục gốc chứa dữ liệu từng profile |
-| `FOXPROFILE_LOG_DIR` | `logs` | Thư mục log theo ngày |
-| `FOXPROFILE_LOG_LEVEL` | `INFO` | Mức log (`DEBUG`, `INFO`, `WARNING`, `ERROR`) |
-| `FOXPROFILE_PROXY_TIMEOUT` | `10` | Thời gian chờ kiểm tra proxy (giây) |
-| `FOXPROFILE_LAUNCH_TIMEOUT` | `90` | Thời gian chờ trình duyệt mở xong (giây) |
-| `FOXPROFILE_HEADLESS` | `false` (`true` ở chế độ server) | `true`, `false` hoặc `virtual` (Linux + Xvfb) |
-| `FOXPROFILE_WINDOW_SCALE` | `0.60` | Tỷ lệ thu phóng cửa sổ trình duyệt (`0.45`–`1.0`) |
-| `FOXPROFILE_RESTORE_TABS` | `true` | Mở lại các tab của phiên trước |
-| `FOXPROFILE_API_TOKEN` | *(trống)* | Token chung cho API, web panel và MCP (bắt buộc khi bind ngoài `127.0.0.1`) |
-| `FOXPROFILE_API_HOST` / `FOXPROFILE_API_PORT` | `127.0.0.1` / `8000` | Địa chỉ và cổng API |
-| `FOXPROFILE_CORE_HOME` / `FOXPROFILE_CORE_BACKUP_HOME` | *(KINGSTON hoặc cạnh cache engine)* | Đổi vị trí staging và backup riêng tư của core |
+| `RONCPROFILE_LANG` | `en` | Ngôn ngữ giao diện: `en` hoặc `vi` |
+| `RONCPROFILE_PROFILES_FILE` | `profiles.json` | Tệp danh sách profile |
+| `RONCPROFILE_PREFERENCES_FILE` | `preferences.json` | Tùy chọn giao diện lưu lại (ngôn ngữ, theme, màu nhấn, số dòng/trang, kích thước cửa sổ) |
+| `RONCPROFILE_DATA_DIR` | `camoufox_data` | Thư mục gốc chứa dữ liệu từng profile |
+| `RONCPROFILE_LOG_DIR` | `logs` | Thư mục log theo ngày |
+| `RONCPROFILE_LOG_LEVEL` | `INFO` | Mức log (`DEBUG`, `INFO`, `WARNING`, `ERROR`) |
+| `RONCPROFILE_PROXY_TIMEOUT` | `10` | Thời gian chờ kiểm tra proxy (giây) |
+| `RONCPROFILE_LAUNCH_TIMEOUT` | `90` | Thời gian chờ trình duyệt mở xong (giây) |
+| `RONCPROFILE_HEADLESS` | `false` (`true` ở chế độ server) | `true`, `false` hoặc `virtual` (Linux + Xvfb) |
+| `RONCPROFILE_WINDOW_SCALE` | `0.60` | Tỷ lệ thu phóng cửa sổ trình duyệt (`0.45`–`1.0`) |
+| `RONCPROFILE_RESTORE_TABS` | `true` | Mở lại các tab của phiên trước |
+| `RONCPROFILE_API_TOKEN` | *(trống)* | Token chung cho API, web panel và MCP (bắt buộc khi bind ngoài `127.0.0.1`) |
+| `RONCPROFILE_API_HOST` / `RONCPROFILE_API_PORT` | `127.0.0.1` / `8000` | Địa chỉ và cổng API |
+| `RONCPROFILE_CORE_HOME` / `RONCPROFILE_CORE_BACKUP_HOME` | *(KINGSTON hoặc cạnh cache engine)* | Đổi vị trí staging và backup riêng tư của core |
 
 **Định dạng proxy:** `host:port`, `http://`, `https://`, `socks4://`, `socks5://` (kèm `user:pass@`), hoặc `host:port:user:pass`. Để trống là kết nối trực tiếp.
 
@@ -294,7 +294,7 @@ logs/foxprofile_YYYYMMDD.log                   log theo ngày
 
 ## REST API
 
-Tiền tố: `/api/v1` (tài liệu tương tác OpenAPI / Swagger tại `/docs`). Khi đặt `FOXPROFILE_API_TOKEN`, mọi endpoint trừ `/health` và `/info` cần header `Authorization: Bearer <token>`.
+Tiền tố: `/api/v1` (tài liệu tương tác OpenAPI / Swagger tại `/docs`). Khi đặt `RONCPROFILE_API_TOKEN`, mọi endpoint trừ `/health` và `/info` cần header `Authorization: Bearer <token>`.
 
 ```bash
 # Tạo profile macOS có proxy (thêm "engine": "chrome" để dùng Chromium; mặc định "camoufox").
@@ -340,7 +340,7 @@ curl "http://127.0.0.1:8000/api/v1/profiles/tiktok-us-02/cookies?format=netscape
 | **Core** | `GET /cores`, `POST /cores/{stage,activate,prune}` | Kiểm kê, tải đồng bộ, backup và áp dụng, dọn dẹp |
 | **Tải core chạy nền** | `POST /cores/stage/start`, `GET /cores/stage/status`, `POST /cores/stage/cancel` | Dùng cùng nội dung yêu cầu như Stage. Đối chiếu ID khi xem trạng thái và gửi `{"job_id":"<id>"}` để chỉ hủy đúng lượt tải. Nếu bỏ trống nội dung yêu cầu hủy, app sẽ hủy lượt đang chạy, kể cả lượt do tab khác bắt đầu. |
 | **MCP** | `GET /mcp/setup?base_url=...` | Cấu hình MCP dán sẵn cho từng AI app |
-| **Cập nhật** | `GET /updates?refresh=false` | Kiểm tra bản mới read-only qua GitHub Releases (cache 6h; `FOXPROFILE_UPDATE_CHECK=false` tắt cả tự động lẫn thủ công) |
+| **Cập nhật** | `GET /updates?refresh=false` | Kiểm tra bản mới read-only qua GitHub Releases (cache 6h; `RONCPROFILE_UPDATE_CHECK=false` tắt cả tự động lẫn thủ công) |
 
 </details>
 

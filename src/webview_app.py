@@ -723,12 +723,14 @@ def main() -> None:
     parser.add_argument("--webview", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
 
-    # Respect an explicit FOXPROFILE_HEADLESS in .env; otherwise show browser windows.
-    if os.getenv("FOXPROFILE_IGNORE_DOTENV") != "1":
+    from src.core.env import env_get, env_setdefault
+
+    # Respect an explicit RONCPROFILE_HEADLESS / legacy FOXPROFILE_HEADLESS in .env; otherwise show browser windows.
+    if env_get("IGNORE_DOTENV") != "1":
         from dotenv import load_dotenv
 
         load_dotenv()
-    os.environ.setdefault("FOXPROFILE_HEADLESS", "false")
+    env_setdefault("HEADLESS", "false")
 
     import uvicorn
 

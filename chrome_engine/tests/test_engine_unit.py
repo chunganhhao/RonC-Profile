@@ -1793,6 +1793,7 @@ def test_chrome_engine_guest_skips_regular_profile_window_placement(tmp_path, mo
 
 
 def test_default_sandbox_matrix_and_env_override(tmp_path, monkeypatch):
+    monkeypatch.delenv("RONCPROFILE_CHROME_SANDBOX", raising=False)
     monkeypatch.delenv("FOXPROFILE_CHROME_SANDBOX", raising=False)
 
     # macOS and Windows stay sandboxed by default regardless of Linux sysctl files.
@@ -2007,7 +2008,7 @@ def test_linux_sandbox_crash_raises_actionable_apparmor_error(tmp_path, monkeypa
         asyncio.run(eng.start())
     msg = str(exc_info.value)
     assert "Linux sandbox error" in msg
-    assert "FOXPROFILE_CHROME_SANDBOX=0" in msg
+    assert "RONCPROFILE_CHROME_SANDBOX=0" in msg
     assert "apparmor_restrict_unprivileged_userns=1" not in msg
 
     # unprivileged_userns_clone=0 reports that exact sysctl reason.
@@ -2027,7 +2028,7 @@ def test_linux_sandbox_crash_raises_actionable_apparmor_error(tmp_path, monkeypa
     clone_msg = str(exc_clone_info.value)
     assert "kernel.unprivileged_userns_clone=0" in clone_msg
     assert "apparmor_restrict_unprivileged_userns=1" not in clone_msg
-    assert "FOXPROFILE_CHROME_SANDBOX=0" in clone_msg
+    assert "RONCPROFILE_CHROME_SANDBOX=0" in clone_msg
 
     # Classifier requires a sandbox-specific marker rather than host sysctl alone.
     apparmor_path.write_text("1\n", encoding="ascii")
@@ -2068,7 +2069,7 @@ def test_linux_sandbox_crash_raises_actionable_apparmor_error(tmp_path, monkeypa
     assert "failed to start because Linux restricts" not in oom_msg
     assert "if this abort is sandbox-related" in oom_msg
     assert "kernel.apparmor_restrict_unprivileged_userns=1" in oom_msg
-    assert "FOXPROFILE_CHROME_SANDBOX=0" in oom_msg
+    assert "RONCPROFILE_CHROME_SANDBOX=0" in oom_msg
     assert oom_err in chrome_runner._compact(exc_oom_info.value, 220)
 
     # Ambiguous SIGABRT preserves original error first and includes conditional AppArmor hint.
@@ -2093,7 +2094,7 @@ def test_linux_sandbox_crash_raises_actionable_apparmor_error(tmp_path, monkeypa
     assert sigabrt_msg.startswith(ambig_err)
     assert "if this abort is sandbox-related" in sigabrt_msg
     assert "kernel.apparmor_restrict_unprivileged_userns=1" in sigabrt_msg
-    assert "FOXPROFILE_CHROME_SANDBOX=0" in sigabrt_msg
+    assert "RONCPROFILE_CHROME_SANDBOX=0" in sigabrt_msg
     assert "AppArmor" in sigabrt_msg and "userns" in sigabrt_msg
 
     # SIGABRT without userns restriction is left as the original error.

@@ -53,12 +53,17 @@ jobs:
       - name: Check Compose ignores unrelated shell credentials
         env:
           GITHUB_TOKEN: ambient-sentinel
-          FOXPROFILE_API_TOKEN: compose-test-token-at-least-24-chars
+          RONCPROFILE_API_TOKEN: compose-test-token-at-least-24-chars
         run: |
           set -euo pipefail
           docker compose -f docker-compose.example.yml config --format json |
             jq -e '.services["ronc-profile"].environment |
-              .FOXPROFILE_API_TOKEN == env.FOXPROFILE_API_TOKEN and
+              .RONCPROFILE_API_TOKEN == env.RONCPROFILE_API_TOKEN and
+              (has("GITHUB_TOKEN") | not) and (tostring | contains("ambient-sentinel") | not)'
+          env -u RONCPROFILE_API_TOKEN FOXPROFILE_API_TOKEN=legacy-compose-token-24-chars \
+            docker compose -f docker-compose.example.yml config --format json |
+            jq -e '.services["ronc-profile"].environment |
+              .RONCPROFILE_API_TOKEN == "legacy-compose-token-24-chars" and
               (has("GITHUB_TOKEN") | not) and (tostring | contains("ambient-sentinel") | not)'
 
       - name: Seed synthetic build-context exclusions
@@ -149,7 +154,7 @@ jobs:
           docker run -d --name ronc-smoke \
             -p 127.0.0.1:18000:8000 \
             -v "$SMOKE_DATA:/data" \
-            -e FOXPROFILE_API_TOKEN=smoke-test-token-at-least-24-chars \
+            -e RONCPROFILE_API_TOKEN=smoke-test-token-at-least-24-chars \
             -e RONC_PROFILE_PYTHON=/bin/true \
             ronc-profile:smoke >/dev/null
 

@@ -138,7 +138,8 @@ def create_app(
         title="RonC Profile API",
         description=(
             "REST API for RonC Profile (dual-engine anti-detect browser profile manager). When "
-            "FOXPROFILE_API_TOKEN is set, send it as `Authorization: Bearer <token>`."
+            "RONCPROFILE_API_TOKEN (or legacy FOXPROFILE_API_TOKEN) is set, send it as "
+            "`Authorization: Bearer <token>`."
         ),
         version=VERSION,
     )

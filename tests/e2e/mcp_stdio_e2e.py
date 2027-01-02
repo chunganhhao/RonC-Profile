@@ -13,9 +13,12 @@ import urllib.request
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
-BASE = os.getenv("FOXPROFILE_URL", "http://127.0.0.1:8000").rstrip("/")
-TOKEN = os.environ.get("FOXPROFILE_API_TOKEN", "")
 ROOT = str(pathlib.Path(__file__).resolve().parents[2])
+sys.path.insert(0, ROOT)
+from src.core.env import env_get  # noqa: E402
+
+BASE = env_get("URL", "http://127.0.0.1:8000").rstrip("/")
+TOKEN = env_get("API_TOKEN", "")
 ENGINE = os.getenv("E2E_ENGINE", "chrome")
 HOST_OS = {"win32": "windows", "darwin": "macos"}.get(sys.platform, "linux")
 OS_TYPE = os.getenv("E2E_OS_TYPE", HOST_OS)
@@ -69,7 +72,7 @@ async def main():
         command=sys.executable,
         args=["-m", "src.mcp_server"],
         cwd=ROOT,
-        env={**os.environ, "FOXPROFILE_URL": BASE, "FOXPROFILE_API_TOKEN": TOKEN},
+        env={**os.environ, "RONCPROFILE_URL": BASE, "RONCPROFILE_API_TOKEN": TOKEN},
     )
     async with stdio_client(params) as (read, write), ClientSession(read, write) as session:
         init = await session.initialize()

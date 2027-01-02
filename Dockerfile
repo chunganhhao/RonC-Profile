@@ -2,6 +2,9 @@
 
 FROM debian:13-slim
 
+# shortcut: keep image ENV defaults as lower-precedence FOXPROFILE_* until legacy fallback
+# is dropped in a future major release, so both docker run -e RONCPROFILE_* and legacy
+# -e FOXPROFILE_* override them cleanly while docker exec / --entrypoint /bin/sh keep /data/* paths.
 ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
@@ -27,7 +30,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
     FOXPROFILE_TUNNEL_HOME=/data/tunnels
 
 # Runtime libraries for Camoucat/Firefox, fingerprint-chromium/Fury, Xvfb
-# (used by FOXPROFILE_HEADLESS=virtual), and software Mesa GL.
+# (used by RONCPROFILE_HEADLESS=virtual), and software Mesa GL.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         ca-certificates \

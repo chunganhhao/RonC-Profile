@@ -13,6 +13,8 @@ import unicodedata
 from contextlib import ExitStack, contextmanager, suppress
 from pathlib import Path
 
+from ...core.env import env_get
+
 LEASE_OWNER_ENV = "RONC_LEASE_OWNER"
 
 
@@ -80,7 +82,7 @@ def _raw_lease_key(path) -> str:
 
 
 def _lease_file(profile_dir) -> Path:
-    override = os.environ.get("FOXPROFILE_LEASE_DIR")
+    override = env_get("LEASE_DIR")
     if override:
         raw = Path(override)
         if not raw.is_absolute():

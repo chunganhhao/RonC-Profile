@@ -16,12 +16,12 @@ Chạy thủ công với một RonC Profile thật (không thuộc `pytest`/CI v
 Biến môi trường:
 
 ```bash
-FOXPROFILE_URL=http://127.0.0.1:8000     # địa chỉ RonC Profile
-FOXPROFILE_API_TOKEN=...                 # nếu server có token
-FOXPROFILE_DATA_DIR=camoufox_data        # api_e2e đọc fingerprint.json ở đây
+RONCPROFILE_URL=http://127.0.0.1:8000     # địa chỉ RonC Profile
+RONCPROFILE_API_TOKEN=...                 # nếu server có token
+RONCPROFILE_DATA_DIR=camoufox_data        # api_e2e đọc fingerprint.json ở đây
 E2E_OUT=e2e-output                       # nơi lưu ảnh chụp
 E2E_ENGINE=chrome                        # engine cho mcp_*_e2e: chrome (mặc định) hoặc camoufox
 E2E_OS_TYPE=macos                        # persona cho mcp_*_e2e; mặc định theo hệ điều hành của máy
 ```
 
-Các script tạo profile tên `e2e-*`, `mcp-demo`, `http-demo`, `panel-demo`, `ctl-test`; nên chạy với một thư mục dữ liệu riêng (`FOXPROFILE_DATA_DIR`, `FOXPROFILE_PROFILES_FILE`) thay vì dữ liệu thật.
+Các script tạo profile tên `e2e-*`, `mcp-demo`, `http-demo`, `panel-demo`, `ctl-test`; nên chạy với một thư mục dữ liệu riêng (`RONCPROFILE_DATA_DIR`, `RONCPROFILE_PROFILES_FILE`) thay vì dữ liệu thật. Biến cũ `FOXPROFILE_*` vẫn được hỗ trợ làm fallback.
