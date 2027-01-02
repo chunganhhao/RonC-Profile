@@ -6,21 +6,30 @@
 
 ## Unreleased
 
+## 2.7.0 - 2027-01-02
+
 ### Thêm
 
+- **VPN Tunnel tích hợp (`usque` + `wireproxy`, #115):** quản lý VPN tunnel theo từng profile kèm phân tích/che giấu cấu hình WireGuard, khung IPC proxy nguyên tử 4096 byte qua stdin riêng, xác minh SHA-256 cho binary, fallback GeoIP qua proxy HTTPS, điều kiện chống xung đột định tuyến, và cô lập phiên / tắt browser–tunnel an toàn.
+- **Browser Cores UX, staging core bất đồng bộ & Recovery Key X25519 (#113, #117):** thiết kế lại modal Browser Cores và hướng dẫn lần đầu, bổ sung Recovery Key X25519 kèm Emergency Kit và safe archive reset, API staging core nền (`/api/v1/cores/stage/*`) với thanh trạng thái cố định (`#core-status-dock`), asset Camoucat xác minh SHA-256 đa nền tảng và migration an toàn cho profile cũ `158 -> 159` chưa gắn core.
 - Thêm Docker Compose cho Linux amd64. Chỉ đưa mã và tài nguyên cần thiết vào image; giữ seccomp/AppArmor mặc định. Một container giữ khóa trên volume riêng, dọn symlink khóa cũ và kiểm tra Camoucat, fpgen, GeoIP trước khi mở API. Xem [hướng dẫn](docs/DEPLOY.vi.md).
 - CI kiểm tra từng layer, chạy thử API và nạp lại image đã lưu trên PR. Chạy thủ công không phát hành. Chỉ commit hiện tại của main cập nhật `:main` và `:latest` trên GHCR; bản ổn định `vX.Y.Z` chỉ phát hành `:X.Y.Z`, không cập nhật tag chung cho cả dòng minor. Đồng tác giả với `@haiphamhoang` (PR #102).
+- **Tự động phát hành theo tag & thông báo cập nhật chỉ đọc (#116):** nguồn phiên bản runtime duy nhất (`src/core/version.py`), công cụ xuất release notes song ngữ (`scripts/release_notes.py`), workflow `.github/workflows/release.yml` tách quyền và thông báo cập nhật chỉ đọc.
+- **Trải nghiệm desktop & gợi ý an toàn trong editor profile (#111, #119):** cài shortcut và icon desktop 1-click đa nền tảng, kèm gợi ý trực tiếp chọn Chrome (Fury) vs Camoufox và kiểm tra an toàn hệ điều hành host.
 
 ### Thay đổi
 
+- Nâng phiên bản phát hành lên `2.7.0` (`pyproject.toml`, `src/core/version.py`).
 - Chuyển tiền tố biến môi trường chính sang `RONCPROFILE_*` trên cấu hình runtime, entrypoint server/desktop, service browser/core/tunnel, cấu hình MCP, Docker/Compose và tài liệu, đồng thời giữ fallback tương thích ngược đầy đủ sang biến cũ `FOXPROFILE_*` qua `src/core/env.py` (đường dẫn dữ liệu/cache và khóa `localStorage` giữ nguyên).
+- Cập nhật ảnh minh họa README (Obra Nova sáng/tối, #112) và bổ sung bước CI cô lập biến môi trường nhiễu giả lập, guardrail AST biến môi trường và Compose POSIX, `scripts/ci_watch.sh` cùng bộ tài liệu đóng góp (`CODING_STANDARDS.md`, `GLOSSARY.md`, ADR-0001, #144).
 
 ### Sửa
 
 - Dọn an toàn các transient lock symlink của Camoufox trên Linux (`lock`, `SingletonLock`, `SingletonCookie`, `SingletonSocket`) dưới profile lease độc quyền, đồng thời giữ nguyên cơ chế fail-closed cho symlinked root, symlink ngoài danh sách cho phép và kiểm tra active-lock khi backup/migration (#138).
 - Áp dụng đường dẫn extended-length (`\\?\`) vượt giới hạn `MAX_PATH` (>260 ký tự) trên Windows cho xóa profile tạm (staged delete), khôi phục rollback, dọn thư mục staging rỗng và phát hiện staging cũ (#139).
-- Xử lý giới hạn sandbox unprivileged user-namespace trên Ubuntu 24.04 / Linux (`apparmor_restrict_unprivileged_userns=1` / `unprivileged_userns_clone=0`), giữ nguyên `--no-sandbox` khi `sandbox=False`, bổ sung thông báo lỗi sandbox Linux có hướng dẫn xử lý rõ ràng và biến môi trường tùy chọn `FOXPROFILE_CHROME_SANDBOX` (#140).
+- Xử lý giới hạn sandbox unprivileged user-namespace trên Ubuntu 24.04 / Linux (`apparmor_restrict_unprivileged_userns=1` / `unprivileged_userns_clone=0`), giữ nguyên `--no-sandbox` khi `sandbox=False`, bổ sung thông báo lỗi sandbox Linux có hướng dẫn xử lý rõ ràng và biến môi trường tùy chọn `RONCPROFILE_CHROME_SANDBOX` kèm fallback cũ `FOXPROFILE_CHROME_SANDBOX` (#140).
 - Tuần tự hóa bộ nạp import `_Alias` khi khởi động lạnh `camoucat` để loại bỏ lỗi race condition `ModuleNotFoundError` / HTTP 500 đa luồng trên `GET /api/v1/cores`, đồng thời giữ cơ chế discovery chỉ đọc và kiểm tra phiên bản `application.ini` fail-closed (#141).
+- Sửa lỗi khóa nhầm khi kéo thả/dán QR TOTP và hỗ trợ giải mã QR đa nền tảng (#109), icon app và tên bundle macOS gốc cho `pywebview` (#110), cầu nối clipboard gốc `pywebview` cho thông tin mật kèm fallback `WKWebView` (#118), dọn `_DesktopBridge` cùng tài liệu deploy Linux (#108), và ổn định tải `camoucat` trên CI (#134).
 
 ## 2.6.1 - 2026-12-28
 

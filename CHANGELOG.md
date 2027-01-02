@@ -6,21 +6,30 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); version
 
 ## Unreleased
 
+## 2.7.0 - 2027-01-02
+
 ### Added
 
+- **Built-in VPN Tunnels (`usque` + `wireproxy`, #115):** managed per-profile VPN tunnels with WireGuard parsing/redaction, atomic 4096-byte proxy IPC over private stdin, SHA-256 binary verification, HTTPS proxy-bound GeoIP fallback, route-conflict preconditions, and hardened browser/tunnel shutdown and session isolation.
+- **Browser Cores UX, Async Core Staging & X25519 Recovery Key (#113, #117):** redesigned Browser Cores modal and first-run onboarding, X25519 Recovery Key with Emergency Kit and safe archive reset, background async core staging API (`/api/v1/cores/stage/*`) with sticky progress dock (`#core-status-dock`), cross-OS SHA-256-verified Camoucat assets, and safe unbound legacy `158 -> 159` profile migration.
 - Added Docker Compose for Linux amd64 with an allowlisted build context and default seccomp/AppArmor. One container locks its private volume, cleans stale lock symlinks and checks Camoucat, fpgen and GeoIP before API startup. See the [deployment guide](docs/DEPLOY.md).
 - CI checks image layers, smoke-tests the API and reloads the saved image on PRs. Manual runs never publish. Only the current main tip updates GHCR `:main` and `:latest`; stable `vX.Y.Z` releases publish only `:X.Y.Z`, not floating minor tags. Co-authored with `@haiphamhoang` (PR #102).
+- **Tag Auto-Release & Read-Only Update Notifier (#116):** single runtime version source (`src/core/version.py`), bilingual GitHub release notes generator (`scripts/release_notes.py`), privilege-separated `.github/workflows/release.yml`, and read-only update notifier.
+- **Desktop UX & Profile Editor Guidance (#111, #119):** 1-click cross-OS desktop shortcut and icon installer, plus live Chrome (Fury) vs Camoufox and host-OS safety recommendations in the profile editor.
 
 ### Changed
 
+- Bumped release version to `2.7.0` (`pyproject.toml`, `src/core/version.py`).
 - Introduced `RONCPROFILE_*` as the primary environment variable prefix across runtime config, server/desktop entrypoints, browser/core/tunnel services, MCP setup, Docker/Compose, and docs while retaining full backward-compatible fallback to legacy `FOXPROFILE_*` names via `src/core/env.py` (data/cache paths and `localStorage` keys remain unchanged).
+- Refreshed README storefront screenshots (Obra Nova dark/light, #112) and added poisoned-host-env CI isolation, env-var AST and POSIX Compose guardrails, `scripts/ci_watch.sh`, and contributor docs (`CODING_STANDARDS.md`, `GLOSSARY.md`, ADR-0001, #144).
 
 ### Fixed
 
 - Cleaned stale Linux Camoufox transient lock symlinks (`lock`, `SingletonLock`, `SingletonCookie`, `SingletonSocket`) safely under the exclusive profile lease while keeping symlinked roots, non-allowlisted symlinks, and backup/migration active-lock checks fail-closed (#138).
 - Applied Windows `MAX_PATH` (>260-char) extended-length (`\\?\`) paths across staged profile delete, rollback restore, empty staging directory cleanup, and legacy staging detection (#139).
-- Handled Linux/Ubuntu 24.04 unprivileged user-namespace sandbox restrictions (`apparmor_restrict_unprivileged_userns=1` / `unprivileged_userns_clone=0`), preserved `--no-sandbox` when `sandbox=False`, added actionable Linux sandbox error guidance, and added the optional `FOXPROFILE_CHROME_SANDBOX` override (#140).
+- Handled Linux/Ubuntu 24.04 unprivileged user-namespace sandbox restrictions (`apparmor_restrict_unprivileged_userns=1` / `unprivileged_userns_clone=0`), preserved `--no-sandbox` when `sandbox=False`, added actionable Linux sandbox error guidance, and added the optional `RONCPROFILE_CHROME_SANDBOX` override with legacy `FOXPROFILE_CHROME_SANDBOX` fallback (#140).
 - Serialized cold-start `camoucat` `_Alias` import loading to eliminate multithreaded `ModuleNotFoundError` / HTTP 500 races on `GET /api/v1/cores` while keeping discovery read-only and `application.ini` version checks fail-closed (#141).
+- Fixed TOTP QR drop/paste false lock with cross-OS QR decoding (#109), native `pywebview` app icon and macOS bundle name (#110), native `pywebview` clipboard bridge for profile secrets with `WKWebView` fallback (#118), desktop bridge cleanup and Linux deploy doc fixes (#108), and CI `camoucat` fetch determinism (#134).
 
 ## 2.6.1 - 2026-12-28
 

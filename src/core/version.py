@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 
-APP_VERSION = "2.6.1"
+APP_VERSION = "2.7.0"
 GITHUB_OWNER = "chunganhhao"
 GITHUB_REPO = "RonC-Profile"
 GITHUB_SLUG = f"{GITHUB_OWNER}/{GITHUB_REPO}"
