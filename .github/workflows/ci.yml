@@ -42,6 +42,30 @@ jobs:
           cache: pip
           cache-dependency-path: requirements*.txt
       - run: pip install -r requirements-dev.txt
+      - name: Verify poisoned-host-env test isolation
+        env:
+          RONCPROFILE_CHROME_HOME: /nonexistent/poison-chrome-home
+          RONCPROFILE_CHROME_EXECUTABLE: /nonexistent/poison-chrome-exe
+          RONCPROFILE_WINDOW_SCALE: "1.0"
+          RONCPROFILE_HEADLESS: virtual
+          RONCPROFILE_RESTORE_TABS: "true"
+          RONCPROFILE_CORE_HOME: /nonexistent/poison-core-home
+          RONCPROFILE_CORE_BACKUP_HOME: /nonexistent/poison-core-backup-home
+          RONCPROFILE_LEASE_DIR: /nonexistent/poison-lease-dir
+          RONCPROFILE_TOTP_VAULT_FILE: /nonexistent/poison-totp.json
+          RONCPROFILE_SECRETS_VAULT_FILE: /nonexistent/poison-secrets.json
+          RONCPROFILE_ALLOW_UNMANAGED_TUNNEL_BINARIES: "0"
+        run: >-
+          pytest -q
+          tests/test_env_vars.py
+          tests/test_core_manager.py
+          tests/test_compact_window.py
+          tests/test_engine.py
+          tests/test_docker_deployment.py
+          tests/test_release_tooling.py
+          chrome_engine/tests/test_fetch.py
+          chrome_engine/tests/test_fury_nocdp_widevine.py::test_isolated_fury_env_blocks_primary_dotenv_and_host_overrides
+          tests/test_store_stress.py::test_leases_serialize_processes_and_generations_never_repeat
       - name: Run full test suite (POSIX)
         if: runner.os != 'Windows'
         run: pytest -q

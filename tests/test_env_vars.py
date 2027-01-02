@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import os
 import socket
 import subprocess
@@ -509,3 +510,176 @@ def test_live_browser_resolvers_use_dual_prefix(tmp_path: Path, monkeypatch):
     monkeypatch.delenv("FOXPROFILE_CHROME_HOME", raising=False)
     monkeypatch.setattr(fetch_mod, "installed_executable", lambda: home_exe)
     assert warm_mod._resolve_live_chrome_exe() == str(home_exe)
+
+
+def _find_direct_foxprofile_env_access(source: str, relpath: str) -> list[str]:
+    tree = ast.parse(source, filename=relpath)
+    hits: list[str] = []
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr in {"getenv", "get", "pop", "setdefault"}
+            and node.args
+            and isinstance(node.args[0], ast.Constant)
+            and isinstance(node.args[0].value, str)
+            and node.args[0].value.startswith("FOXPROFILE_")
+        ):
+            hits.append(f"{relpath}:{node.lineno} (.{node.func.attr}({node.args[0].value!r}))")
+        elif (
+            isinstance(node, ast.Subscript)
+            and isinstance(node.slice, ast.Constant)
+            and isinstance(node.slice.value, str)
+            and node.slice.value.startswith("FOXPROFILE_")
+        ):
+            hits.append(f"{relpath}:{node.lineno} ([{node.slice.value!r}])")
+        elif (
+            isinstance(node, ast.Compare)
+            and any(isinstance(op, (ast.In, ast.NotIn)) for op in node.ops)
+            and isinstance(node.left, ast.Constant)
+            and isinstance(node.left.value, str)
+            and node.left.value.startswith("FOXPROFILE_")
+        ):
+            hits.append(f"{relpath}:{node.lineno} ({node.left.value!r} in ...)")
+    return hits
+
+
+def _is_ignore_dotenv_key(node: ast.AST | None) -> bool:
+    return (
+        isinstance(node, ast.Constant)
+        and isinstance(node.value, str)
+        and node.value in {"RONCPROFILE_IGNORE_DOTENV", "FOXPROFILE_IGNORE_DOTENV"}
+    )
+
+
+def _scope_sets_ignore_dotenv(nodes: list[ast.AST]) -> bool:
+    for sub in nodes:
+        if (
+            isinstance(sub, ast.Assign)
+            and any(
+                isinstance(t, ast.Subscript) and _is_ignore_dotenv_key(t.slice) for t in sub.targets
+            )
+        ) or (isinstance(sub, ast.Dict) and any(_is_ignore_dotenv_key(k) for k in sub.keys)):
+            return True
+        if (
+            isinstance(sub, ast.Call)
+            and isinstance(sub.func, ast.Attribute)
+            and sub.func.attr == "setdefault"
+            and sub.args
+            and _is_ignore_dotenv_key(sub.args[0])
+        ):
+            return True
+    return False
+
+
+def _is_prefix_scrub_node(node: ast.AST, source: str) -> bool:
+    if not isinstance(node, (ast.DictComp, ast.For)):
+        return False
+    seg = ast.get_source_segment(source, node) or ""
+    return (
+        ("os.environ" in seg or "env." in seg)
+        and "startswith" in seg
+        and ("RONCPROFILE_" in seg or "FOXPROFILE_" in seg)
+    )
+
+
+def _find_missing_ignore_dotenv_scrubs(source: str, relpath: str) -> list[str]:
+    allowlist = {("tests/test_env_vars.py", "_clean_env")}
+    tree = ast.parse(source, filename=relpath)
+    hits: list[str] = []
+
+    def check_scope(name: str, stmts: list[ast.stmt]) -> None:
+        if (relpath, name) in allowlist:
+            return
+        # Collect direct nodes in this scope without descending into nested function defs.
+        local_nodes: list[ast.AST] = []
+        queue: list[ast.AST] = list(stmts)
+        while queue:
+            cur = queue.pop(0)
+            if isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                continue
+            local_nodes.append(cur)
+            queue.extend(ast.iter_child_nodes(cur))
+        scrub_lines = [n.lineno for n in local_nodes if _is_prefix_scrub_node(n, source)]
+        if scrub_lines and not _scope_sets_ignore_dotenv(local_nodes):
+            hits.append(f"{relpath}:{scrub_lines[0]} ({name})")
+
+    check_scope("<module>", tree.body)
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            check_scope(node.name, node.body)
+    return hits
+
+
+def test_runtime_has_no_direct_foxprofile_env_access():
+    # Self-check the detector before scanning runtime modules.
+    assert _find_direct_foxprofile_env_access('import os\nx = os.getenv("FOXPROFILE_X")\n', "t.py")
+    assert _find_direct_foxprofile_env_access('import os\nx = os.environ["FOXPROFILE_X"]\n', "t.py")
+    assert _find_direct_foxprofile_env_access('x = "FOXPROFILE_X" in env\n', "t.py")
+    assert not _find_direct_foxprofile_env_access(
+        'from src.core.env import env_get\nenv_get("X")\n', "t.py"
+    )
+
+    violations: list[str] = []
+    for base in (REPO_ROOT / "src", REPO_ROOT / "chrome_engine"):
+        for path in sorted(base.rglob("*.py")):
+            rel = path.relative_to(REPO_ROOT).as_posix()
+            if rel == "src/core/env.py" or rel.startswith(
+                ("chrome_engine/tests/", "chrome_engine/e2e/")
+            ):
+                continue
+            violations.extend(
+                _find_direct_foxprofile_env_access(path.read_text(encoding="utf-8"), rel)
+            )
+    assert violations == [], f"Use src.core.env helpers instead of direct reads: {violations}"
+
+
+def test_prefix_scrubbing_subprocesses_restore_ignore_dotenv():
+    bad_src = (
+        "import os\n"
+        "def bad():\n"
+        "    env = {k: v for k, v in os.environ.items() if not k.startswith(('RONCPROFILE_', 'FOXPROFILE_'))}\n"
+        "    return env\n"
+    )
+    pop_only_src = (
+        "import os\n"
+        "def bad_pop():\n"
+        "    env = {k: v for k, v in os.environ.items() if not k.startswith(('RONCPROFILE_', 'FOXPROFILE_'))}\n"
+        "    env.pop('RONCPROFILE_IGNORE_DOTENV', None)\n"
+        "    return env\n"
+    )
+    nested_def_src = (
+        "import os\n"
+        "def bad_nested():\n"
+        "    env = {k: v for k, v in os.environ.items() if not k.startswith(('RONCPROFILE_', 'FOXPROFILE_'))}\n"
+        "    if True:\n"
+        "        def inner():\n"
+        "            env['RONCPROFILE_IGNORE_DOTENV'] = '1'\n"
+        "        return inner\n"
+    )
+    good_src = (
+        "import os\n"
+        "def good():\n"
+        "    env = {k: v for k, v in os.environ.items() if not k.startswith(('RONCPROFILE_', 'FOXPROFILE_'))}\n"
+        "    env['RONCPROFILE_IGNORE_DOTENV'] = '1'\n"
+        "    return env\n"
+    )
+    assert _find_missing_ignore_dotenv_scrubs(bad_src, "synthetic.py") == ["synthetic.py:3 (bad)"]
+    assert _find_missing_ignore_dotenv_scrubs(pop_only_src, "synthetic.py") == [
+        "synthetic.py:3 (bad_pop)"
+    ]
+    assert _find_missing_ignore_dotenv_scrubs(nested_def_src, "synthetic.py") == [
+        "synthetic.py:3 (bad_nested)"
+    ]
+    assert _find_missing_ignore_dotenv_scrubs(good_src, "synthetic.py") == []
+
+    violations: list[str] = []
+    for base in (REPO_ROOT / "tests", REPO_ROOT / "chrome_engine" / "tests", REPO_ROOT / "scripts"):
+        for path in sorted(base.rglob("*.py")):
+            rel = path.relative_to(REPO_ROOT).as_posix()
+            violations.extend(
+                _find_missing_ignore_dotenv_scrubs(path.read_text(encoding="utf-8"), rel)
+            )
+    assert violations == [], (
+        f"Restore RONCPROFILE_IGNORE_DOTENV='1' after prefix-scrubbing os.environ: {violations}"
+    )
