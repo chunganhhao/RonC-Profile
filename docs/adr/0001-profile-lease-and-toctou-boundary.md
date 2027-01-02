@@ -18,9 +18,9 @@ Concurrent in-place Profile restores, transient Linux Camoufox `lock` symlinks, 
    - Propagate initial read `OSError` before generation; regenerate only on `ValueError` from bytes that were actually read.
 
 3. **Migration Tree Digest (`src/services/browser/cores.py`)**
-   - `_snapshot_profile_tree_metadata` runs a strict no-follow `os.walk(..., onerror=...)` rejecting symlinks, non-regular files, and traversal errors.
-   - It records directory signatures (`_dir_sig`) and regular-file signatures (`_file_sig`, including `st_ctime_ns`), and re-verifies every walked directory and regular file after traversal.
-   - `_compute_profile_tree_digest` compares before/after snapshots around hashing, keeps only file content hashes in `data_sha256`, and runs strictly outside `store_lease`.
+   - `_snapshot_profile_tree_metadata` runs a strict no-follow `os.walk(..., onerror=...)` rejecting symlinks, non-regular files, and traversal errors, while skipping root-level Widevine CDM directories (`is_widevine_cdm_dir_name`) and root-level persistent lockfiles (`_PERSISTENT_LOCKFILES`).
+   - It records directory signatures (`_dir_sig`) and regular-file signatures (`_file_sig`, including `st_ctime_ns`), and re-verifies every remaining walked directory and regular file after traversal.
+   - `_compute_profile_tree_digest` compares before/after snapshots around hashing, feeds sorted `(normalized_relative_path, file_sha256)` pairs into `_tree_digest_from_hashes` (so both file contents and relative paths/renames affect `data_sha256`, while filesystem metadata such as mtime/inode is excluded), and runs strictly outside `store_lease`.
 
 4. **CPython 3.12 Windows `os.fstat` vs `os.lstat` `st_ctime_ns` Divergence**
    On Windows CPython 3.12, `os.fstat(fd).st_ctime_ns` returns NTFS `ChangeTime` while `os.lstat(path).st_ctime_ns` returns `CreationTime`. `_fp_stat_sig` omits `st_ctime_ns` on Windows (`_IS_WINDOWS = os.name == "nt"`), relying on `(st_dev, st_ino, st_size, st_mtime_ns)` plus full `cur_bytes != expected_bytes` verification, while POSIX keeps the full 5-tuple. `_dir_sig` and `_file_sig` in `cores.py` compare `os.lstat` against `os.lstat` only, so they retain `st_ctime_ns` on all platforms.

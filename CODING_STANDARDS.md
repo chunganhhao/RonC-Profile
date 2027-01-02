@@ -25,6 +25,6 @@ Review-time judgement calls for RonC Profile. Automated lint and formatting live
 
 ## Release, Bilingual & Open-Source Hygiene
 
-- Keep version parity across `pyproject.toml`, `src/core/version.py` (`APP_VERSION`), `CHANGELOG.md`, and `CHANGELOG.vi.md` (verified by `scripts/release_notes.py --verify-version`).
+- Keep version parity across `pyproject.toml`, `src/core/version.py` (`APP_VERSION`), `CHANGELOG.md`, and `CHANGELOG.vi.md` (verified by `python3 scripts/release_notes.py --tag vX.Y.Z --verify-version`).
 - Keep user-facing copy bilingual (`src/core/strings.py` `en` + `vi`, `README.md` + `README.vi.md`) and follow `GLOSSARY.md` terminology.
 - Use only documentation-range IPs (`192.0.2.0/24`, `198.51.100.0/24`, `203.0.113.0/24`), placeholder credentials, and repo-relative paths in tracked files, fixtures, docs, and commits.

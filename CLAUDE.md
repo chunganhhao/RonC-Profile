@@ -31,7 +31,7 @@ pytest                                  # tests + chrome_engine/tests; real-brow
 pytest tests/test_validation.py::test_parse_proxy_with_auth   # single test
 ```
 
-CI (`.github/workflows/ci.yml`) is the source of truth for the lint targets and OS/Python test matrix. Wait for PR CI with `scripts/ci_watch.sh <pr> <sha>` instead of `gh pr checks --watch`. `tests/e2e/*.py` are manual scripts against a real RonC Profile (browser + network) and are not part of pytest; see `tests/e2e/README.md`, and point them at a scratch `RONCPROFILE_DATA_DIR` / `RONCPROFILE_PROFILES_FILE`.
+CI (`.github/workflows/ci.yml`) is the source of truth for the lint targets and OS/Python test matrix. Wait for PR CI with `scripts/ci_watch.sh <pr> [full-40-char-sha]` instead of `gh pr checks --watch`. `tests/e2e/*.py` are manual scripts against a real RonC Profile (browser + network) and are not part of pytest; see `tests/e2e/README.md`, and point them at a scratch `RONCPROFILE_DATA_DIR` / `RONCPROFILE_PROFILES_FILE`.
 
 Run everything from the repo root: `profiles.json`, `camoufox_data/`, `logs/` and `.env` are resolved relative to the working directory.
 
@@ -63,7 +63,7 @@ Run everything from the repo root: `profiles.json`, `camoufox_data/`, `logs/` an
 - Profile names become directory names: always pass them through `validate_profile_name`.
 - Proxies go through `utils/proxy_parser.parse_proxy` (accepts `[scheme://][user:pass@]host:port` and `host:port:user:pass`); validation is `utils/validation.validate_proxy_format`.
 - Keep bilingual docs in sync: `README.md` / `README.vi.md`, `docs/DEPLOY.md` / `docs/DEPLOY.vi.md`, and the EN/VI sections of `CONTRIBUTING.md` and `SECURITY.md`.
-- Release: bump `version` in `pyproject.toml`, `APP_VERSION` in `src/core/version.py`, and both `CHANGELOG.md` + `CHANGELOG.vi.md` in one PR (verified by `scripts/release_notes.py --verify-version`), then push tag `vX.Y.Z`.
+- Release: bump `version` in `pyproject.toml`, `APP_VERSION` in `src/core/version.py`, and both `CHANGELOG.md` + `CHANGELOG.vi.md` in one PR (verified by `python3 scripts/release_notes.py --tag vX.Y.Z --verify-version`), then push tag `vX.Y.Z`.
 - `main` is protected on `chunganhhao/RonC-Profile`: changes go through a PR with all CI checks green and Conventional Commits. When working in a `git worktree`, reuse `.venv/bin/python3` from the primary checkout.
 
 ## Agent skills
