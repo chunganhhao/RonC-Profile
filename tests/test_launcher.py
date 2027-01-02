@@ -4366,6 +4366,7 @@ def test_api_launch_forwards_control_query_param(tmp_path, monkeypatch):
     from src.core.container import Container
 
     monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("RONCPROFILE_HEADLESS", raising=False)
     monkeypatch.setenv("FOXPROFILE_HEADLESS", "false")
     monkeypatch.setattr("src.api.routes.profiles.chrome_prefetch.start", lambda: None)
     monkeypatch.setattr("src.api.routes.profiles.chrome_prefetch.unsupported_reason", lambda: None)

@@ -281,6 +281,7 @@ def test_wireguard_parser_rejects_dangerous_or_invalid_configs(bad_conf, match):
 
 @pytest.mark.skipif(os.name == "nt", reason="Uses POSIX #!/bin/sh stub binaries")
 def test_tunnel_manager_lifecycle_with_stub_binaries(tmp_path, monkeypatch):
+    monkeypatch.delenv("RONCPROFILE_ALLOW_UNMANAGED_TUNNEL_BINARIES", raising=False)
     monkeypatch.setenv("FOXPROFILE_ALLOW_UNMANAGED_TUNNEL_BINARIES", "1")
     tm = TunnelManager(home=tmp_path)
     wp_status = binary_status("wireproxy", home=tmp_path)

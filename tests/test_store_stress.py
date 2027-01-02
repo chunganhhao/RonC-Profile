@@ -22,7 +22,9 @@ PROCESSES = [2, 4]
 
 def run_workers(kind: str, root: Path, processes: int, ops: int) -> list[dict]:
     env = {
-        **os.environ,
+        **{
+            k: v for k, v in os.environ.items() if not k.startswith(("RONCPROFILE_", "FOXPROFILE_"))
+        },
         "PYTHONPATH": str(ROOT),
         "FOXPROFILE_IGNORE_DOTENV": "1",
         "FOXPROFILE_PROFILES_FILE": str(root / "profiles.json"),

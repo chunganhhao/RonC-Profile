@@ -73,6 +73,7 @@ def _run_parent(out_path: pathlib.Path | None = None) -> int:
         }
         env.update(
             {
+                "RONCPROFILE_IGNORE_DOTENV": "1",
                 "RONCPROFILE_API_TOKEN": "",
                 "RONCPROFILE_PROFILES_FILE": str(tmp / "profiles.json"),
                 "RONCPROFILE_DATA_DIR": str(tmp / "camoufox_data"),
@@ -81,6 +82,11 @@ def _run_parent(out_path: pathlib.Path | None = None) -> int:
                 "RONCPROFILE_LOG_DIR": str(tmp / "logs"),
                 "RONCPROFILE_PROXY_POOL_FILE": str(tmp / "proxies.json"),
                 "RONCPROFILE_WARMING_FILE": str(tmp / "warming.json"),
+                "RONCPROFILE_TUNNEL_HOME": str(tmp / "tunnels"),
+                "RONCPROFILE_TOTP_VAULT_FILE": str(tmp / "totp_vault.json"),
+                "RONCPROFILE_SECRETS_VAULT_FILE": str(tmp / "secrets_vault.json"),
+                "RONCPROFILE_PREFERENCES_FILE": str(tmp / "preferences.json"),
+                "RONCPROFILE_LEASE_DIR": str(tmp / "leases"),
                 "RONCPROFILE_CORE_HOME": str(tmp / "core-staging"),
                 "RONCPROFILE_CORE_BACKUP_HOME": str(tmp / "core-backups"),
                 "RONCPROFILE_CHROME_HOME": str(tmp / "chrome-home"),
@@ -176,6 +182,7 @@ async def _run_child_async(tmp: pathlib.Path) -> dict:
     from src.core import config as cfg
     from src.core.container import Container
     from src.services.browser import chrome_prefetch, cores, fingerprint
+    from src.services.tunnels import binaries as tunnel_bins
 
     for name in (
         "PROFILES_FILE",
@@ -185,9 +192,14 @@ async def _run_child_async(tmp: pathlib.Path) -> dict:
         "LOG_DIR",
         "PROXY_POOL_FILE",
         "WARMING_FILE",
+        "TUNNEL_HOME",
+        "TOTP_VAULT_FILE",
+        "SECRETS_VAULT_FILE",
+        "PREFERENCES_FILE",
     ):
         val = pathlib.Path(getattr(cfg, name)).resolve()
         assert val.is_relative_to(tmp.resolve()), f"{name}={val} escaped {tmp}"
+    assert tunnel_bins.tunnel_home().resolve().is_relative_to(tmp.resolve())
 
     chrome_prefetch.start = lambda log=None: False
     app = create_app(Container())

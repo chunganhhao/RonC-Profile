@@ -124,10 +124,11 @@ def main(hold=False, out_dir: Path | None = None):
         archive = temp / "fixture.zip"
         with zipfile.ZipFile(archive, "w") as z:
             z.writestr("chrome", b"installer fixture only, not an executable browser")
-        env = os.environ.copy()
+        env = {
+            k: v for k, v in os.environ.items() if not k.startswith(("RONCPROFILE_", "FOXPROFILE_"))
+        }
         env["PYTHONPATH"] = str(ROOT)
         env["RONCPROFILE_IGNORE_DOTENV"] = "1"
-        env["FOXPROFILE_IGNORE_DOTENV"] = "1"
         for name in [
             "PROFILES_FILE",
             "PROXY_POOL_FILE",
@@ -139,6 +140,8 @@ def main(hold=False, out_dir: Path | None = None):
             "PREFERENCES_FILE",
             "DATA_DIR",
             "LOG_DIR",
+            "TUNNEL_HOME",
+            "LEASE_DIR",
             "CORE_HOME",
             "CHROME_HOME",
             "CORE_BACKUP_HOME",

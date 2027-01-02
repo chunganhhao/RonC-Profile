@@ -983,6 +983,8 @@ def test_chrome_engine_and_runner_fail_and_reap_lockless_child(tmp_path, monkeyp
     # 2. chrome_engine.runner never emits CONTROL:NONE or BROWSER_STARTED or lease publish on lockless stall.
     pid_file.unlink()
     monkeypatch.chdir(tmp_path)
+    for _key in ("DATA_DIR", "PROFILES_FILE", "HEADLESS", "RESTORE_TABS", "CHROME_EXECUTABLE"):
+        monkeypatch.delenv(f"RONCPROFILE_{_key}", raising=False)
     monkeypatch.setenv("FOXPROFILE_DATA_DIR", str(tmp_path / "data"))
     monkeypatch.setenv("FOXPROFILE_HEADLESS", "false")
     monkeypatch.setenv("FOXPROFILE_RESTORE_TABS", "false")
@@ -1068,7 +1070,9 @@ sys.exit(runner_mod.main())
         encoding="utf-8",
     )
     env = {
-        **os.environ,
+        **{
+            k: v for k, v in os.environ.items() if not k.startswith(("RONCPROFILE_", "FOXPROFILE_"))
+        },
         "FOXPROFILE_PROFILES_FILE": str(data_dir / "profiles.json"),
         "FOXPROFILE_DATA_DIR": str(data_dir),
         "FOXPROFILE_CHROME_HOME": str(tmp_path / "chrome_home"),
@@ -1262,7 +1266,11 @@ sys.exit(runner_mod.main())
             encoding="utf-8",
         )
         env = {
-            **os.environ,
+            **{
+                k: v
+                for k, v in os.environ.items()
+                if not k.startswith(("RONCPROFILE_", "FOXPROFILE_"))
+            },
             "FOXPROFILE_PROFILES_FILE": str(data_dir / "profiles.json"),
             "FOXPROFILE_DATA_DIR": str(data_dir),
             "FOXPROFILE_CHROME_HOME": str(chrome_home),
@@ -1404,7 +1412,11 @@ sys.exit(runner_mod.main())
             encoding="utf-8",
         )
         env = {
-            **os.environ,
+            **{
+                k: v
+                for k, v in os.environ.items()
+                if not k.startswith(("RONCPROFILE_", "FOXPROFILE_"))
+            },
             "FOXPROFILE_PROFILES_FILE": str(data_dir / "profiles.json"),
             "FOXPROFILE_DATA_DIR": str(data_dir),
             "FOXPROFILE_CHROME_HOME": str(chrome_home),
@@ -1522,7 +1534,9 @@ sys.exit(runner_mod.main())
         encoding="utf-8",
     )
     env = {
-        **os.environ,
+        **{
+            k: v for k, v in os.environ.items() if not k.startswith(("RONCPROFILE_", "FOXPROFILE_"))
+        },
         "FOXPROFILE_PROFILES_FILE": str(data_dir / "profiles.json"),
         "FOXPROFILE_DATA_DIR": str(data_dir),
         "FOXPROFILE_CHROME_HOME": str(chrome_home),
@@ -1755,6 +1769,8 @@ def test_chrome_runner_no_cdp_emits_control_none_before_browser_started(tmp_path
 
     monkeypatch.setattr("src.services.browser.cores.bound_executable", lambda *_: tmp_path / "fury")
     monkeypatch.chdir(tmp_path)
+    for _key in ("DATA_DIR", "PROFILES_FILE", "HEADLESS", "RESTORE_TABS", "CHROME_EXECUTABLE"):
+        monkeypatch.delenv(f"RONCPROFILE_{_key}", raising=False)
     monkeypatch.setenv("FOXPROFILE_DATA_DIR", str(tmp_path / "data"))
     monkeypatch.setenv("FOXPROFILE_HEADLESS", "false")
     monkeypatch.setenv("FOXPROFILE_RESTORE_TABS", "true")
@@ -2054,6 +2070,8 @@ def test_chrome_runner_nocdp_distinguishes_forced_stop_from_clean_stop(
 
     monkeypatch.setattr("src.services.browser.cores.bound_executable", lambda *_: tmp_path / "fury")
     monkeypatch.chdir(tmp_path)
+    for _key in ("DATA_DIR", "PROFILES_FILE", "HEADLESS", "RESTORE_TABS", "CHROME_EXECUTABLE"):
+        monkeypatch.delenv(f"RONCPROFILE_{_key}", raising=False)
     monkeypatch.setenv("FOXPROFILE_DATA_DIR", str(tmp_path / "data"))
     monkeypatch.setenv("FOXPROFILE_HEADLESS", "false")
     monkeypatch.setenv("FOXPROFILE_RESTORE_TABS", "false")
@@ -2634,7 +2652,9 @@ def test_live_fury_runner_nocdp_protocol_and_clean_exit(chrome_exe, tmp_path):
         encoding="utf-8",
     )
     env = {
-        **os.environ,
+        **{
+            k: v for k, v in os.environ.items() if not k.startswith(("RONCPROFILE_", "FOXPROFILE_"))
+        },
         "FOXPROFILE_PROFILES_FILE": str(data_dir / "profiles.json"),
         "FOXPROFILE_DATA_DIR": str(data_dir),
         "FOXPROFILE_HEADLESS": "false",
@@ -3337,6 +3357,8 @@ def test_runner_logs_warning_when_extension_resolution_fails(tmp_path, monkeypat
     from src.services.browser import extensions as ext_mod
 
     monkeypatch.chdir(tmp_path)
+    for _key in ("DATA_DIR", "PROFILES_FILE", "HEADLESS", "RESTORE_TABS", "CHROME_EXECUTABLE"):
+        monkeypatch.delenv(f"RONCPROFILE_{_key}", raising=False)
     monkeypatch.setenv("FOXPROFILE_DATA_DIR", str(tmp_path / "data"))
     monkeypatch.setenv("FOXPROFILE_HEADLESS", "false")
     monkeypatch.setenv("FOXPROFILE_RESTORE_TABS", "false")

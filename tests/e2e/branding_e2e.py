@@ -19,13 +19,26 @@ OUT = ROOT / "artifacts" / "ronc-profile-branding-2026-11-09"
 def main():
     OUT.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="ronc-branding-e2e-") as temp:
-        env = os.environ.copy()
+        env = {
+            k: v for k, v in os.environ.items() if not k.startswith(("RONCPROFILE_", "FOXPROFILE_"))
+        }
+        env["RONCPROFILE_IGNORE_DOTENV"] = "1"
         for key, filename in {
             "PROFILES_FILE": "profiles.json",
             "PROXY_POOL_FILE": "proxies.json",
             "WARMING_FILE": "warming.json",
+            "EXTENSIONS_FILE": "extensions.json",
+            "EXTENSIONS_DIR": "extensions",
+            "TOTP_VAULT_FILE": "totp_vault.json",
+            "SECRETS_VAULT_FILE": "secrets_vault.json",
+            "PREFERENCES_FILE": "preferences.json",
             "DATA_DIR": "data",
             "LOG_DIR": "logs",
+            "TUNNEL_HOME": "tunnels",
+            "LEASE_DIR": "leases",
+            "CORE_HOME": "cores",
+            "CORE_BACKUP_HOME": "backups",
+            "CHROME_HOME": "chrome",
         }.items():
             env[f"RONCPROFILE_{key}"] = str(Path(temp) / filename)
         env["RONCPROFILE_API_TOKEN"] = "t" * 32  # Fixture only, not a user credential.

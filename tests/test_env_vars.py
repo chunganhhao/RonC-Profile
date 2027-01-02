@@ -341,6 +341,7 @@ def test_web_ui_login_hint_and_mcp_modal_live_chromium(tmp_path: Path, monkeypat
         pytest.skip("No Playwright Chromium binary found locally")
 
     token = "synthetic-ui-token-at-least-24-chars"
+    monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(app_config, "PROFILES_FILE", str(tmp_path / "profiles.json"))
     monkeypatch.setattr(app_config, "DATA_DIR", str(tmp_path / "data"))
     monkeypatch.setattr(app_config, "PROXY_POOL_FILE", str(tmp_path / "proxies.json"))
@@ -350,20 +351,34 @@ def test_web_ui_login_hint_and_mcp_modal_live_chromium(tmp_path: Path, monkeypat
     monkeypatch.setattr(app_config, "TOTP_VAULT_FILE", str(tmp_path / "totp_vault.json"))
     monkeypatch.setattr(app_config, "SECRETS_VAULT_FILE", str(tmp_path / "secrets_vault.json"))
     monkeypatch.setattr(app_config, "PREFERENCES_FILE", str(tmp_path / "preferences.json"))
+    monkeypatch.setattr(app_config, "LOG_DIR", str(tmp_path / "logs"))
     monkeypatch.setattr(app_config, "API_TOKEN", token)
     import src.api.app as app_mod
     import src.api.auth as auth_mod
     import src.api.routes.mcp_setup as mcp_setup_route
+    import src.core.container as container_mod
+    import src.services.profile.manager as pm_mod
+    from src.services.tunnels import binaries as tunnel_bins
 
+    monkeypatch.setattr(container_mod, "LOG_DIR", str(tmp_path / "logs"))
+    monkeypatch.setattr(pm_mod, "PROFILES_FILE", str(tmp_path / "profiles.json"))
+    monkeypatch.setattr(pm_mod, "DATA_DIR", str(tmp_path / "data"))
     monkeypatch.setattr(app_mod, "API_TOKEN", token)
     monkeypatch.setattr(auth_mod, "API_TOKEN", token)
     monkeypatch.setattr(mcp_setup_route, "API_TOKEN", token)
+
+    container = Container()
+    assert (
+        Path(container.profile_manager.profiles_file).resolve().is_relative_to(tmp_path.resolve())
+    )
+    assert Path(pm_mod.DATA_DIR).resolve().is_relative_to(tmp_path.resolve())
+    assert tunnel_bins.tunnel_home().resolve().is_relative_to(tmp_path.resolve())
 
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.bind(("127.0.0.1", 0))
         port = int(s.getsockname()[1])
     base_url = f"http://127.0.0.1:{port}"
-    app = create_app(Container(), self_url=base_url)
+    app = create_app(container, self_url=base_url)
     server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error"))
     thread = threading.Thread(target=server.run, daemon=True)
     thread.start()
@@ -413,3 +428,84 @@ def test_web_ui_login_hint_and_mcp_modal_live_chromium(tmp_path: Path, monkeypat
         server.should_exit = True
         thread.join(timeout=5)
     assert errors == [], errors
+
+
+def test_isolated_child_blocks_inherited_and_dotenv_tunnel_sentinels(tmp_path: Path):
+    inherited_sentinel = tmp_path / "inherited_tunnel_sentinel"
+    dotenv_sentinel = tmp_path / "dotenv_tunnel_sentinel"
+    legacy_dotenv_sentinel = tmp_path / "legacy_dotenv_tunnel_sentinel"
+    isolated_tunnel = tmp_path / "isolated_tunnels"
+    cwd = tmp_path / "work"
+    cwd.mkdir()
+    (cwd / ".env").write_text(
+        f"RONCPROFILE_TUNNEL_HOME={dotenv_sentinel}\n"
+        f"FOXPROFILE_TUNNEL_HOME={legacy_dotenv_sentinel}\n",
+        encoding="utf-8",
+    )
+    env = _clean_env(
+        {
+            "RONCPROFILE_TUNNEL_HOME": str(inherited_sentinel),
+            "FOXPROFILE_TUNNEL_HOME": str(legacy_dotenv_sentinel),
+        }
+    )
+    # Mirror the scrub + IGNORE_DOTENV + temp TUNNEL_HOME pattern used by owned scripts/E2E fixtures.
+    for key in list(env):
+        if key.startswith(("RONCPROFILE_", "FOXPROFILE_")):
+            env.pop(key, None)
+    env["RONCPROFILE_IGNORE_DOTENV"] = "1"
+    env["RONCPROFILE_TUNNEL_HOME"] = str(isolated_tunnel)
+    probe = (
+        "from src.core import config; from src.services.tunnels import binaries as b; "
+        "print(f'{config.TUNNEL_HOME}|{b.tunnel_home().resolve()}')"
+    )
+    res = subprocess.run(
+        [sys.executable, "-c", probe],
+        cwd=cwd,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    cfg_val, resolved_val = res.stdout.strip().split("|", 1)
+    assert cfg_val == str(isolated_tunnel)
+    assert Path(resolved_val) == isolated_tunnel.resolve()
+    assert not inherited_sentinel.exists()
+    assert not dotenv_sentinel.exists()
+    assert not legacy_dotenv_sentinel.exists()
+
+
+def test_live_browser_resolvers_use_dual_prefix(tmp_path: Path, monkeypatch):
+    from chrome_engine import fetch as fetch_mod
+    from tests import test_totp_vault as totp_mod
+    from tests import test_warming_live_chromium as warm_mod
+
+    primary_exe = tmp_path / "primary-chrome"
+    legacy_exe = tmp_path / "legacy-chrome"
+    primary_exe.write_bytes(b"p")
+    legacy_exe.write_bytes(b"l")
+    home_dir = tmp_path / "chrome-home"
+    home_exe = home_dir / "chrome-bin"
+    home_dir.mkdir()
+    home_exe.write_bytes(b"h")
+
+    for resolver in (warm_mod._resolve_live_chrome_exe, totp_mod._resolve_headless_chromium):
+        monkeypatch.delenv("RONCPROFILE_CHROME_EXECUTABLE", raising=False)
+        monkeypatch.delenv("FOXPROFILE_CHROME_EXECUTABLE", raising=False)
+        monkeypatch.delenv("RONCPROFILE_CHROME_HOME", raising=False)
+        monkeypatch.delenv("FOXPROFILE_CHROME_HOME", raising=False)
+
+        monkeypatch.setenv("RONCPROFILE_CHROME_EXECUTABLE", str(primary_exe))
+        assert resolver() == str(primary_exe)
+
+        monkeypatch.setenv("FOXPROFILE_CHROME_EXECUTABLE", str(legacy_exe))
+        assert resolver() == str(primary_exe)
+
+        monkeypatch.delenv("RONCPROFILE_CHROME_EXECUTABLE", raising=False)
+        assert resolver() == str(legacy_exe)
+
+    monkeypatch.delenv("RONCPROFILE_CHROME_EXECUTABLE", raising=False)
+    monkeypatch.delenv("FOXPROFILE_CHROME_EXECUTABLE", raising=False)
+    monkeypatch.setenv("RONCPROFILE_CHROME_HOME", str(home_dir))
+    monkeypatch.delenv("FOXPROFILE_CHROME_HOME", raising=False)
+    monkeypatch.setattr(fetch_mod, "installed_executable", lambda: home_exe)
+    assert warm_mod._resolve_live_chrome_exe() == str(home_exe)

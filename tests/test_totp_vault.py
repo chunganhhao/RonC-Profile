@@ -1104,7 +1104,9 @@ def _resolve_headless_chromium() -> str | None:
     import os
     from pathlib import Path
 
-    explicit = os.getenv("FOXPROFILE_CHROME_EXECUTABLE")
+    from src.core.env import env_get
+
+    explicit = env_get("CHROME_EXECUTABLE")
     if explicit and os.path.exists(explicit):
         return explicit
 

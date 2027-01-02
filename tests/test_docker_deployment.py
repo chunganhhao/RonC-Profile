@@ -577,12 +577,36 @@ def test_docker_context_is_allowlisted():
 
 
 def test_compose_limits_exposure_and_does_not_forward_host_github_token():
-    compose = yaml.safe_load((ROOT / "docker-compose.example.yml").read_text(encoding="utf-8"))
+    raw = (ROOT / "docker-compose.example.yml").read_text(encoding="utf-8")
+    compose = yaml.safe_load(raw)
     svc = compose["services"]["ronc-profile"]
     assert svc["security_opt"] == ["no-new-privileges:true"]
     assert "ronc-data:/data" in svc["volumes"]
     assert all(p.startswith("127.0.0.1:") for p in svc["ports"])
     assert "GITHUB_TOKEN" not in str(svc)
+    assert (
+        'RONCPROFILE_API_TOKEN: "${RONCPROFILE_API_TOKEN-${FOXPROFILE_API_TOKEN:?Set RONCPROFILE_API_TOKEN in .env (at least 24 characters)}}"'
+        in raw
+    )
+    assert 'RONCPROFILE_HEADLESS: "${RONCPROFILE_HEADLESS-${FOXPROFILE_HEADLESS:-virtual}}"' in raw
+    assert (
+        'RONCPROFILE_UPDATE_CHECK: "${RONCPROFILE_UPDATE_CHECK-${FOXPROFILE_UPDATE_CHECK:-true}}"'
+        in raw
+    )
+    from src.api.auth import check_bind_safety
+    from src.core.env import env_get
+
+    blank_primary = env_get(
+        "API_TOKEN",
+        "",
+        environ={
+            "RONCPROFILE_API_TOKEN": "",
+            "FOXPROFILE_API_TOKEN": "legacy-valid-token-at-least-24-chars",
+        },
+    )
+    assert blank_primary == ""
+    with pytest.raises(SystemExit):
+        check_bind_safety("0.0.0.0", blank_primary)
     assert "env_file" not in svc
 
 

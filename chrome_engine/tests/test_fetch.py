@@ -154,8 +154,12 @@ def test_uninstall(tmp_path, fake_release):
 
 
 def test_engine_home_override(monkeypatch, tmp_path):
+    monkeypatch.delenv("RONCPROFILE_CHROME_HOME", raising=False)
     monkeypatch.setenv("FOXPROFILE_CHROME_HOME", str(tmp_path))
     assert fetch.engine_home() == tmp_path
+    primary = tmp_path / "primary"
+    monkeypatch.setenv("RONCPROFILE_CHROME_HOME", str(primary))
+    assert fetch.engine_home() == primary
 
 
 @pytest.mark.filterwarnings("ignore:Python 3.14 will:DeprecationWarning")

@@ -1178,17 +1178,24 @@ def test_verify_026_recheck_exclusive_out_and_blank_api_token(tmp_path, monkeypa
     capsys.readouterr()
 
     # 3. No-option invocation ignores inherited FOXPROFILE_EVIDENCE_OUT & clears RONCPROFILE_API_TOKEN (and legacy FOXPROFILE_API_TOKEN) for child.
+    tunnel_sentinel = tmp_path / "tunnel_sentinel"
     monkeypatch.setenv("FOXPROFILE_EVIDENCE_OUT", str(sentinel))
     monkeypatch.setenv("FOXPROFILE_API_TOKEN", "codex-synthetic-token-fixture-only")
+    monkeypatch.setenv("RONCPROFILE_TUNNEL_HOME", str(tunnel_sentinel))
+    monkeypatch.setenv("FOXPROFILE_TUNNEL_HOME", str(tunnel_sentinel))
     assert mod._resolve_out_path(["verify_026_recheck.py"]) is None
     assert mod._run_parent(None) == 0
     assert sentinel.read_text(encoding="utf-8") == "sentinel\n"
     assert os.environ["FOXPROFILE_API_TOKEN"] == "codex-synthetic-token-fixture-only"
     assert len(called) == 1
     child_env = called[0]
+    assert child_env["RONCPROFILE_IGNORE_DOTENV"] == "1"
     assert child_env["RONCPROFILE_API_TOKEN"] == ""
     assert "FOXPROFILE_API_TOKEN" not in child_env
     assert "FOXPROFILE_EVIDENCE_OUT" not in child_env
+    assert "FOXPROFILE_TUNNEL_HOME" not in child_env
+    assert child_env["RONCPROFILE_TUNNEL_HOME"] != str(tunnel_sentinel)
+    assert Path(child_env["RONCPROFILE_TUNNEL_HOME"]).name == "tunnels"
     stdout_text = capsys.readouterr().out
     assert "codex-synthetic-token-fixture-only" not in stdout_text
     assert json.loads(stdout_text)["ok"] is True

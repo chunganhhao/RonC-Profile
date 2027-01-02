@@ -39,6 +39,7 @@ def test_build_args_headed():
 def test_build_args_headed_full_scale_override(monkeypatch):
     from chrome_engine import persona as personas
 
+    monkeypatch.delenv("RONCPROFILE_WINDOW_SCALE", raising=False)
     monkeypatch.setenv("FOXPROFILE_WINDOW_SCALE", "1.0")
     args = build_args(P)
     assert "--start-maximized" in args

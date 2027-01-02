@@ -13,12 +13,18 @@ def main():
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="ronc-ui-fixture-") as temp:
         root = Path(temp)
+        for key in list(os.environ):
+            if key.startswith(("RONCPROFILE_", "FOXPROFILE_")):
+                os.environ.pop(key, None)
+        os.environ["RONCPROFILE_IGNORE_DOTENV"] = "1"
         for key, name in {
             "PROFILES_FILE": "profiles.json",
             "PROXY_POOL_FILE": "proxies.json",
             "WARMING_FILE": "warming.json",
             "DATA_DIR": "data",
             "LOG_DIR": "logs",
+            "TUNNEL_HOME": "tunnels",
+            "LEASE_DIR": "leases",
             "CORE_HOME": "cores",
             "CORE_BACKUP_HOME": "backups",
             "CHROME_HOME": "chrome",

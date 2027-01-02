@@ -872,6 +872,12 @@ def test_root_conftest_overrides_ignore_dotenv_zero_and_scrubs_inherited_storage
         "FOXPROFILE_DATA_DIR": "/Volumes/FAKE_EXPORTED/data",
         "RONCPROFILE_PROFILES_FILE": "/Volumes/FAKE_EXPORTED/profiles.json",
         "FOXPROFILE_PROFILES_FILE": "/Volumes/FAKE_EXPORTED/profiles.json",
+        "RONCPROFILE_LEASE_DIR": "/Volumes/FAKE_EXPORTED/leases",
+        "FOXPROFILE_LEASE_DIR": "/Volumes/FAKE_EXPORTED/leases",
+        "RONCPROFILE_TOTP_VAULT_FILE": "/Volumes/FAKE_EXPORTED/totp_vault.json",
+        "FOXPROFILE_TOTP_VAULT_FILE": "/Volumes/FAKE_EXPORTED/totp_vault.json",
+        "RONCPROFILE_SECRETS_VAULT_FILE": "/Volumes/FAKE_EXPORTED/secrets_vault.json",
+        "FOXPROFILE_SECRETS_VAULT_FILE": "/Volumes/FAKE_EXPORTED/secrets_vault.json",
     }
     res = subprocess.run(
         [sys.executable, "-m", "pytest", "-q", "tests/test_check_iso.py"],
@@ -949,7 +955,15 @@ def test_root_conftest_overrides_ignore_dotenv_zero_and_scrubs_inherited_storage
             "        assert os.environ.get('FOXPROFILE_IGNORE_DOTENV') == '1'\n"
             "        assert 'RONCPROFILE_DATA_DIR' not in os.environ\n"
             "        assert 'FOXPROFILE_DATA_DIR' not in os.environ\n"
+            "        assert 'RONCPROFILE_LEASE_DIR' not in os.environ\n"
+            "        assert 'FOXPROFILE_LEASE_DIR' not in os.environ\n"
+            "        assert 'RONCPROFILE_TOTP_VAULT_FILE' not in os.environ\n"
+            "        assert 'FOXPROFILE_TOTP_VAULT_FILE' not in os.environ\n"
+            "        assert 'RONCPROFILE_SECRETS_VAULT_FILE' not in os.environ\n"
+            "        assert 'FOXPROFILE_SECRETS_VAULT_FILE' not in os.environ\n"
             "        assert config.DATA_DIR == 'camoufox_data'\n"
+            "        assert config.TOTP_VAULT_FILE == 'totp_vault.json'\n"
+            "        assert config.SECRETS_VAULT_FILE == 'secrets_vault.json'\n"
             f"rc = pytest.main(['-o', 'pythonpath=.', '--import-mode=importlib', '--collect-only', '-q', {order[0]!r}, {order[1]!r}], plugins=[Hook()])\n"
             "assert rc == 0\n"
         )

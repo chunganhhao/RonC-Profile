@@ -14,10 +14,16 @@ OUT = ROOT / "artifacts/headless-probe-adapter-2026-11-09"
 def main():
     OUT.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="ronc-probe-adapter-") as directory:
+        for key in list(os.environ):
+            if key.startswith(("RONCPROFILE_", "FOXPROFILE_")):
+                os.environ.pop(key, None)
+        os.environ["RONCPROFILE_IGNORE_DOTENV"] = "1"
         for key in (
             "DATA_DIR",
             "PROFILES_FILE",
             "LOG_DIR",
+            "TUNNEL_HOME",
+            "LEASE_DIR",
             "CHROME_HOME",
             "CORE_HOME",
             "CORE_BACKUP_HOME",
