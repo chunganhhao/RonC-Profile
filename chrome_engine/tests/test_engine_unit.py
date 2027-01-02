@@ -136,7 +136,7 @@ def test_ignored_args_include_playwright_features(tmp_path):
 
 def test_unparseable_playwright_features_warn(tmp_path, monkeypatch):
     monkeypatch.setattr(engine_mod, "playwright_disabled_features_arg", lambda: None)
-    eng = ChromeEngine(tmp_path)
+    eng = ChromeEngine(tmp_path, sandbox=True)
     assert eng._ignored_default_args() == list(IGNORED_DEFAULT_ARGS)
     assert "storage partitioning" in eng.warnings[0]
 
@@ -204,6 +204,7 @@ def test_explicit_cross_os_persona_is_also_refused(tmp_path, monkeypatch):
 
 
 def test_platform_defaults_to_host(tmp_path, monkeypatch):
+    monkeypatch.setattr(engine_mod, "linux_userns_sandbox_restricted", lambda: False)
     eng, persona = _resolve(tmp_path, monkeypatch, "linux")
     assert persona.platform == "linux"
     assert eng.warnings == []
@@ -421,6 +422,7 @@ def test_start_aborts_without_writing_on_unreadable_preferences(tmp_path, monkey
     from chrome_engine import persona as personas
 
     monkeypatch.setattr(engine_mod, "host_os", lambda: "windows")
+    monkeypatch.setattr(engine_mod, "linux_userns_sandbox_restricted", lambda: False)
     exe = tmp_path / "chrome.exe"
     exe.write_bytes(b"")
 
@@ -1209,6 +1211,7 @@ def test_restore_default_downloads_sends_cdp_and_detaches(tmp_path, monkeypatch)
     from chrome_engine import search
 
     monkeypatch.setattr(engine_mod, "host_os", lambda: "windows")
+    monkeypatch.setattr(engine_mod, "linux_userns_sandbox_restricted", lambda: False)
     exe = tmp_path / "chrome.exe"
     exe.write_bytes(b"")
 
@@ -1787,3 +1790,362 @@ def test_chrome_engine_guest_skips_regular_profile_window_placement(tmp_path, mo
     assert prof1_wp["maximized"] is False
     assert prof1_wp["right"] - prof1_wp["left"] < 1600
     assert prof1_wp["bottom"] - prof1_wp["top"] < 1000
+
+
+def test_default_sandbox_matrix_and_env_override(tmp_path, monkeypatch):
+    monkeypatch.delenv("FOXPROFILE_CHROME_SANDBOX", raising=False)
+
+    # macOS and Windows stay sandboxed by default regardless of Linux sysctl files.
+    for platform_name in ("darwin", "win32"):
+        monkeypatch.setattr(engine_mod.sys, "platform", platform_name)
+        assert engine_mod.linux_userns_sandbox_restricted() is False
+        assert engine_mod.default_sandbox() is True
+
+    # Linux cases
+    monkeypatch.setattr(engine_mod.sys, "platform", "linux")
+    monkeypatch.setattr(engine_mod.os, "geteuid", lambda: 1000, raising=False)
+
+    apparmor_path = tmp_path / "apparmor_restrict_unprivileged_userns"
+    unpriv_path = tmp_path / "unprivileged_userns_clone"
+    monkeypatch.setattr(engine_mod, "_LINUX_APPARMOR_USERNS_PATH", apparmor_path)
+    monkeypatch.setattr(engine_mod, "_LINUX_UNPRIV_USERNS_PATH", unpriv_path)
+
+    # Unrestricted / missing sysctl files -> sandbox enabled.
+    assert engine_mod.linux_userns_sandbox_restricted() is False
+    assert engine_mod.default_sandbox() is True
+
+    # Unrestricted explicit values -> sandbox enabled.
+    apparmor_path.write_text("0\n", encoding="ascii")
+    unpriv_path.write_text("1\n", encoding="ascii")
+    assert engine_mod.linux_userns_sandbox_restricted() is False
+    assert engine_mod.default_sandbox() is True
+    assert ChromeEngine(tmp_path / "p_ok").warnings == []
+
+    # Ubuntu 24.04 AppArmor restriction -> disabled automatically + warning on sandbox=None.
+    apparmor_path.write_text("1\n", encoding="ascii")
+    assert engine_mod.linux_userns_sandbox_restricted() is True
+    assert engine_mod.default_sandbox() is False
+    eng_auto = ChromeEngine(tmp_path / "p_apparmor")
+    assert eng_auto.sandbox is False
+    assert any("user namespace" in w.lower() or "apparmor" in w.lower() for w in eng_auto.warnings)
+
+    # Explicit sandbox=False or sandbox=True suppresses the auto-disable warning.
+    assert ChromeEngine(tmp_path / "p_off", sandbox=False).warnings == []
+    assert ChromeEngine(tmp_path / "p_on", sandbox=True).warnings == []
+
+    # Debian/Ubuntu unprivileged_userns_clone=0 -> disabled automatically + warning.
+    apparmor_path.write_text("0\n", encoding="ascii")
+    unpriv_path.write_text("0\n", encoding="ascii")
+    assert engine_mod.linux_userns_sandbox_restricted() is True
+    assert engine_mod.default_sandbox() is False
+    eng_clone = ChromeEngine(tmp_path / "p_clone")
+    assert eng_clone.sandbox is False
+    assert any("user namespace" in w.lower() or "apparmor" in w.lower() for w in eng_clone.warnings)
+
+    # Linux root -> disabled without the userns warning.
+    monkeypatch.setattr(engine_mod.os, "geteuid", lambda: 0, raising=False)
+    assert engine_mod.default_sandbox() is False
+    assert ChromeEngine(tmp_path / "p_root").warnings == []
+
+    # Explicit env override wins over platform/root/sysctl heuristics.
+    monkeypatch.setattr(engine_mod.os, "geteuid", lambda: 1000, raising=False)
+    for falsy in ("0", "false", "NO", " Off "):
+        monkeypatch.setenv("FOXPROFILE_CHROME_SANDBOX", falsy)
+        apparmor_path.write_text("0\n", encoding="ascii")
+        unpriv_path.write_text("1\n", encoding="ascii")
+        assert engine_mod.default_sandbox() is False
+        assert ChromeEngine(tmp_path / "p_env_off").warnings == []
+    for truthy in ("1", "true", "YES", " On "):
+        monkeypatch.setenv("FOXPROFILE_CHROME_SANDBOX", truthy)
+        apparmor_path.write_text("1\n", encoding="ascii")
+        assert engine_mod.default_sandbox() is True
+        assert ChromeEngine(tmp_path / "p_env_on").warnings == []
+    monkeypatch.setenv("FOXPROFILE_CHROME_SANDBOX", "maybe")
+    # Unrecognized env value falls through to the Linux sysctl heuristic.
+    assert engine_mod.default_sandbox() is False
+    apparmor_path.write_text("0\n", encoding="ascii")
+    assert engine_mod.default_sandbox() is True
+
+    # Env override also applies on non-Linux hosts.
+    monkeypatch.setattr(engine_mod.sys, "platform", "darwin")
+    monkeypatch.setenv("FOXPROFILE_CHROME_SANDBOX", "0")
+    assert engine_mod.default_sandbox() is False
+    monkeypatch.setenv("FOXPROFILE_CHROME_SANDBOX", "1")
+    assert engine_mod.default_sandbox() is True
+
+
+def _make_fake_playwright(captured: list[dict], *, error: BaseException | None = None):
+    class FakeContext:
+        pages = []
+
+        def on(self, *_a, **_kw):
+            pass
+
+        async def close(self):
+            pass
+
+    class FakePW:
+        class chromium:
+            @staticmethod
+            async def launch_persistent_context(*_args, **kwargs):
+                captured.append(kwargs)
+                if error is not None:
+                    raise error
+                return FakeContext()
+
+        async def stop(self):
+            pass
+
+    class FakeStarter:
+        async def start(self):
+            return FakePW()
+
+    return FakeStarter
+
+
+def test_sandbox_controls_no_sandbox_ignore_default_args(tmp_path, monkeypatch):
+    import playwright.async_api as pw
+
+    from chrome_engine import persona as personas
+    from chrome_engine import search
+
+    async def no_search(_ctx):
+        pass
+
+    monkeypatch.setattr(search, "initialize_search", no_search)
+    monkeypatch.setattr(engine_mod, "host_os", lambda: "linux")
+    monkeypatch.setattr(engine_mod.sys, "platform", "linux")
+    monkeypatch.setattr(engine_mod, "bundle_sha256", lambda _e: None)
+
+    exe = tmp_path / "chrome"
+    exe.write_bytes(b"")
+
+    # sandbox=True keeps --no-sandbox in ignore_default_args and passes chromium_sandbox=True.
+    prof_on = tmp_path / "prof_on"
+    personas.save(prof_on, personas.generate("linux", seed=21))
+    captured_on: list[dict] = []
+    monkeypatch.setattr(pw, "async_playwright", lambda: _make_fake_playwright(captured_on)())
+    eng_on = ChromeEngine(
+        prof_on,
+        platform="linux",
+        executable=exe,
+        version="148.0.7778.215",
+        sandbox=True,
+        geoip=False,
+        stealth_js=False,
+    )
+    assert "--no-sandbox" in eng_on._ignored_default_args()
+    asyncio.run(eng_on.start())
+    asyncio.run(eng_on.stop())
+    assert len(captured_on) == 1
+    assert captured_on[0]["chromium_sandbox"] is True
+    assert "--no-sandbox" in captured_on[0]["ignore_default_args"]
+
+    # sandbox=False omits --no-sandbox so Playwright/caller --no-sandbox passes through.
+    prof_off = tmp_path / "prof_off"
+    personas.save(prof_off, personas.generate("linux", seed=22))
+    captured_off: list[dict] = []
+    monkeypatch.setattr(pw, "async_playwright", lambda: _make_fake_playwright(captured_off)())
+    eng_off = ChromeEngine(
+        prof_off,
+        platform="linux",
+        executable=exe,
+        version="148.0.7778.215",
+        sandbox=False,
+        extra_args=("--no-sandbox",),
+        geoip=False,
+        stealth_js=False,
+    )
+    assert "--no-sandbox" not in eng_off._ignored_default_args()
+    asyncio.run(eng_off.start())
+    asyncio.run(eng_off.stop())
+    assert len(captured_off) == 1
+    assert captured_off[0]["chromium_sandbox"] is False
+    assert "--no-sandbox" not in captured_off[0]["ignore_default_args"]
+    assert "--no-sandbox" in captured_off[0]["args"]
+
+
+def test_linux_sandbox_crash_raises_actionable_apparmor_error(tmp_path, monkeypatch):
+    import playwright.async_api as pw
+
+    from chrome_engine import persona as personas
+
+    monkeypatch.setattr(engine_mod, "host_os", lambda: "linux")
+    monkeypatch.setattr(engine_mod.sys, "platform", "linux")
+    monkeypatch.setattr(engine_mod, "bundle_sha256", lambda _e: None)
+
+    apparmor_path = tmp_path / "apparmor_restrict_unprivileged_userns"
+    unpriv_path = tmp_path / "unprivileged_userns_clone"
+    monkeypatch.setattr(engine_mod, "_LINUX_APPARMOR_USERNS_PATH", apparmor_path)
+    monkeypatch.setattr(engine_mod, "_LINUX_UNPRIV_USERNS_PATH", unpriv_path)
+
+    exe = tmp_path / "chrome"
+    exe.write_bytes(b"")
+    prof = tmp_path / "prof_crash"
+    personas.save(prof, personas.generate("linux", seed=23))
+
+    # Explicit sandbox marker error with both sysctls unrestricted gives generic guidance.
+    captured: list[dict] = []
+    monkeypatch.setattr(
+        pw,
+        "async_playwright",
+        lambda: _make_fake_playwright(
+            captured,
+            error=RuntimeError("Browser closed: Chromium sandboxing failed!"),
+        )(),
+    )
+    eng = ChromeEngine(
+        prof,
+        platform="linux",
+        executable=exe,
+        version="148.0.7778.215",
+        sandbox=True,
+        geoip=False,
+        stealth_js=False,
+    )
+    with pytest.raises(EngineError) as exc_info:
+        asyncio.run(eng.start())
+    msg = str(exc_info.value)
+    assert "Linux sandbox error" in msg
+    assert "FOXPROFILE_CHROME_SANDBOX=0" in msg
+    assert "apparmor_restrict_unprivileged_userns=1" not in msg
+
+    # unprivileged_userns_clone=0 reports that exact sysctl reason.
+    apparmor_path.write_text("0\n", encoding="ascii")
+    unpriv_path.write_text("0\n", encoding="ascii")
+    eng_clone = ChromeEngine(
+        prof,
+        platform="linux",
+        executable=exe,
+        version="148.0.7778.215",
+        sandbox=True,
+        geoip=False,
+        stealth_js=False,
+    )
+    with pytest.raises(EngineError) as exc_clone_info:
+        asyncio.run(eng_clone.start())
+    clone_msg = str(exc_clone_info.value)
+    assert "kernel.unprivileged_userns_clone=0" in clone_msg
+    assert "apparmor_restrict_unprivileged_userns=1" not in clone_msg
+    assert "FOXPROFILE_CHROME_SANDBOX=0" in clone_msg
+
+    # Classifier requires a sandbox-specific marker rather than host sysctl alone.
+    apparmor_path.write_text("1\n", encoding="ascii")
+    unpriv_path.write_text("1\n", encoding="ascii")
+    assert (
+        engine_mod._is_linux_sandbox_crash(RuntimeError("FATAL: Out of memory. signal=SIGABRT"))
+        is False
+    )
+    assert (
+        engine_mod._is_linux_sandbox_crash(
+            RuntimeError("zygote_host_impl_linux.cc:128 No usable sandbox!")
+        )
+        is True
+    )
+
+    # Unrelated SIGABRT preserves the original error first and adds only a conditional hint.
+    from chrome_engine import runner as chrome_runner
+
+    oom_err = "FATAL: Out of memory. signal=SIGABRT"
+    monkeypatch.setattr(
+        pw,
+        "async_playwright",
+        lambda: _make_fake_playwright(captured, error=RuntimeError(oom_err))(),
+    )
+    eng_oom = ChromeEngine(
+        prof,
+        platform="linux",
+        executable=exe,
+        version="148.0.7778.215",
+        sandbox=True,
+        geoip=False,
+        stealth_js=False,
+    )
+    with pytest.raises(EngineError) as exc_oom_info:
+        asyncio.run(eng_oom.start())
+    oom_msg = str(exc_oom_info.value)
+    assert oom_msg.startswith(oom_err)
+    assert "failed to start because Linux restricts" not in oom_msg
+    assert "if this abort is sandbox-related" in oom_msg
+    assert "kernel.apparmor_restrict_unprivileged_userns=1" in oom_msg
+    assert "FOXPROFILE_CHROME_SANDBOX=0" in oom_msg
+    assert oom_err in chrome_runner._compact(exc_oom_info.value, 220)
+
+    # Ambiguous SIGABRT preserves original error first and includes conditional AppArmor hint.
+    ambig_err = "Target page, context or browser has been closed (signal=SIGABRT)"
+    monkeypatch.setattr(
+        pw,
+        "async_playwright",
+        lambda: _make_fake_playwright(captured, error=RuntimeError(ambig_err))(),
+    )
+    eng_sigabrt = ChromeEngine(
+        prof,
+        platform="linux",
+        executable=exe,
+        version="148.0.7778.215",
+        sandbox=True,
+        geoip=False,
+        stealth_js=False,
+    )
+    with pytest.raises(EngineError) as exc_sigabrt_info:
+        asyncio.run(eng_sigabrt.start())
+    sigabrt_msg = str(exc_sigabrt_info.value)
+    assert sigabrt_msg.startswith(ambig_err)
+    assert "if this abort is sandbox-related" in sigabrt_msg
+    assert "kernel.apparmor_restrict_unprivileged_userns=1" in sigabrt_msg
+    assert "FOXPROFILE_CHROME_SANDBOX=0" in sigabrt_msg
+    assert "AppArmor" in sigabrt_msg and "userns" in sigabrt_msg
+
+    # SIGABRT without userns restriction is left as the original error.
+    apparmor_path.write_text("0\n", encoding="ascii")
+    unpriv_path.write_text("1\n", encoding="ascii")
+    eng_plain = ChromeEngine(
+        prof,
+        platform="linux",
+        executable=exe,
+        version="148.0.7778.215",
+        sandbox=True,
+        geoip=False,
+        stealth_js=False,
+    )
+    with pytest.raises(RuntimeError, match="SIGABRT"):
+        asyncio.run(eng_plain.start())
+
+    # Non-sandboxed launch does not rewrite errors into AppArmor sandbox guidance.
+    apparmor_path.write_text("1\n", encoding="ascii")
+    monkeypatch.setattr(
+        pw,
+        "async_playwright",
+        lambda: _make_fake_playwright(
+            captured,
+            error=RuntimeError("Chromium sandboxing failed!"),
+        )(),
+    )
+    eng_unsandboxed = ChromeEngine(
+        prof,
+        platform="linux",
+        executable=exe,
+        version="148.0.7778.215",
+        sandbox=False,
+        geoip=False,
+        stealth_js=False,
+    )
+    with pytest.raises(RuntimeError, match="Chromium sandboxing failed"):
+        asyncio.run(eng_unsandboxed.start())
+
+    # Non-Linux hosts do not rewrite errors into Linux AppArmor guidance.
+    monkeypatch.setattr(engine_mod.sys, "platform", "win32")
+    monkeypatch.setattr(engine_mod, "host_os", lambda: "windows")
+    prof_win = tmp_path / "prof_win"
+    personas.save(prof_win, personas.generate("windows", seed=24))
+    eng_win = ChromeEngine(
+        prof_win,
+        platform="windows",
+        executable=exe,
+        version="148.0.7778.215",
+        sandbox=True,
+        geoip=False,
+        stealth_js=False,
+    )
+    with pytest.raises(RuntimeError, match="Chromium sandboxing failed"):
+        asyncio.run(eng_win.start())

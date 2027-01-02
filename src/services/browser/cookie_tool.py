@@ -11,6 +11,7 @@ The last stdout line is "RESULT:<json>".
 """
 
 import asyncio
+import contextlib
 import json
 import os
 import sys
@@ -31,20 +32,31 @@ from src.core.config import (
     storage_root_identity,
 )
 from src.models.profile import ENGINES
+from src.services.browser.camoucat_loader import ensure_camoucat_ready
 from src.services.browser.cores import (
+    CoreError,
     ProfileStoreBusyError,
+    cleanup_stale_transient_lockfiles,
+    ensure_pinned_new_profile_dir,
     resolve_camoufox_launch_target,
+    verify_profile_ready_for_camoufox,
 )
 from src.services.browser.fingerprint import (
     fingerprint_path,
     load_or_create,
     save_fingerprint,
 )
-from src.services.browser.lease import profile_lease
+from src.services.browser.lease import (
+    has_profile_lease,
+    pin_profile_lease_dir,
+    profile_lease,
+    verify_profile_lease_dir,
+)
 from src.utils.validation import validate_profile_name
 
 
 def _async_camoucat(**kwargs: Any) -> Any:
+    ensure_camoucat_ready()
     from camoucat.async_api import AsyncCamoucat
 
     return AsyncCamoucat(**kwargs)
@@ -119,6 +131,7 @@ async def _run(
         pending_migration = False
         had_fp = False
         fp: dict[str, Any] | None = None
+        browser_launch_attempted = False
         if engine == "chrome":
             ctx_mgr = _open(profile_dir, os_type, engine)
             if hasattr(ctx_mgr, "_before_profile_access"):
@@ -129,20 +142,44 @@ async def _run(
             from src.services.browser.cores import launch_binding
 
             version = launch_binding(profile_name, "camoufox", require_store=True)
+            try:
+                verify_profile_lease_dir(profile_dir, require_lease=True)
+            except RuntimeError as exc:
+                raise CoreError(str(exc)) from exc
             executable, pending_migration = resolve_camoufox_launch_target(
                 profile_name, Path(profile_dir), version
             )
-            had_fp = Path(fingerprint_path(profile_dir)).exists()
             _prepare_storage()
+            verify_profile_ready_for_camoufox(Path(profile_dir), require_lease=True)
+            if not pending_migration:
+                ensure_pinned_new_profile_dir(Path(profile_dir), require_lease=True)
+            had_fp = Path(fingerprint_path(profile_dir)).exists()
             fp = load_or_create(profile_dir, os_type, persist=not pending_migration)
+            pin_profile_lease_dir(profile_dir)
+            verify_profile_ready_for_camoufox(Path(profile_dir), require_lease=True)
             ctx_mgr = _open(profile_dir, os_type, engine, executable=executable, fp=fp)
-        async with ctx_mgr as context:
-            if pending_migration and not had_fp and isinstance(fp, dict):
-                save_fingerprint(profile_dir, os_type, fp)
-            if action == "export":
-                return {"cookies": await context.cookies()}
-            await context.add_cookies(payload)
-            return {"imported": len(payload)}
+        try:
+            browser_launch_attempted = True
+            async with ctx_mgr as context:
+                pin_profile_lease_dir(profile_dir)
+                try:
+                    verify_profile_lease_dir(profile_dir, require_lease=True)
+                except RuntimeError as exc:
+                    raise CoreError(str(exc)) from exc
+                if pending_migration and not had_fp and isinstance(fp, dict):
+                    save_fingerprint(profile_dir, os_type, fp, expect_absent=True)
+                try:
+                    verify_profile_lease_dir(profile_dir, require_lease=True)
+                except RuntimeError as exc:
+                    raise CoreError(str(exc)) from exc
+                if action == "export":
+                    return {"cookies": await context.cookies()}
+                await context.add_cookies(payload)
+                return {"imported": len(payload)}
+        finally:
+            if engine == "camoufox" and browser_launch_attempted and has_profile_lease(profile_dir):
+                with contextlib.suppress(OSError, CoreError):
+                    cleanup_stale_transient_lockfiles(Path(profile_dir))
 
 
 def main() -> int:

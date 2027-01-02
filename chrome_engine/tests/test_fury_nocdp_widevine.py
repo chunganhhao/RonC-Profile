@@ -818,6 +818,7 @@ def test_chrome_engine_native_fury_fd_preflight_guest_crash_and_stop(tmp_path, m
     )
 
     monkeypatch.setattr(engine_mod, "host_os", lambda: "macos")
+    monkeypatch.setattr(engine_mod, "linux_userns_sandbox_restricted", lambda: False)
     monkeypatch.setattr(fury_mod, "_verify_widevine_codesign", lambda _p: True)
     monkeypatch.setattr(engine_mod, "get_release", lambda _v: object())
     monkeypatch.setattr(engine_mod, "verify_release_executable", lambda *_a, **_k: "stub-digest")
@@ -950,6 +951,7 @@ def test_chrome_engine_and_runner_fail_and_reap_lockless_child(tmp_path, monkeyp
 
     monkeypatch.setattr(engine_mod, "_NATIVE_FURY_READY_TIMEOUT", 0.7)
     monkeypatch.setattr(engine_mod, "host_os", lambda: "macos")
+    monkeypatch.setattr(engine_mod, "linux_userns_sandbox_restricted", lambda: False)
     monkeypatch.setattr(fury_mod, "_verify_widevine_codesign", lambda _p: True)
     monkeypatch.setattr(engine_mod, "get_release", lambda _v: object())
     monkeypatch.setattr(engine_mod, "verify_release_executable", lambda *_a, **_k: "stub-digest")
@@ -2159,6 +2161,7 @@ def test_chrome_runner_nocdp_reports_nonzero_child_exit_after_ready(tmp_path, mo
         tmp_path, ["158.0.8127.108"], plat="mac_arm64", cdm_version="4.10.3112.0"
     )
     monkeypatch.setattr(engine_mod, "host_os", lambda: "macos")
+    monkeypatch.setattr(engine_mod, "linux_userns_sandbox_restricted", lambda: False)
     monkeypatch.setattr(fury_mod, "_verify_widevine_codesign", lambda _p: True)
     monkeypatch.setattr(engine_mod, "get_release", lambda _v: object())
     monkeypatch.setattr(engine_mod, "verify_release_executable", lambda *_a, **_k: "stub-digest")

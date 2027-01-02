@@ -40,13 +40,21 @@ from src.core.config import (
 from src.core.strings import LAUNCH_STORE_BUSY_CODE
 from src.services.browser import control, session
 from src.services.browser import display as xvfb
+from src.services.browser.camoucat_loader import ensure_camoucat_ready
 from src.services.browser.fingerprint import (
     available_gpus,
     fingerprint_path,
     load_or_create,
     save_fingerprint,
 )
-from src.services.browser.lease import profile_lease, publish_ready_lease_owner
+from src.services.browser.lease import (
+    has_profile_lease,
+    is_profile_lease_held,
+    pin_profile_lease_dir,
+    profile_lease,
+    publish_ready_lease_owner,
+    verify_profile_lease_dir,
+)
 from src.services.browser.process import (
     DOWNLOAD_DRAIN_SECONDS,
     raise_open_file_limit,
@@ -390,6 +398,7 @@ def _read_profile_extra(profile_name: str) -> dict:
 
 
 def _async_camoucat(**kwargs: Any) -> Any:
+    ensure_camoucat_ready()
     from camoucat.async_api import AsyncCamoucat
 
     return AsyncCamoucat(**kwargs)
@@ -581,6 +590,7 @@ def _apply_cross_os_dpr_pref(
         if persist:
             _write_pinned_dpr(user_data_dir, None)
         return ""
+    ensure_camoucat_ready()
     from camoucat import coherence
     from camoucat.utils import saved_pref
 
@@ -633,6 +643,7 @@ def _apply_compact_camoufox_window(
     if headed_window_scale() >= 0.99:
         return None
 
+    ensure_camoucat_ready()
     from camoucat import coherence
     from camoucat.fingerprints import (
         clamp_screen_to_display,
@@ -811,8 +822,13 @@ async def run_browser(
         extra = _read_profile_extra(profile_name)
     executable = None
     pending_migration = False
+    had_lease = is_profile_lease_held(profile_dir)
     try:
-        from src.services.browser.cores import resolve_camoufox_launch_target
+        from src.services.browser.cores import (
+            ensure_pinned_new_profile_dir,
+            resolve_camoufox_launch_target,
+            verify_profile_ready_for_camoufox,
+        )
 
         with launch_stage("core_resolve"):
             executable, pending_migration = resolve_camoufox_launch_target(
@@ -835,9 +851,17 @@ async def run_browser(
     except (StorageVolumeUnmountedError, PendingProfileDeleteError, OSError) as exc:
         _safe_print(f"LAUNCH_FAILED: {_compact_error(exc, 220)}")
         return 1
-    had_fp = pathlib.Path(fingerprint_path(profile_dir)).exists()
-    with launch_stage("fingerprint"):
-        fp = load_or_create(profile_dir, os_type, persist=not pending_migration)
+    try:
+        verify_profile_ready_for_camoufox(pathlib.Path(profile_dir), require_lease=had_lease)
+        if had_lease and not pending_migration:
+            ensure_pinned_new_profile_dir(pathlib.Path(profile_dir), require_lease=True)
+        had_fp = pathlib.Path(fingerprint_path(profile_dir)).exists()
+        with launch_stage("fingerprint"):
+            fp = load_or_create(profile_dir, os_type, persist=not pending_migration)
+        pin_profile_lease_dir(profile_dir)
+    except (ValueError, OSError, RuntimeError) as exc:
+        _safe_print(f"LAUNCH_FAILED: {_compact_error(exc, 220)}")
+        return 1
 
     launch_config = {
         "headless": HEADLESS,
@@ -862,6 +886,7 @@ async def run_browser(
             cfg_override["navigator.hardwareConcurrency"] = int(nav["hardwareConcurrency"])
             if os_type == "linux":
                 try:
+                    ensure_camoucat_ready()
                     from camoucat.fingerprints import fix_navigator_arch
 
                     tmp_nav = {
@@ -887,6 +912,7 @@ async def run_browser(
             and (vendor, renderer) in available_gpus(os_type)
         ):
             try:
+                ensure_camoucat_ready()
                 from camoucat import coherence
 
                 target_os = {"windows": "win", "macos": "mac", "linux": "lin"}.get(os_type, "win")
@@ -936,6 +962,7 @@ async def run_browser(
     # record lets the launcher stop it if this process is killed instead.
     display = None
     pending_locale_region: str | None = None
+    browser_launch_attempted = False
     try:
         launch_config["executable_path"] = str(executable)
         # Blocking (up to ~30 s over a slow proxy), so off the event loop; inside
@@ -945,20 +972,25 @@ async def run_browser(
         launch_config["geoip"] = ip
         with launch_stage("geo_locale"):
             if not locale:
-                if pending_migration:
-                    chosen_locale, pending_locale_region = await asyncio.to_thread(
-                        _stable_locale_with_region, profile_dir, ip, persist=False
+                chosen_locale, pending_locale_region = await asyncio.to_thread(
+                    _stable_locale_with_region, profile_dir, ip, persist=False
+                )
+                launch_config["locale"] = chosen_locale
+                if not pending_migration and pending_locale_region:
+                    from chrome_engine.geo import remembered_locale
+
+                    verify_profile_ready_for_camoufox(
+                        pathlib.Path(profile_dir), require_lease=had_lease
                     )
-                    launch_config["locale"] = chosen_locale
-                else:
-                    launch_config["locale"] = await asyncio.to_thread(
-                        stable_locale, profile_dir, ip, persist=True
+                    remembered_locale(
+                        profile_dir, pending_locale_region, chosen_locale, persist=True
                     )
             pin_geoip_locale(launch_config["locale"])
         with launch_stage("search_policy"):
             await asyncio.to_thread(ensure_google_search, str(executable))
         with launch_stage("virtual_display"):
             if HEADLESS == "virtual":
+                ensure_camoucat_ready()
                 from camoucat.product import PRODUCT
                 from camoucore.virtdisplay import VirtualDisplay
 
@@ -970,15 +1002,23 @@ async def run_browser(
         async with contextlib.AsyncExitStack() as stack:
             # Time entry only: the browser context stays open for the session.
             with launch_stage("browser_start"):
+                verify_profile_ready_for_camoufox(
+                    pathlib.Path(profile_dir), require_lease=had_lease
+                )
+                browser_launch_attempted = True
                 context = await stack.enter_async_context(_async_camoucat(**launch_config))
+                pin_profile_lease_dir(profile_dir)
+                verify_profile_lease_dir(profile_dir, require_lease=had_lease)
             if dpr_pin_action is not None:
                 _write_pinned_dpr(profile_dir, dpr_pin_action or None)
+            verify_profile_lease_dir(profile_dir, require_lease=had_lease)
             if pending_migration:
                 if not had_fp and isinstance(fp, dict):
-                    save_fingerprint(profile_dir, os_type, fp)
+                    save_fingerprint(profile_dir, os_type, fp, expect_absent=True)
                 if not locale and pending_locale_region:
                     from chrome_engine.geo import remembered_locale
 
+                    verify_profile_lease_dir(profile_dir, require_lease=had_lease)
                     remembered_locale(
                         profile_dir, pending_locale_region, launch_config["locale"], persist=True
                     )
@@ -1048,6 +1088,7 @@ async def run_browser(
 
                 with launch_stage("control_ready"):
                     control_runner, port, token = await control.serve(context)
+                verify_profile_lease_dir(profile_dir, require_lease=had_lease)
                 publish_ready_lease_owner(profile_dir)
                 # CONTROL must precede BROWSER_STARTED: the launcher reports the
                 # profile ready on BROWSER_STARTED and callers may control it at once.
@@ -1107,6 +1148,11 @@ async def run_browser(
         if display:
             display.kill()
             xvfb.clear()
+        if browser_launch_attempted and has_profile_lease(profile_dir):
+            from src.services.browser.cores import CoreError, cleanup_stale_transient_lockfiles
+
+            with contextlib.suppress(OSError, CoreError):
+                cleanup_stale_transient_lockfiles(pathlib.Path(profile_dir))
 
 
 async def _async_main() -> int:
@@ -1123,7 +1169,17 @@ async def _async_main() -> int:
     from src.services.browser.cores import ProfileStoreBusyError, launch_binding
     from src.services.browser.gpu_probe import install_headless_gpu_probe
 
-    with profile_lease(os.path.join(os.getcwd(), DATA_DIR, sys.argv[1]), session_owner=""):
+    with contextlib.ExitStack() as lease_stack:
+        try:
+            lease_stack.enter_context(
+                profile_lease(os.path.join(os.getcwd(), DATA_DIR, sys.argv[1]), session_owner="")
+            )
+        except BlockingIOError:
+            _safe_print("LAUNCH_FAILED: Profile is already running or busy in another process")
+            return 1
+        except (OSError, RuntimeError) as exc:
+            _safe_print(f"LAUNCH_FAILED: {_compact_error(exc, 220)}")
+            return 1
         try:
             with launch_stage("launch_binding"):
                 version = launch_binding(

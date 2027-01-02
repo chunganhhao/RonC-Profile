@@ -6,6 +6,7 @@ import errno
 import functools
 import inspect
 import json
+import ntpath
 import os
 import pathlib
 import re
@@ -55,6 +56,102 @@ _ORIG_PATH_RENAME = pathlib.Path.rename
 _ORIG_PATH_REPLACE = pathlib.Path.replace
 _ORIG_SHUTIL_RMTREE = shutil.rmtree
 _SHUTIL_RMTREE_SUPPORTS_DIR_FD = "dir_fd" in inspect.signature(_ORIG_SHUTIL_RMTREE).parameters
+_SHUTIL_RMTREE_SUPPORTS_ONEXC = "onexc" in inspect.signature(_ORIG_SHUTIL_RMTREE).parameters
+
+
+def _to_win_extended_path(raw: str) -> str:
+    """Convert an absolute Windows path to extended-length ``\\\\?\\`` form."""
+    if not raw:
+        return raw
+    normalized = raw.replace("/", "\\")
+    if normalized.startswith(("\\\\?\\", "\\\\.\\")):
+        return normalized
+    drive, rest = ntpath.splitdrive(normalized)
+    if not (drive and (rest.startswith("\\") or drive.startswith("\\\\"))):
+        if os.name == "nt":
+            normalized = os.path.abspath(raw).replace("/", "\\")
+            if normalized.startswith(("\\\\?\\", "\\\\.\\")):
+                return normalized
+            drive, rest = ntpath.splitdrive(normalized)
+            if not (drive and (rest.startswith("\\") or drive.startswith("\\\\"))):
+                return normalized
+        else:
+            return raw
+    normalized = ntpath.normpath(normalized)
+    if normalized.startswith("\\\\"):
+        return f"\\\\?\\UNC\\{normalized[2:]}"
+    return f"\\\\?\\{normalized}"
+
+
+def _win_long_path_str(path: str | os.PathLike[str]) -> str:
+    """Return Windows extended-length path string on Windows; raw path string elsewhere."""
+    raw = os.fspath(path)
+    if os.name != "nt":
+        return raw
+    return _to_win_extended_path(raw)
+
+
+def _win_long_path(path: str | os.PathLike[str]) -> pathlib.Path:
+    """Return a Path wrapped in Windows extended-length form on Windows."""
+    return pathlib.Path(_win_long_path_str(path))
+
+
+def _rename_path(src: pathlib.Path, dst: pathlib.Path) -> None:
+    if os.name == "nt" and pathlib.Path.rename is _ORIG_PATH_RENAME:
+        os.rename(_win_long_path_str(src), _win_long_path_str(dst))
+    else:
+        src.rename(dst)
+
+
+def _rmtree_win_long(
+    path: str | os.PathLike[str],
+    *,
+    ignore_errors: bool = False,
+    rmtree_fn: Callable[..., object] = shutil.rmtree,
+    pass_ignore_errors: bool = True,
+) -> None:
+    """Remove a directory tree using extended-length paths and read-only recovery on Windows."""
+    target: pathlib.Path = _win_long_path(path) if os.name == "nt" else pathlib.Path(path)
+    if rmtree_fn is not _ORIG_SHUTIL_RMTREE:
+        if pass_ignore_errors:
+            rmtree_fn(target, ignore_errors=ignore_errors)
+        else:
+            rmtree_fn(target)
+        return
+    if os.name != "nt":
+        rmtree_fn(target, ignore_errors=ignore_errors)
+        return
+
+    def _clear_readonly(
+        func: Callable[..., object], p: str | os.PathLike[str], exc: BaseException
+    ) -> None:
+        if not isinstance(exc, PermissionError):
+            if ignore_errors:
+                return
+            raise exc
+        long_p = _win_long_path_str(p)
+        try:
+            os.chmod(long_p, stat.S_IWRITE | stat.S_IREAD)
+            func(long_p)
+        except OSError:
+            if ignore_errors:
+                return
+            raise exc from None
+
+    # Pass ignore_errors=False so stdlib invokes onexc/onerror for read-only entries;
+    # non-PermissionError failures are swallowed above when ignore_errors=True.
+    if _SHUTIL_RMTREE_SUPPORTS_ONEXC:
+        rmtree_fn(os.fspath(target), ignore_errors=False, onexc=_clear_readonly)
+    else:
+
+        def _onerror(
+            func: Callable[..., object],
+            p: str,
+            exc_info: tuple[type[BaseException], BaseException, object],
+        ) -> None:
+            _clear_readonly(func, p, exc_info[1])
+
+        rmtree_fn(os.fspath(target), ignore_errors=False, onerror=_onerror)
 
 
 def _rmtree_dir_fd(name: str, *, dir_fd: int, ignore_errors: bool = False) -> None:
@@ -370,9 +467,10 @@ def _is_safe_single_name(value: object) -> bool:
 
 
 def _read_verified_stage_name(slot_path: pathlib.Path) -> str | None:
-    if slot_path.is_symlink() or not slot_path.is_dir():
+    slot_lp = _win_long_path(slot_path)
+    if slot_lp.is_symlink() or not slot_lp.is_dir():
         return None
-    meta_path = slot_path / "meta.json"
+    meta_path = slot_lp / "meta.json"
     if meta_path.is_symlink() or not meta_path.is_file():
         return None
     try:
@@ -384,16 +482,17 @@ def _read_verified_stage_name(slot_path: pathlib.Path) -> str | None:
     owner = meta.get("name")
     if not isinstance(owner, str) or not owner.strip():
         return None
-    if not os.path.lexists(slot_path / "payload"):
+    if not os.path.lexists(_win_long_path_str(slot_path / "payload")):
         return None
     return owner
 
 
 def _read_pending_rename(journal_path: pathlib.Path) -> tuple[str, str, int] | None:
-    if journal_path.is_symlink() or not journal_path.is_file():
+    journal_lp = _win_long_path(journal_path)
+    if journal_lp.is_symlink() or not journal_lp.is_file():
         return None
     try:
-        meta = json.loads(journal_path.read_text(encoding="utf-8"))
+        meta = json.loads(journal_lp.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
     if not isinstance(meta, dict) or meta.get("ronc_pending_rename") != 1:
@@ -438,10 +537,11 @@ def _parse_pending_import(
 def _read_pending_import(
     journal_path: pathlib.Path,
 ) -> tuple[str | None, str | None, str, str, int | None, int] | None:
-    if journal_path.is_symlink() or not journal_path.is_file():
+    journal_lp = _win_long_path(journal_path)
+    if journal_lp.is_symlink() or not journal_lp.is_file():
         return None
     try:
-        meta = json.loads(journal_path.read_text(encoding="utf-8"))
+        meta = json.loads(journal_lp.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
     return _parse_pending_import(meta)
@@ -449,7 +549,7 @@ def _read_pending_import(
 
 def _lstat_ino(path: pathlib.Path) -> int | None:
     try:
-        return os.lstat(path).st_ino
+        return os.lstat(_win_long_path_str(path)).st_ino
     except OSError:
         return None
 
@@ -564,9 +664,10 @@ def scan_pending_deletes(
 
     # 1. Verified internal staging namespace (outside user-addressable profile names).
     stage_root = root / STAGING_DIR_NAME
-    if not stage_root.is_symlink():
+    stage_root_lp = _win_long_path(stage_root)
+    if not stage_root_lp.is_symlink():
         try:
-            with os.scandir(stage_root) as entries:
+            with os.scandir(stage_root_lp) as entries:
                 for entry in entries:
                     if _STAGED_SLOT_RE.fullmatch(entry.name):
                         slot_path = stage_root / entry.name
@@ -619,7 +720,7 @@ def scan_pending_deletes(
     #    by an existing profile row; treat unclaimed matches as manual-recovery-only.
     legacy_candidates: list[tuple[str, str]] = []
     try:
-        with os.scandir(root) as entries:
+        with os.scandir(_win_long_path(root)) as entries:
             for entry in entries:
                 match = _STAGED_DELETE_RE.fullmatch(entry.name)
                 if match:
@@ -966,7 +1067,10 @@ class PinnedStorageRoot:
 
     def exists_or_symlink(self, name: str) -> bool:
         try:
-            os.lstat(name if self.fd is not None else str(self.data_dir / name), dir_fd=self.fd)
+            os.lstat(
+                name if self.fd is not None else _win_long_path_str(self.data_dir / name),
+                dir_fd=self.fd,
+            )
             return True
         except FileNotFoundError:
             return False
@@ -976,7 +1080,10 @@ class PinnedStorageRoot:
 
     def exists(self, name: str) -> bool:
         try:
-            os.stat(name if self.fd is not None else str(self.data_dir / name), dir_fd=self.fd)
+            os.stat(
+                name if self.fd is not None else _win_long_path_str(self.data_dir / name),
+                dir_fd=self.fd,
+            )
             return True
         except FileNotFoundError:
             return False
@@ -987,10 +1094,12 @@ class PinnedStorageRoot:
     def same_entry(self, name_a: str, name_b: str) -> bool:
         try:
             st_a = os.stat(
-                name_a if self.fd is not None else str(self.data_dir / name_a), dir_fd=self.fd
+                name_a if self.fd is not None else _win_long_path_str(self.data_dir / name_a),
+                dir_fd=self.fd,
             )
             st_b = os.stat(
-                name_b if self.fd is not None else str(self.data_dir / name_b), dir_fd=self.fd
+                name_b if self.fd is not None else _win_long_path_str(self.data_dir / name_b),
+                dir_fd=self.fd,
             )
             return os.path.samestat(st_a, st_b)
         except OSError:
@@ -1002,7 +1111,7 @@ class PinnedStorageRoot:
             if self.fd is not None and pathlib.Path.rename is _ORIG_PATH_RENAME:
                 os.rename(src_name, dst_name, src_dir_fd=self.fd, dst_dir_fd=self.fd)
             else:
-                (self.data_dir / src_name).rename(self.data_dir / dst_name)
+                _rename_path(self.data_dir / src_name, self.data_dir / dst_name)
         except OSError:
             self.verify()
             raise
@@ -1013,7 +1122,7 @@ class PinnedStorageRoot:
             if self.fd is not None:
                 os.mkdir(name, mode, dir_fd=self.fd)
             else:
-                (self.data_dir / name).mkdir(mode=mode)
+                _win_long_path(self.data_dir / name).mkdir(mode=mode)
         except OSError:
             self.verify()
             raise
@@ -1050,10 +1159,11 @@ class PinnedStorageRoot:
                     rmtree_fn(self.data_dir / name, ignore_errors=ignore_errors)
             else:
                 target = self.data_dir / name
-                if target.is_symlink() or (target.exists() and not target.is_dir()):
-                    target.unlink()
-                elif target.exists():
-                    rmtree_fn(target, ignore_errors=ignore_errors)
+                target_lp = _win_long_path(target)
+                if target_lp.is_symlink() or (target_lp.exists() and not target_lp.is_dir()):
+                    target_lp.unlink()
+                elif target_lp.exists():
+                    _rmtree_win_long(target, ignore_errors=ignore_errors, rmtree_fn=rmtree_fn)
         except OSError:
             if not ignore_errors:
                 self.verify()
@@ -1069,7 +1179,7 @@ class PinnedStorageRoot:
                 finally:
                     os.close(sub_fd)
             else:
-                (self.data_dir / src_name).rename(self.data_dir / subdir_name / dst_name)
+                _rename_path(self.data_dir / src_name, self.data_dir / subdir_name / dst_name)
         except OSError:
             self.verify()
             raise
@@ -1091,7 +1201,9 @@ class PinnedStorageRoot:
                     for fd in reversed(fds):
                         os.close(fd)
             else:
-                (self.data_dir.joinpath(*subdir_parts) / src_name).rename(self.data_dir / dst_name)
+                _rename_path(
+                    self.data_dir.joinpath(*subdir_parts) / src_name, self.data_dir / dst_name
+                )
         except OSError:
             self.verify()
             raise
@@ -1142,14 +1254,15 @@ class PinnedStorageRoot:
                 raise
         else:
             try:
-                stage_root = self.data_dir / STAGING_DIR_NAME
-                stage_root.mkdir(mode=0o700, exist_ok=True)
-                slot_path.mkdir(mode=0o700)
-                (slot_path / "meta.json").write_bytes(meta_bytes)
-                (self.data_dir / name).rename(slot_path / "payload")
+                stage_root_lp = _win_long_path(self.data_dir / STAGING_DIR_NAME)
+                slot_lp = _win_long_path(slot_path)
+                stage_root_lp.mkdir(mode=0o700, exist_ok=True)
+                slot_lp.mkdir(mode=0o700)
+                (slot_lp / "meta.json").write_bytes(meta_bytes)
+                _rename_path(self.data_dir / name, slot_path / "payload")
             except BaseException:
                 with contextlib.suppress(OSError):
-                    shutil.rmtree(slot_path)
+                    _rmtree_win_long(slot_path)
                 self.verify()
                 raise
         return PendingDeleteEntry(path=slot_path, slot_name=slot_name, verified=True)
@@ -1181,10 +1294,12 @@ class PinnedStorageRoot:
             finally:
                 os.close(stage_fd)
         else:
-            (entry.path / "payload").rename(self.data_dir / target_name)
+            _rename_path(entry.path / "payload", self.data_dir / target_name)
             with contextlib.suppress(OSError):
-                (entry.path / "meta.json").unlink(missing_ok=True)
-                entry.path.rmdir()
+                _win_long_path(entry.path / "meta.json").unlink(missing_ok=True)
+                _win_long_path(entry.path).rmdir()
+            with contextlib.suppress(OSError):
+                _win_long_path(entry.path.parent).rmdir()
 
     def remove_staged_delete(
         self,
@@ -1226,13 +1341,16 @@ class PinnedStorageRoot:
                 os.rmdir(STAGING_DIR_NAME, dir_fd=self.fd)
         else:
             payload = entry.path / "payload"
-            if payload.is_symlink() or not payload.is_dir():
-                payload.unlink()
+            payload_lp = _win_long_path(payload)
+            if payload_lp.is_symlink() or not payload_lp.is_dir():
+                payload_lp.unlink()
             else:
-                rmtree_fn(payload)
+                _rmtree_win_long(payload, rmtree_fn=rmtree_fn, pass_ignore_errors=False)
             with contextlib.suppress(OSError):
-                (entry.path / "meta.json").unlink(missing_ok=True)
-            entry.path.rmdir()
+                _win_long_path(entry.path / "meta.json").unlink(missing_ok=True)
+            _win_long_path(entry.path).rmdir()
+            with contextlib.suppress(OSError):
+                _win_long_path(entry.path.parent).rmdir()
 
     def _validate_rel_parts(self, parts: tuple[str, ...]) -> None:
         for part in parts:
@@ -1243,7 +1361,7 @@ class PinnedStorageRoot:
     def _subdir_fd(self, rel_parts: tuple[str, ...], *, create: bool = False, mode: int = 0o755):
         self._validate_rel_parts(rel_parts)
         if self.fd is None:
-            target = self.data_dir.joinpath(*rel_parts)
+            target = _win_long_path(self.data_dir.joinpath(*rel_parts))
             if create:
                 target.mkdir(mode=mode, parents=True, exist_ok=True)
             yield None
@@ -1287,7 +1405,7 @@ class PinnedStorageRoot:
             except OSError:
                 self.verify()
                 raise
-        target = self.data_dir.joinpath(*rel_dir_parts, filename)
+        target = _win_long_path(self.data_dir.joinpath(*rel_dir_parts, filename))
         if not target.is_file():
             return None
         return target.read_bytes()
@@ -1332,12 +1450,12 @@ class PinnedStorageRoot:
                 self.verify()
                 raise
         else:
-            dest_dir = self.data_dir.joinpath(*rel_dir_parts)
-            dest_dir.mkdir(parents=True, exist_ok=True)
-            tmp_path = dest_dir / tmp_name
+            dest_dir_lp = _win_long_path(self.data_dir.joinpath(*rel_dir_parts))
+            dest_dir_lp.mkdir(parents=True, exist_ok=True)
+            tmp_path = dest_dir_lp / tmp_name
             try:
                 tmp_path.write_bytes(content)
-                tmp_path.replace(dest_dir / filename)
+                tmp_path.replace(dest_dir_lp / filename)
             except BaseException:
                 with contextlib.suppress(OSError):
                     tmp_path.unlink(missing_ok=True)
@@ -1365,9 +1483,9 @@ class PinnedStorageRoot:
                 self.verify()
                 raise
         else:
-            dest_dir = self.data_dir.joinpath(*rel_dir_parts)
-            dest_dir.mkdir(parents=True, exist_ok=True)
-            with open(dest_dir / filename, "wb") as out:
+            dest_dir_lp = _win_long_path(self.data_dir.joinpath(*rel_dir_parts))
+            dest_dir_lp.mkdir(parents=True, exist_ok=True)
+            with open(dest_dir_lp / filename, "wb") as out:
                 yield out
 
     def unlink_file(self, rel_dir_parts: tuple[str, ...], filename: str) -> bool:
@@ -1384,7 +1502,7 @@ class PinnedStorageRoot:
             except OSError:
                 self.verify()
                 raise
-        target = self.data_dir.joinpath(*rel_dir_parts, filename)
+        target = _win_long_path(self.data_dir.joinpath(*rel_dir_parts, filename))
         try:
             target.unlink()
             return True
@@ -1407,7 +1525,7 @@ class PinnedStorageRoot:
                 os.rmdir(rel_parts[-1], dir_fd=parent_fd)
         else:
             with contextlib.suppress(OSError):
-                self.data_dir.joinpath(*rel_parts).rmdir()
+                _win_long_path(self.data_dir.joinpath(*rel_parts)).rmdir()
 
     def copy_child_tree(
         self,
@@ -1423,11 +1541,15 @@ class PinnedStorageRoot:
         if self.fd is None:
             src_path = self.data_dir / src_name
             dst_path = self.data_dir.joinpath(*dst_rel_parts)
+            src_lp = _win_long_path(src_path)
+            dst_lp = _win_long_path(dst_path)
             shutil.copytree(
-                src_path,
-                dst_path,
+                src_lp,
+                dst_lp,
                 ignore=lambda source, names: (
-                    ignored.intersection(names) if pathlib.Path(source) == src_path else set()
+                    ignored.intersection(names)
+                    if pathlib.Path(source) in (src_path, src_lp)
+                    else set()
                 ),
             )
             return
@@ -1494,7 +1616,7 @@ class PinnedStorageRoot:
         self.verify()
         try:
             src_ino = os.lstat(
-                old_name if self.fd is not None else str(self.data_dir / old_name),
+                old_name if self.fd is not None else _win_long_path_str(self.data_dir / old_name),
                 dir_fd=self.fd,
             ).st_ino
         except OSError:
@@ -1526,7 +1648,9 @@ class PinnedStorageRoot:
         if existing_name is not None:
             try:
                 prev_ino = os.lstat(
-                    existing_name if self.fd is not None else str(self.data_dir / existing_name),
+                    existing_name
+                    if self.fd is not None
+                    else _win_long_path_str(self.data_dir / existing_name),
                     dir_fd=self.fd,
                 ).st_ino
             except FileNotFoundError:
@@ -1539,7 +1663,9 @@ class PinnedStorageRoot:
                 with self._subdir_fd((temp_name, "incoming"), create=False) as inc_fd:
                     incoming_ino = os.lstat(target_name, dir_fd=inc_fd).st_ino
             else:
-                incoming_ino = os.lstat(self.data_dir / temp_name / "incoming" / target_name).st_ino
+                incoming_ino = os.lstat(
+                    _win_long_path_str(self.data_dir / temp_name / "incoming" / target_name)
+                ).st_ino
         except OSError:
             self.verify()
             raise
@@ -1632,10 +1758,11 @@ class PinnedStorageRoot:
                 return
         else:
             stage_root = self.data_dir / STAGING_DIR_NAME
-            if not stage_root.is_dir() or stage_root.is_symlink():
+            stage_root_lp = _win_long_path(stage_root)
+            if not stage_root_lp.is_dir() or stage_root_lp.is_symlink():
                 return
             try:
-                with os.scandir(stage_root) as entries:
+                with os.scandir(stage_root_lp) as entries:
                     for entry in entries:
                         if not _PENDING_IMPORT_RE.fullmatch(entry.name):
                             continue

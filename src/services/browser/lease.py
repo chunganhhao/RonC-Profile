@@ -2,7 +2,9 @@
 
 import errno
 import hashlib
+import ipaddress
 import os
+import socket
 import stat
 import tempfile
 import threading
@@ -60,7 +62,21 @@ def read_lease_owner(profile_dir) -> str | None:
 
 
 def _lease_key(path) -> str:
-    return unicodedata.normalize("NFC", str(Path(path).resolve()))
+    target = path if isinstance(path, Path) else Path(path)
+    return unicodedata.normalize("NFC", str(target.resolve()))
+
+
+def _logical_lease_key(path) -> str:
+    target = path if isinstance(path, Path) else Path(path)
+    abs_target = target if target.is_absolute() else (Path.cwd() / target)
+    if abs_target.parent == abs_target:
+        return unicodedata.normalize("NFC", str(abs_target))
+    return unicodedata.normalize("NFC", str(abs_target.parent.resolve() / abs_target.name))
+
+
+def _raw_lease_key(path) -> str:
+    target = path if isinstance(path, Path) else Path(path)
+    return unicodedata.normalize("NFC", os.path.abspath(target))
 
 
 def _lease_file(profile_dir) -> Path:
@@ -89,6 +105,163 @@ def _lease_file(profile_dir) -> Path:
     return root / (key + ".lock")
 
 
+_HELD_LEASE_LOCK = threading.Lock()
+_HELD_PROFILE_LEASES: dict[tuple[int, str], list[object]] = {}
+_UNSET_VERSION = object()
+
+
+def _dir_identity(path: Path) -> tuple[int, int] | None:
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return None
+    if not stat.S_ISDIR(st.st_mode):
+        return None
+    return (st.st_dev, st.st_ino)
+
+
+def pin_profile_lease_dir(
+    profile_dir, *, identity: tuple[int, int] | None = None
+) -> tuple[int, int] | None:
+    """Pin the on-disk directory identity for a lease already held by this thread."""
+    target = profile_dir if isinstance(profile_dir, Path) else Path(profile_dir)
+    if target.is_symlink():
+        return None
+    found = _lookup_held_lease_entry(target)
+    if found is None:
+        return None
+    _, entry = found
+    with _HELD_LEASE_LOCK:
+        if entry[1] is None:
+            ident = identity if identity is not None else _dir_identity(target)
+            if ident is not None:
+                entry[1] = ident
+        return entry[1]  # type: ignore[return-value]
+
+
+def held_profile_lease_identity(profile_dir) -> tuple[bool, tuple[int, int] | None]:
+    """Return `(held_by_thread, pinned_dir_identity)` rejecting symlink roots."""
+    target = profile_dir if isinstance(profile_dir, Path) else Path(profile_dir)
+    if target.is_symlink():
+        return False, None
+    key = (threading.get_ident(), _lease_key(target))
+    with _HELD_LEASE_LOCK:
+        entry = _HELD_PROFILE_LEASES.get(key)
+        if entry is None or int(entry[0]) <= 0:  # type: ignore[arg-type]
+            return False, None
+        return True, entry[1]  # type: ignore[return-value]
+
+
+def pin_profile_lease_version(
+    profile_dir, data_version: str | None, *, migration_digest: str | None = None
+) -> bool:
+    """Record the inspected Camoufox version (None = new) and optional migration digest."""
+    target = profile_dir if isinstance(profile_dir, Path) else Path(profile_dir)
+    if target.is_symlink():
+        return False
+    found = _lookup_held_lease_entry(target)
+    if found is None:
+        return False
+    _, entry = found
+    with _HELD_LEASE_LOCK:
+        while len(entry) < 5:
+            entry.append(_UNSET_VERSION if len(entry) == 3 else None)
+        entry[3] = data_version
+        entry[4] = migration_digest
+    return True
+
+
+def held_profile_lease_version(profile_dir) -> tuple[bool, str | None]:
+    """Return `(has_pinned_version, data_version)` for a held lease, rejecting symlinks."""
+    target = profile_dir if isinstance(profile_dir, Path) else Path(profile_dir)
+    if target.is_symlink():
+        return False, None
+    found = _lookup_held_lease_entry(target)
+    if found is None:
+        return False, None
+    _, entry = found
+    with _HELD_LEASE_LOCK:
+        if len(entry) < 4 or entry[3] is _UNSET_VERSION:
+            return False, None
+        return True, entry[3]  # type: ignore[return-value]
+
+
+def held_profile_lease_migration_digest(profile_dir) -> str | None:
+    """Return the approved pending-migration tree digest for a held lease, rejecting symlinks."""
+    target = profile_dir if isinstance(profile_dir, Path) else Path(profile_dir)
+    if target.is_symlink():
+        return None
+    found = _lookup_held_lease_entry(target)
+    if found is None:
+        return None
+    _, entry = found
+    with _HELD_LEASE_LOCK:
+        if len(entry) < 5 or not isinstance(entry[4], str):
+            return None
+        return entry[4]
+
+
+def has_profile_lease(profile_dir) -> bool:
+    """Return True iff this thread holds the lease and directory identity still matches."""
+    held, pinned_id = held_profile_lease_identity(profile_dir)
+    if not held:
+        return False
+    if pinned_id is not None:
+        target = profile_dir if isinstance(profile_dir, Path) else Path(profile_dir)
+        return _dir_identity(target) == pinned_id
+    return True
+
+
+def _lookup_held_lease_entry(target: Path) -> tuple[str, list[object]] | None:
+    tid = threading.get_ident()
+    is_sym = target.is_symlink()
+    logical = _logical_lease_key(target)
+    raw = _raw_lease_key(target)
+    resolved = None if is_sym else _lease_key(target)
+    with _HELD_LEASE_LOCK:
+        entry = _HELD_PROFILE_LEASES.get((tid, logical))
+        if entry is not None and int(entry[0]) > 0:  # type: ignore[arg-type]
+            return logical, entry
+        if resolved is not None:
+            entry = _HELD_PROFILE_LEASES.get((tid, resolved))
+            if entry is not None and int(entry[0]) > 0:  # type: ignore[arg-type]
+                return resolved, entry
+        for (k_tid, k_path), candidate in _HELD_PROFILE_LEASES.items():
+            if (
+                k_tid == tid
+                and int(candidate[0]) > 0  # type: ignore[arg-type]
+                and len(candidate) >= 3
+                and candidate[2] == raw
+            ):
+                return k_path, candidate
+    return None
+
+
+def is_profile_lease_held(profile_dir) -> bool:
+    """Return True iff this thread holds an active lease matching `profile_dir`."""
+    target = profile_dir if isinstance(profile_dir, Path) else Path(profile_dir)
+    return _lookup_held_lease_entry(target) is not None
+
+
+def verify_profile_lease_dir(profile_dir, *, require_lease: bool = False) -> None:
+    """Raise RuntimeError if this thread holds a lease whose directory changed or turned symlink."""
+    target = profile_dir if isinstance(profile_dir, Path) else Path(profile_dir)
+    is_sym = target.is_symlink()
+    found = _lookup_held_lease_entry(target)
+    if found is None:
+        if require_lease:
+            raise RuntimeError("Profile lease is not held or profile path changed")
+        return
+    matched_key, entry = found
+    pinned_id = entry[1]
+    if is_sym:
+        raise RuntimeError("Profile directory became a symbolic link under active lease")
+    if _logical_lease_key(target) != matched_key:
+        raise RuntimeError("Profile directory path changed under active lease")
+    if pinned_id is not None and _dir_identity(target) != pinned_id:
+        raise RuntimeError("Profile directory identity changed under active lease")
+
+
 @contextmanager
 def profile_lease(profile_dir, *, session_owner: str | None = None):
     """Take the profile lock; an empty session owner defers marker publication."""
@@ -96,6 +269,7 @@ def profile_lease(profile_dir, *, session_owner: str | None = None):
         _lease_file(profile_dir), os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600
     )
     locked = False
+    held_key: tuple[int, str] | None = None
     try:
         if os.name == "nt":
             import msvcrt
@@ -112,11 +286,38 @@ def profile_lease(profile_dir, *, session_owner: str | None = None):
 
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         locked = True
+        target = profile_dir if isinstance(profile_dir, Path) else Path(profile_dir)
+        initial_id = _dir_identity(target)
+        raw_key = _raw_lease_key(target)
+        held_key = (threading.get_ident(), _lease_key(target))
+        with _HELD_LEASE_LOCK:
+            entry = _HELD_PROFILE_LEASES.get(held_key)
+            if entry is None:
+                _HELD_PROFILE_LEASES[held_key] = [1, initial_id, raw_key, _UNSET_VERSION, None]
+            else:
+                entry[0] = int(entry[0]) + 1  # type: ignore[arg-type]
+                if entry[1] is None and initial_id is not None:
+                    entry[1] = initial_id
+                if len(entry) < 3:
+                    entry.append(raw_key)
+                if len(entry) < 4:
+                    entry.append(_UNSET_VERSION)
+                if len(entry) < 5:
+                    entry.append(None)
         owner = session_owner if session_owner is not None else os.environ.get(LEASE_OWNER_ENV)
         if owner:
             write_lease_owner(profile_dir, owner)
         yield
     finally:
+        if held_key is not None:
+            with _HELD_LEASE_LOCK:
+                entry = _HELD_PROFILE_LEASES.get(held_key)
+                if entry is not None:
+                    remaining = int(entry[0]) - 1  # type: ignore[arg-type]
+                    if remaining <= 0:
+                        _HELD_PROFILE_LEASES.pop(held_key, None)
+                    else:
+                        entry[0] = remaining
         if locked:
             if os.name == "nt":
                 os.lseek(fd, 0, 0)
@@ -132,11 +333,216 @@ def publish_ready_lease_owner(profile_dir) -> None:
         write_lease_owner(profile_dir, owner)
 
 
+def _acquire_firefox_native_locks(
+    stack: ExitStack, source: Path, engine: str, *, dir_fd: int | None = None
+) -> None:
+    """Acquire Firefox's persistent native lock(s) without deleting or truncating them."""
+    for name in (".parentlock", "parent.lock"):
+        if dir_fd is not None:
+            try:
+                st = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+            except FileNotFoundError:
+                continue
+            if stat.S_ISLNK(st.st_mode):
+                raise RuntimeError("Legacy/symlink browser lock requires manual verification")
+            if engine != "camoufox" or not stat.S_ISREG(st.st_mode):
+                raise RuntimeError("Unexpected browser lock artifact present")
+            import fcntl
+
+            fd = os.open(
+                name,
+                os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0),
+                dir_fd=dir_fd,
+            )
+            stack.callback(os.close, fd)
+            # Firefox uses a POSIX record lock, NOT flock. Do not open/close
+            # this inode elsewhere in-process while it is held.
+            fcntl.lockf(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            continue
+        p = source / name
+        if p.is_symlink():
+            raise RuntimeError("Legacy/symlink browser lock requires manual verification")
+        if not p.exists():
+            continue
+        if engine != "camoufox" or not p.is_file():
+            raise RuntimeError("Unexpected browser lock artifact present")
+        if os.name == "nt":
+            import ctypes
+            from ctypes import wintypes
+
+            api = ctypes.WinDLL("kernel32", use_last_error=True)
+            api.CreateFileW.argtypes = [
+                wintypes.LPCWSTR,
+                wintypes.DWORD,
+                wintypes.DWORD,
+                ctypes.c_void_p,
+                wintypes.DWORD,
+                wintypes.DWORD,
+                wintypes.HANDLE,
+            ]
+            api.CreateFileW.restype = wintypes.HANDLE
+            api.CloseHandle.argtypes = [wintypes.HANDLE]
+            # dwDesiredAccess=0 bypasses Win32 share-mode checks; request read/write without truncating.
+            handle = api.CreateFileW(str(p), 0xC0000000, 0, None, 3, 0, None)
+            if handle == ctypes.c_void_p(-1).value:
+                raise OSError("Firefox native lock is held or cannot be inspected")
+            stack.callback(api.CloseHandle, handle)
+        else:
+            import fcntl
+
+            fd = os.open(p, os.O_RDWR | getattr(os, "O_NOFOLLOW", 0))
+            stack.callback(os.close, fd)
+            # Firefox uses a POSIX record lock, NOT flock. Do not open/close
+            # this inode elsewhere in-process while it is held.
+            fcntl.lockf(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+def _is_local_lock_host(host: str) -> bool:
+    host_clean = host[1:-1] if host.startswith("[") and host.endswith("]") else host
+    if host_clean.lower() == "localhost":
+        return True
+    try:
+        ip = ipaddress.ip_address(host_clean)
+    except ValueError:
+        with suppress(OSError):
+            return host_clean.lower() == socket.gethostname().lower()
+        return False
+    if ip.is_loopback:
+        return True
+    with suppress(OSError):
+        infos = socket.getaddrinfo(socket.gethostname(), None)
+        return str(ip) in {info[4][0].split("%")[0] for info in infos}
+    return False
+
+
+_MAX_POSIX_PID = 0x7FFF_FFFF
+_MAX_WIN_PID = 0xFFFF_FFFF
+
+
+def _max_os_pid() -> int:
+    return _MAX_WIN_PID if os.name == "nt" else _MAX_POSIX_PID
+
+
+def _is_local_pid_alive(pid: int) -> bool | None:
+    if pid <= 0 or pid > _max_os_pid():
+        return None
+    if os.name == "nt":
+        import ctypes
+        from ctypes import wintypes
+
+        api = ctypes.WinDLL("kernel32", use_last_error=True)
+        api.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        api.OpenProcess.restype = wintypes.HANDLE
+        api.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+        api.GetExitCodeProcess.restype = wintypes.BOOL
+        api.CloseHandle.argtypes = [wintypes.HANDLE]
+        handle = api.OpenProcess(0x1000, False, pid)
+        if not handle:
+            err = ctypes.get_last_error()
+            if err == 5:
+                return True
+            if err == 87:
+                return False
+            return None
+        try:
+            code = wintypes.DWORD()
+            if not api.GetExitCodeProcess(handle, ctypes.byref(code)):
+                return None
+            return code.value == 259
+        finally:
+            api.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+        return True
+    except PermissionError:
+        return True
+    except ProcessLookupError:
+        return False
+    except (OSError, OverflowError):
+        return None
+
+
+def _read_firefox_lock_symlink(
+    source: Path, *, dir_fd: int | None = None
+) -> tuple[int, int, str] | None:
+    """Return `(st_dev, st_ino, target)` for symlink `lock`, or None if absent/non-symlink."""
+    try:
+        st = (
+            os.stat("lock", dir_fd=dir_fd, follow_symlinks=False)
+            if dir_fd is not None
+            else os.lstat(source / "lock")
+        )
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISLNK(st.st_mode):
+        return None
+    try:
+        target = (
+            os.readlink("lock", dir_fd=dir_fd)
+            if dir_fd is not None
+            else os.readlink(source / "lock")
+        )
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        if exc.errno == errno.EINVAL:
+            return None
+        raise RuntimeError(f"Cannot inspect Firefox symlink lock: {exc}") from exc
+    return (st.st_dev, st.st_ino, target)
+
+
+def _verify_firefox_symlink_lock_stale(
+    source: Path, *, dir_fd: int | None = None
+) -> tuple[int, int, str] | None:
+    """Reject live or uncertain Gecko symlink-only fallback locks (<host>:<pid> without '+')."""
+    snapshot = _read_firefox_lock_symlink(source, dir_fd=dir_fd)
+    if snapshot is None:
+        return None
+    _, _, target = snapshot
+    host, sep, rest = target.rpartition(":")
+    max_pid = _max_os_pid()
+    # Gecko prefixes record-lock companion symlinks with '+'; .parentlock was already verified free.
+    if (
+        sep
+        and host
+        and rest.startswith("+")
+        and rest[1:].isascii()
+        and rest[1:].isdigit()
+        and len(rest) <= 11
+        and 1 <= int(rest[1:]) <= max_pid
+    ):
+        return snapshot
+    if sep and host and rest.isascii() and rest.isdigit():
+        if len(rest) > 10:
+            raise RuntimeError(f"Firefox symlink lock PID is out of range: {target!r}")
+        pid = int(rest)
+        if pid <= 0 or pid > max_pid:
+            raise RuntimeError(f"Firefox symlink lock PID is out of range: {target!r}")
+        if not _is_local_lock_host(host):
+            raise RuntimeError(f"Firefox symlink lock owner is remote or uncertain: {target!r}")
+        alive = _is_local_pid_alive(pid)
+        if alive is False:
+            # Re-verify link identity/target right after PID probing so a swap cannot reuse stale proof.
+            if _read_firefox_lock_symlink(source, dir_fd=dir_fd) != snapshot:
+                raise RuntimeError("Firefox symlink lock changed during PID verification")
+            return snapshot
+        if alive is True:
+            raise RuntimeError(f"Firefox symlink lock is held by live PID {rest}")
+        raise RuntimeError(f"Firefox symlink lock PID {rest} status is uncertain")
+    raise RuntimeError(f"Firefox symlink lock target is unrecognized or uncertain: {target!r}")
+
+
+@contextmanager
+def firefox_native_lock_guard(source: Path, *, dir_fd: int | None = None):
+    """Hold Firefox's persistent native lock without rejecting transient lock symlinks."""
+    with ExitStack() as stack:
+        _acquire_firefox_native_locks(stack, source, "camoufox", dir_fd=dir_fd)
+        yield _verify_firefox_symlink_lock_stale(source, dir_fd=dir_fd)
+
+
 @contextmanager
 def native_profile_guard(source: Path, engine: str):
     """Hold Firefox's persistent native lock without deleting/truncating it."""
-    from contextlib import ExitStack
-
     with ExitStack() as stack:
         for name in ("lock", "SingletonLock", "SingletonCookie", "SingletonSocket"):
             p = source / name
@@ -144,42 +550,7 @@ def native_profile_guard(source: Path, engine: str):
                 raise RuntimeError(
                     "Browser lock artifact present; close and verify the profile first"
                 )
-        for name in (".parentlock", "parent.lock"):
-            p = source / name
-            if p.is_symlink():
-                raise RuntimeError("Legacy/symlink browser lock requires manual verification")
-            if not p.exists():
-                continue
-            if engine != "camoufox" or not p.is_file():
-                raise RuntimeError("Unexpected browser lock artifact present")
-            if os.name == "nt":
-                import ctypes
-                from ctypes import wintypes
-
-                api = ctypes.WinDLL("kernel32", use_last_error=True)
-                api.CreateFileW.argtypes = [
-                    wintypes.LPCWSTR,
-                    wintypes.DWORD,
-                    wintypes.DWORD,
-                    ctypes.c_void_p,
-                    wintypes.DWORD,
-                    wintypes.DWORD,
-                    wintypes.HANDLE,
-                ]
-                api.CreateFileW.restype = wintypes.HANDLE
-                api.CloseHandle.argtypes = [wintypes.HANDLE]
-                handle = api.CreateFileW(str(p), 0, 0, None, 3, 0, None)
-                if handle == ctypes.c_void_p(-1).value:
-                    raise OSError("Firefox native lock is held or cannot be inspected")
-                stack.callback(api.CloseHandle, handle)
-            else:
-                import fcntl
-
-                fd = os.open(p, os.O_RDWR | getattr(os, "O_NOFOLLOW", 0))
-                stack.callback(os.close, fd)
-                # Firefox uses a POSIX record lock, NOT flock. Do not open/close
-                # this inode elsewhere in-process while it is held.
-                fcntl.lockf(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        _acquire_firefox_native_locks(stack, source, engine)
         yield
 
 
